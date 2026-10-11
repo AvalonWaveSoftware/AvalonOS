@@ -27,6 +27,7 @@ window#waybar > box {
 #custom-hw,
 #custom-btop,
 #custom-net,
+#custom-monitors,
 #custom-brightness,
 #backlight,
 #pulseaudio,
@@ -73,6 +74,7 @@ window#waybar > box {
 
 #custom-hw,
 #custom-btop,
-#custom-net {
+#custom-net,
+#custom-monitors {
     min-width: 1.4em;
 }

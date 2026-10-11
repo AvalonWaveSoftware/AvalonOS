@@ -13,6 +13,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import signal
 import subprocess
 import sys
@@ -114,6 +115,78 @@ def create_user(name: str, password: str | None, pw_hash: str | None = None) -> 
         raise
 
 
+
+DOCS_VAULT_SRC = "/usr/share/avalonos/docs"
+DOCS_VAULT_DEST_NAME = "AvalonOS-Docs"
+
+
+def install_docs_vault(home: str, uid: int, gid: int, src: str = DOCS_VAULT_SRC) -> str | None:
+    """Copy the read-only vault to ~/AvalonOS-Docs.
+
+    Does not follow symlinks. Does not overwrite an existing destination
+    (file, directory, or symlink). Returns the destination path if a copy
+    was made, or None if skipped.
+    """
+    dest = os.path.join(home, DOCS_VAULT_DEST_NAME)
+    try:
+        src_st = os.lstat(src)
+    except OSError:
+        return None
+    if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
+        return None
+    if os.path.lexists(dest):
+        return None
+    shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=False)
+    for root, dirs, files in os.walk(dest, followlinks=False):
+        os.lchown(root, uid, gid)
+        for fn in dirs + files:
+            os.lchown(os.path.join(root, fn), uid, gid)
+    if shutil.which("restorecon"):
+        subprocess.run(["restorecon", "-RF", dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return dest
+
+
+
+def ensure_kanshi_config_dir(home: str, uid: int, gid: int) -> str | None:
+    """Create ~/.config/kanshi (0700, user-owned) without following symlinks.
+
+    Returns the directory path if it exists or was created as a real
+    directory, or None if a parent or the destination is a symlink or
+    not a directory.
+    """
+    config = os.path.join(home, ".config")
+    dest = os.path.join(config, "kanshi")
+    try:
+        home_st = os.lstat(home)
+    except OSError:
+        return None
+    if stat.S_ISLNK(home_st.st_mode) or not stat.S_ISDIR(home_st.st_mode):
+        return None
+    if os.path.lexists(config):
+        try:
+            cst = os.lstat(config)
+        except OSError:
+            return None
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+            return None
+    else:
+        os.mkdir(config, 0o700)
+        os.lchown(config, uid, gid)
+    if os.path.lexists(dest):
+        try:
+            dst = os.lstat(dest)
+        except OSError:
+            return None
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            return None
+        os.chmod(dest, 0o700)
+        os.lchown(dest, uid, gid)
+        return dest
+    os.mkdir(dest, 0o700)
+    os.lchown(dest, uid, gid)
+    return dest
+
+
 def _finish_user(name: str, password: str | None, pw_hash: str | None) -> None:
     if pw_hash is not None:
         # Pre-hashed (crypt(3)) password, set via chpasswd -e on stdin (never argv).
@@ -129,17 +202,9 @@ def _finish_user(name: str, password: str | None, pw_hash: str | None) -> None:
     os.makedirs("/var/lib/systemd/linger", exist_ok=True)
     open(linger, "a").close()
     home = pwd.getpwnam(name).pw_dir
-    docs_src = "/usr/share/doc/avalonos-docs/AvalonOS-Docs"  # avalonos-docs RPM
-    if os.path.isdir(docs_src):
-        dest = os.path.join(home, "AvalonOS-Docs")
-        shutil.copytree(docs_src, dest, dirs_exist_ok=True)
-        uid, gid = pwd.getpwnam(name).pw_uid, pwd.getpwnam(name).pw_gid
-        for root, dirs, files in os.walk(dest):
-            os.chown(root, uid, gid)
-            for fn in files:
-                os.chown(os.path.join(root, fn), uid, gid)
-        if shutil.which("restorecon"):
-            subprocess.run(["restorecon", "-RF", dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    uid, gid = pwd.getpwnam(name).pw_uid, pwd.getpwnam(name).pw_gid
+    install_docs_vault(home, uid, gid)
+    ensure_kanshi_config_dir(home, uid, gid)
     if shutil.which("xdg-user-dirs-update"):
         subprocess.run(
             ["su", "-s", "/bin/bash", "-c", "xdg-user-dirs-update", name],

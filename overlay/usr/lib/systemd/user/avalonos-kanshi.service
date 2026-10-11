@@ -1,0 +1,34 @@
+[Unit]
+Description=AvalonOS kanshi (automatic monitor profiles)
+Documentation=man:kanshi(1) man:kanshi(5)
+PartOf=niri.service
+After=niri.service
+# Do not use ConditionEnvironment=WAYLAND_DISPLAY: this unit is started
+# with niri.service and the display socket may not be imported yet.
+# The wrapper waits for it.
+# P-L1-011: an unparseable kanshi config must not restart forever.
+StartLimitIntervalSec=30
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/avalonos/kanshi
+Restart=on-failure
+RestartSec=2
+# P-I6-011 / P-L4-011: harden the user unit but keep the Wayland/varlink
+# socket and ~/.config/kanshi writable. ProtectSystem=strict would
+# otherwise make $XDG_RUNTIME_DIR (%t) read-only. Do not use
+# ProtectHome=yes.
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t
+ReadWritePaths=-%h/.config/kanshi
+UMask=0077
+
+[Install]
+WantedBy=niri.service

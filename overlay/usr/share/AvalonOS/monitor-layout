@@ -1,0 +1,715 @@
+#!/usr/bin/python3
+"""Parse niri output state, build `niri msg output` argv, merge kanshi profiles.
+
+No secrets are read or written. The kanshi user file is created 0600.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+TRANSFORMS = (
+    "normal",
+    "90",
+    "180",
+    "270",
+    "flipped",
+    "flipped-90",
+    "flipped-180",
+    "flipped-270",
+)
+SCALE_PRESETS = ("auto", "1", "1.25", "1.5", "2")
+
+
+class LayoutError(Exception):
+    """User-visible failure (parse, apply, or save)."""
+
+
+# niri 26.04 JSON (niri-ipc Transform serde): Normal; 90/180/270 (serde
+# rename); Flipped, Flipped90, Flipped180, Flipped270 (no rename).
+# niri 26.04 text (src/ipc/client.rs print_output): the human strings.
+# CLI/config already uses the kanshi 1.9 spellings.
+_NIRI_TO_KANSHI_TRANSFORM = {
+    "normal": "normal",
+    "90": "90",
+    "180": "180",
+    "270": "270",
+    "flipped": "flipped",
+    "flipped-90": "flipped-90",
+    "flipped-180": "flipped-180",
+    "flipped-270": "flipped-270",
+    "flipped90": "flipped-90",
+    "flipped180": "flipped-180",
+    "flipped270": "flipped-270",
+    "90° counter-clockwise": "90",
+    "180°": "180",
+    "270° counter-clockwise": "270",
+    "flipped horizontally": "flipped",
+    "90° counter-clockwise, flipped horizontally": "flipped-90",
+    "flipped vertically": "flipped-180",
+    "270° counter-clockwise, flipped horizontally": "flipped-270",
+}
+
+
+def kanshi_transform(raw: object) -> str:
+    """Translate a niri 26.04 JSON or text transform into a kanshi 1.9 name."""
+    if raw is None or raw == "":
+        return "normal"
+    text = str(raw).strip()
+    got = _NIRI_TO_KANSHI_TRANSFORM.get(text.casefold())
+    if got is None:
+        raise LayoutError(f"unsupported output transform {text!r}")
+    return got
+
+
+def _test_hooks_enabled() -> bool:
+    # P-I1-011: AVALONOS_* binary overrides are test hooks only.
+    return os.environ.get("AVALONOS_TEST") == "1"
+
+
+def niri_bin() -> str:
+    if _test_hooks_enabled() and os.environ.get("AVALONOS_NIRI"):
+        return os.environ["AVALONOS_NIRI"]
+    return "/usr/bin/niri"
+
+
+def kanshictl_bin() -> str:
+    if _test_hooks_enabled() and os.environ.get("AVALONOS_KANSHICTL"):
+        return os.environ["AVALONOS_KANSHICTL"]
+    return "/usr/bin/kanshictl"
+
+
+def kanshi_config_path() -> Path:
+    override = os.environ.get("AVALONOS_KANSHI_CONFIG")
+    if override and _test_hooks_enabled():
+        return Path(override)
+    root = os.environ.get("XDG_CONFIG_HOME")
+    if root:
+        return Path(root) / "kanshi" / "config"
+    home = os.environ.get("HOME")
+    if not home:
+        raise LayoutError("HOME is not set; cannot write ~/.config/kanshi/config")
+    return Path(home) / ".config" / "kanshi" / "config"
+
+
+def hz_from_millihertz(milli: int) -> str:
+    return f"{milli / 1000:.3f}"
+
+
+def format_mode(mode: dict[str, Any], *, kanshi: bool = False) -> str:
+    w = int(mode["width"])
+    h = int(mode["height"])
+    hz = hz_from_millihertz(int(mode["refresh_rate"]))
+    text = f"{w}x{h}@{hz}"
+    return f"{text}Hz" if kanshi else text
+
+
+# C0 (0x00-0x1F, 0x7F) and C1 (0x80-0x9F), including NEXT LINE (U+0085).
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _edid_field_usable(value: object) -> str | None:
+    """Return a stripped EDID string, or None if empty or it has controls."""
+    if value is None:
+        return None
+    text = str(value)
+    if _CTRL_RE.search(text):
+        return None
+    text = text.strip()
+    return text or None
+
+
+def _sanitize_edid_fields(make, model, serial) -> tuple[str, str, str | None]:
+    """If any EDID field has C0/C1 controls, drop all three (use connector)."""
+    for value in (make, model, serial):
+        if value is None:
+            continue
+        if _CTRL_RE.search(str(value)):
+            return "", "", None
+    return (
+        _edid_field_usable(make) or "",
+        _edid_field_usable(model) or "",
+        _edid_field_usable(serial),
+    )
+
+
+_MAX_NIRI_OUTPUT = 1_000_000
+
+
+def parse_outputs(blob: str | dict[str, Any] | bytes) -> list[dict[str, Any]]:
+    """Parse `niri msg --json outputs`. Unknown shapes become LayoutError."""
+    try:
+        if isinstance(blob, (bytes, bytearray)):
+            if len(blob) > _MAX_NIRI_OUTPUT:
+                raise LayoutError("niri outputs JSON is too large")
+            blob = blob.decode("utf-8")
+        if isinstance(blob, str):
+            if len(blob) > _MAX_NIRI_OUTPUT:
+                raise LayoutError("niri outputs JSON is too large")
+            try:
+                data = json.loads(blob)
+            except json.JSONDecodeError as exc:
+                raise LayoutError("niri msg --json outputs is not valid JSON") from exc
+        else:
+            data = blob
+        if not isinstance(data, dict):
+            raise LayoutError("niri msg --json outputs did not return an object")
+        if len(data) > 64:
+            raise LayoutError("niri reported too many outputs")
+        out: list[dict[str, Any]] = []
+        for key, raw in data.items():
+            if not isinstance(raw, dict):
+                raise LayoutError(f"output {key!r} is not an object")
+            name = str(raw.get("name") or key)
+            if not name or _CTRL_RE.search(name):
+                raise LayoutError("invalid output name")
+            logical = raw.get("logical")
+            current_i = raw.get("current_mode")
+            modes_raw = raw.get("modes") or []
+            if modes_raw and not isinstance(modes_raw, list):
+                raise LayoutError(f"output {name}: modes is not a list")
+            modes = list(modes_raw)
+            current = None
+            if isinstance(current_i, int) and 0 <= current_i < len(modes):
+                current = modes[current_i]
+                if not isinstance(current, dict):
+                    raise LayoutError(f"output {name}: current mode is not an object")
+            enabled = logical is not None
+            if enabled and not isinstance(logical, dict):
+                raise LayoutError(f"output {name}: logical is not an object")
+            try:
+                scale = None if not enabled else float(logical["scale"])
+                x = None if not enabled else int(logical["x"])
+                y = None if not enabled else int(logical["y"])
+                logical_width = None if not enabled else int(logical["width"])
+                logical_height = None if not enabled else int(logical["height"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise LayoutError(f"output {name}: malformed logical geometry") from exc
+            transform = None if not enabled else kanshi_transform(logical.get("transform") or "normal")
+            make, model, serial = _sanitize_edid_fields(
+                raw.get("make"), raw.get("model"), raw.get("serial")
+            )
+            out.append(
+                {
+                    "name": name,
+                    "make": make,
+                    "model": model,
+                    "serial": serial,
+                    "modes": modes,
+                    "current_mode": current,
+                    "current_mode_index": current_i if isinstance(current_i, int) else None,
+                    "enabled": enabled,
+                    "scale": scale,
+                    "transform": transform,
+                    "x": x,
+                    "y": y,
+                    "logical_width": logical_width,
+                    "logical_height": logical_height,
+                }
+            )
+        out.sort(key=lambda o: o["name"])
+        return out
+    except LayoutError:
+        raise
+    except (TypeError, ValueError, OverflowError, UnicodeDecodeError) as exc:
+        raise LayoutError("malformed niri outputs") from exc
+
+
+_OUTPUT_HEAD = re.compile(
+    r'^Output\s+"(?P<quoted>.+)"\s+\((?P<paren>[^)]+)\)\s*$'
+)
+_CONNECTOR = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$")
+
+
+def parse_outputs_text(blob: str) -> list[dict[str, Any]]:
+    """Parse human `niri msg outputs` (niri 26.04 src/ipc/client.rs).
+
+    The text format is not a stable API; production uses JSON. This exists
+    so tests can feed real niri text and so a fallback path can run.
+    v26.04 prints: Output "Make Model Serial" (CONNECTOR)
+    Older samples print: Output "CONNECTOR" (Make - Model - Serial)
+    """
+    if not isinstance(blob, str):
+        raise LayoutError("niri outputs text is not a string")
+    if len(blob) > _MAX_NIRI_OUTPUT:
+        raise LayoutError("niri outputs text is too large")
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in blob.splitlines():
+        if line.startswith("Output "):
+            if current:
+                blocks.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+    if current:
+        blocks.append(current)
+    if not blocks:
+        raise LayoutError("niri msg outputs returned no Output stanzas")
+    out: list[dict[str, Any]] = []
+    for block in blocks:
+        head = _OUTPUT_HEAD.match(block[0].strip())
+        if not head:
+            raise LayoutError(f"unrecognized niri output header: {block[0]!r}")
+        quoted, paren = head.group("quoted"), head.group("paren")
+        make, model, serial = "", "", None
+        if _CONNECTOR.match(paren.strip()):
+            # v26.04: Output "Make Model Serial" (CONNECTOR). Make and model
+            # may themselves contain spaces, so do not guess the split;
+            # production query uses JSON, and kanshi criteria can use the
+            # connector name.
+            name = paren.strip()
+        elif _CONNECTOR.match(quoted.strip()):
+            name = quoted.strip()
+            bits = [part.strip() for part in paren.split(" - ")]
+            if len(bits) >= 3:
+                make, model, serial = bits[0], " - ".join(bits[1:-1]), bits[-1]
+            elif len(bits) == 2:
+                make, model = bits
+            elif bits:
+                make = bits[0]
+        else:
+            name = paren.strip()
+        fields: dict[str, str] = {}
+        modes: list[dict[str, Any]] = []
+        current_mode = None
+        current_index = None
+        in_modes = False
+        for line in block[1:]:
+            raw = line.rstrip()
+            if raw.strip() == "Available modes:":
+                in_modes = True
+                continue
+            if in_modes:
+                m = re.match(r"\s+(\d+)x(\d+)@([0-9.]+)(.*)$", raw)
+                if not m:
+                    continue
+                width, height = int(m.group(1)), int(m.group(2))
+                milli = int(round(float(m.group(3)) * 1000))
+                rest = m.group(4)
+                mode = {
+                    "width": width,
+                    "height": height,
+                    "refresh_rate": milli,
+                    "is_preferred": "preferred" in rest,
+                }
+                if "current" in rest:
+                    current_index = len(modes)
+                    current_mode = mode
+                modes.append(mode)
+                continue
+            if ":" in raw:
+                key, _, val = raw.strip().partition(":")
+                fields[key.strip().casefold()] = val.strip()
+        disabled = any(ln.strip() == "Disabled" for ln in block)
+        enabled = (not disabled) and "logical position" in fields
+        transform = x = y = scale = lw = lh = None
+        if enabled:
+            pos = fields.get("logical position", "0, 0")
+            try:
+                xs, ys = [part.strip() for part in pos.split(",")]
+                x, y = int(xs), int(ys)
+            except (ValueError, TypeError) as exc:
+                raise LayoutError(f"output {name}: bad logical position") from exc
+            size = fields.get("logical size", "")
+            try:
+                lw_s, lh_s = [part.strip() for part in size.split("x")]
+                lw, lh = int(lw_s), int(lh_s)
+            except (ValueError, TypeError) as exc:
+                raise LayoutError(f"output {name}: bad logical size") from exc
+            try:
+                scale = float(fields.get("scale", "1"))
+            except ValueError as exc:
+                raise LayoutError(f"output {name}: bad scale") from exc
+            transform = kanshi_transform(fields.get("transform") or "normal")
+            if current_mode is None:
+                cm = fields.get("current mode", "")
+                m = re.match(r"(\d+)x(\d+)\s*@\s*([0-9.]+)", cm)
+                if m:
+                    milli = int(round(float(m.group(3)) * 1000))
+                    current_mode = {
+                        "width": int(m.group(1)),
+                        "height": int(m.group(2)),
+                        "refresh_rate": milli,
+                        "is_preferred": "preferred" in cm,
+                    }
+                    for i, mode in enumerate(modes):
+                        if (
+                            mode["width"] == current_mode["width"]
+                            and mode["height"] == current_mode["height"]
+                            and mode["refresh_rate"] == milli
+                        ):
+                            current_index = i
+                            current_mode = mode
+                            break
+        make, model, serial = _sanitize_edid_fields(
+            make, model, None if serial in (None, "Unknown") else serial
+        )
+        out.append(
+            {
+                "name": name,
+                "make": make,
+                "model": model,
+                "serial": serial,
+                "modes": modes,
+                "current_mode": current_mode,
+                "current_mode_index": current_index,
+                "enabled": enabled,
+                "scale": scale,
+                "transform": transform,
+                "x": x,
+                "y": y,
+                "logical_width": lw,
+                "logical_height": lh,
+            }
+        )
+    out.sort(key=lambda o: o["name"])
+    return out
+
+
+def query_outputs(runner=None) -> list[dict[str, Any]]:
+    runner = runner or _run
+    rc, stdout, stderr = runner([niri_bin(), "msg", "--json", "outputs"], 10)
+    if rc != 0:
+        raise LayoutError(stderr.strip() or "niri msg --json outputs failed")
+    if not stdout.strip():
+        raise LayoutError("niri msg --json outputs returned no data")
+    return parse_outputs(stdout)
+
+
+def enabled_names(outputs: list[dict[str, Any]]) -> list[str]:
+    return [o["name"] for o in outputs if o["enabled"]]
+
+
+def can_turn_off(name: str, outputs: list[dict[str, Any]]) -> bool:
+    enabled = enabled_names(outputs)
+    return name in enabled and len(enabled) > 1
+
+
+def apply_argv(name: str, action: str, *args: str) -> list[str]:
+    """Build `niri msg output` argv for niri 26.04 (Fedora 44)."""
+    if not name or name.startswith("-"):
+        raise LayoutError("invalid output name")
+    act = action.lower()
+    cmd = [niri_bin(), "msg", "output", name]
+    if act in ("on", "off"):
+        if args:
+            raise LayoutError(f"{act} takes no extra arguments")
+        return cmd + [act]
+    if act == "mode":
+        if len(args) != 1 or not args[0]:
+            raise LayoutError("mode requires a mode string or 'auto'")
+        return cmd + ["mode", args[0]]
+    if act == "scale":
+        if len(args) != 1 or not args[0]:
+            raise LayoutError("scale requires a factor or 'auto'")
+        return cmd + ["scale", args[0]]
+    if act == "transform":
+        if len(args) != 1 or not args[0]:
+            raise LayoutError("transform must be one of: " + ", ".join(TRANSFORMS))
+        try:
+            transform = kanshi_transform(args[0])
+        except LayoutError as exc:
+            raise LayoutError("transform must be one of: " + ", ".join(TRANSFORMS)) from exc
+        return cmd + ["transform", transform]
+    if act == "position":
+        if len(args) == 1 and args[0] == "auto":
+            return cmd + ["position", "auto"]
+        if len(args) == 2:
+            # niri 26.04: `position set X Y`
+            try:
+                int(args[0]); int(args[1])
+            except ValueError as exc:
+                raise LayoutError("position coordinates must be integers") from exc
+            return cmd + ["position", "set", args[0], args[1]]
+        raise LayoutError("position requires 'auto' or two integers")
+    raise LayoutError(f"unknown action {action!r}")
+
+
+def apply_output(name: str, action: str, *args: str, outputs=None, runner=None) -> None:
+    if action.lower() == "off":
+        if outputs is None:
+            outputs = query_outputs(runner)
+        if not can_turn_off(name, outputs):
+            raise LayoutError("refusing to turn off the last enabled monitor")
+    argv = apply_argv(name, action, *args)
+    runner = runner or _run
+    rc, _stdout, stderr = runner(argv, 15)
+    if rc != 0:
+        raise LayoutError(stderr.strip() or f"{' '.join(argv)} failed")
+
+
+def output_criteria(out: dict[str, Any]) -> str:
+    """Kanshi identifier: make/model/serial when present, else connector name.
+
+    P-L3-011: if make, model or serial contains C0/C1 control characters,
+    fall back to the connector name so a quoted criterion cannot make the
+    whole kanshi config unloadable.
+    """
+    make, model, serial = _sanitize_edid_fields(
+        out.get("make"), out.get("model"), out.get("serial")
+    )
+    if make and model and make.lower() != "unknown":
+        return f"{make} {model} {serial or 'Unknown'}"
+    return out["name"]
+
+
+def _quote(value: str) -> str:
+    if _CTRL_RE.search(value):
+        raise LayoutError("kanshi value contains a control character")
+    if re.fullmatch(r"[A-Za-z0-9_.:-]+", value):
+        return value
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def default_profile_name(outputs: list[dict[str, Any]]) -> str:
+    parts = [re.sub(r"[^A-Za-z0-9._-]+", "-", o["name"]) for o in outputs]
+    parts = [p.strip("-") or "output" for p in parts]
+    name = "avalonos-" + "-".join(parts)
+    return name[:80]
+
+
+def kanshi_profile_body(profile: str, outputs: list[dict[str, Any]]) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", profile):
+        raise LayoutError("profile name must be letters, digits, dot, underscore or hyphen")
+    if not outputs:
+        raise LayoutError("no outputs to save")
+    lines = [f"profile {profile} {{"]
+    for out in outputs:
+        crit = _quote(output_criteria(out))
+        if not out["enabled"]:
+            lines.append(f"\toutput {crit} disable")
+            continue
+        lines.append(f"\toutput {crit} {{")
+        if out["current_mode"]:
+            lines.append(f"\t\tmode {format_mode(out['current_mode'], kanshi=True)}")
+        lines.append(f"\t\tposition {out['x']},{out['y']}")
+        scale = out["scale"]
+        if scale is not None:
+            # Avoid 1.2500000002 in the file.
+            text = f"{scale:.4g}"
+            lines.append(f"\t\tscale {text}")
+        transform = kanshi_transform(out.get("transform") or "normal")
+        lines.append(f"\t\ttransform {transform}")
+        lines.append("\t\tenable")
+        lines.append("\t}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+_PROFILE_HEAD = re.compile(
+    r"(?m)^profile\s+([A-Za-z0-9._-]+)\s*\{"
+)
+
+
+def merge_kanshi_config(existing: str, profile: str, body: str) -> str:
+    """Replace a same-named profile or append a new one. Keep other text."""
+    # Mask strings and comments while retaining offsets and line breaks.
+    masked = list(existing)
+    quoted = escaped = comment = False
+    for i, ch in enumerate(existing):
+        if comment:
+            if ch == "\n":
+                comment = False
+            else:
+                masked[i] = " "
+        elif quoted:
+            if ch != "\n":
+                masked[i] = " "
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quoted = False
+        elif ch == "#":
+            comment = True
+            masked[i] = " "
+        elif ch == '"':
+            quoted = True
+            masked[i] = " "
+    code = "".join(masked)
+    matches = []
+    depth = 0
+    current = None
+    heads = {m.end() - 1: m for m in _PROFILE_HEAD.finditer(code)}
+    for i, ch in enumerate(code):
+        if ch == "{":
+            if depth == 0 and i in heads:
+                current = heads[i]
+            depth += 1
+        elif ch == "}" and depth:
+            depth -= 1
+            if depth == 0 and current is not None:
+                if current.group(1) == profile:
+                    matches.append((current.start(), i + 1))
+                current = None
+    if current is not None:
+        raise LayoutError(f"kanshi config: profile {current.group(1)!r} has no closing brace")
+    if not matches:
+        text = existing.rstrip()
+        if text:
+            text += "\n\n"
+        return text + body
+    start, end = matches[-1]
+    # Eat a following newline so we don't leave a blank hole of two.
+    if end < len(existing) and existing[end] == "\n":
+        end += 1
+    return existing[:start] + body + existing[end:]
+
+
+def validate_kanshi_config(text: str) -> None:
+    """Dry-parse a kanshi config. Reject unclosed quotes/profiles and NUL."""
+    if "\x00" in text:
+        raise LayoutError("kanshi config contains a NUL byte")
+    quoted = escaped = comment = False
+    depth = 0
+    for ch in text:
+        if comment:
+            if ch == "\n":
+                comment = False
+            continue
+        if quoted:
+            if ch == "\n":
+                raise LayoutError("kanshi config: unterminated double-quoted string")
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quoted = False
+            continue
+        if ch == "#":
+            comment = True
+        elif ch == '"':
+            quoted = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            if depth == 0:
+                raise LayoutError("kanshi config: unmatched closing brace")
+            depth -= 1
+    if quoted:
+        raise LayoutError("kanshi config: unterminated double-quoted string")
+    if depth:
+        raise LayoutError("kanshi config: profile has no closing brace")
+
+
+def write_kanshi_profile(profile: str, outputs: list[dict[str, Any]], path: Path | None = None) -> Path:
+    path = path or kanshi_config_path()
+    body = kanshi_profile_body(profile, outputs)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink():
+        try:
+            path = path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise LayoutError(f"kanshi config: unsafe symlink {path}") from exc
+    lock_path = path.with_name(path.name + ".lock")
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Refuse symlinks, including dangling ones, rather than replacing them.
+        if path.is_symlink():
+            raise LayoutError(f"kanshi config: refusing symlink {path}")
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        merged = merge_kanshi_config(existing, profile, body)
+        validate_kanshi_config(merged)
+        fd, tmp = tempfile.mkstemp(prefix=".kanshi.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(merged)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return path
+
+
+def _config_has_profile(text: str) -> bool:
+    """True if the kanshi file has a (non-comment) profile stanza."""
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("profile"):
+            return True
+    return False
+
+
+def _reload_is_empty_profile(stderr: str, config_text: str | None) -> bool:
+    # Before any profile is saved, kanshictl reload returns rc=1
+    # "Profile does not match the current output configuration". That is
+    # not a corrupt file — there is simply no profile yet. Real reload
+    # errors must still surface (P-L1-011).
+    if "Profile does not match the current output configuration" not in (stderr or ""):
+        return False
+    if config_text is None:
+        return False
+    return not _config_has_profile(config_text)
+
+
+def reload_kanshi(runner=None, path: Path | None = None) -> None:
+    custom = runner is not None
+    runner = runner or _run
+    ctl = kanshictl_bin()
+    # Skip only when we would exec a missing basename ourselves. A test
+    # runner still sees the intended argv.
+    if not custom and not shutil.which(ctl) and os.path.basename(ctl) == ctl:
+        return
+    rc, _stdout, stderr = runner([ctl, "reload"], 10)
+    if rc != 0:
+        err = (stderr or "").strip()
+        text = None
+        cfg = path or kanshi_config_path()
+        try:
+            if cfg.exists() and not cfg.is_symlink():
+                text = cfg.read_text(encoding="utf-8")
+            elif cfg.is_symlink():
+                text = cfg.resolve(strict=True).read_text(encoding="utf-8")
+        except OSError:
+            text = None
+        if _reload_is_empty_profile(err, text):
+            return
+        raise LayoutError(err or "kanshictl reload failed")
+
+
+def save_current_profile(profile: str, outputs=None, path=None, runner=None, reload: bool = True) -> Path:
+    if outputs is None:
+        outputs = query_outputs(runner)
+    dest = write_kanshi_profile(profile, outputs, path)
+    if reload:
+        try:
+            reload_kanshi(runner, path=dest)
+        except LayoutError as exc:
+            # P-L1-011: the file is already written, but do not hide a
+            # reload failure (the menu used to report "Saved" anyway).
+            raise LayoutError(
+                f"wrote {dest} but kanshi reload failed: {exc}"
+            ) from exc
+    return dest
+
+
+def _run(cmd: list[str], timeout: int) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]} not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out"

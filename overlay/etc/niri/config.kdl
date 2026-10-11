@@ -88,6 +88,7 @@ binds {
     Mod+Shift+Slash { show-hotkey-overlay; }
     Mod+Return hotkey-overlay-title="Terminal" { spawn "avalonos-alacritty"; }
     Mod+D hotkey-overlay-title="Launcher" { spawn "avalonos-launcher"; }
+    Mod+P hotkey-overlay-title="Monitors" { spawn "/usr/share/AvalonOS/monitor-menu"; }
     Mod+Shift+Q { close-window; }
     Mod+Shift+C hotkey-overlay-title="Reload config" { spawn-sh "niri msg action load-config-file"; }
     Mod+Shift+E { quit; }
@@ -203,6 +204,14 @@ window-rule {
 
 window-rule {
     match app-id="^AvalonOS-net$"
+    open-floating true
+    default-column-width { fixed 420; }
+    default-window-height { fixed 520; }
+    default-floating-position x=12 y=8 relative-to="top-right"
+}
+
+window-rule {
+    match app-id="^AvalonOS-mon$"
     open-floating true
     default-column-width { fixed 420; }
     default-window-height { fixed 520; }

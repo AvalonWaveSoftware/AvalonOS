@@ -335,30 +335,155 @@ def split_iwd_qualified_name(name: str) -> tuple[str, str] | None:
     return None
 
 
-def known_network_in_iwctl_list(text: str, name: str) -> bool:
-    # Parse `iwctl known-networks list` output (optional ANSI). The
-    # qualified name is ssid.psk / ssid.open / ssid.8021x. A substring
-    # hit on a longer SSID does not count.
-    parts = split_iwd_qualified_name(name)
-    if not parts:
-        return False
-    ssid, typ = parts
-    body = _IWD_LIST_ANSI.sub("", text or "")
-    for raw in body.splitlines():
+def _iwd_list_plain(text: str) -> str:
+    return _IWD_LIST_ANSI.sub("", text or "")
+
+
+def _iwd_list_has_header(plain: str) -> bool:
+    # iwd 3.12 cmd_list always prints a title and a column header, even
+    # when the list is empty. Missing either is unparseable, not empty.
+    has_title = False
+    has_columns = False
+    for raw in plain.splitlines():
         line = raw.strip()
-        if not line or set(line) <= set("-="):
+        if not line:
             continue
         lowered = line.lower()
-        if lowered.startswith("known networks") or (
-            lowered.startswith("name") and "security" in lowered
-        ):
+        if lowered == "known networks" or lowered.startswith("known networks"):
+            # Title is the ANSI heading, not a data row. A later data row
+            # may also be named "Known Networks"; the title is recognized
+            # only before the column header is seen.
+            if not has_columns:
+                has_title = True
+        if lowered.startswith("name") and "security" in lowered:
+            has_columns = True
+    return has_title and has_columns
+
+
+def _iwd_list_data_rows(plain: str) -> list[tuple[str, str]] | None:
+    """Return (ssid, security) rows, or None if the table is unparseable.
+
+    iwd 3.12 rows are MARGIN "%-32s  %-11s  %-9s  %-19s" (two-space
+    margin, 32-byte name, two spaces, security, ...). Names are not
+    stripped: only the field padding on the right is removed. Header
+    lines are skipped only until the dashed line after the column
+    header; a later header-like SSID is a data row.
+    """
+    if not _iwd_list_has_header(plain):
+        return None
+    rows: list[tuple[str, str]] = []
+    seen_title = False
+    seen_columns = False
+    past_header = False
+    invalid_utf8 = False
+    for raw in plain.splitlines():
+        stripped = raw.strip()
+        if not stripped:
             continue
-        tokens = line.split()
-        if ssid in tokens and typ in tokens:
-            return True
-        if line.startswith(ssid + " ") and typ in tokens:
-            return True
-    return False
+        lowered = stripped.lower()
+        if not past_header:
+            if not seen_title and (
+                lowered == "known networks" or lowered.startswith("known networks")
+            ):
+                seen_title = True
+                continue
+            if lowered.startswith("name") and "security" in lowered:
+                seen_columns = True
+                continue
+            if set(stripped) <= set("-="):
+                # Skip the rule-line after the title; the rule-line after
+                # the column header ends the header.
+                if seen_columns:
+                    past_header = True
+                continue
+            # Unexpected junk before the header is finished: keep
+            # looking; do not treat it as data.
+            continue
+        if "invalid utf-8 string" in lowered:
+            invalid_utf8 = True
+            continue
+        line = raw
+        if line.startswith("  "):
+            line = line[2:]
+        if len(line) < 32:
+            # Tolerate a short row only if we can still split name/security.
+            parts = line.split()
+            if len(parts) >= 2:
+                rows.append((parts[0], parts[1]))
+            continue
+        name = line[:32].rstrip(" ")
+        rest = line[32:].lstrip(" ")
+        security = rest.split()[0] if rest.split() else ""
+        rows.append((name, security))
+    # A recognizable header with zero data rows is a valid empty list.
+    # "Invalid utf-8 string!" means at least one saved name was omitted
+    # from the table; absence cannot be proven from this text alone.
+    if invalid_utf8:
+        # Presence of a well-formed row can still be reported by the
+        # caller; the None flag is returned via a sidecar. We stash it
+        # by returning rows plus a sentinel security that callers ignore.
+        rows.append(("", "__invalid_utf8__"))
+    return rows
+
+
+def iwctl_list_status(text: str, name: str) -> str:
+    """Return 'present', 'absent', or 'unparseable' for a qualified name."""
+    parts = split_iwd_qualified_name(name)
+    if not parts:
+        return "unparseable"
+    ssid, typ = parts
+    plain = _iwd_list_plain(text)
+    rows = _iwd_list_data_rows(plain)
+    if rows is None:
+        return "unparseable"
+    incomplete = any(sec == "__invalid_utf8__" for _, sec in rows)
+    for got_name, security in rows:
+        if got_name == ssid and security == typ:
+            return "present"
+    if incomplete:
+        return "unparseable"
+    return "absent"
+
+
+def known_network_in_iwctl_list(text: str, name: str) -> bool:
+    # True only when the parsed list clearly contains NAME. An
+    # unparseable table is not treated as a hit (callers that need to
+    # prove absence must use iwctl_list_status).
+    return iwctl_list_status(text, name) == "present"
+
+
+def known_network_show_present(name: str, *, runner=subprocess.run) -> bool | None:
+    # P-L32: `iwctl -- known-networks NAME show` uses find_by_name and
+    # exits non-zero only when the name is absent, so non-UTF-8,
+    # whitespace, header-like, or escape-containing names do not depend
+    # on table parsing. None means the probe failed.
+    if not name:
+        return None
+    try:
+        result = runner(
+            ["iwctl", "--", "known-networks", name, "show"],
+            capture_output=True,
+            text=True,
+            errors="surrogateescape",
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired, TypeError):
+        # TypeError: older Python without errors= on subprocess.run
+        try:
+            result = runner(
+                ["iwctl", "--", "known-networks", name, "show"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    text = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
+    if result.returncode == 0:
+        return True
+    if any(phrase in text for phrase in ("no network", "not found", "does not exist", "no such")):
+        return False
+    return None
 
 
 def forget_iwd_known_network(ssid: str) -> bool:
@@ -373,7 +498,11 @@ def forget_iwd_known_network(ssid: str) -> bool:
     # second `--` after known-networks: iwctl binds that as the entity
     # and the forget never runs. Form: iwctl -- known-networks NAME forget.
     # P-L31: a not-found result is clean only if iwd is active and the
-    # parsed list lacks that network.
+    # network is confirmed absent. P-L32: confirm with per-name show
+    # (and require a recognizable list header if we have to fall back).
+    # QA L-2: if iwd is only stopped, an iwctl call D-Bus-activates it
+    # and a subsequent is-active can flip to active. Check first and do
+    # not call iwctl when the unit is not active.
     if not ssid:
         return False
     def not_found(result):
@@ -382,27 +511,43 @@ def forget_iwd_known_network(ssid: str) -> bool:
             phrase in text for phrase in ("no network", "not found", "does not exist")
         )
 
+    if not iwd_service_is_active():
+        print(
+            "avalonos-net-menu: could not clear saved Wi-Fi credentials for this network",
+            file=sys.stderr,
+        )
+        return False
+
     ok = True
     try:
         for typ in IWD_KNOWN_TYPES:
             name = f"{ssid}.{typ}"
             command = ["iwctl", "--", "known-networks", name, "forget"]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(command, capture_output=True, text=True, errors="surrogateescape", timeout=30)
             if result.returncode == 0:
                 # A zero exit can also be help output; verify the key is gone.
-                result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                result = subprocess.run(command, capture_output=True, text=True, errors="surrogateescape", timeout=30)
             if not_found(result):
-                if iwd_service_is_active():
-                    probe = subprocess.run(
-                        ["iwctl", "--", "known-networks", "list"],
-                        capture_output=True, text=True, timeout=30,
-                    )
-                    listed = known_network_in_iwctl_list(
-                        (probe.stdout or "") + "\n" + (probe.stderr or ""),
-                        name,
-                    )
-                    if probe.returncode == 0 and not listed:
+                if not iwd_service_is_active():
+                    pass
+                else:
+                    shown = known_network_show_present(name)
+                    if shown is False:
                         continue
+                    if shown is True:
+                        pass
+                    else:
+                        # show failed; fall back to a header-required list.
+                        probe = subprocess.run(
+                            ["iwctl", "--", "known-networks", "list"],
+                            capture_output=True, text=True, errors="surrogateescape", timeout=30,
+                        )
+                        status = iwctl_list_status(
+                            (probe.stdout or "") + "\n" + (probe.stderr or ""),
+                            name,
+                        )
+                        if probe.returncode == 0 and status == "absent":
+                            continue
             print(
                 "avalonos-net-menu: could not clear saved Wi-Fi credentials for this network",
                 file=sys.stderr,
@@ -682,7 +827,10 @@ def parse_vpn_data(raw: str) -> dict[str, str]:
     out: dict[str, str] = {}
     if not raw:
         return out
-    for part in raw.split(","):
+    # Split on commas that start a new key=value, so a comma inside a
+    # value is not treated as a field break (P-L33).
+    parts = re.split(r",\s*(?=[^,]+=)", raw)
+    for part in parts:
         if "=" not in part:
             continue
         key, _, val = part.partition("=")
@@ -692,12 +840,45 @@ def parse_vpn_data(raw: str) -> dict[str, str]:
     return out
 
 
-def vpn_auth_kind(data: dict[str, str]) -> str:
-    if data.get("leftcert"):
+def vpn_auth_kind(data: dict[str, str] | None) -> str:
+    # P-L33: case-fold keys; empty or unreadable vpn.data is unknown, not
+    # psk. leftcert wins; leftxauthuser and any xauth* / *username key is
+    # eap, including profiles net-menu did not create.
+    if not data:
+        return "unknown"
+    folded = {str(k).lower(): v for k, v in data.items()}
+    if not folded:
+        return "unknown"
+    if folded.get("leftcert"):
         return "certificate"
-    if data.get("leftusername") or data.get("leftxauthusername"):
-        return "eap"
+    for key in folded:
+        if key == "leftxauthuser" or key.startswith("xauth") or key.endswith("username"):
+            return "eap"
     return "psk"
+
+
+def _nmcli_vpn_data_raw(uuid_value: str) -> str | None:
+    # None means the read failed or was empty — do not classify as psk.
+    try:
+        result = subprocess.run(
+            ["nmcli", "-e", "no", "-g", "vpn.data", "connection", "show", "uuid", uuid_value],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    raw = (result.stdout or "").strip()
+    if not raw:
+        return None
+    return raw
+
+
+def vpn_auth_kind_for_uuid(uuid_value: str) -> str:
+    raw = _nmcli_vpn_data_raw(uuid_value)
+    if raw is None:
+        return "unknown"
+    return vpn_auth_kind(parse_vpn_data(raw))
 
 
 def list_libreswan_profiles() -> list[dict]:
@@ -727,28 +908,19 @@ def list_libreswan_profiles() -> list[dict]:
         )
         if svc.strip() != LIBRESWAN_SERVICE:
             continue
-        data_raw = (
-            run(
-                "nmcli",
-                "-e",
-                "no",
-                "-g",
-                "vpn.data",
-                "connection",
-                "show",
-                "uuid",
-                uuid_value,
-                capture=True,
-            )
-            or ""
-        )
-        data = parse_vpn_data(data_raw)
+        data_raw = _nmcli_vpn_data_raw(uuid_value)
+        if data_raw is None:
+            data = {}
+            kind = "unknown"
+        else:
+            data = parse_vpn_data(data_raw)
+            kind = vpn_auth_kind(data)
         rows.append(
             {
                 "uuid": uuid_value,
                 "name": name,
                 "data": data,
-                "kind": vpn_auth_kind(data),
+                "kind": kind,
             }
         )
     return rows
@@ -813,14 +985,6 @@ def add_libreswan_connection(
         if not _vpn_data_ok(cert):
             return None, "invalid certificate nickname"
         parts += [f"leftcert={cert}", "leftid=%fromcert", "rightca=%same"]
-    else:
-        if not _vpn_data_ok(username):
-            return None, "invalid username"
-        parts += [
-            f"leftusername={username}",
-            f"leftxauthusername={username}",
-            "xauthpassword-flags=2",
-        ]
     created_uuid = str(uuid.uuid4())
     add = subprocess.run(
         [
@@ -905,14 +1069,22 @@ def connect_libreswan(
     psk: str | None = None,
     password: str | None = None,
 ) -> tuple[bool, str]:
+    # P-I43: re-read kind when no password is passed, so a misclassified
+    # or third-party profile is not brought up as PSK. password= is a
+    # closed EAP path and must not spawn anything (existing r8 tests).
+    if password is not None:
+        return False, EAP_USERNAME_PASSWORD_UNSUPPORTED
+    kind = vpn_auth_kind_for_uuid(uuid_value)
+    if kind == "eap":
+        return False, EAP_USERNAME_PASSWORD_UNSUPPORTED
+    if kind == "unknown":
+        return False, "unsupported or unreadable VPN authentication type"
     if psk is not None:
+        if kind != "psk":
+            return False, "unsupported or unreadable VPN authentication type"
         if not _vpn_secret_ok(psk):
             return False, "invalid secret"
         return _nmcli_up_passwd_file(uuid_value, [f"vpn.secrets.pskvalue:{psk}"])
-    if password is not None:
-        # Existing EAP username/password profiles cannot be brought up
-        # (same unsupported method; do not prompt or place a secret).
-        return False, EAP_USERNAME_PASSWORD_UNSUPPORTED
     r = subprocess.run(
         ["nmcli", "-w", "25", "connection", "up", "uuid", uuid_value],
         capture_output=True,
@@ -960,8 +1132,6 @@ def configure_and_connect_libreswan(
     try:
         if kind == "psk":
             ok, msg = connect_libreswan(created_uuid, psk=psk)
-        elif kind == "eap":
-            ok, msg = connect_libreswan(created_uuid, password=password)
         else:
             ok, msg = connect_libreswan(created_uuid)
     except Exception:
@@ -1227,7 +1397,7 @@ class NetWin(Gtk.Window):
             self._connect_existing_vpn(self._pass_vpn_uuid, psk=pw)
             return
         if self._pass_mode == "vpn-eap":
-            self._connect_existing_vpn(self._pass_vpn_uuid, password=pw)
+            self.set_status(self.pass_status, EAP_USERNAME_PASSWORD_UNSUPPORTED, error=True)
             return
         ssid = self._pass_ssid
         if not ssid:
@@ -1356,10 +1526,7 @@ class NetWin(Gtk.Window):
         self.vpn_user = Gtk.Entry()
         self.vpn_user.set_placeholder_text("username")
         box.pack_start(self.vpn_user, False, False, 0)
-        self.vpn_eap_pw = Gtk.Entry()
-        self.vpn_eap_pw.set_visibility(False)
-        self.vpn_eap_pw.set_placeholder_text("password")
-        box.pack_start(self.vpn_eap_pw, False, False, 0)
+        self.vpn_user.set_visible(False)
         self.vpn_cfg_status = Gtk.Label(label="")
         self.vpn_cfg_status.set_xalign(0)
         self.vpn_cfg_status.set_line_wrap(True)
@@ -1378,7 +1545,6 @@ class NetWin(Gtk.Window):
         # Refuse before any password prompt: keep the option selectable,
         # but do not collect a username or password for this method.
         self.vpn_user.set_visible(False)
-        self.vpn_eap_pw.set_visible(False)
         status = getattr(self, "vpn_cfg_status", None)
         if status is not None:
             if kind == "eap":
@@ -1394,7 +1560,6 @@ class NetWin(Gtk.Window):
             self.vpn_psk,
             self.vpn_cert,
             self.vpn_user,
-            self.vpn_eap_pw,
         ):
             entry.set_text("")
         self.vpn_auth.set_active_id("psk")
@@ -1484,26 +1649,31 @@ class NetWin(Gtk.Window):
                 self._busy = False
                 self.set_status(self.vpn_status, EAP_USERNAME_PASSWORD_UNSUPPORTED, error=True)
                 return
+            if kind == "unknown" or kind not in ("psk", "certificate"):
+                self._busy = False
+                self.set_status(
+                    self.vpn_status,
+                    "unsupported or unreadable VPN authentication type",
+                    error=True,
+                )
+                return
             if kind == "certificate":
                 self._connect_existing_vpn(uuid_value)
                 return
             self._busy = False
-            self._pass_mode = "vpn-psk" if kind == "psk" else "vpn-eap"
+            self._pass_mode = "vpn-psk"
             self._pass_vpn_uuid = uuid_value
             self._pass_ssid = ""
             self.pass_title.set_text(row["name"])
             self.pw_entry.set_text("")
-            self.set_status(
-                self.pass_status,
-                "pre-shared key required" if kind == "psk" else "password required",
-            )
+            self.set_status(self.pass_status, "pre-shared key required")
             self.stack.set_visible_child_name("pass")
             self.pw_entry.grab_focus()
 
         self._busy = True
         in_thread(work, done)
 
-    def _connect_existing_vpn(self, uuid_value: str, psk=None, password=None):
+    def _connect_existing_vpn(self, uuid_value: str, psk=None):
         if self._busy:
             return
         if not uuid_value:
@@ -1516,7 +1686,7 @@ class NetWin(Gtk.Window):
             self.set_status(self.vpn_status, "connecting…")
 
         def work():
-            return connect_libreswan(uuid_value, psk=psk, password=password)
+            return connect_libreswan(uuid_value, psk=psk)
 
         def done(result, err):
             self._busy = False
@@ -1580,10 +1750,8 @@ class NetWin(Gtk.Window):
             return
         name = self.vpn_name.get_text().strip()
         gateway = self.vpn_gateway.get_text().strip()
-        username = self.vpn_user.get_text().strip()
         cert = self.vpn_cert.get_text().strip()
         psk = self.vpn_psk.get_text() if kind == "psk" else None
-        password = self.vpn_eap_pw.get_text() if kind == "eap" else None
         self._busy = True
         status = "connecting…"
         if kind == "psk" and psk:
@@ -1597,10 +1765,8 @@ class NetWin(Gtk.Window):
                 name,
                 gateway,
                 kind,
-                username=username,
                 cert=cert,
                 psk=psk,
-                password=password,
             )
 
         def done(result, err):

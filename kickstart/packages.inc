@@ -71,6 +71,7 @@ lxpolkit
 # Desktop chrome
 waybar
 rofi
+kanshi
 alacritty
 dunst
 swaylock

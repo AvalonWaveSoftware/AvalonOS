@@ -1,6 +1,6 @@
 [Unit]
 Description=AvalonOS first-boot Flathub remote and Obsidian install
-Documentation=file:///usr/share/doc/avalonos-docs/AvalonOS-Docs/docs/decisions/0021-first-boot-flathub-obsidian.md
+Documentation=file:///usr/share/avalonos/docs/Welcome.md
 After=network-online.target
 Wants=network-online.target
 # Must not block greetd or first-boot user creation. Offline first boot

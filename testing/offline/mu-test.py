@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import subprocess
 import signal
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -122,6 +123,146 @@ class Tests(unittest.TestCase):
                 self.assertEqual(mu.main(), 0)
                 self.assertEqual(ui.call_count, 1)
                 self.assertEqual(upgrade.call_count, 3)
+
+class DocsVaultTests(unittest.TestCase):
+    """First-boot copy of /usr/share/avalonos/docs → ~/AvalonOS-Docs."""
+
+    def _src(self, tmp):
+        src = Path(tmp) / "usr/share/avalonos/docs"
+        (src / ".obsidian").mkdir(parents=True)
+        (src / ".obsidian" / "app.json").write_text("{}\n")
+        (src / "Welcome.md").write_text("# welcome\n")
+        return src
+
+    def test_copy_creates_user_owned_vault(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._src(tmp)
+            home = Path(tmp) / "home/user"
+            home.mkdir(parents=True)
+            uid, gid = os.getuid(), os.getgid()
+            dest = mu.install_docs_vault(str(home), uid, gid, src=str(src))
+            self.assertEqual(dest, str(home / "AvalonOS-Docs"))
+            self.assertTrue((home / "AvalonOS-Docs" / "Welcome.md").is_file())
+            self.assertTrue((home / "AvalonOS-Docs" / ".obsidian" / "app.json").is_file())
+            st = os.lstat(home / "AvalonOS-Docs" / "Welcome.md")
+            self.assertEqual(st.st_uid, uid)
+            self.assertEqual(st.st_gid, gid)
+
+    def test_no_overwrite_existing_folder(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._src(tmp)
+            home = Path(tmp) / "home/user"
+            dest = home / "AvalonOS-Docs"
+            dest.mkdir(parents=True)
+            marker = dest / "keep-me.md"
+            marker.write_text("mine\n")
+            uid, gid = os.getuid(), os.getgid()
+            self.assertIsNone(mu.install_docs_vault(str(home), uid, gid, src=str(src)))
+            self.assertEqual(marker.read_text(), "mine\n")
+            self.assertFalse((dest / "Welcome.md").exists())
+
+    def test_no_overwrite_symlink_dest(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._src(tmp)
+            home = Path(tmp) / "home/user"
+            home.mkdir(parents=True)
+            other = Path(tmp) / "other"
+            other.mkdir()
+            (other / "secret.md").write_text("nope\n")
+            dest = home / "AvalonOS-Docs"
+            dest.symlink_to(other)
+            uid, gid = os.getuid(), os.getgid()
+            self.assertIsNone(mu.install_docs_vault(str(home), uid, gid, src=str(src)))
+            self.assertTrue(dest.is_symlink())
+            self.assertFalse((other / "Welcome.md").exists())
+            self.assertEqual((other / "secret.md").read_text(), "nope\n")
+
+    def test_does_not_follow_source_symlink(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            real = self._src(tmp)
+            link = Path(tmp) / "link-src"
+            link.symlink_to(real)
+            home = Path(tmp) / "home/user"
+            home.mkdir(parents=True)
+            uid, gid = os.getuid(), os.getgid()
+            self.assertIsNone(mu.install_docs_vault(str(home), uid, gid, src=str(link)))
+            self.assertFalse((home / "AvalonOS-Docs").exists())
+
+    def test_copies_inner_symlinks_as_symlinks(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._src(tmp)
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("outside\n")
+            (src / "link.md").symlink_to(outside)
+            home = Path(tmp) / "home/user"
+            home.mkdir(parents=True)
+            uid, gid = os.getuid(), os.getgid()
+            dest = Path(mu.install_docs_vault(str(home), uid, gid, src=str(src)))
+            self.assertTrue((dest / "link.md").is_symlink())
+
+
+class KanshiDirTests(unittest.TestCase):
+    """P-L6-011: first-boot creates ~/.config/kanshi without following symlinks."""
+
+    def test_creates_0700_user_owned(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home/user"
+            home.mkdir(parents=True)
+            uid, gid = os.getuid(), os.getgid()
+            dest = mu.ensure_kanshi_config_dir(str(home), uid, gid)
+            self.assertEqual(dest, str(home / ".config" / "kanshi"))
+            st = os.lstat(dest)
+            self.assertTrue(stat.S_ISDIR(st.st_mode))
+            self.assertFalse(stat.S_ISLNK(st.st_mode))
+            self.assertEqual(st.st_mode & 0o777, 0o700)
+            self.assertEqual(st.st_uid, uid)
+            self.assertEqual(st.st_gid, gid)
+
+    def test_refuses_symlink_dest(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home/user"
+            cfg = home / ".config"
+            cfg.mkdir(parents=True)
+            other = Path(tmp) / "other"
+            other.mkdir()
+            (cfg / "kanshi").symlink_to(other)
+            uid, gid = os.getuid(), os.getgid()
+            self.assertIsNone(mu.ensure_kanshi_config_dir(str(home), uid, gid))
+            self.assertTrue((cfg / "kanshi").is_symlink())
+            self.assertEqual(os.listdir(other), [])
+
+    def test_refuses_symlink_config_parent(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home/user"
+            home.mkdir(parents=True)
+            real = Path(tmp) / "realconfig"
+            real.mkdir()
+            (home / ".config").symlink_to(real)
+            uid, gid = os.getuid(), os.getgid()
+            self.assertIsNone(mu.ensure_kanshi_config_dir(str(home), uid, gid))
+            self.assertTrue((home / ".config").is_symlink())
+            self.assertFalse((real / "kanshi").exists())
+
+    def test_existing_real_dir_is_chmod_0700(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home/user"
+            dest = home / ".config" / "kanshi"
+            dest.mkdir(parents=True)
+            os.chmod(dest, 0o755)
+            uid, gid = os.getuid(), os.getgid()
+            self.assertEqual(mu.ensure_kanshi_config_dir(str(home), uid, gid), str(dest))
+            st = os.lstat(dest)
+            self.assertEqual(st.st_mode & 0o777, 0o700)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -34,6 +34,17 @@ import os
 import sys
 
 SW = "MESA_LOADER_DRIVER_OVERRIDE=kms_swrast"
+SW_CLIENT = "LIBGL_ALWAYS_SOFTWARE=1"
+
+
+def emit_software() -> None:
+    # QA L-1: niri unsets MESA_LOADER_DRIVER_OVERRIDE for processes it
+    # spawns, but a raw GL client (and X11 clients not started through a
+    # wrapper) still inherited hardware virgl when only kms_swrast was
+    # in gpu.env. Set LIBGL_ALWAYS_SOFTWARE=1 on the software path so
+    # those clients inherit it from niri.service.
+    print(SW)
+    print(SW_CLIENT)
 DISPLAY_ONLY = "AVALONOS_DISPLAY_ONLY=1"
 SYSFS = os.environ.get("AVALONOS_TEST_SYSFS", "/sys")  # offline tests only
 RUN_DIR = os.environ.get("AVALONOS_TEST_RUNDIR", "/run/avalonos")
@@ -175,7 +186,10 @@ def main() -> int:
         return 0
     choice = cmdline_choice()
     if choice:
-        print(SW if choice == "sw" else "# avalonos.gpu=hw")
+        if choice == "sw":
+            emit_software()
+        else:
+            print("# avalonos.gpu=hw")
         return 0
     try:
         renderer = probe(node)
@@ -184,7 +198,7 @@ def main() -> int:
         return 0
     if renderer is None or renderer.lower().startswith(SOFT_RENDERERS):
         print(f"# {node}: no hardware GL ({renderer or 'no context'}); using kms_swrast")
-        print(SW)
+        emit_software()
     else:
         print(f"# {node}: hardware GL: {renderer}")
     return 0

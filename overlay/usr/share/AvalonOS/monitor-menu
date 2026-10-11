@@ -1,0 +1,475 @@
+#!/usr/bin/python3
+"""AvalonOS monitor dropdown — modes, scale, position, rotation, on/off, save kanshi profile."""
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+import importlib.machinery
+import importlib.util
+
+def _load_layout():
+    path = Path(__file__).resolve().parent / "monitor-layout"
+    loader = importlib.machinery.SourceFileLoader("avalonos_monitor_layout", str(path))
+    spec = importlib.util.spec_from_loader("avalonos_monitor_layout", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+layout = _load_layout()
+LayoutError = layout.LayoutError
+
+APP_ID = "AvalonOS-mon"
+_runtime = os.environ.get("XDG_RUNTIME_DIR")
+if not _runtime:
+    sys.exit("avalonos-monitor-menu: XDG_RUNTIME_DIR is not set")
+PIDFILE = Path(_runtime) / "avalonos-mon.pid"
+
+BG, FG, NEON, ACCENT, ALT, IDLE = (
+    "#0A1628",
+    "#D4FFD4",
+    "#39FF14",
+    "#C2185B",
+    "#102445",
+    "#7AA88A",
+)
+
+CSS = f"""
+window {{ background: {BG}; }}
+button {{
+  background: {ALT};
+  color: {FG};
+  border: 1px solid {NEON};
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-family: "JetBrains Mono";
+  font-size: 12px;
+}}
+button:hover {{ background: {ACCENT}; color: {FG}; }}
+label.title {{ color: {NEON}; font-weight: bold; font-family: "JetBrains Mono"; }}
+label.dim {{ color: {IDLE}; font-family: "JetBrains Mono"; font-size: 11px; }}
+label.err {{ color: {ACCENT}; font-family: "JetBrains Mono"; font-size: 11px; }}
+label.out {{ color: {FG}; font-family: "JetBrains Mono"; font-size: 12px; }}
+label.out.on {{ color: {NEON}; }}
+entry {{
+  background: {ALT};
+  color: {FG};
+  border: 1px solid {NEON};
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-family: "JetBrains Mono";
+  caret-color: {NEON};
+}}
+combobox * {{
+  font-family: "JetBrains Mono";
+  font-size: 12px;
+  color: {FG};
+  background: {ALT};
+}}
+scrolledwindow {{ background: {BG}; }}
+"""
+
+SIZE = (420, 520)
+OFF_REVERT_SECONDS = 10
+
+
+def _pid_is_monitor_menu(pid: int) -> bool:
+    # P-I2-011: only signal a pidfile occupant that still looks like us.
+    # A reused PID belonging to another process must not be killed.
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    # Match the menu binary/script, not a similarly named test or editor buffer.
+    for part in raw.split(b"\x00"):
+        text = part.decode("utf-8", "replace")
+        base = Path(text).name
+        if base == "monitor-menu" or base == APP_ID or text == APP_ID:
+            return True
+    return False
+
+
+def already_running() -> bool:
+    if not PIDFILE.exists():
+        return False
+    try:
+        pid = int(PIDFILE.read_text().strip())
+        os.kill(pid, 0)
+        if not _pid_is_monitor_menu(pid):
+            PIDFILE.unlink(missing_ok=True)
+            return False
+        os.kill(pid, signal.SIGTERM)
+        PIDFILE.unlink(missing_ok=True)
+        return True
+    except (ValueError, ProcessLookupError, PermissionError, OSError):
+        PIDFILE.unlink(missing_ok=True)
+        return False
+
+
+class MonitorMenu(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_title("Monitors")
+        self.set_role(APP_ID)
+        self.set_wmclass(APP_ID, APP_ID)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_default_size(*SIZE)
+        self.set_resizable(False)
+        self._pending_off = None
+        self._off_timer = None
+        self._off_bar = None
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", self._on_destroy)
+        self.outputs = []
+        self.err = Gtk.Label(label="")
+        self.err.get_style_context().add_class("err")
+        self.err.set_line_wrap(True)
+        self.err.set_xalign(0)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.add(self._frame())
+        self.refresh()
+
+    def _frame(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        title = Gtk.Label(label="Monitors")
+        title.get_style_context().add_class("title")
+        title.set_xalign(0)
+        hint = Gtk.Label(label="Changes are temporary until saved as a kanshi profile.")
+        hint.get_style_context().add_class("dim")
+        hint.set_xalign(0)
+        hint.set_line_wrap(True)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.add(self.body)
+        box.pack_start(title, False, False, 0)
+        box.pack_start(hint, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        box.pack_start(self.err, False, False, 0)
+        return box
+
+    def on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def set_error(self, text: str = ""):
+        self.err.set_text(text)
+
+    def refresh(self):
+        try:
+            self.outputs = layout.query_outputs()
+            self.set_error("")
+        except LayoutError as exc:
+            self.outputs = []
+            self.set_error(str(exc))
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            self.outputs = []
+            self.set_error(f"malformed niri output: {exc}")
+        try:
+            self.rebuild()
+        except (LayoutError, TypeError, ValueError, KeyError) as exc:
+            self.outputs = []
+            self.set_error(f"malformed niri output: {exc}")
+
+    def rebuild(self):
+        for child in list(self.body.get_children()):
+            self.body.remove(child)
+        if not self.outputs:
+            empty = Gtk.Label(label="No outputs reported.")
+            empty.get_style_context().add_class("dim")
+            self.body.pack_start(empty, False, False, 0)
+        for out in self.outputs:
+            self.body.pack_start(self._output_block(out), False, False, 0)
+        self.body.pack_start(self._save_block(), False, False, 0)
+        self.body.show_all()
+
+    def _output_block(self, out: dict) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title = Gtk.Label(label=out["name"])
+        title.set_xalign(0)
+        title.get_style_context().add_class("out")
+        if out["enabled"]:
+            title.get_style_context().add_class("on")
+        desc = " ".join(
+            p for p in (out.get("make"), out.get("model"), out.get("serial") or "") if p
+        )
+        sub = Gtk.Label(label=desc or ("on" if out["enabled"] else "off"))
+        sub.get_style_context().add_class("dim")
+        sub.set_xalign(0)
+        sub.set_ellipsize(Pango.EllipsizeMode.END)
+        head.pack_start(title, True, True, 0)
+        toggle = Gtk.Button(label="On" if not out["enabled"] else "Off")
+        toggle.connect("clicked", self.on_power, out)
+        head.pack_end(toggle, False, False, 0)
+        box.pack_start(head, False, False, 0)
+        box.pack_start(sub, False, False, 0)
+        if not out["enabled"]:
+            return box
+
+        # Mode
+        mode_store = Gtk.ListStore(str)
+        current_mode = layout.format_mode(out["current_mode"]) if out["current_mode"] else ""
+        seen = set()
+        for mode in out["modes"]:
+            text = layout.format_mode(mode)
+            if text not in seen:
+                mode_store.append([text])
+                seen.add(text)
+        mode_box = Gtk.ComboBox.new_with_model(mode_store)
+        renderer = Gtk.CellRendererText()
+        mode_box.pack_start(renderer, True)
+        mode_box.add_attribute(renderer, "text", 0)
+        mode_box.set_active(self._store_index(mode_store, current_mode))
+        mode_box.connect("changed", self.on_mode, out)
+        box.pack_start(self._labeled("Mode", mode_box), False, False, 0)
+
+        # Scale
+        scale_store = Gtk.ListStore(str)
+        cur_scale = f"{out['scale']:.4g}" if out["scale"] is not None else "auto"
+        scales = list(layout.SCALE_PRESETS)
+        if cur_scale not in scales:
+            scales = [cur_scale, *scales]
+        for s in scales:
+            scale_store.append([s])
+        scale_box = Gtk.ComboBox.new_with_model(scale_store)
+        r2 = Gtk.CellRendererText()
+        scale_box.pack_start(r2, True)
+        scale_box.add_attribute(r2, "text", 0)
+        scale_box.set_active(self._store_index(scale_store, cur_scale if cur_scale in scales else scales[0]))
+        scale_box.connect("changed", self.on_scale, out)
+        box.pack_start(self._labeled("Scale", scale_box), False, False, 0)
+
+        # Rotation
+        rot_store = Gtk.ListStore(str)
+        for t in layout.TRANSFORMS:
+            rot_store.append([t])
+        rot_box = Gtk.ComboBox.new_with_model(rot_store)
+        r3 = Gtk.CellRendererText()
+        rot_box.pack_start(r3, True)
+        rot_box.add_attribute(r3, "text", 0)
+        rot_box.set_active(self._store_index(rot_store, out.get("transform") or "normal"))
+        rot_box.connect("changed", self.on_transform, out)
+        box.pack_start(self._labeled("Rotation", rot_box), False, False, 0)
+
+        # Position
+        pos = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        x_ent = Gtk.Entry()
+        y_ent = Gtk.Entry()
+        x_ent.set_width_chars(6)
+        y_ent.set_width_chars(6)
+        x_ent.set_text(str(out["x"]))
+        y_ent.set_text(str(out["y"]))
+        apply_pos = Gtk.Button(label="Set")
+        auto_pos = Gtk.Button(label="Auto")
+        apply_pos.connect("clicked", self.on_position, out, x_ent, y_ent)
+        auto_pos.connect("clicked", self.on_position_auto, out)
+        pos.pack_start(x_ent, False, False, 0)
+        pos.pack_start(Gtk.Label(label=","), False, False, 0)
+        pos.pack_start(y_ent, False, False, 0)
+        pos.pack_start(apply_pos, False, False, 0)
+        pos.pack_start(auto_pos, False, False, 0)
+        box.pack_start(self._labeled("Position", pos), False, False, 0)
+        return box
+
+    def _save_block(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        name = Gtk.Entry()
+        try:
+            name.set_text(layout.default_profile_name(self.outputs) if self.outputs else "avalonos")
+        except LayoutError:
+            name.set_text("avalonos")
+        name.set_placeholder_text("profile name")
+        save = Gtk.Button(label="Save as kanshi profile")
+        save.connect("clicked", self.on_save, name)
+        hint = Gtk.Label(label="Writes ~/.config/kanshi/config (0600) and reloads kanshi.")
+        hint.get_style_context().add_class("dim")
+        hint.set_xalign(0)
+        hint.set_line_wrap(True)
+        box.pack_start(name, False, False, 0)
+        box.pack_start(save, False, False, 0)
+        box.pack_start(hint, False, False, 0)
+        return box
+
+    @staticmethod
+    def _labeled(text, widget) -> Gtk.Box:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lab = Gtk.Label(label=text)
+        lab.get_style_context().add_class("dim")
+        lab.set_xalign(0)
+        lab.set_width_chars(9)
+        row.pack_start(lab, False, False, 0)
+        row.pack_start(widget, True, True, 0)
+        return row
+
+    @staticmethod
+    def _store_index(store: Gtk.ListStore, value: str) -> int:
+        i = 0
+        it = store.get_iter_first()
+        while it is not None:
+            if store.get_value(it, 0) == value:
+                return i
+            it = store.iter_next(it)
+            i += 1
+        return 0
+
+    def do_apply(self, name, action, *args, outputs=None):
+        # outputs=None re-queries (P-L5-011). Callers that need a known
+        # list can pass one; Off and Save must not use a stale cache.
+        try:
+            layout.apply_output(name, action, *args, outputs=outputs)
+            self.set_error("")
+            self.refresh()
+        except LayoutError as exc:
+            self.set_error(str(exc))
+
+    def on_power(self, _btn, out):
+        if out["enabled"]:
+            self._start_off(out["name"])
+        else:
+            self._cancel_off_timer()
+            self.do_apply(out["name"], "on")
+
+    def _cancel_off_timer(self, running=False):
+        timer = getattr(self, "_off_timer", None)
+        if timer is not None and not running:
+            GLib.source_remove(timer)
+        self._off_timer = None
+        self._pending_off = None
+        if getattr(self, "_off_bar", None) is not None:
+            try:
+                self._off_bar.destroy()
+            except Exception:
+                pass
+            self._off_bar = None
+
+    def _start_off(self, name):
+        self._cancel_off_timer()
+        try:
+            # Re-query right before off (P-L5-011).
+            layout.apply_output(name, "off", outputs=None)
+        except LayoutError as exc:
+            self.set_error(str(exc))
+            return
+        self._pending_off = name
+        self.refresh()
+        self.set_error(f"{name} off — confirm within {OFF_REVERT_SECONDS}s or it will be restored")
+        self._off_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        keep = Gtk.Button(label="Keep off")
+        undo = Gtk.Button(label="Undo")
+        keep.connect("clicked", lambda *_: self._confirm_off())
+        undo.connect("clicked", lambda *_: self._revert_off())
+        self._off_bar.pack_start(keep, False, False, 0)
+        self._off_bar.pack_start(undo, False, False, 0)
+        self.body.pack_start(self._off_bar, False, False, 0)
+        self._off_bar.show_all()
+        self._off_timer = GLib.timeout_add_seconds(OFF_REVERT_SECONDS, self._revert_off)
+
+    def _confirm_off(self):
+        name = self._pending_off
+        self._cancel_off_timer()
+        if name:
+            self.set_error("")
+            self.refresh()
+
+    def _revert_off(self, *_args):
+        name = self._pending_off
+        self._cancel_off_timer(running=True)
+        if name:
+            try:
+                layout.apply_output(name, "on")
+                self.set_error(f"Restored {name} (off was not confirmed)")
+            except LayoutError as exc:
+                self.set_error(str(exc))
+            self.refresh()
+        return False
+
+    def _on_destroy(self, *_args):
+        # P-I16-011: closing the menu (Escape or SIGTERM/toggle) must still revert.
+        self._revert_off()
+        Gtk.main_quit()
+
+    def on_mode(self, combo, out):
+        it = combo.get_active_iter()
+        if it is None:
+            return
+        mode = combo.get_model().get_value(it, 0)
+        current = layout.format_mode(out["current_mode"]) if out["current_mode"] else ""
+        if mode == current:
+            return
+        self.do_apply(out["name"], "mode", mode)
+
+    def on_scale(self, combo, out):
+        it = combo.get_active_iter()
+        if it is None:
+            return
+        scale = combo.get_model().get_value(it, 0)
+        current = f"{out['scale']:.4g}" if out["scale"] is not None else "auto"
+        if scale == current:
+            return
+        self.do_apply(out["name"], "scale", scale)
+
+    def on_transform(self, combo, out):
+        it = combo.get_active_iter()
+        if it is None:
+            return
+        transform = combo.get_model().get_value(it, 0)
+        if transform == (out.get("transform") or "normal"):
+            return
+        self.do_apply(out["name"], "transform", transform)
+
+    def on_position(self, _btn, out, x_ent, y_ent):
+        self.do_apply(out["name"], "position", x_ent.get_text().strip(), y_ent.get_text().strip())
+
+    def on_position_auto(self, _btn, out):
+        self.do_apply(out["name"], "position", "auto")
+
+    def on_save(self, _btn, name_ent):
+        profile = name_ent.get_text().strip()
+        try:
+            # Re-query right before save (P-L5-011); do not write a stale layout.
+            path = layout.save_current_profile(profile, outputs=None)
+            self.set_error(f"Saved {profile} to {path}")
+        except LayoutError as exc:
+            self.set_error(str(exc))
+
+
+def main() -> int:
+    if already_running():
+        return 0
+    GLib.set_prgname(APP_ID)
+    PIDFILE.write_text(str(os.getpid()))
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+    win = MonitorMenu()
+    win.set_app_paintable(True)
+    win.show_all()
+    def _on_sigterm(_signum, _frame):
+        win.destroy()
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        Gtk.main()
+    finally:
+        PIDFILE.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

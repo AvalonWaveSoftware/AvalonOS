@@ -208,6 +208,9 @@ Everything else is the unmodified upstream file.
 
 ## Installer behaviour
 
+> [!IMPORTANT]
+> **You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it's the most reliable option.
+
 - `cmdline` Anaconda; Fedora + updates + RPM Fusion over **HTTPS metalink**
 - **Install-time signature check (P-M1r; decision 2026-11-14 11:30 CT).**
   `inst.updates=` on every GRUB entry (UEFI and BIOS) makes dracut lay
@@ -273,7 +276,16 @@ Everything else is the unmodified upstream file.
   B-1: passing `kms_swrast` to clients SIGSEGVs on virtio-gpu 2D).
   Journal logging is best-effort. This does not change the display-only
   rule below. Live confirmation of virtio-gpu 2D / `avalonos.gpu=sw` is
-  pending QA re-test.
+  pending QA re-test. On the software path (`no-3D` or `avalonos.gpu=sw`),
+  `gpu.env` also contains `LIBGL_ALWAYS_SOFTWARE=1`, which niri-spawned
+  clients inherit (QA L-1); niri still unsets `MESA_LOADER_DRIVER_OVERRIDE`.
+- Monitors (0.1.1): the ISO installs Fedora `kanshi`. After login,
+  `avalonos-kanshi.service` (WantedBy `niri.service`) starts
+  `/usr/libexec/avalonos/kanshi`, which installs a comment-only
+  `~/.config/kanshi/config` if needed and execs kanshi on that file. The
+  waybar display icon and Super+P open the GTK3 monitor menu
+  (`/usr/share/AvalonOS/monitor-menu`). Fedora's `kanshi.service` is not
+  enabled. nwg-displays is not shipped.
 - Display-only adapters (QA 2026-11-14 HIGH, QEMU `-vga std`): bochs-drm,
   cirrus, simpledrm, hyperv_drm and BMC VGA (ast, mgag200) have a KMS card but
   no render node. Mesa's EGL lists only render-capable DRM devices (a
@@ -295,6 +307,7 @@ Everything else is the unmodified upstream file.
 
 - **Alacritty:** Super+Return and the other Alacritty launch paths run `avalonos-alacritty`. On the no-3D path the wrapper sets `LIBGL_ALWAYS_SOFTWARE=1` for that Alacritty process and what it launches and never passes `MESA_LOADER_DRIVER_OVERRIDE=kms_swrast` to the client (that override is for niri only). Hardware GL and virtio-gpu 3D (virgl) get neither. Journal logging is best-effort; if systemd-cat or journald is down (including a leftover journal socket), Alacritty still starts. X11 clients go through `avalonos-xwayland-satellite` with the same client GPU policy. Live confirmation of virtio-gpu 2D / `avalonos.gpu=sw` is pending QA re-test. This does not start a desktop on a display-only adapter (QEMU `-vga std` / QXL, no render node); use a virtio GPU (2D or 3D).
 - Display-only adapters and NVIDIA Secure Boot are described under Installer behaviour above, and in How-to-Install.md.
+- **Monitors:** live multi-monitor and hotplug confirmation is still pending QA. If a user later adds `output { }` blocks to niri's config, kanshi hotplug can race (niri issue #676). Leave those blocks out for layouts kanshi should own.
 
 ## Test builds (QA only)
 

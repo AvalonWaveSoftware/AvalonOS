@@ -14,10 +14,15 @@
 %else
 %global avalonos_key RPM-GPG-KEY-avalonos
 %endif
+# Single switch for the enabled system DNF repo (GitHub Pages on the
+# AvalonOS repository itself). $releasever and $basearch are appended
+# at runtime by DNF. Change this macro only; packaging/rpm/avalonos.repo.in
+# is substituted in %%install.
+%global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.1.0
-Release:        9%{?dist}
+Version:        0.1.1
+Release:        2%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -59,6 +64,7 @@ Summary:        AvalonOS niri session and GPU selection
 License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       niri >= 26.04
+Requires:       kanshi
 Requires:       xwayland-satellite
 Requires:       xorg-x11-server-Xwayland
 Requires:       mesa-dri-drivers
@@ -78,7 +84,9 @@ The AvalonOS Wayland session: avalonos-session (started by greetd), the
 system niri configuration, niri.service drop-ins, the session .desktop
 file, portal configuration and the session environment. At boot the root
 service avalonos-gpu-select probes the primary GPU and, only when it has no
-3D support, makes niri use Mesa kms_swrast (software rendering).
+3D support, makes niri use Mesa kms_swrast (software rendering). The user
+unit avalonos-kanshi.service starts Fedora kanshi under niri so monitor
+profiles apply on hotplug. Do not also enable Fedora's kanshi.service.
 
 %package greeter
 Summary:        AvalonOS greetd/tuigreet login screen
@@ -120,7 +128,7 @@ an offline first boot still reaches login; Obsidian is installed later when
 a network route is available. The ISO does not vendor Flathub content.
 
 %package desktop-tools
-Summary:        AvalonOS desktop helpers (rofi menus, network and hardware popups)
+Summary:        AvalonOS desktop helpers (rofi menus, network, monitor and hardware popups)
 License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       python3
@@ -135,7 +143,8 @@ Requires:       btop
 
 %description desktop-tools
 Grouped rofi application menus, the network menu and status, the hardware
-stats popup, the niri window stack helper and launchers.
+stats popup, the monitor menu (niri outputs and kanshi profile save), the
+niri window stack helper and launchers.
 
 %package desktop-config
 Summary:        AvalonOS defaults for waybar, dunst, GTK, Qt, rofi and alacritty
@@ -218,8 +227,10 @@ Summary:        AvalonOS user documentation
 License:        Apache-2.0
 
 %description docs
-README, installation guide, decision records and configuration notes.
-First-boot user creation copies them to ~/AvalonOS-Docs.
+AvalonOS-Docs, an Obsidian vault (Markdown notes and a minimal
+.obsidian config) installed read-only at /usr/share/avalonos/docs.
+First-boot user creation copies it to ~/AvalonOS-Docs without
+overwriting an existing folder.
 
 %package tailwhip
 Summary:        Make an AvalonOS test-harness user seed (hashed password)
@@ -280,9 +291,18 @@ install -Dpm 0644 testing/testseed/50-avalonos-testseed.conf \
     %{buildroot}%{_unitdir}/avalonos-firstboot-user.service.d/50-avalonos-testseed.conf
 %endif
 install -Dpm 0644 keys/%{avalonos_key} %{buildroot}%{_sysconfdir}/pki/rpm-gpg/%{avalonos_key}
-mkdir -p %{buildroot}%{_docdir}/%{name}-docs/AvalonOS-Docs
-cp -a README.md INDEX.md How-to-Install.md docs %{buildroot}%{_docdir}/%{name}-docs/AvalonOS-Docs/
-install -Dpm 0644 kickstart/AvalonOS.ks kickstart/packages.inc -t %{buildroot}%{_docdir}/%{name}-docs/AvalonOS-Docs/kickstart/
+# Enabled DNF repo: one baseurl prefix from %%{avalonos_repo_baseurl},
+# gpgkey matches this build's packaged key (production or TEST).
+install -d %{buildroot}%{_sysconfdir}/yum.repos.d
+sed -e 's|@AVALONOS_REPO_BASEURL@|%{avalonos_repo_baseurl}|g' \
+    -e 's|@AVALONOS_KEY@|%{avalonos_key}|g' \
+    packaging/rpm/avalonos.repo.in \
+    > %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo
+chmod 0644 %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo
+# Obsidian vault: read-only at /usr/share/avalonos/docs (dot files under
+# .obsidian must be listed explicitly in %%files; rpm globs skip them).
+install -d %{buildroot}%{_datadir}/avalonos/docs/.obsidian
+cp -a docs/avalonos-docs-vault/. %{buildroot}%{_datadir}/avalonos/docs/
 
 %check
 # Session files (wayland-sessions) use DesktopNames, which
@@ -323,6 +343,7 @@ fi
 # Public half of the AvalonOS RPM signing key of this build kind (fingerprint
 # pinned in the kickstart; keys/PINNED-FINGERPRINTS, keys/TEST-KEY-FINGERPRINT).
 %{_sysconfdir}/pki/rpm-gpg/%{avalonos_key}
+%config(noreplace) %{_sysconfdir}/yum.repos.d/avalonos.repo
 
 %files branding
 %license LICENSE
@@ -344,6 +365,13 @@ fi
 %{_bindir}/avalonos-session
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/gpu-select
+%{_libexecdir}/avalonos/kanshi
+%{_userunitdir}/avalonos-kanshi.service
+%dir %{_userunitdir}/niri.service.wants
+%{_userunitdir}/niri.service.wants/avalonos-kanshi.service
+%dir %{_datadir}/AvalonOS
+%dir %{_datadir}/AvalonOS/kanshi
+%{_datadir}/AvalonOS/kanshi/config
 %dir %{_sysconfdir}/niri
 %config(noreplace) %{_sysconfdir}/niri/config.kdl
 %dir %{_sysconfdir}/xdg/avalonos
@@ -379,12 +407,15 @@ fi
 
 %files desktop-tools
 %license LICENSE
+%dir %{_datadir}/AvalonOS
 %{_bindir}/avalonos-launcher
 %{_bindir}/avalonos-alacritty
 %{_bindir}/avalonos-xwayland-satellite
 %{_bindir}/avalonos-btop
 %{_datadir}/AvalonOS/hw-stats
 %{_datadir}/AvalonOS/net-menu
+%{_datadir}/AvalonOS/monitor-layout
+%{_datadir}/AvalonOS/monitor-menu
 %{_datadir}/AvalonOS/net-status
 %{_datadir}/AvalonOS/niri-stack
 %{_datadir}/AvalonOS/rofi-grouped
@@ -393,6 +424,8 @@ fi
 
 %files desktop-config
 %license LICENSE
+%dir %{_sysconfdir}/xdg/avalonos
+%dir %{_datadir}/AvalonOS
 %dir %{_sysconfdir}/xdg/avalonos/autostart
 %config(noreplace) %{_sysconfdir}/xdg/avalonos/autostart/*.desktop
 %dir %{_sysconfdir}/xdg/avalonos/dunst
@@ -420,7 +453,7 @@ fi
 %post network
 # H-1 / P-L29: NM-libreswan does not start pluto. Enable Fedora
 # ipsec.service on a fresh install via the preset (and kickstart
-# %post). %systemd_post only presets on first install, so an admin
+# %%post). %%systemd_post only presets on first install, so an admin
 # systemctl disable survives upgrades and reboots. Do not ship a
 # tmpfiles wants link — it would recreate the enablement every boot.
 if [ -f %{_unitdir}/ipsec.service ]; then
@@ -439,6 +472,7 @@ fi
 
 %files nvim
 %license LICENSE
+%dir %{_datadir}/AvalonOS
 %license nvim-licenses/*
 %dir %{_sysconfdir}/xdg/nvim
 %config(noreplace) %{_sysconfdir}/xdg/nvim/init.lua
@@ -456,7 +490,11 @@ fi
 
 %files docs
 %license LICENSE
-%doc %{_docdir}/%{name}-docs/
+%dir %{_datadir}/avalonos
+%dir %{_datadir}/avalonos/docs
+%dir %{_datadir}/avalonos/docs/.obsidian
+%{_datadir}/avalonos/docs/.obsidian/*
+%{_datadir}/avalonos/docs/*.md
 
 %files tailwhip
 %license LICENSE
@@ -472,6 +510,21 @@ fi
 %endif
 
 %changelog
+* Fri Nov 27 2026 AvalonOS <avalonos@localhost> - 0.1.1-2
+- New product version 0.1.1, rebased on released 0.1.0-9 (r8 / tree 608cfda6)
+- Ship Fedora kanshi (packages.inc + session Requires); start it with
+  avalonos-kanshi.service under niri.service, not Fedora's kanshi.service
+- GTK3 monitor menu (same toolkit as net-menu) plus monitor-layout helper;
+  waybar custom/monitors and Super+P; nwg-displays is not shipped
+- Cleanup: rpmlint spelling (flathub, md, libreswan) and explicit-lib
+  dependency (libreswan); known-networks parser (P-L32); skip gcc probe
+  when gcc is missing (P-I41); EAP kind classification (P-L33) and
+  connect_libreswan kind re-check (P-I43); test gaps (P-I44); dead EAP
+  code (P-I45); gpu=sw inherits LIBGL_ALWAYS_SOFTWARE for niri-spawned
+  clients (QA L-1); treat stopped iwd as fail-closed without D-Bus
+  activation (QA L-2)
+- nvim-lsp and nvim-parsers stay 0.1.0-2
+
 * Sun Nov 22 2026 AvalonOS <avalonos@localhost> - 0.1.0-9
 - Post-0.1.0-8 batch: bluetooth.service disabled by default; bluez and
   blueman stay installed (AOS-SEC-09)
@@ -515,20 +568,20 @@ fi
   adapters still cannot start niri; use a virtio GPU (2D or 3D).
   Live confirmation of the 2D / gpu=sw path is pending QA re-test
 - ipsec.service is enabled on a fresh install (preset, kickstart,
-  tmpfiles.d wants symlink, avalonos-network %post). NM-libreswan
+  tmpfiles.d wants symlink, avalonos-network %%post). NM-libreswan
   does not start pluto (QA H-1)
 - net-menu: parse SSIDs with nmcli -e no (M-1); qualify iwd forget
   by type and fail closed (M-2); certificate IPsec sets
-  leftid=%fromcert plus leftmodecfgclient=yes and narrowing=yes (M-3)
+  leftid=%%fromcert plus leftmodecfgclient=yes and narrowing=yes (M-3)
 
 - r6: IPsec road-warrior proposes leftsubnet=0.0.0.0/0 so TSi can
-  cover a pool VIP (R5-M3); certificate auth sets rightca=%same
+  cover a pool VIP (R5-M3); certificate auth sets rightca=%%same
   (R5-V3a). narrowing=yes still allows the gateway to shrink
   selectors (P-I38: no full-tunnel/kill-switch guarantee)
 - r6: Alacritty probes that the journal stdout socket accepts a
   connection before exec'ing systemd-cat (R5-J1). niri starts
   xwayland-satellite through avalonos-xwayland-satellite (R5-X1).
-  ipsec.service uses %systemd_post on first install; the tmpfiles
+  ipsec.service uses %%systemd_post on first install; the tmpfiles
   wants link is gone so an admin disable persists (P-L29)
 
 * Sat Nov 21 2026 AvalonOS <avalonos@localhost> - 0.1.0-8

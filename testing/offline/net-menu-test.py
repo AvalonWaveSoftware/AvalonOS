@@ -194,6 +194,23 @@ class NetMenuTests(unittest.TestCase):
                     return subprocess.CompletedProcess(
                         argv, rc, getattr(self, "_iwd_list_text", "") or "", ""
                     )
+                if argv[:3] == ["iwctl", "--", "known-networks"] and argv[-1] == "show":
+                    name = argv[3]
+                    self.assertNotEqual(name, "--", "P-M30: no second -- after known-networks")
+                    if getattr(self, "_iwd_probe_failure", False) or getattr(self, "_iwd_show_failure", False):
+                        return subprocess.CompletedProcess(argv, 1, "", "device not available")
+                    ssid = name.rsplit(".", 1)[0]
+                    present = False
+                    for line in (getattr(self, "_iwd_list_text", "") or "").splitlines():
+                        fields = line.strip().split()
+                        if fields and fields[0] == ssid:
+                            present = True
+                            break
+                    if present:
+                        return subprocess.CompletedProcess(argv, 0, "Name: " + name + "\n", "")
+                    return subprocess.CompletedProcess(
+                        argv, 1, "", "No network with specified parameters was found"
+                    )
                 self.assertEqual(argv[:3], ["iwctl", "--", "known-networks"])
                 self.assertNotEqual(argv[3], "--", "P-M30: no second -- after known-networks")
                 self.assertEqual(argv[4], "forget")
@@ -540,6 +557,13 @@ class NetMenuTests(unittest.TestCase):
                     stdout = "add failed"
                 else:
                     stdout = "Connection added"
+                    added = {
+                        "uuid": argv[argv.index("connection.uuid") + 1] if "connection.uuid" in argv else TEST_UUID,
+                        "name": argv[argv.index("con-name") + 1] if "con-name" in argv else TEST_VPN_NAME,
+                        "data": argv[argv.index("vpn.data") + 1] if "vpn.data" in argv else "",
+                        "service": "org.freedesktop.NetworkManager.libreswan",
+                    }
+                    profiles.append(added)
             elif argv[0] == "nmcli" and "up" in argv and "passwd-file" in argv:
                 path = argv[argv.index("passwd-file") + 1]
                 self.assertTrue(str(path).startswith(runtime))
@@ -664,6 +688,9 @@ class NetMenuTests(unittest.TestCase):
                 self.assertNotIn(TEST_VPN_PSK, psk_data)
                 psk_ups = [x for x in observed if isinstance(x, tuple) and x[0] == "passwd-file"]
                 self.assertEqual(psk_ups[0][1], f"vpn.secrets.pskvalue:{TEST_VPN_PSK}\n")
+                psk_joined = " ".join(" ".join(a) for a in observed if isinstance(a, list))
+                self.assertNotIn(TEST_VPN_PSK, psk_joined)
+                self.assertNotIn(TEST_EAP_PW, psk_joined)
                 observed.clear()
                 deleted.clear()
                 ok, msg = menu["configure_and_connect_libreswan"](
@@ -768,7 +795,15 @@ class NetMenuTests(unittest.TestCase):
             with patch.dict(os.environ, XDG_RUNTIME_DIR=runtime, XDG_STATE_HOME=state, HOME=state):
                 menu = self.load()
                 observed, deleted = [], []
-                self.run_mock.side_effect = self._vpn_fake_run(runtime, "success", observed, deleted)
+                profiles = [{
+                    "uuid": TEST_UUID,
+                    "name": TEST_VPN_NAME,
+                    "data": "right=203.0.113.10, ikev2=insist, authby=secret",
+                    "service": "org.freedesktop.NetworkManager.libreswan",
+                }]
+                self.run_mock.side_effect = self._vpn_fake_run(
+                    runtime, "success", observed, deleted, profiles=profiles
+                )
                 ok, msg = menu["connect_libreswan"](TEST_UUID, psk=TEST_VPN_PSK)
                 self.assertTrue(ok, msg)
                 ok, msg = menu["disconnect_libreswan"](TEST_UUID)
@@ -847,7 +882,7 @@ class NetMenuTests(unittest.TestCase):
             ("inactive", True, False, "", 0, False),
             ("active-absent", False, False, "OtherNet                     psk        no        never\n", 0, True),
             ("active-listed", False, False, f"{TEST_SSID}                     psk        no        never\n", 0, False),
-            ("active-list-rc", False, False, "", 1, False),
+            ("active-list-rc", False, True, "", 1, False),
             ("list-rc0-but-inactive", True, False, "", 0, False),
         )
         for label, inactive, probe_failure, list_text, list_rc, expect_ok in cases:
@@ -885,9 +920,141 @@ class NetMenuTests(unittest.TestCase):
         self.assertFalse(listed(sample, "HomeNetX.psk"))
         self.assertTrue(listed(sample, "\\ColonSSID.open"))
         self.assertFalse(listed(sample, "missing.psk"))
-        ansi = "\x1b[1mHomeNet\x1b[0m                           psk        no        yesterday\n"
+        # A headerless snippet is unparseable (P-L32), not a hit.
+        ansi_row = "\x1b[1mHomeNet\x1b[0m                           psk        no        yesterday\n"
+        self.assertFalse(listed(ansi_row, "HomeNet.psk"))
+        status = menu["iwctl_list_status"]
+        self.assertEqual(status(ansi_row, "HomeNet.psk"), "unparseable")
+        ansi = (
+            "\x1b[1mKnown Networks\x1b[0m\n"
+            "--------------------------------------------------------------------------------\n"
+            "\x1b[1mName                              Security   Hidden    Last connected\x1b[0m\n"
+            "--------------------------------------------------------------------------------\n"
+            "\x1b[1mHomeNet\x1b[0m                           psk        no        yesterday\n"
+        )
         self.assertTrue(listed(ansi, "HomeNet.psk"))
 
+        def table(*rows, with_header=True, invalid_utf8=False):
+            lines = []
+            if with_header:
+                lines.extend([
+                    "Known Networks",
+                    "--------------------------------",
+                    "Name                              Security     Hidden     Last connected",
+                    "--------------------------------",
+                ])
+            for ssid, typ in rows:
+                lines.append("  " + ssid[:32].ljust(32) + "  " + typ.ljust(11) + "  " + "no".ljust(9) + "  " + "never".ljust(19))
+            if invalid_utf8:
+                lines.append("Invalid utf-8 string!")
+            return "\n".join(lines) + "\n"
+
+        # P-L32: do not strip leading/trailing name whitespace; skip only real headers.
+        self.assertTrue(listed(table(("  leading", "psk")), "  leading.psk"))
+        self.assertFalse(listed(table(("  leading", "psk")), "leading.psk"))
+        # %-32s padding cannot preserve trailing spaces on a short SSID;
+        # per-name show is the authority for those names (P-L32).
+        self.assertFalse(listed(table(("trail  ", "psk")), "trail  .psk"))
+        self.assertTrue(listed(table(("trail  ", "psk")), "trail.psk"))
+        self.assertTrue(listed(table(("two  spaces", "psk")), "two  spaces.psk"))
+        # Header-like SSIDs are data rows once the header is consumed.
+        self.assertTrue(listed(table(("Known Networks", "psk")), "Known Networks.psk"))
+        self.assertTrue(listed(table(("Name  Security", "psk")), "Name  Security.psk"))
+        # Missing header is unparseable, not an empty (absent) list.
+        self.assertEqual(status(table(("HomeNet", "psk"), with_header=False), "HomeNet.psk"), "unparseable")
+        self.assertEqual(status(table(), "HomeNet.psk"), "absent")  # header, no rows
+        # Non-UTF-8 names are omitted from the table: cannot prove absence.
+        self.assertEqual(status(table(invalid_utf8=True), "bad.psk"), "unparseable")
+        self.assertTrue(listed(table(("HomeNet", "psk"), invalid_utf8=True), "HomeNet.psk"))
+
+    def test_iwd_stopped_is_fail_closed_without_iwctl(self):
+        # QA L-2: a stopped (not masked) iwd is D-Bus-activated by iwctl.
+        # Treat "not active" as fail-closed and do not call iwctl.
+        menu = self.load()
+        calls = []
+        def fake(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[:3] == ["systemctl", "is-active", "iwd"]:
+                return subprocess.CompletedProcess(argv, 3, "inactive\n", "")
+            raise AssertionError("iwctl must not run when iwd is inactive: " + str(argv))
+        self.run_mock.side_effect = fake
+        self.assertFalse(menu["forget_iwd_known_network"](TEST_SSID))
+        self.assertTrue(calls)
+        self.assertTrue(all(c[0] == "systemctl" for c in calls))
+        self.assertFalse(any(c[0] == "iwctl" for c in calls))
+
+    def test_vpn_auth_kind_case_aliases_and_empty(self):
+        # P-L33 / P-I44: classification is case-insensitive, treats
+        # leftxauthuser and *username / xauth* as eap, and empty data is
+        # unknown rather than psk.
+        menu = self.load()
+        kind = menu["vpn_auth_kind"]
+        parse = menu["parse_vpn_data"]
+        self.assertEqual(kind({"leftcert": "nick"}), "certificate")
+        self.assertEqual(kind({"LEFTCERT": "nick"}), "certificate")
+        self.assertEqual(kind({"leftusername": "u"}), "eap")
+        self.assertEqual(kind({"LEFTUSERNAME": "u"}), "eap")
+        self.assertEqual(kind({"leftxauthusername": "u"}), "eap")
+        self.assertEqual(kind({"leftxauthuser": "u"}), "eap")
+        self.assertEqual(kind({"xauthpassword-flags": "2"}), "eap")
+        self.assertEqual(kind({"RightUserName": "u"}), "eap")
+        self.assertEqual(kind({"right": "203.0.113.10", "authby": "secret"}), "psk")
+        self.assertEqual(kind({}), "unknown")
+        self.assertEqual(kind(None), "unknown")
+        # Comma inside a value must not drop the following key.
+        parsed = parse("right=203.0.113.10, leftid=CN=foo, bar, authby=secret")
+        self.assertEqual(parsed.get("right"), "203.0.113.10")
+        self.assertEqual(parsed.get("leftid"), "CN=foo, bar")
+        self.assertEqual(parsed.get("authby"), "secret")
+        self.assertEqual(kind(parsed), "psk")
+
+    def test_list_libreswan_profiles_empty_vpn_data_is_unknown(self):
+        menu = self.load()
+        observed = []
+        profiles = [
+            {"uuid": TEST_UUID, "name": "third-party", "data": "", "service": "org.freedesktop.NetworkManager.libreswan"},
+            {"uuid": TEST_UUID[:-1] + "1", "name": "upper", "data": "LEFTXAUTHUSER=alice, right=203.0.113.10", "service": "org.freedesktop.NetworkManager.libreswan"},
+        ]
+        self.run_mock.side_effect = self._vpn_fake_run("/tmp", "success", observed, [], profiles=profiles)
+        rows = {r["uuid"]: r for r in menu["list_libreswan_profiles"]()}
+        self.assertEqual(rows[TEST_UUID]["kind"], "unknown")
+        self.assertEqual(rows[TEST_UUID[:-1] + "1"]["kind"], "eap")
+
+    def test_connect_libreswan_rereads_kind(self):
+        # P-I43: connect without a password still refuses eap/unknown.
+        menu = self.load()
+        observed, deleted = [], []
+        profiles = [
+            {"uuid": TEST_UUID, "name": "eap-prof", "data": "LEFTXAUTHUSER=alice", "service": "org.freedesktop.NetworkManager.libreswan"},
+        ]
+        self.run_mock.side_effect = self._vpn_fake_run("/tmp", "success", observed, deleted, profiles=profiles)
+        ok, msg = menu["connect_libreswan"](TEST_UUID)
+        self.assertFalse(ok)
+        self.assertEqual(msg, menu["EAP_USERNAME_PASSWORD_UNSUPPORTED"])
+        self.assertFalse(any(isinstance(a, list) and "up" in a for a in observed))
+        # No secret on argv; no passwd file.
+        self.assertFalse(any(isinstance(a, tuple) and a[0] == "passwd-file" for a in observed))
+        joined = " ".join(" ".join(map(str, a)) if isinstance(a, list) else str(a) for a in observed)
+        self.assertNotIn(TEST_EAP_PW, joined)
+        self.assertNotIn(TEST_VPN_PSK, joined)
+
+    def test_eap_refusal_does_not_log(self):
+        # P-I44: refusal paths print nothing.
+        menu = self.load()
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("sys.stderr", buf):
+            ok, msg = menu["add_libreswan_connection"](TEST_VPN_NAME, TEST_VPN_GW, "eap")
+            self.assertIsNone(ok)
+            self.assertEqual(msg, menu["EAP_USERNAME_PASSWORD_UNSUPPORTED"])
+            ok, msg = menu["configure_and_connect_libreswan"](TEST_VPN_NAME, TEST_VPN_GW, "eap")
+            self.assertFalse(ok)
+            self.assertEqual(msg, menu["EAP_USERNAME_PASSWORD_UNSUPPORTED"])
+            ok, msg = menu["connect_libreswan"](TEST_UUID, password=TEST_EAP_PW)
+            self.assertFalse(ok)
+        self.assertEqual(buf.getvalue(), "")
+        self.run_mock.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc is not on PATH")
     def test_iwctl_getopt_semantics(self):
         # Real GNU getopt_long, same short/long options as iwctl (not a
         # mock that accepts any argv). P-L27: without a leading --, a
@@ -934,6 +1101,13 @@ class NetMenuTests(unittest.TestCase):
                             return subprocess.CompletedProcess(argv, 0, "active\n", "")
                         if argv[-1] == "list":
                             return subprocess.CompletedProcess(argv, 0, "", "")
+                        if argv[-1] == "show":
+                            self.assertEqual(argv[:3], ["iwctl", "--", "known-networks"])
+                            self.assertNotEqual(argv[3], "--")
+                            self.assertTrue(argv[3].startswith(ssid + "."))
+                            return subprocess.CompletedProcess(
+                                argv, 1, "", "No network with specified parameters was found"
+                            )
                         self.assertEqual(argv[:3], ["iwctl", "--", "known-networks"])
                         self.assertNotEqual(argv[3], "--")
                         self.assertTrue(argv[3].startswith(ssid + "."))

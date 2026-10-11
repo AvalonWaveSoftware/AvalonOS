@@ -2,7 +2,7 @@
 # Every filter has a reason; anything not listed here must be fixed instead.
 
 # Proper nouns, product and file names, not misspellings.
-addFilter(r"spelling-error .*'(niri|greetd|tuigreet|rofi|waybar|btop|Neovim|lua|treesitter|vimdoc|kickstart|json|cpp|yescrypt|testseed|tailwhip|swrast|simpledrm|plaintext|nvidia|kms|iwd|wpa|gpu|drm|conf|akmod|pre)'")
+addFilter(r"spelling-error .*'(niri|greetd|tuigreet|rofi|waybar|btop|Neovim|lua|treesitter|vimdoc|kickstart|json|cpp|yescrypt|testseed|tailwhip|swrast|simpledrm|plaintext|nvidia|kms|iwd|wpa|gpu|drm|conf|akmod|pre|flathub|Flathub|md|libreswan|Libreswan|kanshi|hotplug)'")
 # Bundled plugin licence texts are installed twice on purpose: in the plugin
 # tree (Neovim and the plugins expect them there) and under %license.
 addFilter(r"files-duplicate /usr/share/licenses/avalonos-nvim/")
@@ -10,12 +10,18 @@ addFilter(r"files-duplicate /usr/share/licenses/avalonos-nvim/")
 addFilter(r"files-duplicate /usr/share/licenses/avalonos-nvim-parsers/")
 # A skeleton dotfile directory is the point of /etc/skel.
 addFilter(r"hidden-file-or-dir /etc/skel/\.config")
+# The packaged AvalonOS-Docs Obsidian vault needs a .obsidian config
+# directory (dot dir) under the read-only vault path.
+addFilter(r"hidden-file-or-dir /usr/share/avalonos/docs/\.obsidian")
 # Masking a user unit with a /dev/null symlink is how systemd masks units.
 addFilter(r"dangling-symlink /etc/systemd/user/xdg-desktop-autostart\.target /dev/null")
 # udev rules and systemd units live under /usr/lib by design.
 addFilter(r"only-non-binary-in-usr-lib")
 # Source0 is generated from the AvalonOS tree by scripts/build-rpms.sh; there
-# is no public release tarball URL yet.
+# is no public release tarball URL yet. This filter applies when linting the
+# spec or SRPM (invalid-url Source0: avalonos-*.tar.gz). It is unused on a
+# binary-RPM-only run; lint the specs together with the RPMs (as release.yml
+# does) so the filter is used and unused-rpmlintrc-filter is not reported.
 addFilter(r"invalid-url Source0: avalonos-")
 # %systemd_postun has no body for units not restarted on upgrade (oneshot
 # first-boot / boot-time probe); kept for packaging-guideline form.
@@ -33,3 +39,8 @@ addFilter(r"avalonos-nvim-lsp\.x86_64: W: position-independent-executable-sugges
 # marksman (.NET) dlopen()s whichever libicu major is installed; there is no
 # ELF NEEDED entry to turn into a soname dependency (QA 0.1.0-5 partial).
 addFilter(r"avalonos-nvim-lsp\.x86_64: E: explicit-lib-dependency libicu$")
+
+# libreswan is the IPsec IKE daemon package, not a shared library;
+# the explicit Requires is for /usr/sbin/ipsec and the pluto service
+# (NetworkManager-libreswan does not start pluto by itself).
+addFilter(r"explicit-lib-dependency libreswan$")

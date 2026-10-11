@@ -1,0 +1,35 @@
+# Updates
+
+AvalonOS ships an enabled DNF repository file at
+`/etc/yum.repos.d/avalonos.repo`. Package updates do not overwrite local
+edits to that file. It points at
+GitHub Pages on the AvalonOS repository itself:
+
+```
+https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/
+```
+
+`$releasever` and `$basearch` are DNF variables. On AvalonOS,
+`$releasever` is the Fedora release (for example 44) and `$basearch`
+is the architecture (for example `x86_64`).
+
+The repo is enabled and uses:
+
+- `gpgcheck=1`
+- `repo_gpgcheck=1`
+- `sslverify=1`
+
+The exact `gpgkey=` line is in `/etc/yum.repos.d/avalonos.repo`. The
+AvalonOS signing key is installed under `/etc/pki/rpm-gpg/` by the
+`avalonos` package.
+
+The baseurl prefix is a single value in the `avalonos` RPM spec
+(`avalonos_repo_baseurl`) and is substituted when the package is
+built. Fedora and RPM Fusion repositories stay as they were; this
+file only adds AvalonOS's own packages.
+
+Ordinary updates:
+
+```
+sudo dnf upgrade
+```

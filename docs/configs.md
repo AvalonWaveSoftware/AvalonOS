@@ -32,7 +32,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `etc/greetd/config.toml` | tuigreet via avalonos-greeter, user `greetd` |
 | `etc/sysctl.d/20-avalonos-console.conf` | quieter kernel printk on the login VT |
 | `etc/udev/rules.d/99-avalonos-nvidia-unused.rules` | drop unused NVIDIA USB/UCSI functions |
-| `etc/niri/config.kdl` | distro niri config (no PCI/output pin) |
+| `etc/niri/config.kdl` | distro niri config (no PCI/output pin; no `output { }` blocks — kanshi / wlr-output-management owns layouts) |
 | `etc/xdg/waybar/config.jsonc` | bar |
 | `etc/xdg/waybar/style.css` | palette |
 | `etc/xdg/dunst/dunstrc` | notifications |
@@ -60,6 +60,11 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/share/AvalonOS/hw-stats` | GTK hardware popup |
 | `usr/share/AvalonOS/net-menu` | network popup (Wi-Fi list, IPsec VPN, Bluetooth, connections) |
 | `usr/share/AvalonOS/net-status` | leftover status helper (not on the bar) |
+| `usr/share/AvalonOS/monitor-menu` | monitor popup (mode, scale, position, rotation, on/off; save kanshi profile) |
+| `usr/share/AvalonOS/monitor-layout` | parse/apply/save helper used by the monitor menu and offline tests |
+| `usr/share/AvalonOS/kanshi/config` | comment-only kanshi starter; copied to `~/.config/kanshi/config` on first start |
+| `usr/libexec/avalonos/kanshi` | wrapper: ensure user config, wait for Wayland, exec Fedora kanshi |
+| `usr/lib/systemd/user/avalonos-kanshi.service` | user unit, WantedBy `niri.service` |
 | `usr/local/share/applications/blueman-*.desktop` | hide Bluetooth Manager/Adapters from rofi |
 | `usr/local/bin/avalonos-btop` | themed btop in floating alacritty |
 | `usr/share/AvalonOS/btop.conf` | btop config |
@@ -73,7 +78,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 Waybar modules (right): `mpris`, `custom/hw`, `custom/btop`,
 `custom/brightness` (lightbulb + percent; tooltip `brightness`),
 `pulseaudio` (left-click `pavucontrol-qt`, right-click mute),
-`custom/net`, `battery`, `tray`.
+`custom/net`, `custom/monitors` (monitor menu), `battery`, `tray`.
 
 The kickstart carries no credential (root locked; the user is created at
 first boot). `scripts/tailwhip` only writes QA seed files, which only QA test

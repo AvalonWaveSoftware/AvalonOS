@@ -1,3 +1,60 @@
+# AvalonOS 0.1.1
+
+This file is the source for the v0.1.1 GitHub Release notes. It is not the
+published v0.1.0-7 or v0.1.0-8 notes, and it must not be used to edit those
+releases or their tags. 0.1.1 is a new product version based on the released
+0.1.0-9 tree (v0.1.0-9 / r8 WRITE-TREE 608cfda6); the 0.1.0-9 and 0.1.0-8
+sections below are history and are not rewritten as if this work shipped in
+those versions. nvim-lsp and nvim-parsers stay 0.1.0-2 (P-I17).
+
+## What changed
+
+- **Kanshi:** Fedora's `kanshi` package (1.9.0-1.fc44 in Fedora 44) is installed
+  through the signed RPM / `packages.inc` flow. The user unit
+  `avalonos-kanshi.service` is WantedBy `niri.service` and runs
+  `/usr/libexec/avalonos/kanshi`, which copies a comment-only starter to
+  `~/.config/kanshi/config` (0600) if that file is missing, waits for
+  `WAYLAND_DISPLAY`, and execs `/usr/bin/kanshi -c` on the user file so
+  `kanshictl reload` rereads it. Fedora's own `kanshi.service` is not enabled
+  (that would start kanshi twice). The default niri config still has no
+  `output { }` blocks, so niri uses preferred modes until a kanshi profile
+  applies a layout through wlr-output-management. This 0.1.1 r2 rebase
+  carries that work onto released 0.1.0-9 (r1 was based on 0.1.0-9 r4).
+- **Monitor menu:** `/usr/share/AvalonOS/monitor-menu` is a GTK3 popup in the
+  same style as net-menu (not rofi; GTK3 was chosen to match net-menu, which
+  is already GTK3). It uses `niri msg output` (niri 26.04) for mode, scale,
+  position, rotation, and on/off, and can save the current layout as a
+  kanshi profile in `~/.config/kanshi/config` (0600, merge by profile name).
+  Wired like net-menu on waybar (`custom/monitors`) plus Super+P, with a
+  floating window-rule for app-id `AvalonOS-mon`.
+- **Not shipped:** nwg-displays and any other output GUI. Research only.
+- **Cleanup on the 0.1.0-9 baseline:** rpmlint spelling and
+  explicit-lib-dependency filters; known-networks parser (P-L32); skip the
+  gcc probe test when gcc is missing (P-I41); EAP classification (P-L33)
+  and a kind re-check in `connect_libreswan` (P-I43); test gaps (P-I44);
+  dead EAP code (P-I45); `avalonos.gpu=sw` sets `LIBGL_ALWAYS_SOFTWARE=1` in
+  `gpu.env` so niri-spawned clients inherit software GL (QA L-1); iwd
+  "stopped" is fail-closed without an `iwctl` call that would D-Bus-activate
+  the service (QA L-2). P-I42 is closed by the P-L32 header check and
+  per-name `show`.
+
+## Using the monitor menu
+
+Open it from the waybar display icon or Super+P. Changes through
+`niri msg output` are transient (they are not written to `config.kdl`).
+Use "Save as kanshi profile" to keep a layout across reconnects. Do not
+add `output { }` blocks to niri's config for layouts kanshi should own:
+niri issue #676 documents a race when both are in play.
+
+## Known limitations
+
+- Live multi-monitor and hotplug confirmation is still pending QA. Offline
+  tests cover parsing, apply argv, save/merge, failure paths, and the kanshi
+  wrapper/unit.
+- A display-only adapter (QEMU `-vga std` / QXL, no render node) still cannot
+  start niri; use a virtio GPU (2D or 3D). The 0.1.0-9 Alacritty/gpu-select
+  behaviour is otherwise unchanged, except L-1 above.
+
 # AvalonOS 0.1.0-9
 
 This file is the source for the v0.1.0-9 GitHub Release notes. It is not the published v0.1.0-7 or v0.1.0-8 notes, and it must not be used to edit those releases or their tags.

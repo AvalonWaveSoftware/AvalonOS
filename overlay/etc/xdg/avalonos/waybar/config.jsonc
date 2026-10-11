@@ -15,6 +15,7 @@
         "custom/brightness",
         "pulseaudio",
         "custom/net",
+        "custom/monitors",
         "battery",
         "tray"
     ],
@@ -52,6 +53,11 @@
         "format": "",
         "tooltip-format": "network",
         "on-click": "/usr/share/AvalonOS/net-menu"
+    },
+    "custom/monitors": {
+        "format": "󰍹",
+        "tooltip-format": "monitors",
+        "on-click": "/usr/share/AvalonOS/monitor-menu"
     },
     "custom/brightness": {
         "format": " {}%",

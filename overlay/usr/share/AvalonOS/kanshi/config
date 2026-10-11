@@ -1,0 +1,24 @@
+# AvalonOS kanshi starter.
+#
+# kanshi applies monitor profiles automatically when displays are
+# connected or disconnected. This comment-only file defines no profiles,
+# so niri keeps its default: turn on every connected monitor in its
+# preferred mode. Do not add output { } blocks to niri's config.kdl for
+# layouts you want kanshi to own — those can fight kanshi on hotplug.
+#
+# The first time the AvalonOS kanshi service starts, this starter is
+# copied to ~/.config/kanshi/config if that file does not already exist.
+# Arrange monitors in the AvalonOS monitor menu (waybar or Super+P),
+# then use "Save as kanshi profile". The menu writes a profile here
+# (0600) and asks kanshi to reload (kanshictl reload).
+#
+# Example (do not uncomment unless these outputs are yours):
+#
+# profile docked {
+#     output eDP-1 disable
+#     output "Some Company EXAMPLE 1234" {
+#         mode 1920x1080@60Hz
+#         position 0,0
+#         scale 1
+#     }
+# }

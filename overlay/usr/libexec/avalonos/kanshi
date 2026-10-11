@@ -1,0 +1,123 @@
+#!/bin/sh
+# Start Fedora kanshi with a user config that will not fight niri.
+# If ~/.config/kanshi/config is missing, install the comment-only starter.
+# Wait for WAYLAND_DISPLAY: this unit is WantedBy=niri.service and may
+# start before niri has imported the socket into the user manager.
+set -e
+
+# P-I1-011: AVALONOS_* path and wait overrides are test hooks only.
+if [ "${AVALONOS_TEST:-}" = 1 ]; then
+    starter="${AVALONOS_KANSHI_STARTER:-/usr/share/AvalonOS/kanshi/config}"
+    if [ -n "${AVALONOS_KANSHI_CONFIG:-}" ]; then
+        cfg="$AVALONOS_KANSHI_CONFIG"
+    else
+        confhome="${XDG_CONFIG_HOME:-${HOME:?}/.config}"
+        cfg="$confhome/kanshi/config"
+    fi
+    kanshi="${AVALONOS_KANSHI:-/usr/bin/kanshi}"
+    max="${AVALONOS_KANSHI_WAIT_MAX:-50}"
+else
+    starter=/usr/share/AvalonOS/kanshi/config
+    confhome="${XDG_CONFIG_HOME:-${HOME:?}/.config}"
+    cfg="$confhome/kanshi/config"
+    kanshi=/usr/bin/kanshi
+    max=50
+fi
+
+# P-I3-011: exclusive 0600 create, O_NOFOLLOW, no cp -p / 0644 window.
+install_starter() {
+    dest="$1"
+    src="$2"
+    if [ -L "$dest" ]; then
+        echo "avalonos-kanshi: refusing to install starter over symlink $dest" >&2
+        exit 1
+    fi
+    python3 - "$dest" "$src" <<'PY'
+import os
+import sys
+
+dest, src = sys.argv[1], sys.argv[2]
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+try:
+    fd = os.open(dest, flags, 0o600)
+except FileExistsError:
+    sys.exit(0)
+except OSError as exc:
+    print(f"avalonos-kanshi: cannot create {dest}: {exc}", file=sys.stderr)
+    sys.exit(1)
+try:
+    data = b""
+    if src:
+        try:
+            sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as exc:
+            print(f"avalonos-kanshi: cannot read starter {src}: {exc}", file=sys.stderr)
+            os.close(fd)
+            try:
+                os.unlink(dest)
+            except OSError:
+                pass
+            sys.exit(1)
+        try:
+            chunks = []
+            while True:
+                buf = os.read(sfd, 65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            data = b"".join(chunks)
+        finally:
+            os.close(sfd)
+    os.write(fd, data)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+
+if [ ! -e "$cfg" ]; then
+    mkdir -p "$(dirname "$cfg")"
+    chmod 0700 "$(dirname "$cfg")"
+    if [ -L "$starter" ]; then
+        echo "avalonos-kanshi: refusing to follow starter symlink $starter" >&2
+        exit 1
+    fi
+    if [ -f "$starter" ]; then
+        install_starter "$cfg" "$starter"
+    else
+        install_starter "$cfg" ""
+    fi
+fi
+
+# Already have a Wayland display, or wait briefly for niri to publish one.
+i=0
+while [ -z "${WAYLAND_DISPLAY:-}" ] && [ "$i" -lt "$max" ]; do
+    # niri imports WAYLAND_DISPLAY after it is up; also accept a socket.
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        # P-I5-011: discover only when exactly one wayland-* socket is present.
+        candidate=
+        for s in "$XDG_RUNTIME_DIR"/wayland-*; do
+            if [ -S "$s" ]; then
+                if [ -n "$candidate" ]; then
+                    candidate=
+                    break
+                fi
+                candidate=$s
+            fi
+        done
+        if [ -n "$candidate" ]; then
+            WAYLAND_DISPLAY=$(basename "$candidate")
+            export WAYLAND_DISPLAY
+        fi
+    fi
+    [ -n "${WAYLAND_DISPLAY:-}" ] && break
+    i=$((i + 1))
+    sleep 0.2
+done
+
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    echo "avalonos-kanshi: WAYLAND_DISPLAY is not set; niri may not be up" >&2
+    exit 1
+fi
+
+exec "$kanshi" -c "$cfg"

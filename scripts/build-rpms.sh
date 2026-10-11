@@ -40,7 +40,7 @@ rm -rf "$TOP" "$REPO"; mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS} "$REPO" 
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/avalonos-$VER"
 (cd "$ROOT" && cp -a --parents LICENSE README.md INDEX.md How-to-Install.md docs overlay \
-    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/80-avalonos.preset scripts/tailwhip \
+    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/80-avalonos.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
     "keys/$AV_KEY_NAME" ${TESTSRC[@]+"${TESTSRC[@]}"} \
     "$stage/avalonos-$VER/")
 find "$stage" -name __pycache__ -prune -exec rm -rf {} +

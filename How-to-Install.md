@@ -3,9 +3,19 @@
 > Rewritten in October 2026 from `docs/iso.md`; the original page was not
 > on the ISO.
 
-The default menu entry asks which disk to install to and **erases that whole
-disk** after you type its name. Back up first. Installation needs a wired or
-DHCP network: packages come from Fedora and RPM Fusion mirrors.
+> [!IMPORTANT]
+> **You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it's the most reliable option.
+
+## Requirements
+
+- Connect to the internet first, wired Ethernet if you can. The installer can't finish without it.
+  The ISO is a net install and downloads packages from Fedora and RPM
+  Fusion mirrors.
+- A USB stick written raw from a verified ISO (BIOS or UEFI).
+- On a machine with an NVIDIA GPU: Secure Boot off (see step 3).
+- A disk you are willing to erase. The default menu entry asks which
+  disk to install to and **erases that whole disk** after you type its
+  name. Back up first.
 
 ## 1. Get the ISO
 
@@ -71,6 +81,8 @@ sudo /usr/libexec/avalonos/hw-setup && sudo dracut -f --regenerate-all && sudo r
 
 Machines without an NVIDIA GPU can keep Secure Boot on.
 
+Plug in wired Ethernet before you start; you need an internet connection to install AvalonOS.
+
 ## 4. Boot
 
 - UEFI: pick the USB entry in the firmware boot menu. UEFI-only machines
@@ -98,11 +110,39 @@ Obsidian (`md.obsidian.Obsidian`). If the first boot is offline, login
 still works and Obsidian is installed later, once the network is
 available. The ISO does not contain Flathub content.
 
+First-boot user creation also copies the AvalonOS-Docs Obsidian vault
+from `/usr/share/avalonos/docs` to `~/AvalonOS-Docs` (it will not
+overwrite that folder if it already exists). Open that folder in
+Obsidian to read the install guide, network, monitor, updates, and GPU
+notes.
+
 Machines with an NVIDIA GPU build `akmod-nvidia` during install (Secure Boot
 off; see step 3); the first boot may take a little longer.
 
+
+## Monitors
+
+AvalonOS 0.1.1 starts kanshi with the niri session so monitor layouts can
+apply automatically when a display is connected or disconnected. The first
+start copies a comment-only starter to `~/.config/kanshi/config` if that
+file is missing (mode 0600). There are no `output { }` blocks in the system
+niri config, so the first boot leaves niri's preferred modes alone until you
+save a profile.
+
+Open the monitor menu from the waybar display icon or Super+P. It can change
+mode, scale, position, rotation, and on/off through `niri msg output`, and
+can save the current layout as a kanshi profile in `~/.config/kanshi/config`.
+Changes are temporary until saved. Do not also enable Fedora's
+`kanshi.service` (AvalonOS already starts kanshi), and do not add niri
+`output { }` blocks for layouts kanshi should own.
+
 ## Troubleshooting
 
+- The install cannot download packages, or Anaconda stops because there
+  is no network: you need an internet connection to install AvalonOS.
+  The ISO is a net install and downloads packages from Fedora and RPM
+  Fusion mirrors. Plug in wired Ethernet before you start, since it's
+  the most reliable option.
 - Install logs: `/root/avalonos-post.log`, `/root/avalonos-nochroot.log`,
   `/root/avalonos-hw-post.log`, `/var/log/avalonos-hw.log`.
 - NVIDIA GPU but nouveau in use (`lspci -k | grep -A3 -i nvidia`): see

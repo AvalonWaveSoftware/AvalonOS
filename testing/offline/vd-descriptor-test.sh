@@ -152,12 +152,19 @@ with tempfile.TemporaryDirectory(prefix='avalonos-vd-') as tmp:
     extra = {32: pvd(96), 33: descriptor(255), 80: pvd(80), 81: descriptor(255)}
     check(validate(image(extra=extra)) == allowed(16,17,32,33,80,81),
           'LBA 80 is compared to the offset-view at 32, not to LBA 16')
-    # Root extent 20 (pvd default) is greater than alias volume-space 10,
-    # so independent is_pvd would reject the alias. A 1.5.8 near-copy
-    # must still be exempted (R9-B1).
-    extra = {32: pvd(), 33: descriptor(255), 80: pvd(10), 81: descriptor(255)}
+    # Root extent 20 (pvd default) is greater than alias volume-space 19,
+    # so independent is_pvd would reject the alias (extent >= vol_space).
+    # 19 is still a usable volume-space (>= 17, P-I23), so a 1.5.8
+    # near-copy must still be exempted (R9-B1). volume-space 10 would
+    # also be smaller than the root extent, but P-I23 forbids it.
+    extra = {32: pvd(), 33: descriptor(255), 80: pvd(19), 81: descriptor(255)}
     check(validate(image(extra=extra)) == allowed(16,17,32,33,80,81),
           'alias volume-space smaller than the root extent is still exempted')
+    # P-I23: a tiny alias volume-space (< 17) is not exempted, even when
+    # the rest of the PVD is a near-copy of the offset-view.
+    extra = {32: pvd(), 33: descriptor(255), 80: pvd(10), 81: descriptor(255)}
+    check(validate(image(extra=extra)) == allowed(16,17,32,33),
+          'alias volume-space below the P-I23 floor of 17 is not exempted')
     extra = {lba + i: sector for lba in (32, 64, 80)
              for i, sector in enumerate((pvd(), descriptor(255)))}
     changed_terminator = descriptor(255)

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# avalonos-docs vault: required notes, minimal .obsidian, spec file list, paths.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+VAULT="$ROOT/docs/avalonos-docs-vault"
+SPEC="$ROOT/packaging/rpm/avalonos.spec"
+MU="$ROOT/overlay/usr/bin/avalonos-make-user"
+pass=0; fails=0
+ok()  { echo "ok    $*"; pass=$((pass+1)); }
+nok() { echo "FAIL  $*"; fails=$((fails+1)); }
+
+[ -d "$VAULT/.obsidian" ] && ok "vault has .obsidian" || nok "missing .obsidian"
+for f in app.json appearance.json core-plugins.json; do
+    [ -f "$VAULT/.obsidian/$f" ] && ok "obsidian $f" || nok "missing .obsidian/$f"
+done
+for f in Welcome.md Install.md Network.md Monitors.md Updates.md GPU.md; do
+    [ -s "$VAULT/$f" ] && ok "note $f" || nok "missing note $f"
+done
+
+# File list in the docs package (dot files must be explicit).
+for needle in \
+    '%dir %{_datadir}/avalonos' \
+    '%dir %{_datadir}/avalonos/docs' \
+    '%dir %{_datadir}/avalonos/docs/.obsidian' \
+    '%{_datadir}/avalonos/docs/.obsidian/*' \
+    '%{_datadir}/avalonos/docs/*.md'
+do
+    if grep -Fqx "$needle" "$SPEC"; then
+        ok "spec $needle"
+    else
+        nok "spec missing $needle"
+    fi
+done
+
+if grep -q 'DOCS_VAULT_SRC = "/usr/share/avalonos/docs"' "$MU" \
+        && grep -q 'DOCS_VAULT_DEST_NAME = "AvalonOS-Docs"' "$MU"; then
+    ok "make-user copies from /usr/share/avalonos/docs to ~/AvalonOS-Docs"
+else
+    nok "make-user vault paths"
+fi
+
+# Content facts (do not invent).
+if grep -q 'EAP username and password are not supported' "$VAULT/Network.md" \
+        && grep -q 'EAP-MSCHAPv2' "$VAULT/Network.md"; then
+    ok "Network.md marks EAP username/password unsupported"
+else
+    nok "Network.md EAP note"
+fi
+if grep -q 'Super+P' "$VAULT/Monitors.md" && grep -q 'kanshi' "$VAULT/Monitors.md"; then
+    ok "Monitors.md has Super+P and kanshi"
+else
+    nok "Monitors.md Super+P/kanshi"
+fi
+if grep -q 'https://avalonwavesoftware.github.io/AvalonOS/repo/\$releasever/\$basearch/' "$VAULT/Updates.md" \
+        && grep -q 'gpgcheck=1' "$VAULT/Updates.md" \
+        && grep -q 'repo_gpgcheck=1' "$VAULT/Updates.md" \
+        && grep -q '/etc/yum.repos.d/avalonos.repo' "$VAULT/Updates.md" \
+        && grep -q '/etc/pki/rpm-gpg/' "$VAULT/Updates.md"; then
+    ok "Updates.md has baseurl, gpg checks, and points at avalonos.repo"
+else
+    nok "Updates.md repo facts"
+fi
+# R9-B1: shipped vault text must not contain the key-isolation name patterns.
+if grep -R -E -q -i -- 'RPM-GPG-KEY-avalonos|rpm-signing-test@' "$VAULT"; then
+    nok "vault contains a key file name or TEST UID"
+else
+    ok "vault has no key file names or TEST UID"
+fi
+if grep -q 'Secure Boot must be off' "$VAULT/GPU.md" \
+        && grep -q 'LIBGL_ALWAYS_SOFTWARE=1' "$VAULT/GPU.md" \
+        && grep -q 'avalonos.gpu=sw' "$VAULT/GPU.md"; then
+    ok "GPU.md has Secure Boot, software-render, and avalonos.gpu=sw"
+else
+    nok "GPU.md GPU facts"
+fi
+if grep -Fq '[!IMPORTANT]' "$VAULT/Install.md" \
+        && grep -Fq '[!IMPORTANT]' "$VAULT/Welcome.md" \
+        && grep -Fq '**You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it'"'"'s the most reliable option.' "$VAULT/Install.md" \
+        && grep -Fq '**You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it'"'"'s the most reliable option.' "$VAULT/Welcome.md"; then
+    ok "Install.md and Welcome.md use the Marketing IMPORTANT net-install callout"
+else
+    nok "vault net-install IMPORTANT callout"
+fi
+if grep -Fq 'Plug in wired Ethernet before you start; you need an internet connection to install AvalonOS.' "$VAULT/Install.md"; then
+    ok "Install.md has the before-boot internet reminder"
+else
+    nok "Install.md missing before-boot internet reminder"
+fi
+if grep -Fqx -- "- Dolphin is the file manager, picked so AvalonOS can build on KDE's ongoing work on network sharing." "$VAULT/Welcome.md"; then
+    ok "Welcome.md has the Dolphin / KDE network-sharing line"
+else
+    nok "Welcome.md missing Dolphin / KDE network-sharing line"
+fi
+
+# First-boot copy must refuse overwrite and must not follow symlinks.
+if grep -q 'os.path.lexists(dest)' "$MU" \
+        && grep -q 'shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=False)' "$MU" \
+        && grep -q 'os.lstat(src)' "$MU" \
+        && grep -q 'stat.S_ISLNK' "$MU" \
+        && grep -q 'os.lchown' "$MU"; then
+    ok "make-user copy is no-overwrite, no-follow, lchown"
+else
+    nok "make-user copy safety"
+fi
+
+echo "docs-vault-test: $pass passed, $fails failed"
+[ "$fails" -eq 0 ]

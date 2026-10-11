@@ -22,11 +22,13 @@ if [ -e "$ROOT/overlay/usr/lib/tmpfiles.d/avalonos-ipsec.conf" ]; then
 else
     echo "ok    no ipsec tmpfiles.d link"; ok=$((ok+1))
 fi
-if find "$ROOT/overlay" -type l | grep -q .; then
-    echo "FAIL  overlay contains a symlink"; fail=$((fail+1))
-    find "$ROOT/overlay" -type l
+# The overlay may contain intended unit wants links (avalonos-kanshi).
+# P-L29 only forbids an ipsec tmpfiles/wants link that would undo disable.
+if find "$ROOT/overlay" -type l | grep -E 'ipsec|tmpfiles' >/dev/null; then
+    echo "FAIL  overlay has an ipsec or tmpfiles symlink"; fail=$((fail+1))
+    find "$ROOT/overlay" -type l | grep -E 'ipsec|tmpfiles' || true
 else
-    echo "ok    overlay has no symlinks"; ok=$((ok+1))
+    echo "ok    no ipsec tmpfiles/wants symlink"; ok=$((ok+1))
 fi
 echo "summary: $ok ok, $fail failed"
 [ "$fail" -eq 0 ]

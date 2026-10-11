@@ -355,4 +355,19 @@ if [ -n "$UP" ]; then
     else echo "check-iso-unowned: FAIL ESP is not upstream's ESP + this ISO's grub.cfg" >&2; fail=1; fi
 fi
 [ ! -e "$T/xorriso-timeout" ] || fail=1
+# P-I12: check-iso-unowned itself only scans ISO slack. Also check that
+# directories in AvalonOS RPMs on this image are owned (%dir). An upstream
+# netinst (no /avalonos/repo) is a skip, not a fail.
+if X -osirrox on -indev "$ISO" -extract /avalonos/repo "$T/av-repo" >/dev/null 2>&1 \
+        && [ -d "$T/av-repo" ] && find "$T/av-repo" -name 'avalonos*.rpm' -print -quit | grep -q .
+then
+    if "$ROOT/scripts/check-packaged-dirs.sh" --iso-repo "$T/av-repo"; then
+        echo "check-iso-unowned: ok   packaged dirs in /avalonos/repo"
+    else
+        echo "check-iso-unowned: FAIL packaged dirs in /avalonos/repo" >&2
+        fail=1
+    fi
+else
+    echo "check-iso-unowned: skip packaged dirs (no /avalonos/repo on this image)"
+fi
 [ "$fail" = 0 ]
