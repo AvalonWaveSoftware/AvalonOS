@@ -51,19 +51,79 @@ First boot: create your user. Root stays locked; admin is via sudo.
   by default. Enable the unit if you want Bluetooth.
 - SELinux is Enforcing.
 
+## Quality-of-life tools
+
+AvalonOS includes a few custom tools for everyday desktop use.
+
+![The AvalonOS launcher, with a search box and category tabs on the left, All selected, and programs with icons on the right.](docs/screenshots/qol/rofi-launcher.png)
+
+The launcher (Super+D). Search and category tabs are on the left;
+programs for the selected tab are on the right. The default tab is
+All, which lists every installed program.
+
+![The AvalonOS launcher with the System tab selected, listing Alacritty, btop++ and Dolphin.](docs/screenshots/qol/rofi-launcher-category.png)
+
+The same launcher with the System tab selected, listing Alacritty,
+btop++ and Dolphin.
+
+![The AvalonOS top bar, with workspaces on the left, the clock in the center, and tool icons on the right.](docs/screenshots/qol/waybar.png)
+
+The top bar, with no menus open. Workspaces are on the left, the clock
+is in the center, and the right side has the hardware, btop,
+brightness, volume, network, and monitors icons.
+
+![The AvalonOS network menu, titled network, with buttons for Edit connections, Bluetooth, Wifi, VPN, Copy IPv4, nmtui, and Disconnect.](docs/screenshots/qol/net-menu.png)
+
+The network icon in the top bar opens the network menu. From there you
+can manage Wi-Fi, IPsec VPN, Bluetooth, and saved connections.
+Bluetooth Manager opens from the Bluetooth item; the Bluetooth service
+is off until you turn it on.
+
+![The AvalonOS Wi-Fi page, listing two nearby networks and a Refresh button.](docs/screenshots/qol/net-menu-wifi.png)
+
+The Wi-Fi page lists nearby networks. You can join, forget, or
+reconnect to them.
+
+![The AvalonOS hardware window, titled hardware, showing cpu, load, memory, swap, disk, temp, and uptime.](docs/screenshots/qol/hw-stats.png)
+
+The hardware icon in the top bar opens a small window with CPU, load,
+memory, swap, disk, temperature, and uptime.
+
+![The niri Important Hotkeys overlay, listing AvalonOS keyboard shortcuts.](docs/screenshots/qol/keybind-overlay.png)
+
+Press Super+Shift+/ for the on-screen keybind overlay (niri's
+Important Hotkeys). It lists binds such as Super+D for the launcher,
+Super+P for the monitor menu, and Super+Enter for the terminal.
+
+<!-- add once fixed: monitor-menu.png
+     Left out of this revision: the menu background renders neon green
+     and the title is invisible (Low, with Architect).
+     Intended caption: The monitor menu (Super+P, or the display icon
+     in the top bar) can change a display's mode, scale, position,
+     rotation, and power, and save that layout as a kanshi profile.
+     Image: docs/screenshots/qol/monitor-menu.png
+-->
+
+<!-- add once fixed: btop.png
+     Left out of this revision: graph glyphs show as empty boxes.
+     Intended caption: The btop icon in the top bar opens a themed
+     btop window in Alacritty. Click the icon again to close it.
+     Image: docs/screenshots/qol/btop.png
+-->
+
 ## Get it
 
 > [!WARNING]
 > **Internet connection required.** The AvalonOS ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs, so you need a working internet connection during installation. A wired Ethernet connection is the most reliable option.
 
-The current release is **[v0.1.0-9](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.1.0-9)**
-(published 25 November 2026, 9:59 PM CT, America/Chicago).
+The current release is **[v0.1.1](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.1.1)**
+(published 28 November 2026, 12:49 PM CT, America/Chicago).
 
 Download these two files into the same directory:
 
-- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.1.0-9/AvalonOS-netinst-x86_64.iso)
+- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.1.1/AvalonOS-netinst-x86_64.iso)
   (about 1.24 GB)
-- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.1.0-9/AvalonOS-netinst-x86_64.iso.sha256)
+- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.1.1/AvalonOS-netinst-x86_64.iso.sha256)
 
 Then verify the ISO:
 
@@ -74,7 +134,7 @@ sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
 The expected SHA-256 is:
 
 ```text
-8d1a04a64d6e7cc178a54c6cf6b8f11e82bac4c013d40f998f7e8cf4e9dd7542
+6627955d256b25c1f7afd28afb8f8811f40aaa7f5b9ba7e6f886ba040d35c5f7
 ```
 
 A checksum downloaded with the ISO detects corruption. It does not by
@@ -127,7 +187,7 @@ AvalonOS is licensed under the [Apache License 2.0](LICENSE).
 ## Further documentation
 
 - [How-to-Install.md](How-to-Install.md) — USB install, first login, troubleshooting
-- [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md) — release notes for v0.1.0-9
+- [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md) — release notes for v0.1.1
 - [docs/iso.md](docs/iso.md) — installer ISO, signature checks, and rebuilds
 - [docs/decisions/](docs/decisions/) — design decisions (including niri and the first-boot Obsidian exception)
 - [docs/hardware.md](docs/hardware.md) — reference laptop used in development, not a minimum-spec list
