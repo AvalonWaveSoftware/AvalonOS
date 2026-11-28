@@ -43,8 +43,7 @@ First boot: create your user. Root stays locked; admin is via sudo.
   also set up a Libreswan IPsec VPN with a pre-shared key or a
   certificate already in the NSS database. IKEv2 EAP
   username/password is unsupported.
-- Dolphin is the file manager, picked so AvalonOS can build on KDE's
-  ongoing work on network sharing.
+- Dolphin file manager.
 - When a network route is up on first boot, Flathub is added and
   Obsidian is installed. An offline install still reaches login and
   gets Obsidian later. The ISO itself stays RPM-signed only.
