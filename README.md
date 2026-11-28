@@ -2,13 +2,13 @@
 
 AvalonOS is a lean desktop Linux distribution from
 [AvalonWave Software](https://avalonwavesoftware.com). It is built on
-**Fedora 44** so you can rely on Fedora packages, and it takes some
-Omarchy ideas into a smaller environment. The session is Wayland-only
-and uses the **niri** compositor (scrollable tiling). The default
-config is set up for people coming from i3: stock i3-style keybindings
-for the terminal, launcher, closing a window, focus and move, and
-numbered workspaces, plus i3-style tabbed stacking (one window visible
-in a column, the others as tabs).
+**Fedora 44** so you can rely on Fedora packages, and it takes some of
+Omarchy's quality-of-life ideas while staying leaner. The session is
+Wayland-only and uses the **niri** compositor (scrollable tiling). The
+default config is set up for people coming from i3: stock i3-style
+keybindings for the terminal, launcher, closing a window, focus and
+move, and numbered workspaces, plus i3-style tabbed stacking (one
+window visible in a column, the others as tabs).
 
 > [!IMPORTANT]
 > **You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it's the most reliable option.
