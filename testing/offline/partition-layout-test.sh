@@ -53,21 +53,23 @@ if fw=='uefi':
   assert rows[0][1:]==[v,r,*sizes,home], f'EXPECTED TABLE mismatch: {rows[0][1:]} vs {[v,r,*sizes,home]}'
 lines=open(path).read().splitlines()
 boot='part /boot/efi --fstype=efi --size=600 --ondisk=vda' if fw=='uefi' else 'part biosboot --fstype=biosboot --size=1 --ondisk=vda'
-assert lines[:4]==[boot,'part /boot --fstype=xfs --size=2048 --ondisk=vda','part pv.01 --fstype=lvmpv --size=1 --grow --ondisk=vda','volgroup avalonos --pesize=4096 pv.01'], lines[:4]
+assert lines[:4]==[boot,'part /boot --fstype=ext4 --size=2048 --ondisk=vda','part pv.01 --fstype=lvmpv --size=1 --grow --ondisk=vda','volgroup avalonos --pesize=4096 pv.01'], lines[:4]
 assert len(lines)==10, f'expected 10 lines, got {len(lines)}'
 for line,(name,mount,mi,p,ma,opts),size in zip(lines[4:],spec+[('home','/home',5120,0,home,'nodev,nosuid')],sizes+[home]):
- tokens=shlex.split(line); expected=['logvol',mount,'--vgname=avalonos',f'--name={name}','--fstype=xfs',f'--size={mi}','--grow']
+ tokens=shlex.split(line); expected=['logvol',mount,'--vgname=avalonos',f'--name={name}','--fstype=ext4',f'--size={mi}','--grow']
  if name!='home' or r>0: expected.append(f'--maxsize={size}')
  if opts: expected.append(f'--fsoptions={opts}')
+ if name=='var_log_audit': expected.append('--mkfsoptions=-m 0')
  assert tokens==expected, f'{name}: got {tokens}, expected {expected}'
  assert size>=mi and size<=ma and size%4==0
 assert home>=5120 and sum(sizes)+home+r==v
 if b==32*2**30 and fw=='uefi': assert 4.7 < 100*r/v < 4.9
 elif b==36*2**30 and fw=='uefi': assert 16.1 < 100*r/v < 16.3
 elif b>=40*2**30: assert r==(v*25//100)//4*4
-assert not any(x in open(path).read().lower() for x in ['autopart','luks','--encrypted','--fstype=ext4','mkfs.ext4','--mkfsoptions="-m 0"','logvol swap'])
+assert not any(x in open(path).read().lower() for x in ['autopart','luks','--encrypted','--fstype=xfs','xfsprogs','logvol swap'])
 PY
-check 'packages include xfsprogs' grep -qx 'xfsprogs' "$ROOT/kickstart/packages.inc"
+check 'packages include e2fsprogs' grep -qx 'e2fsprogs' "$ROOT/kickstart/packages.inc"
+if ! grep -qx 'xfsprogs' "$ROOT/kickstart/packages.inc"; then ok 'packages do not include xfsprogs'; else nok 'packages do not include xfsprogs'; fi
 validator=no
 if [ -n "${AV_KSVALIDATOR:-}" ]; then validator=custom
 elif command -v ksvalidator >/dev/null 2>&1; then validator=system; fi
@@ -93,7 +95,7 @@ for bytes in 33285996544 34359738368 38654705664 42949672960 64000000000 2560000
  done
 done
 if [ "$validator" = no ]; then skip 'ksvalidator negative control'; else
- printf 'logvol / --name=root --fstype=xfs --size=10240\nrootpw --lock\n%%packages\n@core\n%%end\n' > "$T/bad.ks"
+ printf 'logvol / --name=root --fstype=ext4 --size=10240\nrootpw --lock\n%%packages\n@core\n%%end\n' > "$T/bad.ks"
  if validate "$T/bad.ks" >"$T/err" 2>&1; then nok 'ksvalidator rejects missing vgname'; else ok 'ksvalidator rejects missing vgname'; fi
 fi
 if [ -n "${AV_TEST_RENDERED_DIR:-}" ]; then renders=$AV_TEST_RENDERED_DIR; else
@@ -115,6 +117,8 @@ extract_pre() { awk '/^%pre([[:space:]]|$)/{n++;inpre=1;next} /^%end([[:space:]]
 for name in ks.cfg ks-erase-all.cfg; do
  f="$renders/$name"
  if [ ! -f "$f" ]; then nok "$name exists"; continue; fi
+ # The disk picker still recognises existing XFS disks (*xfs* in describe); only the install filesystem is checked.
+ if ! grep -Eiq -- '--fstype[= ]xfs|mkfs\.xfs|xfsprogs' "$f"; then ok "$name creates no xfs"; else nok "$name creates no xfs"; fi
  check "$name includes storage" grep -qx '%include /tmp/avalonos-storage.ks' "$f"
  if ! grep -Eiq '(^|[[:space:]])autopart([[:space:]]|$)|BASH_SOURCE' "$f"; then ok "$name no autopart or CLI block"; else nok "$name no autopart or CLI block"; fi
  if grep -m1 '^%pre' "$f" | grep -q 'avalonos-instguard.log'; then ok "$name guard first"; else nok "$name guard first"; fi
@@ -235,7 +239,7 @@ set -e
 good="$T/good-plan.ks"
 {
     echo 'volgroup avalonos --pesize=4096 pv.01'
-    echo 'logvol / --vgname=avalonos --name=root --fstype=xfs --size=10240 --grow --maxsize=10240'
+    echo 'logvol / --vgname=avalonos --name=root --fstype=ext4 --size=10240 --grow --maxsize=10240'
     echo 'bootloader --location=mbr --boot-drive=vda'
 } > "$T/good-src"
 OUT="$T/installed.ks"; rm -f "$OUT"
@@ -311,10 +315,10 @@ awk '/AVALONOS_SHM_FSTAB_BEGIN/{p=1;next} /AVALONOS_SHM_FSTAB_END/{p=0} p' "$KS"
 printf '%s\n' \
     '# keep me' \
     'tmpfs /dev/shm tmpfs defaults 0 0' \
-    '/dev/mapper/root / xfs defaults 0 0' > "$T/fstab"
+    '/dev/mapper/root / ext4 defaults 0 1' > "$T/fstab"
 if bash "$T/shm-rewrite.sh" && \
     grep -qx '# keep me' "$T/fstab" && \
-    grep -qx '/dev/mapper/root / xfs defaults 0 0' "$T/fstab" && \
+    grep -qx '/dev/mapper/root / ext4 defaults 0 1' "$T/fstab" && \
     grep -qx 'tmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0' "$T/fstab" && \
     test "$(grep -c '/dev/shm' "$T/fstab")" = 1 && \
     ! grep -qx 'tmpfs /dev/shm tmpfs defaults 0 0' "$T/fstab"; then

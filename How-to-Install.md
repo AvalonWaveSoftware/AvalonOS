@@ -122,14 +122,14 @@ password**. This replaces the earlier "root stays locked" outcome when those
 prompts succeed (Master Chief, 2026-11-29). Admin via `sudo` still works.
 If a prompt is skipped or fails, root stays locked, GRUB is left without a
 password file, and the screen returns at the next boot. No password is
-stored on the ISO. After a successful first boot the machine updates,
-reboots, and tuigreet shows the login screen.
+stored on the ISO. After setup, AvalonOS waits up to 90 seconds for the network and runs `dnf upgrade` once. The upgrade needs a network and may fail without one; setup then reboots and tuigreet shows the login screen. This is the only automatic update. Afterwards, use the Update Center.
 
 The installer image includes the Fedora `flatpak` package only. When a
-network route is up, first boot adds the Flathub remote and installs
-Obsidian (`md.obsidian.Obsidian`). If the first boot is offline, login
-still works and Obsidian is installed later, once the network is
-available. The ISO does not contain Flathub content.
+network route is up, first boot adds Flathub and installs Obsidian
+(`md.obsidian.Obsidian`) and the default browser, Zen
+(`app.zen_browser.zen`). Login works offline; both installs retry later.
+There is no browser until the network is up and Zen installs. Links wait
+for Zen. The ISO does not contain Flathub content.
 
 First-boot user creation also copies the AvalonOS-Docs Obsidian vault
 from `/usr/share/avalonos/docs` to `~/AvalonOS-Docs` (it will not

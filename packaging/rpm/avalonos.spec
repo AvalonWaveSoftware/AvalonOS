@@ -21,8 +21,8 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.3.1
-Release:        1%{?dist}
+Version:        0.3.2
+Release:        3%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -39,7 +39,6 @@ Requires:       %{name}-firstboot = %{version}-%{release}
 Requires:       %{name}-desktop-tools = %{version}-%{release}
 Requires:       %{name}-desktop-config = %{version}-%{release}
 Requires:       %{name}-network = %{version}-%{release}
-Requires:       %{name}-firefox = %{version}-%{release}
 Requires:       %{name}-nvim = %{version}-%{release}
 Requires:       %{name}-hw = %{version}-%{release}
 Requires:       %{name}-docs = %{version}-%{release}
@@ -49,6 +48,10 @@ Requires:       %{name}-update-center = %{version}-%{release}
 Requires:       %{name}-cis = %{version}-%{release}
 Requires:       avalonos-rs = %{version}-%{release}
 Requires:       avalonos-autotyper = %{version}-%{release}
+# 0.3.2 (Master Chief, Dec 6 2026): Zen replaces Firefox (ADR 0022). The
+# avalonos-firefox policy package is retired; the user's own firefox RPM and
+# profile are not touched (nothing here Conflicts with or removes firefox).
+Obsoletes:      avalonos-firefox < 0.3.2
 
 %description
 AvalonOS is a minimal Fedora-based desktop built on niri, greetd/tuigreet,
@@ -145,6 +148,10 @@ remote and installs md.obsidian.Obsidian. It does not run before greetd, so
 an offline first boot still reaches login; Obsidian is installed later when
 a network route is available. The ISO does not vendor Flathub content.
 
+The same way, avalonos-flathub-zen.service installs the Zen browser
+(app.zen_browser.zen) from Flathub. There is no fallback browser: until Zen
+is installed (for example after an offline first boot) links do not open.
+
 %package desktop-tools
 Requires:       avalonos-rs = %{version}-%{release}
 Summary:        AvalonOS desktop helpers (rofi menus, network, monitor and hardware popups)
@@ -197,17 +204,6 @@ Network defaults for AvalonOS: a NetworkManager configuration drop-in that
 makes NetworkManager use iwd as its Wi-Fi backend instead of wpa_supplicant,
 and the signed Fedora IPsec VPN plugin (NetworkManager-libreswan, libreswan)
 used by the network menu.
-
-%package firefox
-Summary:        AvalonOS Firefox enterprise policies
-License:        Apache-2.0
-Requires:       %{name}-branding = %{version}-%{release}
-Requires:       firefox
-
-%description firefox
-Firefox enterprise policies for AvalonOS: no default-browser nag, no
-first-run or post-update pages, and the AvalonOS palette as default page
-colors. No browser extensions are installed.
 
 %package nvim
 Summary:        AvalonOS Neovim configuration and bundled plugins
@@ -314,6 +310,11 @@ Requires:       aide
 Requires:       cronie
 Requires:       crontabs
 Requires:       postfix
+# 0.3.2 Email Alerts: SASL PLAIN/LOGIN for the relay login; pkexec + rules.
+Requires:       cyrus-sasl-plain
+# 0.3.2-c (P-H5): the helper parses a custom relay CA with `openssl x509`.
+Requires:       openssl
+Requires:       polkit
 Requires:       systemd-journal-remote
 Requires:       sequoia-sq
 Requires:       fuse-overlayfs
@@ -338,6 +339,11 @@ pwquality, journald, crypto policy, core dumps, TMOUT, umask,
 sudoers, AIDE, cron, postfix (loopback only, T6 mail to root),
 fuse-overlayfs for Podman, and Bluetooth mask aliases (T2). Root and GRUB
 passwords are set at first boot (avalonos-firstboot), not by this package.
+
+Email Alerts: email-alerts-helper (run by the net-menu through polkit; wheel
+only, password every time) sets the one address root mail goes to, an
+optional relay and login (password only in a root-only 0600 Postfix file)
+and sends a test email. cis-apply keeps the relay it manages.
 SSH-server remains excluded.
 
 %if %{with testseed}
@@ -443,6 +449,13 @@ fi
 %systemd_post avalonos-firstboot-user.service
 %systemd_post avalonos-firstboot-timezone.service
 %systemd_post avalonos-flathub-obsidian.service
+%systemd_post avalonos-flathub-zen.service
+# 0.3.2: an upgrade from 0.3.1 does not run the preset (the macro only does on
+# first install), so enable the new Zen unit once. No --now: it runs at the
+# next boot, like on a new install. Never fails the transaction.
+if [ "$1" -ge 2 ] && [ ! -e %{_localstatedir}/lib/avalonos/zen-flatpak.done ]; then
+    systemctl preset avalonos-flathub-zen.service >/dev/null 2>&1 || :
+fi
 # 0.3.0-a2 (Master Chief, 2026-12-03 11:19 PM CT): stop enabling
 # ipsec.service at boot. On upgrade from a build whose preset enabled it,
 # disable the unit once if it is still enabled. Do not start or stop pluto
@@ -460,11 +473,13 @@ fi
 %systemd_preun avalonos-firstboot-user.service
 %systemd_preun avalonos-firstboot-timezone.service
 %systemd_preun avalonos-flathub-obsidian.service
+%systemd_preun avalonos-flathub-zen.service
 
 %postun firstboot
 %systemd_postun avalonos-firstboot-user.service
 %systemd_postun avalonos-firstboot-timezone.service
 %systemd_postun avalonos-flathub-obsidian.service
+%systemd_postun avalonos-flathub-zen.service
 
 
 %post cis
@@ -542,6 +557,9 @@ fi
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/cis-apply
 %{_libexecdir}/avalonos/cis-firstscan
+%{_libexecdir}/avalonos/email-alerts-helper
+%{_datadir}/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy
+%{_datadir}/polkit-1/rules.d/50-avalonos-email-alerts.rules
 %{_unitdir}/avalonos-cis-firstscan@.service
 %dir %{_unitdir}/session-.scope.d
 %{_unitdir}/session-.scope.d/50-avalonos-cis-firstscan.conf
@@ -653,10 +671,12 @@ fi
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/pwquality-check
 %{_libexecdir}/avalonos/flathub-obsidian
+%{_libexecdir}/avalonos/flathub-zen
 %{_libexecdir}/avalonos/firstboot-timezone
 %{_unitdir}/avalonos-firstboot-user.service
 %{_unitdir}/avalonos-firstboot-timezone.service
 %{_unitdir}/avalonos-flathub-obsidian.service
+%{_unitdir}/avalonos-flathub-zen.service
 %{_presetdir}/80-avalonos.preset
 
 %files desktop-tools
@@ -739,12 +759,6 @@ fi
 %{_datadir}/avalonos/chrony/chrony.conf
 %{_prefix}/lib/NetworkManager/conf.d/00-iwd.conf
 
-%files firefox
-%license LICENSE
-# /etc/firefox is owned by firefox; only own the policies drop-in directory.
-%dir %{_sysconfdir}/firefox/policies
-%config(noreplace) %{_sysconfdir}/firefox/policies/policies.json
-
 %files nvim
 %license LICENSE
 %dir %{_datadir}/AvalonOS
@@ -817,6 +831,75 @@ fi
 %endif
 
 %changelog
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
+- Email Alerts: the relay certificate is now VERIFIED (P-H5; Master Chief, Dec 6
+  9:15 PM CT: "Fix P-H5: verify relay certificates, with pin or custom CA for
+  self-signed"). Three fixed modes in the Email Alerts page: Public CA (default:
+  smtp_tls_security_level = verify against the system CA bundle, hostname
+  match), Pin fingerprint (level fingerprint with a validated SHA-256) and
+  Custom CA file (verify against /etc/postfix/avalonos-relay-ca.pem, one
+  certificate that openssl parses, installed by the helper). A failed
+  verification never relaxes to encrypt or may; the test email reports it.
+  The CA is parsed with openssl, so avalonos-cis now requires openssl.
+- The no-plaintext rule also covers alert mail with no relay (P-M9; Master
+  Chief, Dec 6 9:05 PM CT: "Yes, fix it in 0.3.2"). Without a relay the address
+  must be on this machine (a mydestination domain), otherwise the helper
+  answers "invalid: relay"; the public-mode verified settings stay set with no
+  relay and after Clear. One TLS policy lives in the helper (managed-tls) and
+  cis-apply applies it, repairing a hand-edited level. A relay that is dropped
+  also loses the login options, wrappermode, fingerprint keys, the sasl map and
+  the custom CA (P-L44). The helper refuses Save and Test with "failed:
+  policy" when a TLS policy map, per-site table or master.cf override could
+  weaken verification (check-policy lists them; cis-apply warns, never
+  deletes) (P-L43). Net menu: certificate-check choice with pin and CA file
+  validation, explains refusals, clears the password entry after Test or
+  Clear and when the page is left. Docs match.
+
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-2
+- Email Alerts now requires encryption (Master Chief, Dec 6 4:47 PM CT: require
+  encryption for the relay, no plaintext). The relay always uses
+  smtp_tls_security_level = encrypt (STARTTLS, or implicit TLS with
+  smtp_tls_wrappermode = yes on port 465); the unencrypted option and the old
+  may level are gone, and the login options are noanonymous for both plain
+  and TLS sessions. The helper keeps the payload in memory with a deadline and
+  size cap (no temporary files), applies set and clear transactionally with
+  rollback and crash recovery, and takes its lock only after the input is read.
+  The test email follows the message to its final status and reports TLS and
+  login failures. cis-apply asks the helper which relay is managed and
+  re-forces the encryption settings. polkit rule needs a local active session.
+- Docs: the first-boot exception text (ADR 0009, INDEX) now covers Zen too.
+
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-1
+- NVR: all avalonos subpackages move to 0.3.2-1 (avalonos-scap-l2 unchanged).
+- Email Alerts (Master Chief, Dec 6 12:53 PM / 1:09 PM CT): net-menu "Email
+  Alerts" page; one address (/etc/aliases root:), optional relay and login
+  (password only in the 0600 /etc/postfix/sasl_passwd); mandatory TLS
+  (smtp_tls_security_level = encrypt; wrappermode on port 465; never
+  plaintext, no opt-out); test email button with TLS/login failure results; root helper
+  email-alerts-helper via pkexec, polkit wheel AUTH_ADMIN every time, others
+  denied; cis-apply keeps the managed relayhost. avalonos-cis Requires
+  cyrus-sasl-plain and polkit. auditd keeps action_mail_acct = root.
+- Zen replaces Firefox (Master Chief, Dec 5 7:27 PM CT; ADR 0022): kickstart no
+  longer installs firefox; avalonos-firefox and /etc/firefox/policies are gone
+  (Obsoletes avalonos-firefox < 0.3.2; the user's Firefox stays installed);
+  mimeapps points at app.zen_browser.zen.desktop; new
+  avalonos-flathub-zen.service installs Zen from Flathub on the 0021 path (own
+  stamp, retry, hardening and Flathub remote check). No fallback browser, no
+  keybind. The first-boot dnf upgrade stays; docs point to the Update Center.
+- Install filesystems back to ext4 (Master Chief, Dec 6 12:27 PM CT) for /boot
+  and every LV; ESP stays vfat; no root reserve on /var/log/audit (-m 0);
+  layout, CIS mount options and the 32 GiB floor unchanged; xfsprogs replaced
+  by e2fsprogs in the package set. New installs only.
+- QA-L5 / P-L39: nightlight-migrate skips users without a live login (only
+  lingering), uses absolute paths, bounds every call with
+  timeout --kill-after=2 10, at most 32 users and a 60 s budget, and skips if
+  timeout is missing.
+- QA-L1: verify-iso extracts RPM payloads and updates.img without a
+  producer | cpio pipe (no false SIGPIPE FAIL on small pipes).
+- QA-L2 / QA-L3 / QA-L4 / P-L37: evdev gate uses a dev-capable private tmpfs
+  and needs an opt-in on a live seat; gitleaks L-11 cases use fixed keys;
+  run-gates --release fails on any skipped gate.
+
 * Sat Dec 05 2026 AvalonOS <avalonos@localhost> - 0.3.1-1
 - NVR: all avalonos subpackages move to 0.3.1-1 (avalonos-scap-l2 unchanged).
 - waybar: flush top, 26 px tall, 5 px side margins (Master Chief preview).

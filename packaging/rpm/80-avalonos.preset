@@ -4,6 +4,8 @@ enable avalonos-firstboot-user.service
 enable avalonos-gpu-select.service
 # AvalonOS: add Flathub and install Obsidian when the network is up (does not block greetd).
 enable avalonos-flathub-obsidian.service
+# AvalonOS: same for the Zen browser (ADR 0022); no fallback browser while offline.
+enable avalonos-flathub-zen.service
 # 0.3.0-a2 (Master Chief, 2026-12-03 11:19 PM CT): do not start pluto at
 # boot. NetworkManager-libreswan starts it on demand for the net-menu IPsec VPN.
 disable ipsec.service

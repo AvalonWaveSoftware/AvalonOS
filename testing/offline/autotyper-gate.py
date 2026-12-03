@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise the daemon in isolation; requires Linux root with SYS_PTRACE."""
+"""Exercise the daemon in isolation; requires Linux root with SYS_PTRACE.
+
+Exits 77 (SKIP) when /proc/<pid>/mem is unreadable (QA-L4: unprivileged
+containers typically lack CAP_SYS_PTRACE). Set nothing to force a fail.
+"""
 import argparse
 import os
 import pathlib
@@ -56,6 +60,27 @@ def memory_contains(pid, needle):
     if not read_any: raise RuntimeError('no readable daemon memory')
     return False
 
+def memory_readable(pid):
+    """True when at least one mapping in /proc/<pid>/mem can be read (needs SYS_PTRACE)."""
+    try:
+        with open(f'/proc/{pid}/maps', encoding='ascii') as maps, open(f'/proc/{pid}/mem', 'rb', buffering=0) as mem:
+            for line in maps:
+                fields = line.split()
+                if 'r' not in fields[1] or '[vvar' in line or '[vsyscall]' in line:
+                    continue
+                start, end = (int(x, 16) for x in fields[0].split('-'))
+                if end <= start:
+                    continue
+                try:
+                    mem.seek(start)
+                    if mem.read(min(end - start, 64)):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
 results = {}
 def check(name, condition):
     results[name] = bool(condition)
@@ -106,6 +131,11 @@ while True: time.sleep(60)
             time.sleep(2)
             wanted = expected(canary)
             check('initial typing', first.returncode == 0 and events() == wanted)
+            # QA-L4: without SYS_PTRACE the positive control cannot run; skip
+            # rather than FAIL so an unprivileged container is not a false fail.
+            if not memory_readable(daemon.pid):
+                print('SKIP: autotyper-gate needs SYS_PTRACE (readable /proc/<pid>/mem)')
+                raise SystemExit(77)
             try: present = memory_contains(daemon.pid, canary.encode())
             except (OSError, RuntimeError): present = False
             check('memory scan positive control', present)

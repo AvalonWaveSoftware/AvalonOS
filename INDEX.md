@@ -7,7 +7,7 @@ AvalonOS source repository for the daily user.
 |---|---|
 | `How-to-Install.md` | USB (BIOS + UEFI), first login, troubleshooting; **You need an internet connection to install AvalonOS** (net install) |
 | `README.md` | stack, keybinds, overlay, ISO |
-| `docs/decisions/` | ADRs (0020: repo rebuilt from the ISO; 0021: first-boot Flathub/Obsidian exception to 0009) |
+| `docs/decisions/` | ADRs (0020: repo rebuilt from the ISO; 0021: first-boot Flathub/Obsidian exception to 0009, extended to Zen by 0022) |
 | `docs/packages/` | dnf logs on the reference box |
 | `docs/hardware.md` | this laptop |
 | `docs/configs.md` | overlay file map |

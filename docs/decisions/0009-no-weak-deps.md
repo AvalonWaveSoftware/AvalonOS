@@ -15,7 +15,8 @@ NVIDIA. No COPR. No vendor greeter.
 
 Exception (ADR 0021, 2026-11-22): the Fedora `flatpak` package ships
 in the image; on first boot when the network is up, Flathub is added
-and `md.obsidian.Obsidian` is installed. The ISO itself stays
+and `md.obsidian.Obsidian` is installed. ADR 0022 extends the same exception
+to Zen (`app.zen_browser.zen`, the default browser). The ISO itself stays
 RPM-signed only and does not vendor Flathub content.
 
 ## Alternatives

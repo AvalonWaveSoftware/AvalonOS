@@ -14,9 +14,11 @@ autotyper_hooks_bin=
 autotyper_oldffi_bin=
 autotyper_prev_bin=
 cis_firstscan=0
-usage() { echo "usage: $0 [--allow-parse-only] [--cis-firstscan] [--prev-repo DIR] [--banner-from-repo DIR] [--autotyper-bin PATH] [--autotyper-hooks-bin PATH] [--autotyper-oldffi-bin PATH] [--autotyper-prev-bin PATH] --repo DIR" >&2; exit 2; }
+release=0
+usage() { echo "usage: $0 [--release] [--allow-parse-only] [--cis-firstscan] [--prev-repo DIR] [--banner-from-repo DIR] [--autotyper-bin PATH] [--autotyper-hooks-bin PATH] [--autotyper-oldffi-bin PATH] [--autotyper-prev-bin PATH] --repo DIR" >&2; exit 2; }
 while (( $# )); do
     case $1 in
+        --release) release=1; shift ;;
         --cis-firstscan) cis_firstscan=1; shift ;;
         --allow-parse-only) auditd_args=(--allow-parse-only); shift ;;
         --banner-from-repo) (( $# >= 2 )) || usage; [[ -z $banner_from && -d $2 ]] || usage; banner_from=$2; shift 2 ;;
@@ -40,7 +42,8 @@ run_gate() {
     shift
     "$@" || rc=$?
     printf '%s rc=%s\n' "$name" "$rc"
-    if (( rc != 0 )); then failures+=("$name (rc=$rc)"); fi
+    if (( rc == 77 )); then skips+=("$name"); ((skip_count+=1))
+    elif (( rc != 0 )); then failures+=("$name (rc=$rc)"); fi
 }
 run_gate rpmlint-all-test.sh "$root/testing/offline/rpmlint-all-test.sh" "$repo"
 run_gate check-packaged-dirs "$root/scripts/check-packaged-dirs.sh" --tree
@@ -69,6 +72,12 @@ run_gate firstboot-root-gate-negative "$root/testing/offline/firstboot-root-gate
 run_gate ipsec-default-gate.sh "$root/testing/offline/ipsec-default-gate.sh"
 run_gate ipsec-default-gate-negative "$root/testing/offline/ipsec-default-gate.sh" --negative
 run_gate docs-vault-test.sh bash "$root/testing/offline/docs-vault-test.sh"
+# 0.3.2: first-boot Flathub installs (Obsidian, ADR 0021; Zen, ADR 0022) and the Firefox retirement.
+run_gate flathub-obsidian-test.sh bash "$root/testing/offline/flathub-obsidian-test.sh"
+run_gate flathub-zen-test.sh bash "$root/testing/offline/flathub-zen-test.sh"
+# 0.3.2 Email Alerts: root helper, polkit, cis-apply relay rule (fake values only).
+run_gate email-alerts-helper-test.sh bash "$root/testing/offline/email-alerts-helper-test.sh"
+run_gate email-alerts-helper-test-nc bash "$root/testing/offline/email-alerts-helper-test.sh" --negative-control
 # 0.3.0 item 7: helper shutdown + polkit stop rule (with a permissive-rule
 # negative control) run inside the full update-center suite.
 run_gate update-center-pytest env PYTHONPATH="$root/overlay/usr/share/avalonos-update-center" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider "$root/testing/offline/update-center"
@@ -102,14 +111,13 @@ if [[ -n $autotyper_bin ]]; then
         run_gate autotyper-release-hooks-gate.sh "$root/testing/offline/autotyper-release-hooks-gate.sh" --release-bin "$autotyper_bin"
     fi
 fi
+if [[ -z $autotyper_bin && -n $autotyper_hooks_bin ]]; then
+    echo 'SKIP: autotyper-release-hooks-gate.sh needs --autotyper-bin (rc=77)'
+    skips+=(autotyper-release-hooks-gate.sh); ((skip_count+=1))
+fi
 if [[ -n $autotyper_hooks_bin ]]; then
     run_gate autotyper-inject-gate.py python3 "$root/testing/offline/autotyper-inject-gate.py" --bin "$autotyper_hooks_bin"
-    rc=0
-    python3 -B "$root/testing/offline/autotyper-evdev-gate.py" --bin "$autotyper_hooks_bin" || rc=$?
-    printf 'autotyper-evdev-gate.py rc=%s\n' "$rc"
-    if (( rc == 77 )); then skips+=(autotyper-evdev-gate.py); ((skip_count+=1))
-    elif (( rc != 0 )); then failures+=("autotyper-evdev-gate.py (rc=$rc)")
-    fi
+    run_gate autotyper-evdev-gate.py python3 -B "$root/testing/offline/autotyper-evdev-gate.py" --bin "$autotyper_hooks_bin"
     run_gate autotyper-inject-negative-control python3 "$root/testing/offline/autotyper-inject-gate.py" --bin "$autotyper_hooks_bin" --negative-control
     run_gate autotyper-gate.sh "$root/testing/offline/autotyper-gate.sh" --bin "$autotyper_hooks_bin"
     run_gate autotyper-negative-control "$root/testing/offline/autotyper-gate.sh" --bin "$autotyper_hooks_bin" --negative-control
@@ -121,6 +129,9 @@ if [[ -n $autotyper_hooks_bin ]]; then
     run_gate autotyper-logind-negative-control python3 -B "$root/testing/offline/autotyper-logind-gate.py" --bin "$autotyper_hooks_bin" --negative-control
 elif [[ -n $autotyper_bin ]]; then
     failures+=("autotyper hook gates need --autotyper-hooks-bin")
+else
+    echo 'SKIP: autotyper gates need --autotyper-bin and --autotyper-hooks-bin (rc=77)'
+    skips+=("autotyper gates (missing binaries)"); ((skip_count+=1))
 fi
 if (( cis_firstscan )); then
     run_gate cis-firstscan-gate.sh "$root/testing/offline/cis-firstscan-gate.sh"
@@ -222,9 +233,21 @@ else
         fi
     done
 fi
+printf 'Environment notes:\n'
+printf '  audit-rules and autotyper-gate: unshare required; non-privileged containers may deny it (EPERM).\n'
+printf '  autotyper-evdev and release-hooks: privileged container required; evdev needs a dev-mounted temp dir and /dev/uinput.\n'
+printf '  autotyper-gate and its negative control: SYS_PTRACE (readable /proc/<pid>/mem); unprivileged containers typically skip.\n'
+printf '  auditd-conf: full daemon gate passes on a VM with auditd.\n'
 if (( skip_count )); then
     printf 'Skipped gates:\n'
-    printf '  %s\n' "${skips[@]}"
+    if (( release )); then
+        printf '  %s: SKIP (fatal in --release)\n' "${skips[@]}"
+    else
+        printf '  %s\n' "${skips[@]}"
+    fi
+fi
+if (( release && skip_count )); then
+    failures+=("$skip_count skipped gate(s) fatal in --release")
 fi
 if [[ -n ${failures[*]-} ]]; then
     printf 'Failed gates:\n'

@@ -50,8 +50,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/share/qt6ct/colors/AvalonOS.conf` | qt6ct palette |
 | `etc/environment.d/60-avalonos-qt.conf` | `QT_QPA_PLATFORMTHEME=qt6ct` |
 | `usr/local/share/applications/qt6ct.desktop` | hide qt6ct from the launcher |
-| `etc/firefox/policies/policies.json` | Firefox policies: no first-run / default-browser nag, palette page colors (no add-ons; theme add-on dropped 2026-11-14) |
-| `etc/xdg/mimeapps.list` | Firefox browser, Dolphin files |
+| `etc/xdg/mimeapps.list` | Zen Browser (Flatpak app.zen_browser.zen), Dolphin files |
 | `usr/share/rofi/themes/AvalonOS.rasi` | two-column launcher theme |
 | `usr/share/AvalonOS/rofi.rasi` | shim `@import` of that theme |
 | `usr/share/AvalonOS/rofi-grouped` | script mode: programs for one category |
@@ -60,6 +59,9 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/bin/avalonos-update-center` | Update Center TUI (Textual; package in `usr/share/avalonos-update-center/`): RPM updates via dnf5daemon-server, security flags, info/changelog, full update, Flatpak tab, restart banner (notify-only) |
 | `usr/bin/avalonos-update-center-launch` | the one launcher (rofi entry, restart notification): floating Alacritty, class `avalonos-update-center`, colours from `palette.env`; single instance (a second start focuses the open window; start-up is serialized by a lock under `$XDG_RUNTIME_DIR`) |
 | `usr/share/polkit-1/rules.d/50-avalonos-update-center.rules` | dnf5daemon transactions: wheel = admin password every time, others denied |
+| `usr/share/polkit-1/rules.d/50-avalonos-email-alerts.rules` | Email Alerts helper (pkexec): wheel = admin password every time, others denied |
+| `usr/share/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy` | polkit action for `pkexec /usr/libexec/avalonos/email-alerts-helper` (auth_admin) |
+| `usr/libexec/avalonos/email-alerts-helper` | Email Alerts root helper: root alias, relay required for non-local addresses, verified TLS (public CA, fingerprint pin or custom CA), TLS policy override checks, 0600 SASL password file, transactional set/clear, test email (vault Email-Alerts.md) |
 | `usr/libexec/avalonos/update-center-notify` + `usr/lib/systemd/user/avalonos-update-center-notify.service` | at login / after an update: "Restart required" notification; clicking it (dunst `default` action) opens Update Center; never restarts |
 | `usr/share/AvalonOS/net-menu` | network popup (Wi-Fi list, IPsec VPN, Bluetooth, connections) |
 | `usr/share/AvalonOS/net-status` | leftover status helper (not on the bar) |

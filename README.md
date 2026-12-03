@@ -169,13 +169,13 @@ full list.
 > [!WARNING]
 > **Internet connection required.** The AvalonOS ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs, so you need a working internet connection during installation. A wired Ethernet connection is the most reliable option.
 
-The current release is **[v0.3.1](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.3.1)**.
+The current release is **[v0.3.2](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.3.2)**.
 
 Download these two files into the same directory:
 
-- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.1/AvalonOS-netinst-x86_64.iso)
+- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.2/AvalonOS-netinst-x86_64.iso)
   (about **1.2** GB)
-- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.1/AvalonOS-netinst-x86_64.iso.sha256)
+- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.2/AvalonOS-netinst-x86_64.iso.sha256)
 
 Then verify the ISO:
 
@@ -186,7 +186,7 @@ sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
 The expected SHA-256 is:
 
 ```text
-bd4cf248e02fff1ea93c21b208a97f14679db29126c5e2a9dc0a71ad73dfb8aa
+3483d87dd41e297e6eb9eb025c814f9b12eed753f9769bd9c65ebaa2cceb1d3d
 ```
 
 A checksum downloaded with the ISO detects corruption. It does not by

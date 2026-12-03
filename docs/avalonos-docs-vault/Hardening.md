@@ -10,7 +10,7 @@ The base profile is `xccdf_org.ssgproject.content_profile_avalonos_workstation_l
 
 auditd is installed and enabled. It keeps logs, emails on low space, enters single-user mode when the disk is full or admin space is low, and sends disk errors to syslog. Rules are under `/etc/audit/rules.d/`; `-e 2` is only in `99-finalize.rules`. AIDE is installed with a cron job and a first-init oneshot.
 
-Audit emails go to `root`, delivered by loopback-only postfix on the machine. There is no off-machine collector.
+Audit emails go to `root`, delivered by loopback-only postfix on the machine. There is no off-machine collector. An administrator can forward root's mail to one address, with a relay unless the address is on this machine, with [[Email-Alerts]]; postfix stays loopback-only and auditd keeps `action_mail_acct = root`.
 
 ## Kernel settings and modules
 

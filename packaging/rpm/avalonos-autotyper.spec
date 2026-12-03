@@ -1,6 +1,6 @@
 Name:           avalonos-autotyper
-Version:        0.3.1
-Release:        1%{?dist}
+Version:        0.3.2
+Release:        3%{?dist}
 Summary:        AvalonOS clipboard auto typer
 License:        Apache-2.0 AND (MIT OR Apache-2.0) AND (Apache-2.0 OR MIT)
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -77,6 +77,15 @@ fi
 %{_libexecdir}/avalonos/autotyper-toggle
 
 %changelog
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
+- Rebuilt with the suite at 0.3.2-3; no change.
+
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-2
+- Rebuilt with the suite at 0.3.2-2; no change.
+
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-1
+- Version follows the AvalonOS 0.3.2 suite.
+
 * Sat Dec 05 2026 AvalonOS <avalonos@localhost> - 0.3.1-1
 - Wait until no Ctrl/Shift/Alt/Super key is physically held before typing
   (EVIOCGKEY; up to 4 s, reply HELD and a notification otherwise) and abort

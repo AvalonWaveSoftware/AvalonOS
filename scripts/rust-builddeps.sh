@@ -7,18 +7,18 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{SOURCES,SPECS,BUILD,RPMS,SRPMS}
 stage=$work/stage
-mkdir -p "$stage/avalonos-rs-0.3.1/rust"
-cp -a "$root/rust/." "$stage/avalonos-rs-0.3.1/rust/"
-rm -rf "$stage/avalonos-rs-0.3.1/rust/target"
+mkdir -p "$stage/avalonos-rs-0.3.2/rust"
+cp -a "$root/rust/." "$stage/avalonos-rs-0.3.2/rust/"
+rm -rf "$stage/avalonos-rs-0.3.2/rust/target"
 (cd "$root" && tar -cf - testing/offline/fixtures/rust-parity overlay/etc/niri/config.kdl \
     overlay/usr/share/AvalonOS/palette.env overlay/usr/share/AvalonOS/palette.css \
     overlay/etc/xdg/avalonos/waybar/style.css overlay/usr/bin/avalonos-update-center-launch \
     overlay/usr/share/polkit-1/rules.d \
     overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec) \
-    | tar -C "$stage/avalonos-rs-0.3.1" -xf -
+    | tar -C "$stage/avalonos-rs-0.3.2" -xf -
 epoch="${SOURCE_DATE_EPOCH:-0}"
 tar -C "$work/stage" --sort=name --mtime="@$epoch" --clamp-mtime --owner=0 --group=0 --numeric-owner \
-    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.3.1 | gzip -n -9 > "$work/SOURCES/avalonos-rs-0.3.1.tar.gz"
+    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.3.2 | gzip -n -9 > "$work/SOURCES/avalonos-rs-0.3.2.tar.gz"
 rpmbuild -bs "$root/packaging/rpm/avalonos-rs.spec" --define "_topdir $work"
 srpm=("$work"/SRPMS/*.src.rpm)
 dnf builddep "${srpm[@]}"

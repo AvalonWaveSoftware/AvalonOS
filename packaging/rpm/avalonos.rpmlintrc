@@ -83,3 +83,8 @@ addFilter(r"avalonos-firstboot\.noarch: W: dangerous-command-in-%post rm")
 # generate this dependency from ELF NEEDED (QA H-1). The explicit Requires is
 # for libglvnd-gles, not a mistaken soname pin.
 addFilter(r"avalonos-rs\.x86_64: E: explicit-lib-dependency libglvnd-gles\(x86-64\)$")
+
+# 0.3.2: the avalonos-firefox subpackage is retired on purpose (Zen replaces
+# it, ADR 0022). The meta-package Obsoletes it so upgrades drop it; nothing
+# should Provide the old name, so rpmlint's rename heuristic does not apply.
+addFilter(r"avalonos\.noarch: W: obsolete-not-provided avalonos-firefox")

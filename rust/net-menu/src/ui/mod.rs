@@ -2,6 +2,7 @@ mod decisions;
 use decisions::*;
 use gtk4::{gdk, gio, glib, pango, prelude::*};
 use net_menu_core::{self as core, AccessPoint, Secret};
+use core::email_alerts as email;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -149,6 +150,10 @@ struct NetWin {
     vpn_cert: gtk4::Entry,
     vpn_user: gtk4::Entry,
     cfg_status: gtk4::Label,
+    email_address: gtk4::Entry, email_relay: gtk4::Entry, email_port: gtk4::Entry, email_user: gtk4::Entry,
+    email_tls: gtk4::ComboBoxText, email_tls_box: gtk4::Box, email_pin_box: gtk4::Box, email_ca_box: gtk4::Box, email_pin: gtk4::Entry, email_ca: gtk4::Entry, email_ca_installed: gtk4::Label,
+    email_password: gtk4::PasswordEntry, email_status: gtk4::Label,
+    email_buttons: Vec<gtk4::Button>, email_saved: RefCell<email::Status>,
 }
 
 impl NetWin {
@@ -162,6 +167,9 @@ impl NetWin {
         auth.append(Some("certificate"),"Certificate (NSS nickname)");
         auth.append(Some("eap"),EAP_UNSUPPORTED);
         auth.set_active_id(Some("psk"));
+        let tls=gtk4::ComboBoxText::new();
+        for text in ["Public CA (default)", "Pin fingerprint (self-signed relay)", "Custom CA file (private CA)"] { tls.append_text(text); }
+        tls.set_active(Some(0));
         let s = Rc::new(Self {
             window,
             stack,
@@ -186,8 +194,16 @@ impl NetWin {
             vpn_cert: entry("NSS certificate nickname", false),
             vpn_user: entry("username", false),
             cfg_status: label("", "dim"),
+            email_address: entry("Alert address", false), email_relay: entry("optional, e.g. smtp.example.test", false),
+            email_port: entry("Port", false), email_user: entry("Username (optional)", false),
+            email_tls: tls, email_tls_box: gtk4::Box::new(gtk4::Orientation::Vertical, 6), email_pin_box: gtk4::Box::new(gtk4::Orientation::Vertical, 6), email_ca_box: gtk4::Box::new(gtk4::Orientation::Vertical, 6), email_pin: entry("AA:BB:CC:... (32 pairs) or 64 hex characters", false), email_ca: entry("", false), email_ca_installed: label("A custom CA file is installed; leave the path empty to keep it.", "dim"),
+            email_password: gtk4::PasswordEntry::new(), email_status: label("", "dim"),
+            email_buttons: ["Save", "Send test email", "Clear"].iter().map(|v| gtk4::Button::with_label(v)).collect(),
+            email_saved: RefCell::new(email::Status::default()),
         });
         s.build();
+        let password = s.email_password.clone();
+        s.window.connect_hide(move |_| password.set_text(""));
         s
     }
     fn header(self: &Rc<Self>, parent: &gtk4::Box, text: &str, target: &'static str) {
@@ -206,7 +222,7 @@ impl NetWin {
     fn build(self: &Rc<Self>) {
         let home=page();
         home.append(&label("network","title"));
-        for (text, action) in [("Edit connections",0),("Bluetooth",1),("Wifi",2),("VPN",3),("Copy IPv4",4),("nmtui",5),("Disconnect",6)] {
+        for (text, action) in [("Edit connections",0),("Bluetooth",1),("Wifi",2),("VPN",3),("Email Alerts",7),("Copy IPv4",4),("nmtui",5),("Disconnect",6)] {
             let weak=Rc::downgrade(self);
             button(&home,text,move || if let Some(s)=weak.upgrade() {
                 s.home_action(action)
@@ -214,6 +230,37 @@ impl NetWin {
         }
         home.append(&self.home_status);
         self.stack.add_named(&home,Some("home"));
+        let email_page=page();
+        self.header(&email_page,"email alerts","home");
+        for (name, field) in [("Alert address", &self.email_address), ("Relay host", &self.email_relay), ("Port", &self.email_port), ("Username", &self.email_user)] {
+            email_page.append(&label(name, "dim")); email_page.append(field);
+            if name == "Relay host" { email_page.append(&label("Needed unless the alert address is on this machine. Mail is never sent without encryption.", "dim")); }
+            if name == "Port" {
+                email_page.append(&label("Encrypted connection (TLS) is always required. Relays without TLS are not supported. Port 465 uses TLS from the start; 587 and 25 use STARTTLS.", "dim"));
+                self.email_tls_box.append(&label("Certificate check", "dim")); self.email_tls_box.append(&self.email_tls);
+                self.email_tls_box.append(&label("The relay's certificate is always checked. A failed check stops the connection; mail waits instead of going out unverified.", "dim"));
+                self.email_pin_box.append(&label("SHA-256 fingerprint, from the relay's administrator", "dim")); self.email_pin_box.append(&self.email_pin);
+                self.email_ca_box.append(&label("Path to the CA certificate (PEM file with one certificate)", "dim")); self.email_ca_box.append(&self.email_ca);
+                let choose=gtk4::Button::with_label("Choose file…"); self.email_ca_box.append(&choose); self.email_ca_box.append(&self.email_ca_installed);
+                let w=Rc::downgrade(self); choose.connect_clicked(move |_| if let Some(s)=w.upgrade() {
+                    let dialog=gtk4::FileChooserNative::new(Some("Choose CA certificate"), Some(&s.window), gtk4::FileChooserAction::Open, Some("Open"), Some("Cancel"));
+                    let entry=s.email_ca.clone(); dialog.connect_response(move |d, response| { if response == gtk4::ResponseType::Accept { if let Some(path)=d.file().and_then(|f| f.path()) { entry.set_text(&path.to_string_lossy()); } } d.destroy(); }); dialog.show();
+                });
+                email_page.append(&self.email_tls_box); email_page.append(&self.email_pin_box); email_page.append(&self.email_ca_box);
+                let w=Rc::downgrade(self); self.email_relay.connect_changed(move |_| if let Some(s)=w.upgrade() { s.email_tls_visibility(); });
+                let w=Rc::downgrade(self); self.email_tls.connect_changed(move |_| if let Some(s)=w.upgrade() { s.email_tls_visibility(); }); self.email_tls_visibility();
+            }
+        }
+        self.email_port.set_text("587");
+        self.email_password.set_show_peek_icon(false);
+        self.email_password.set_placeholder_text(Some("optional"));
+        email_page.append(&label("Password", "dim")); email_page.append(&self.email_password); email_page.append(&self.email_status);
+        for (i, b) in self.email_buttons.iter().enumerate() {
+            let w=Rc::downgrade(self);
+            b.connect_clicked(move |_| if let Some(s)=w.upgrade() { s.email_action(i); });
+            email_page.append(b);
+        }
+        self.stack.add_named(&scroll(&email_page,gtk4::PolicyType::Never),Some("email"));
         let wifi=page();
         self.header(&wifi,"wifi","home");
         wifi.append(&self.wifi_status);
@@ -299,11 +346,13 @@ impl NetWin {
         self.window.set_default_size(w,h);
     }
     fn go_home(&self) {
+        self.email_password.set_text("");
         self.resize((320,380));
         self.stack.set_visible_child_name("home");
     }
     fn on_escape(&self) {
         let page=self.stack.visible_child_name().unwrap_or_default();
+        if page.as_str() == "email" { self.go_home(); return; }
         match escape_destination(page.as_str(), &self.pass_mode.borrow()) {
             Some("home")=>self.go_home(),Some("vpn")=> {
                 self.resize(VPN_SIZE);
@@ -695,7 +744,7 @@ impl NetWin {
             },5=> {
                 let _ = spawn_helper(&["avalonos-alacritty", "--class", "AvalonOS-nmtui", "-e", "nmtui"]);
                 self.window.close();
-            },_=> {
+            },7=>self.open_email(),6=> {
                 let w=Rc::downgrade(self);
                 work(|| {
                     let mut runner = UiRunner;
@@ -710,8 +759,82 @@ impl NetWin {
                 },move |_|if let Some(s)=w.upgrade() {
                     s.window.close()
                 });
-            }
+            },_=>()
         }
+    }
+    fn email_tls_visibility(&self) {
+        let relay=!self.email_relay.text().is_empty(); let mode=self.email_tls.active().unwrap_or(0);
+        self.email_tls_box.set_visible(relay); self.email_pin_box.set_visible(relay && mode == 1); self.email_ca_box.set_visible(relay && mode == 2);
+        let saved=self.email_saved.borrow(); self.email_ca_installed.set_visible(relay && mode == 2 && saved.ca_set && saved.settings.tls_mode == email::TlsMode::Ca);
+    }
+    fn email_fill_tls(&self, saved: &email::Status) {
+        self.email_tls.set_active(Some(match saved.settings.tls_mode { email::TlsMode::Public => 0, email::TlsMode::Pin => 1, email::TlsMode::Ca => 2 }));
+        self.email_pin.set_text(&saved.settings.tls_pin); self.email_ca.set_text("");
+    }
+    fn email_busy(&self, busy: bool) {
+        self.busy.set(busy); for b in &self.email_buttons { b.set_sensitive(!busy); }
+    }
+    fn open_email(self: &Rc<Self>) {
+        self.resize((420,600)); self.stack.set_visible_child_name("email");
+        if self.busy.get() { return; } self.email_busy(true);
+        let w=Rc::downgrade(self);
+        work(|| email::run_helper(email::HELPER, &["status"], None, 30), move |r| if let Some(s)=w.upgrade() {
+            s.email_busy(false);
+            if let Ok((0,text))=r {
+                let saved=email::parse_status(&text);
+                s.email_address.set_text(&saved.settings.address); s.email_relay.set_text(&saved.settings.relay);
+                s.email_port.set_text(if saved.settings.port.is_empty() { "587" } else { &saved.settings.port });
+                s.email_user.set_text(&saved.settings.user); s.email_password.set_text("");
+                s.email_password.set_placeholder_text(Some(if saved.password_set { "saved, leave empty to keep" } else { "optional" }));
+                s.email_fill_tls(&saved); *s.email_saved.borrow_mut()=saved; s.email_tls_visibility(); status(&s.email_status,"",false);
+            } else { status(&s.email_status,"Could not load settings",true); }
+        });
+    }
+    fn email_action(self: &Rc<Self>, action: usize) {
+        if self.busy.get() { return; }
+        let settings=email::Settings { address:self.email_address.text().to_string(), relay:self.email_relay.text().to_string(), port:self.email_port.text().to_string(), user:self.email_user.text().to_string(), tls_mode:match self.email_tls.active().unwrap_or(0) { 1 => email::TlsMode::Pin, 2 => email::TlsMode::Ca, _ => email::TlsMode::Public }, tls_pin:self.email_pin.text().to_string() };
+        let choice = if action == 0 {
+            let password=Secret::new(self.email_password.text().to_string());
+            self.email_password.set_text("");
+            let password_text=std::str::from_utf8(password.as_bytes()).expect("GTK text is UTF-8");
+            let saved=self.email_saved.borrow();
+            let validation=email::validate_address(&settings.address).and_then(|_| email::validate_relay(&settings.relay))
+                .and_then(|_| if settings.relay.is_empty() { Ok(()) } else { email::validate_port(&settings.port) })
+                .and_then(|_| email::validate_user(&settings.user))
+                .and_then(|_| if settings.relay.is_empty() && !settings.user.is_empty() { Err(email::Field::User) } else { Ok(()) })
+                .and_then(|_| if !password_text.is_empty() { email::validate_password(password_text) } else { Ok(()) })
+                .and_then(|_| if settings.user.is_empty() && !password_text.is_empty() { Err(email::Field::Password) } else { Ok(()) });
+            if let Err(field)=validation { status(&self.email_status,&email::message(email::Action::Save, &email::Outcome::Invalid(field)),true); return; }
+            if settings.user.is_empty() { email::PasswordChoice::None }
+            else if !password_text.is_empty() { email::PasswordChoice::New(password) }
+            else if saved.password_set && settings.relay == saved.settings.relay && settings.port == saved.settings.port && settings.user == saved.settings.user { email::PasswordChoice::Keep }
+            else { status(&self.email_status,&email::message(email::Action::Save, &email::Outcome::Invalid(email::Field::Password)),true); return; }
+        } else { email::PasswordChoice::None };
+        let ca = if action == 0 && !settings.relay.is_empty() {
+            match settings.tls_mode {
+                email::TlsMode::Pin => { if email::validate_pin(&settings.tls_pin).is_err() { status(&self.email_status,"Check the certificate fingerprint",true); self.email_pin.grab_focus(); return; } email::CaChoice::None },
+                email::TlsMode::Ca => {
+                    let path=self.email_ca.text(); let saved=self.email_saved.borrow();
+                    if path.is_empty() && saved.ca_set && saved.settings.tls_mode == email::TlsMode::Ca { email::CaChoice::Keep }
+                    else { match email::read_ca_file(path.as_str()) { Ok(data) => email::CaChoice::New(data), Err(_) => { status(&self.email_status,"Check the CA file",true); self.email_ca.grab_focus(); return; } } }
+                }, _ => email::CaChoice::None
+            }
+        } else { email::CaChoice::None };
+        let relay_empty=settings.relay.is_empty();
+        self.email_busy(true); let w=Rc::downgrade(self);
+        work(move || match action { 0 => email::save(email::PKEXEC,&settings,choice,ca), 1 => email::test(email::PKEXEC), _ => email::clear(email::PKEXEC) }, move |r| if let Some(s)=w.upgrade() {
+            s.email_busy(false); s.email_password.set_text(""); let result=r.unwrap_or(email::Outcome::Unknown);
+            let message=if action == 0 { email::save_message(&result, relay_empty) } else { email::message(if action == 1 { email::Action::Test } else { email::Action::Clear }, &result) };
+            if result == email::Outcome::Ok && action != 1 {
+                *s.email_saved.borrow_mut()=email::Status::default();
+                let w=Rc::downgrade(&s); s.email_busy(true);
+                work(|| email::run_helper(email::HELPER,&["status"],None,30),move |r| if let Some(s)=w.upgrade() {
+                    s.email_busy(false); if let Ok((0,text))=r { let saved=email::parse_status(&text); s.email_password.set_placeholder_text(Some(if saved.password_set { "saved, leave empty to keep" } else { "optional" })); s.email_fill_tls(&saved); *s.email_saved.borrow_mut()=saved; s.email_tls_visibility(); }
+                });
+                if action == 2 { s.email_address.set_text(""); s.email_relay.set_text(""); s.email_port.set_text("587"); s.email_user.set_text(""); s.email_password.set_text(""); }
+            }
+            status(&s.email_status,&message,result != email::Outcome::Ok);
+        });
     }
 }
 // A disposable-session smoke probe, enabled only by both explicit test hooks.

@@ -106,14 +106,14 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 On the first boot a text screen on tty1 asks for a **username and password**
 for the daily account, then a root password and a GRUB password (no default
 account exists; admin via `sudo` still works). See [[First-boot]] for what
-happens if a prompt is skipped or fails. After a successful first boot
-the machine updates, reboots, and tuigreet shows the login screen.
+happens if a prompt is skipped or fails. After setup, AvalonOS waits up to 90 seconds for the network and runs `dnf upgrade` once. The upgrade needs a network and may fail without one; setup then reboots and tuigreet shows the login screen. This is the only automatic update. Afterwards, use the Update Center. See [[Updates]].
 
 The installer image includes the Fedora `flatpak` package only. When a
-network route is up, first boot adds the Flathub remote and installs
-Obsidian (`md.obsidian.Obsidian`). If the first boot is offline, login
-still works and Obsidian is installed later, once the network is
-available. The ISO does not contain Flathub content.
+network route is up, first boot adds Flathub and installs Obsidian
+(`md.obsidian.Obsidian`) and the default browser, Zen
+(`app.zen_browser.zen`). Login works offline; both installs retry later.
+There is no browser until the network is up and Zen installs. Links wait
+for Zen. The ISO does not contain Flathub content.
 
 First-boot user creation also copies the AvalonOS-Docs Obsidian vault
 from `/usr/share/avalonos/docs` to `~/AvalonOS-Docs` (it will not

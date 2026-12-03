@@ -297,9 +297,9 @@ while True:
                 caps.write_text('0')
                 reply, contents = request(b'abc\n')
                 check('trailing newline never presses Enter', reply == b'OK\n' and decode(contents) == 'abc' and b'press 28\n' not in contents)
-                browser = 'Firefox “quote”\u00a0text\r\nsecond line\n'
+                browser = 'Browser “quote”\u00a0text\r\nsecond line\n'
                 reply, contents, before = held_release(browser, .25)
-                check('Firefox to Alacritty waits for release', reply == b'OK\n' and before == 0 and decode(contents) == normalize(browser))
+                check('browser punctuation waits for modifier release', reply == b'OK\n' and before == 0 and decode(contents) == normalize(browser))
             request(canary)
             output.flush()
             check('payload absent from logs', canary not in log.read_bytes())

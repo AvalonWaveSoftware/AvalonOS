@@ -1,10 +1,10 @@
 # Resizing or merging partitions
 
-The installed layout is in [[Partitions]]: `/boot` (XFS) and, on UEFI, `/boot/efi` (vfat) are plain GPT partitions; everything else is an XFS logical volume in the `avalonos` LVM volume group (`root`, `var`, `var_tmp`, `var_log`, `var_log_audit`, `home`). `/tmp` is a tmpfs, not a partition. This page does not cover `/boot` or `/boot/efi`.
+The installed layout is in [[Partitions]]: `/boot` (ext4) and, on UEFI, `/boot/efi` (vfat) are plain GPT partitions; everything else is an ext4 logical volume in the `avalonos` LVM volume group (`root`, `var`, `var_tmp`, `var_log`, `var_log_audit`, `home`). `/tmp` is a tmpfs, not a partition. This page does not cover `/boot` or `/boot/efi`.
 
 ## Growing a volume (keeps compliance)
 
-XFS can grow but never shrink. Grow a volume online from the free space in the volume group, for example `sudo lvextend -r -L +5G avalonos/var_log` (`-r` runs `xfs_growfs` for you). Keep some free space: the unallocated reserve is there for growth and pre-upgrade snapshots. Plain partitions can only grow into free space right after them, so in practice `/boot` stays at its size.
+Grow an ext4 volume online from free space in the volume group, for example `sudo lvextend -r -L +5G avalonos/var_log`. To shrink a volume, boot a live or rescue system, unmount the filesystem, and use `lvreduce -r`. Never shrink `/` while booted. Keep some free space: the unallocated reserve is there for growth and pre-upgrade snapshots. Plain partitions can only grow into free space right after them, so in practice `/boot` stays at its size.
 
 ## Merging a volume into root (breaks compliance)
 

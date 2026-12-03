@@ -13,6 +13,8 @@ file with `install_weak_deps=False`.
 | `stage3-laptop.md` | pavucontrol-qt |
 | `nvim-plugins.md` | vendored Neovim plugin SHAs |
 
+`stage2-desktop.md` and `freeze-baseline.txt` are historical records; Zen replaced Firefox in 0.3.2.
+
 ISO `%packages` is `kickstart/packages.inc` (inlined in `AvalonOS.ks`),
 not a generated `freeze.txt`. NVIDIA RPMs are pulled at **install time**
 from RPM Fusion, not recorded as a stage transaction on this live box

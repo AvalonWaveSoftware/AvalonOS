@@ -35,7 +35,7 @@ chmod 755 "$work/bin/avalonos-launcher"
 mk_app() { # id name categories
     printf '[Desktop Entry]\nType=Application\nName=%s\nExec=true\nCategories=%s\n' "$2" "$3" > "$work/apps/applications/$1.desktop"
 }
-mk_app firefox Firefox "Network;WebBrowser;"
+mk_app app.zen_browser.zen "Zen Browser" "Network;WebBrowser;"
 mk_app pavucontrol "Volume Control" "AudioVideo;Audio;"
 mk_app alacritty Alacritty "System;TerminalEmulator;"
 mk_app gedit "Text Editor" "Utility;TextEditor;"

@@ -12,6 +12,6 @@ tar -C / --no-same-owner --no-selinux --numeric-owner -xpf "$tmp/overlay.tar"
 if command -v restorecon >/dev/null; then
     restorecon -RF /etc /usr/local/bin /usr/share/AvalonOS /usr/share/wayland-sessions \
         /usr/share/xdg-desktop-portal /usr/share/rofi /usr/share/color-schemes \
-        /usr/share/qt6ct /usr/lib64/firefox 2>/dev/null || true
+        /usr/share/qt6ct 2>/dev/null || true
 fi
 echo "apply-overlay: overlay applied"

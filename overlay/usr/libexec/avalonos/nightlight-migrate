@@ -1,19 +1,37 @@
 #!/bin/bash
 # Refresh active sessions without changing their enabled state.
+# P-L39: absolute paths, every call bounded, at most 32 users, 60 s budget.
 set -euo pipefail
 [[ -d ${AVALONOS_NIGHTLIGHT_MIGRATE_SYSTEMD_DIR:-/run/systemd/system} ]] || exit 0
+# Overrides exist only for the offline test harness; production uses absolute paths.
+LOGINCTL=${AVALONOS_NIGHTLIGHT_MIGRATE_LOGINCTL:-/usr/bin/loginctl}
+SYSTEMCTL=${AVALONOS_NIGHTLIGHT_MIGRATE_SYSTEMCTL:-/usr/bin/systemctl}
+TIMEOUT=${AVALONOS_NIGHTLIGHT_MIGRATE_TIMEOUT_BIN:-/usr/bin/timeout}
+if [[ ! -x $TIMEOUT ]]; then
+    printf '%s\n' 'nightlight-migrate: timeout not available, skipping' >&2
+    exit 0
+fi
+secs=${AVALONOS_NIGHTLIGHT_MIGRATE_TIMEOUT:-10}
+[[ $secs =~ ^([1-9]|10)$ ]] || secs=10
+budget=${AVALONOS_NIGHTLIGHT_MIGRATE_BUDGET:-60}
+[[ $budget =~ ^([1-9]|[1-5][0-9]|60)$ ]] || budget=60
 bounded() {
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 10 "$@"
-    else
-        "$@"
-    fi
+    "$TIMEOUT" --kill-after=2 "$secs" "$@"
 }
-users=$(bounded loginctl list-users --no-legend) || exit 0
+users=$(bounded "$LOGINCTL" list-users --no-legend) || exit 0
+count=0
 while read -r uid user _; do
+    (( SECONDS < budget && count < 32 )) || break
     [[ $uid =~ ^[0-9]+$ && $user =~ ^[a-z_][a-z0-9_.-]*$ ]] || continue
-    if bounded systemctl --user --machine="$user@.host" is-active --quiet avalonos-nightlight.service; then
-        if bounded systemctl --user --machine="$user@.host" try-restart avalonos-nightlight.service; then
+    ((count+=1))
+    # QA-L5: only users with a live login (State active or online). A user who
+    # is only lingering has no session bus; talking to that manager prints
+    # D-Bus errors and waits for the D-Bus timeout. Lingering-only users get
+    # the current wrapper when the unit next starts (at their next login).
+    state=$(bounded "$LOGINCTL" show-user "$uid" -p State --value 2>/dev/null) || continue
+    [[ $state == active || $state == online ]] || continue
+    if bounded "$SYSTEMCTL" --user --machine="$user@.host" is-active --quiet avalonos-nightlight.service; then
+        if bounded "$SYSTEMCTL" --user --machine="$user@.host" try-restart avalonos-nightlight.service; then
             printf 'nightlight-migrate: restarted night light for %s\n' "$user" >&2 || :
         fi
     fi

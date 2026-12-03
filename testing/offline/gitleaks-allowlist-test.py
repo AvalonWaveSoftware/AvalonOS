@@ -198,11 +198,25 @@ else:
             cases = list(zip(["testing/offline/gitleaks-allowlist-test.py",
                               "testing/offline/rust-parity-make-user.py",
                               "testing/offline/rust-parity-make-user.py"], originals))
-            for rel, original in cases:
+            # QA-L3: fixed high-entropy fake keys avoid random entropy and stopword flakes.
+            tokens = ["aB3dE5gH7jK9mN2pQ4rS6tV8wX1yZ0cF3hJ5kL7n",
+                      "bC4eF6hJ8kM0nP3qR5sT7vW9xY2zA1dG4jK6mN8p",
+                      "cD5fG7jK9mN1pQ4rS6tV8wX0yZ3aB2eH5kL7nP9q",
+                      "dE6gH8kL0nP2qR5sT7vW9xY1zA4bC3fJ6mN8pQ0r",
+                      "eF7hJ9mN1pQ3rS6tV8wX0yZ2aB5cD4gK7nP9qR1s",
+                      "fG8jK0nP2qR4sT7vW9xY1zA3bC6dE5hL8pQ0rS2t"]
+            for case_index, (rel, original) in enumerate(cases):
                 target = scratch / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
-                for suffix in ("\n", " "):
-                    token = "".join(secrets.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") for _ in range(40))
+                target.write_text(original + "\n")
+                if scan(""):
+                    print(f"FAIL  L-11 original line reported in {rel}")
+                    fail += 1
+                else:
+                    print(f"ok    L-11 original line suppressed in {rel}")
+                    ok += 1
+                for separator_index, suffix in enumerate(("\n", " ")):
+                    token = tokens[case_index * 2 + separator_index]
                     target.write_text(original + suffix + "api_key = \"" + token + "\"\n")
                     findings = scan("")
                     if any(token in str(item.get("Secret", "")) or token in str(item.get("Match", "")) for item in findings):

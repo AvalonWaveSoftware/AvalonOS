@@ -20,7 +20,7 @@ Single token file `overlay/usr/share/AvalonOS/palette.env` (and
 | accent-dim | `#8B1450` | pressed/hover |
 
 Applied to niri, tuigreet, waybar, dunst, rofi, alacritty, qt6ct, KDE
-colors, Firefox prefs. Session wallpaper is `wallpaper.png` (swaybg).
+colors, Firefox prefs. In 0.3.2 the Firefox policies were dropped (ADR 0022). Session wallpaper is `wallpaper.png` (swaybg).
 tuigreet uses ANSI `lightgreen`/`magenta`/`black`. GTK uses Candy icons
 and prefers dark; no custom GTK theme pack. System icons are Fedora
 **candy-icon-theme** (`Candy`).

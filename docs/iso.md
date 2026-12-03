@@ -208,9 +208,9 @@ disk is touched.
 
 - **Minimum disk 32 GiB** (`MIN_GIB` 32 in the picker and `AV_MIN_DISK_GIB` in the
   generator; the math minimum is 30.6 GiB). A 31 GiB disk is refused.
-- GPT; ESP 600 MiB vfat (UEFI) or 1 MiB biosboot (BIOS); `/boot` 2 GiB XFS; one LVM PV
-  with VG `avalonos` (4 MiB extents). All data filesystems are XFS. No LUKS, no swap
-  LV (zram only), no hibernation. XFS volumes cannot shrink; grow with `lvextend -r`.
+- GPT; ESP 600 MiB vfat (UEFI) or 1 MiB biosboot (BIOS); `/boot` 2 GiB ext4; one LVM PV
+  with VG `avalonos` (4 MiB extents). All logical volumes use ext4. No LUKS, no swap
+  LV (zram only), no hibernation. Grow ext4 volumes online with `lvextend -r`; shrink only offline, unmounted from a live or rescue system, with `lvreduce -r`. Never shrink `/` while booted.
 - LVs (min / % of VG / max): `/` 10 GiB / 12% / 32 GiB; `/var` 5 GiB / 10% / 40 GiB
   (`nodev,nosuid`); `/var/tmp` 2 GiB / 2% / 8 GiB, `/var/log` 2 GiB / 2% / 8 GiB
   and `/var/log/audit` 4 GiB / 4% / 12 GiB (`nodev,nosuid,noexec`); `/home` 5 GiB

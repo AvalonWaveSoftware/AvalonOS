@@ -26,7 +26,6 @@ d	0755	1789225956	./etc/gtk-4.0
 f	0644	1788747163	./etc/gtk-4.0/settings.ini
 d	0755	1789225956	./etc/systemd
 d	0755	1789225956	./etc/sysctl.d
-d	0755	1789225956	./etc/firefox
 d	0755	1789225956	./etc/skel
 d	0755	1789225956	./etc/skel/.config
 d	0755	1789225956	./etc/skel/.config/qt6ct
@@ -3017,8 +3016,6 @@ f	0644	1789225956	./etc/crypto-policies/policies/modules/NO-SSHCBC.pmod
 f	0644	1789225956	./etc/crypto-policies/policies/modules/NO-SSHWEAKCIPHERS.pmod
 f	0644	1789225956	./etc/crypto-policies/policies/modules/NO-SSHWEAKMACS.pmod
 f	0644	1789225956	./etc/crypto-policies/policies/modules/NO-WEAKMAC.pmod
-d	0755	1789225956	./etc/firefox/policies
-f	0644	1789225956	./etc/firefox/policies/policies.json
 f	0644	1789225956	./etc/greetd/avalonos.toml
 f	0644	1789225956	./etc/modprobe.d/avalonos-cis.conf
 f	0644	1789225956	./etc/profile.d/avalonos-tmout.sh
@@ -3132,3 +3129,12 @@ f	0755	1796257500	./usr/libexec/avalonos/session-guard
 f	0644	1796257500	./etc/rofi.rasi
 f	0755	1796257500	./usr/libexec/avalonos/rofi-config-migrate
 f	0755	1796257500	./usr/libexec/avalonos/nightlight-migrate
+f	0755	1796257500	./usr/share/AvalonOS/monitor-layout
+f	0755	1796257500	./usr/share/AvalonOS/monitor-menu
+f	0755	1796257500	./usr/share/AvalonOS/net-menu
+f	0644	1796257500	./usr/lib/systemd/system/avalonos-flathub-zen.service
+f	0755	1796257500	./usr/libexec/avalonos/flathub-zen
+f	0755	1796257500	./usr/libexec/avalonos/email-alerts-helper
+d	0755	1796257500	./usr/share/polkit-1/actions
+f	0644	1796257500	./usr/share/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy
+f	0644	1796257500	./usr/share/polkit-1/rules.d/50-avalonos-email-alerts.rules

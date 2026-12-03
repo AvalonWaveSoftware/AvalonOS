@@ -1,6 +1,6 @@
 # CIS first scan
 
-About two minutes after your first login, AvalonOS runs one CIS compliance scan in the background at idle priority, so it does not slow your login. The scan takes a few minutes. When it finishes, open `~/AvalonOS-CIS-report.html` in a browser. Only you can read it (mode `0600`).
+About two minutes after your first login, AvalonOS runs one CIS compliance scan in the background at idle priority, so it does not slow your login. The scan takes a few minutes. When it finishes, open `~/AvalonOS-CIS-report.html` in Zen. If Zen cannot open it, copy it to `~/Downloads` and open the copy. Only you can read it (mode `0600`).
 
 The scan only checks the system. It changes nothing (it never runs `--remediate`). It uses the same tailored Level 2 profile as [[Scan]].
 

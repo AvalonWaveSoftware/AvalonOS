@@ -5,9 +5,9 @@
 #   avalonos_layout DISK SIZE_BYTES FIRMWARE
 #       -> kickstart part/volgroup/logvol lines on stdout, FIRMWARE = uefi|bios.
 #       exit 3 (message on stderr) when the disk is below the 32 GiB floor.
-# Sizes in MiB. GPT; VG "avalonos" (4 MiB PE); every filesystem is xfs
+# Sizes in MiB. GPT; VG "avalonos" (4 MiB PE); every filesystem is ext4
 # (/boot included; /boot/efi stays vfat via --fstype=efi);
-# no LUKS; no swap LV (zram only); no hibernation. XFS volumes cannot shrink.
+# no LUKS; no swap LV (zram only); no hibernation.
 # Free space (Master Chief, 2026-11-28, "O2-B", no cap):
 #   reserve = min(25% of VG, VG - sum(fixed LVs) - 5120 MiB), rounded down to 4,
 #   never below 0. That is ~5% free at 32 GiB, ~16% at 36 GiB, 25% from 40 GiB.
@@ -75,17 +75,18 @@ avalonos_layout() {  # DISK(name without /dev) SIZE_BYTES FIRMWARE(uefi|bios)
         # ESP mount options: Anaconda's own default (unchanged from the former automatic partitioning).
         echo "part /boot/efi --fstype=efi --size=$AV_ESP_MIB --ondisk=$d"
     fi
-    echo "part /boot --fstype=xfs --size=$AV_BOOT_MIB --ondisk=$d"
+    echo "part /boot --fstype=ext4 --size=$AV_BOOT_MIB --ondisk=$d"
     echo "part pv.01 --fstype=lvmpv --size=1 --grow --ondisk=$d"
     echo "volgroup avalonos --pesize=4096 pv.01"
     read -r _ r <<<"$(av_vg "$2" "$3")"
     while read -r name mnt min s fso; do
-        printf 'logvol %s --vgname=avalonos --name=%s --fstype=xfs --size=%s --grow' "$mnt" "$name" "$min"
+        printf 'logvol %s --vgname=avalonos --name=%s --fstype=ext4 --size=%s --grow' "$mnt" "$name" "$min"
         # /home is capped whenever a VG reserve is kept free (it is 0 only on a disk too small to hold one).
         if [ "$name" != home ] || [ "$r" -gt 0 ]; then printf ' --maxsize=%s' "$s"; fi
         [ "$fso" = - ] || printf ' --fsoptions="%s"' "$fso"
-        # XFS has no ext4-style reserved-block percentage, so auditd already
-        # sees the full volume via f_bavail. Do not pass mkfs.ext4 -m 0.
+        # No ext4 root reserve on the audit LV: auditd measures free space with
+        # f_bavail, so a 5% reserve would eat the space_left -> admin_space_left window.
+        [ "$name" = var_log_audit ] && printf ' --mkfsoptions="-m 0"'
         echo
     done <<<"$out"
 }

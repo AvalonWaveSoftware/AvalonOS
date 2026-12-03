@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise keyboard state through real evdev using a disposable uinput device."""
+"""Exercise real evdev; set AVALONOS_GATE_ALLOW_UINPUT=1 to opt in on a live seat.
+
+Set AVALONOS_GATE_DEVDIR to a dev-mounted directory for the private device node.
+"""
 import argparse
 import fcntl
 import os
@@ -17,6 +20,73 @@ ap.add_argument('--bin', required=True)
 args = ap.parse_args()
 if sys.platform != 'linux' or os.geteuid() != 0 or not os.access('/dev/uinput', os.R_OK | os.W_OK):
     print('SKIP: evdev gate needs Linux root and readable/writable /dev/uinput')
+    sys.exit(77)
+
+def no_graphical_session():
+    if os.environ.get('WAYLAND_DISPLAY') or os.environ.get('DISPLAY'):
+        return False
+    try:
+        listing = subprocess.run(['loginctl', 'list-sessions', '--no-legend', '--no-pager'],
+                                 capture_output=True, text=True, check=True, timeout=10)
+        for line in listing.stdout.splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            session = subprocess.run(['loginctl', 'show-session', fields[0],
+                                      '--property=Active', '--property=Seat', '--property=Type'],
+                                     capture_output=True, text=True, check=True, timeout=10)
+            props = dict(line.split('=', 1) for line in session.stdout.splitlines() if '=' in line)
+            if not all(key in props for key in ('Active', 'Seat', 'Type')):
+                return False
+            if props['Active'] == 'yes' and props['Seat'] == 'seat0' and props['Type'] in ('x11', 'wayland'):
+                return False
+        return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+if os.environ.get('AVALONOS_GATE_ALLOW_UINPUT') != '1' and not no_graphical_session():
+    print('SKIP: cannot prove there is no active graphical session; set AVALONOS_GATE_ALLOW_UINPUT=1 to opt in')
+    sys.exit(77)
+
+# QA-L2: the device node needs a filesystem without nodev. AvalonOS mounts
+# /tmp and /var/tmp nodev, so (as root) re-run once in a private mount
+# namespace with a private dev-capable tmpfs; it disappears with the namespace.
+# An explicit AVALONOS_GATE_DEVDIR is authoritative.
+PRIVATE = '_AVALONOS_EVDEV_GATE_PRIVATE_TMPFS'
+def dev_ok(path):
+    try: return not (os.statvfs(path).f_flag & os.ST_NODEV)
+    except OSError: return False
+if 'AVALONOS_GATE_DEVDIR' in os.environ:
+    candidates = [os.environ['AVALONOS_GATE_DEVDIR']]
+elif os.environ.get(PRIVATE):
+    candidates = [os.environ[PRIVATE]]
+else:
+    candidates = ['/tmp', '/var/tmp']
+workdir = None
+for candidate in candidates:
+    if not dev_ok(candidate): continue
+    try:
+        workdir = tempfile.TemporaryDirectory(prefix='aeg-', dir=candidate); break
+    except OSError:
+        continue
+if workdir is None and 'AVALONOS_GATE_DEVDIR' not in os.environ and not os.environ.get(PRIVATE):
+    # unshare -m: new mount namespace; mount the tmpfs there, then exec this gate again.
+    mnt = tempfile.mkdtemp(prefix='aeg-mnt-', dir='/tmp')
+    script = 'mount -t tmpfs -o mode=0700,dev,nosuid,noexec,size=1m aeg "$1" 2>/dev/null || exit 77; shift; exec "$@"'
+    env = dict(os.environ, **{PRIVATE: mnt})
+    try:
+        rc = subprocess.run(['unshare', '--mount', '--propagation', 'private', '--', 'sh', '-c', script, 'sh', mnt,
+                             sys.executable, '-B', os.path.abspath(__file__), *sys.argv[1:]], env=env).returncode
+    except OSError:
+        rc = 77
+    finally:
+        try: os.rmdir(mnt)
+        except OSError: pass
+    if rc == 77:
+        print('SKIP: no dev-mounted directory and no private tmpfs (unshare -m); set AVALONOS_GATE_DEVDIR to a dev-mounted dir')
+    sys.exit(rc)
+if workdir is None:
+    print('SKIP: no usable dev-mounted directory; set AVALONOS_GATE_DEVDIR to a dev-mounted dir')
     sys.exit(77)
 
 # Linux uinput ioctls and native struct uinput_setup/input_event.
@@ -52,7 +122,7 @@ try:
                 if events: node = events[0]; break
         if node is None: time.sleep(.05)
     if node is None: raise RuntimeError('fake keyboard event node did not appear in sysfs')
-    with tempfile.TemporaryDirectory(prefix='aeg-', dir='/tmp') as d:
+    with workdir as d:
         root = pathlib.Path(d); devices = root / 'devices'; devices.mkdir()
         major, minor = map(int, node.read_text().strip().split(':'))
         os.mknod(devices / node.parent.name, 0o600 | 0o20000, os.makedev(major, minor))
@@ -107,6 +177,7 @@ finally:
         proc.terminate()
         try: proc.wait(timeout=5)
         except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+    workdir.cleanup()
     if fd is not None:
         try: fcntl.ioctl(fd, UI_DEV_DESTROY)
         except OSError: pass

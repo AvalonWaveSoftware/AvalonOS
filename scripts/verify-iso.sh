@@ -128,7 +128,10 @@ chk "/ks.cfg closes ssh and excludes openssh-server" \
     bash -c "grep -qx 'firewall --enabled --remove-service=ssh' '$T/ks.cfg' && grep -qx -- '-openssh-server' '$T/ks.cfg'"
 # P-M1r: updates.img content == the manifest the kickstart guard enforces.
 mkdir -p "$T/upd"
-if [ -s "$T/avalonos/updates.img" ] && (cd "$T/upd" && gzip -dc "$T/avalonos/updates.img" | cpio -id --quiet --no-absolute-filenames 2>/dev/null); then
+# QA-L1: no gzip | cpio pipe under pipefail (cpio can stop at the trailer and
+# SIGPIPE gzip -> false FAIL); decompress to a file, then extract from it.
+if [ -s "$T/avalonos/updates.img" ] && gzip -dc "$T/avalonos/updates.img" > "$T/upd.cpio" \
+    && (cd "$T/upd" && cpio -id --quiet --no-absolute-filenames < "$T/upd.cpio" 2>/dev/null); then
     ok "/avalonos/updates.img present and unpacks (gzip newc cpio)"
 else
     bad "/avalonos/updates.img missing or not a gzip cpio"
@@ -216,7 +219,12 @@ if [ "$TEST_BUILD" = 0 ]; then
     seedhits=""
     for r in "$T"/avalonos/repo/*.rpm; do
         x="$T/x/$(basename "$r")"; mkdir -p "$x"
-        (cd "$x" && rpm2cpio "$r" | cpio -id --quiet --no-absolute-filenames 2>/dev/null) || { seedhits+=" $(basename "$r"):unreadable"; continue; }
+        # QA-L1: no rpm2cpio | cpio pipe (SIGPIPE 141 under pipefail on small pipes).
+        if ! rpm2cpio "$r" > "$x.cpio" || ! (cd "$x" && cpio -id --quiet --no-absolute-filenames < "$x.cpio" 2>/dev/null); then
+            rm -f "$x.cpio"
+            seedhits+=" $(basename "$r"):unreadable"; continue
+        fi
+        rm -f "$x.cpio"
         h="$(cd "$x" && { find . -iname '*testseed*'; grep -rlE "$SEED_RE" . 2>/dev/null; } | grep -vE '^\./(usr/share/doc/|usr/bin/tailwhip$)' || true)"
         [ -z "$h" ] || seedhits+=" $(basename "$r"):$(echo $h)"
         rm -rf "$x"

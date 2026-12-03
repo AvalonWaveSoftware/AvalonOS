@@ -13,6 +13,10 @@ vendor or preinstall Flathub content on the ISO. An offline first boot
 must still reach login; Obsidian is installed later, when the network is
 available.
 
+ADR 0022 (Dec 5, 2026) applies this same exception to Zen
+(`app.zen_browser.zen`), the default browser; the exception now covers
+Obsidian and Zen.
+
 This is a narrow exception to ADR 0009 (repos: Fedora + updates, plus
 RPM Fusion only for NVIDIA). Flathub is used only for this first-boot
 Obsidian install, not as a general third-party package source for the
@@ -47,3 +51,5 @@ locked stack, and the 0.1.0-9 release notes document the offline delay.
 
 Remove the unit, the script, the `flatpak` package entry, and this
 exception; ADR 0009 then stands without a Flathub path.
+
+**Update (0.3.2):** ADR 0022 uses the same first-boot Flathub path for Zen.

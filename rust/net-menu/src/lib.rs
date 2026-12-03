@@ -1,4 +1,5 @@
 //! Non-UI network-menu helpers. See notes/CODEX.md for port coverage.
+pub mod email_alerts;
 use std::collections::BTreeMap;
 
 /// An owned secret that is overwritten before its allocation is released.

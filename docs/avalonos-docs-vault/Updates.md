@@ -28,11 +28,12 @@ The baseurl prefix is a single value in the `avalonos` RPM spec
 built. Fedora and RPM Fusion repositories stay as they were; this
 file only adds AvalonOS's own packages.
 
-Ordinary updates:
-
-```
-sudo dnf upgrade
-```
-
 The same signed AvalonOS repo publishes `avalonos-scap-l2` SCAP content.
 New package versions are picked up by `sudo dnf upgrade` and the Update Center.
+
+## Installing updates
+
+After the one first-boot upgrade, AvalonOS does not install updates in the
+background. Open the Update Center from the launcher for system and Flatpak
+updates, or run `sudo dnf upgrade` for system packages. AvalonOS does not
+restart by itself after updates.

@@ -7,8 +7,9 @@ exists). You can edit the copy in Obsidian.
 
 AvalonOS is a minimal custom desktop on Fedora 44. Official Fedora
 packages are used, plus RPM Fusion only for NVIDIA. After install, when
-the network is up, Flathub is added and the Obsidian Flatpak
-(`md.obsidian.Obsidian`) is installed.
+the network is up, Flathub is added and Obsidian (`md.obsidian.Obsidian`)
+and the default browser Zen (`app.zen_browser.zen`) are installed. Offline,
+login works but there is no browser until the network is up and Zen installs.
 
 ## Notes in this vault
 
@@ -20,8 +21,9 @@ the network is up, Flathub is added and the Obsidian Flatpak
 - Dolphin is the file manager, picked so AvalonOS can build on KDE's ongoing work on network sharing.
 
 - [[Network]] — Wi-Fi and IPsec (libreswan)
+- [[Email-Alerts]] — where alert emails go (address, relay, test email)
 - [[Monitors]] — monitor menu and kanshi profiles
-- [[Updates]] — DNF repository for AvalonOS packages
+- [[Updates]] — installing updates and the DNF repository
 - [[GPU]] — GPU selection, software rendering, and NVIDIA Secure Boot
 - [[Hardening]] — the AvalonOS hardening standard
 - [[Partitions]] — disk layout and mount options
@@ -43,7 +45,8 @@ first run, and writing it earlier could be overwritten. Open the
 folder in Obsidian if it is not already listed.
 
 Audit emails go to `root` through the loopback-only postfix on
-the machine; there is no off-machine collector.
+the machine; there is no off-machine collector. To have them sent to
+your own address, use [[Email-Alerts]] in the network menu.
 
 ## Screenshots
 

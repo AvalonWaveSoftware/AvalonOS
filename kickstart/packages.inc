@@ -96,7 +96,7 @@ pipewire-alsa
 pavucontrol-qt
 
 # Apps / Qt / icons
-firefox
+# Browser: Zen, installed on first boot (ADR 0022); no browser RPM in the image.
 dolphin
 qt6ct
 qt6-qtwayland
@@ -117,8 +117,8 @@ fontawesome-6-free-fonts
 # 600/1000 advance as JetBrains Mono.
 gnu-free-mono-fonts
 
-# Filesystem tools for the XFS install layout (/ and /boot; ESP stays vfat).
-xfsprogs
+# Filesystem tools for the ext4 install layout; ESP stays vfat.
+e2fsprogs
 
 # Editor / CLI
 neovim
@@ -148,6 +148,9 @@ aide
 cronie
 cronie-anacron
 postfix
+# Email Alerts relay login (SASL PLAIN/LOGIN), 0.3.2.
+cyrus-sasl-plain
+openssl
 systemd-journal-remote
 sequoia-sq
 fuse-overlayfs

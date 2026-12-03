@@ -1,11 +1,11 @@
 # Fedora 44 rust/cargo 1.100.0; use the packaged registry, never a vendor tree.
 Name:           avalonos-rs
-Version:        0.3.1
-Release:        1%{?dist}
+Version:        0.3.2
+Release:        3%{?dist}
 Summary:        AvalonOS Rust desktop and first-boot programs
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
 License:        Apache-2.0 AND MIT AND (Apache-2.0 WITH LLVM-exception) AND BSL-1.0 AND Unicode-3.0 AND Unicode-DFS-2016 AND (MIT OR Unlicense) AND Zlib
-Source0:        avalonos-rs-0.3.1.tar.gz
+Source0:        avalonos-rs-0.3.2.tar.gz
 # The product and its Fedora build are currently targeted at x86_64.
 ExclusiveArch:  x86_64
 # Reproducible binaries (QA I-1): rustc puts the absolute build directory into
@@ -73,6 +73,19 @@ cd rust
 %{_bindir}/avalonos-update-center
 
 %changelog
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
+- net-menu Email Alerts page: certificate-check choice (public CA, pinned SHA-256 fingerprint, custom CA file) with input validation, explains the relay requirement, the TLS policy refusal and certificate failures, empties the password entry after Test or Clear and when the page is left, port validation matches the helper.
+
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-2
+- net-menu Email Alerts page: TLS is always required (no unencrypted
+  option, port 465 note), readable TLS and login failure results from the
+  test email, separate Save and Test time limits with an unknown result on
+  a timeout, password held in a zeroized buffer only for Save.
+
+* Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-1
+- Version follows the AvalonOS 0.3.2 suite (avalonos Requires
+  avalonos-rs = %%{version}-%%{release}).
+
 * Sat Dec 05 2026 AvalonOS <avalonos@localhost> - 0.3.1-1
 - Version follows the AvalonOS 0.3.1 suite (avalonos Requires
   avalonos-rs = %%{version}-%%{release}); no program changes.

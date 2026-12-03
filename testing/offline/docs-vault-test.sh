@@ -13,7 +13,7 @@ nok() { echo "FAIL  $*"; fails=$((fails+1)); }
 for f in app.json appearance.json core-plugins.json; do
     [ -f "$VAULT/.obsidian/$f" ] && ok "obsidian $f" || nok "missing .obsidian/$f"
 done
-for f in Welcome.md Install.md Network.md Monitors.md Updates.md GPU.md Hardening.md Partitions.md First-boot.md Root-account.md Resizing-partitions.md Bluetooth.md Waivers.md Scan.md; do
+for f in Welcome.md Install.md Network.md Monitors.md Updates.md GPU.md Hardening.md Partitions.md First-boot.md Root-account.md Resizing-partitions.md Bluetooth.md Waivers.md Scan.md Email-Alerts.md; do
     [ -s "$VAULT/$f" ] && ok "note $f" || nok "missing note $f"
 done
 
@@ -160,6 +160,23 @@ if [ -z "$missing" ] && grep -Fq 'rsync -aAXH --numeric-ids' "$RP" && grep -Fq '
     ok "Resizing-partitions.md: rule IDs exist in the datastream, safe steps present, linked"
 else
     nok "Resizing-partitions.md: missing steps/link or unknown rule IDs: $missing"
+fi
+# 0.3.2 Email Alerts: page linked from Welcome, Hardening and Network; states
+# the password file, the mandatory-TLS choice and the unchanged auditd target.
+EA="$VAULT/Email-Alerts.md"
+if grep -Fq '/etc/postfix/sasl_passwd' "$EA" && grep -Fq '0600' "$EA" && grep -Fq 'smtp_tls_security_level = verify' "$EA" && grep -Fq 'fingerprint' "$EA" && grep -Fq 'smtp_tls_CAfile' "$EA" \
+        && grep -Fq '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem' "$EA" && grep -Fq 'avalonos-relay-ca.pem' "$EA" \
+        && grep -Fq 'Pin fingerprint' "$EA" && grep -Fq 'Custom CA file' "$EA" \
+        && ! grep -Eiq 'security_level = encrypt|does not verify|not verified' "$EA" \
+        && grep -Fq 'Relays without TLS are not supported' "$EA" && ! grep -Eiq 'security_level = may|allow(ed)? unencrypted|unencrypted relay' "$EA" \
+        && grep -Fq 'smtp_tls_wrappermode = yes' "$EA" && grep -Fq 'action_mail_acct = root' "$EA" && grep -Fq 'loopback-only' "$EA" \
+        && grep -Fq 'check-policy' "$EA" && grep -Fq 'A relay is required' "$EA" && grep -Fq 'smtp_tls_per_site' "$EA" \
+        && ! grep -Fq 'tries to deliver directly' "$EA" \
+        && grep -Fq 'Send test email' "$EA" && ! grep -q 'not-a-real-password' "$EA" \
+        && grep -Fq '[[Email-Alerts]]' "$VAULT/Welcome.md" && grep -Fq '[[Email-Alerts]]' "$VAULT/Hardening.md" && grep -Fq '[[Email-Alerts]]' "$VAULT/Network.md"; then
+    ok "Email-Alerts.md: password file, TLS choice, auditd target, test button; linked from Welcome/Hardening/Network"
+else
+    nok "Email-Alerts.md: missing facts or links"
 fi
 echo "docs-vault-test: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

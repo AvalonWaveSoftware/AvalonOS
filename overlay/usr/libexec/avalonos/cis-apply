@@ -251,10 +251,88 @@ ensure_postfix() {
     else
         printf 'mynetworks_style = host\n' >> "$f"
     fi
-    if grep -qE '^[[:space:]]*relayhost[[:space:]]*=' "$f"; then
+    # 0.3.2 Email Alerts (Master Chief, Dec 6 2026: "Yes, keep the relay
+    # through CIS apply"): keep the relayhost only when it is exactly the one
+    # email-alerts-helper manages. The helper alone decides what that is (one
+    # validator, duplicate state keys rejected: P-I94): `managed-relay` prints
+    # [RELAY]:PORT or nothing. Any other relayhost is still removed.
+    # 0.3.2-c, P-H5 (Master Chief, 9:15 PM CT: "Fix P-H5: verify relay certificates,
+    # with pin or custom CA for self-signed"): the managed-tls lines carry the
+    # verified mode (public, pin or ca; with no relay, public), so a hand-edited
+    # encrypt/may/none level is repaired to verified TLS here too.
+    # 0.3.2-b (Master Chief, 4:47 PM CT: "require encryption for smtp relay",
+    # "we cant send plaintext") and 0.3.2-c (9:05 PM CT, asked whether that also
+    # covers mail without a relay: "Yes, fix it in 0.3.2"): the TLS/SASL
+    # settings are NOT decided here. email-alerts-helper is the one source:
+    # `managed-tls` prints "set key = value", "unset key" and "remove path"
+    # lines for the managed relay, or `managed-tls --no-relay` for none. Every
+    # case keeps a verified smtp_tls_security_level, so even with no relay mail
+    # can only wait, never go out in clear (P-M9). A relay that is dropped also
+    # loses its leftover login settings, wrappermode and sasl_passwd map (P-L44).
+    local helper=/usr/libexec/avalonos/email-alerts-helper
+    _cf_set() {
+        if grep -qE "^[[:space:]]*$1[[:space:]]*=" "$f"; then
+            sed -i "s#^[[:space:]]*$1[[:space:]]*=.*#$1 = $2#" "$f"   # values are validated: no #, no &
+        else
+            printf '%s = %s\n' "$1" "$2" >> "$f"
+        fi
+    }
+    _apply_tls_lines() { # lines from `managed-tls`; only smtp_tls_* / smtp_sasl_* keys and sasl_passwd* files
+        local rest=$1 line key val path
+        while [ -n "$rest" ]; do
+            line=${rest%%$'\n'*}
+            if [[ $rest == *$'\n'* ]]; then rest=${rest#*$'\n'}; else rest=; fi
+            case $line in
+                "set "*" = "*)
+                    key=${line#set }; val=${key#* = }; key=${key%% = *}
+                    [[ $key =~ ^smtp_(tls|sasl)_[A-Za-z_]+$ && $val =~ ^[A-Za-z0-9_:/.-]+$ ]] && _cf_set "$key" "$val" || : ;;
+                "unset "*)
+                    key=${line#unset }
+                    [[ $key =~ ^smtp_(tls|sasl)_[A-Za-z_]+$ ]] && sed -i "/^[[:space:]]*$key[[:space:]]*=/d" "$f" || : ;;
+                "remove "*)
+                    path=${line#remove }
+                    [[ ( ${path##*/} == sasl_passwd* || ${path##*/} == avalonos-relay-ca.pem ) && $path == /* ]] && rm -f -- "$path" || : ;;
+            esac
+        done
+    }
+    local managed="" lines="" relayline="" mode=norelay
+    if [ -x "$helper" ]; then
+        managed=$("$helper" managed-relay 2>/dev/null || true)
+    fi
+    relayline=$(grep -E '^[[:space:]]*relayhost[[:space:]]*=' "$f" | sed 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*$//' | sort -u || true)
+    if [ -n "$managed" ] && { [ -z "$relayline" ] || [ "$relayline" = "$managed" ]; }; then
+        mode=relay
+    elif [ -n "$relayline" ]; then
         sed -i '/^[[:space:]]*relayhost[[:space:]]*=/d' "$f"
     fi
-    log "postfix loopback-only, mynetworks_style=host, no relayhost"
+    if [ -x "$helper" ]; then
+        if [ "$mode" = relay ]; then lines=$("$helper" managed-tls 2>/dev/null) || lines=
+        else lines=$("$helper" managed-tls --no-relay 2>/dev/null) || lines=; fi
+    fi
+    if [ -n "$lines" ]; then
+        _apply_tls_lines "$lines"
+    else
+        # No helper (or it failed): still never leave a may/none/encrypt level behind.
+        _cf_set smtp_tls_security_level verify
+        _cf_set smtp_tls_CAfile /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        _cf_set smtp_tls_verify_cert_match hostname
+    fi
+    # P-L43: a TLS policy map, smtp_tls_per_site or a master.cf -o override can
+    # still weaken the level. Never deleted here (admin settings); warn loudly.
+    if [ -x "$helper" ]; then
+        local ov
+        ov=$("$helper" check-policy 2>/dev/null) || {
+            log "WARNING: ${ov:-override}: a Postfix TLS policy override can weaken the required encryption for alert mail; remove it"
+            /usr/bin/logger -t avalonos-cis -p auth.warning -- "Postfix TLS policy override present (${ov:-override}); it can weaken the required encryption for alert mail" 2>/dev/null || :
+        }
+    fi
+    if [ "$mode" = relay ] && [ -n "$relayline" ]; then
+        log "postfix loopback-only, mynetworks_style=host, relayhost kept with verified TLS (Email Alerts: $managed)"
+    elif [ "$mode" = relay ]; then
+        log "postfix loopback-only, mynetworks_style=host, no relayhost set; verified TLS settings re-applied"
+    else
+        log "postfix loopback-only, mynetworks_style=host, no relayhost; verified TLS floor kept (smtp_tls_security_level = verify)"
+    fi
 }
 
 # M-1 file_permissions_cron_* / _crontab. cronie and crontabs own these;

@@ -18,6 +18,10 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 if [[ ${1:-} != --inner ]]; then
     (( EUID == 0 )) || { echo 'Run as root (Fedora 44 gate container).' >&2; exit 1; }
     command -v augenrules >/dev/null && command -v ausyscall >/dev/null || { echo 'FAIL: audit package (augenrules, ausyscall) missing' >&2; exit 1; }
+    if ! unshare --mount --propagation private -- true 2>/dev/null; then
+        echo 'SKIP: audit-rules gate requires a permitted mount namespace (unshare)'
+        exit 77
+    fi
     exec unshare --mount --propagation private -- "$0" --inner "$@"
 fi
 shift
