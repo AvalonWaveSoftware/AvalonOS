@@ -1,0 +1,5 @@
+# Time changes.
+-a always,exit -F arch=b32 -S adjtimex,settimeofday,stime -F key=audit_time_rules
+-a always,exit -F arch=b64 -S adjtimex,settimeofday,stime -F key=audit_time_rules
+-a always,exit -F arch=b32 -S clock_settime -F a0=0x0 -F key=time-change
+-a always,exit -F arch=b64 -S clock_settime -F a0=0x0 -F key=time-change

@@ -56,5 +56,56 @@ else
     nok "present-%dir should pass"; sed 's/^/      /' "$T/out" | head -8
 fi
 
+# Fedora-owned directories must fail, including in a secondary spec and
+# when a directory is included implicitly by a recursive payload entry.
+mkfix "$T/foreign" yes
+cat > "$T/foreign/packaging/rpm/avalonos-extra.spec" <<'EOF'
+Name: avalonos-extra
+%files
+%dir %{_sysconfdir}/audit
+EOF
+if "$CHK" --tree "$T/foreign" >"$T/out" 2>&1; then
+    nok "Fedora-owned %dir should fail"
+elif grep -q 'avalonos-extra owns Fedora-owned directory /etc/audit' "$T/out"; then
+    ok "Fedora-owned %dir fails with package and path"
+else
+    nok "Fedora-owned %dir diagnostic"; sed 's/^/      /' "$T/out" | head -8
+fi
+
+mkfix "$T/recursive" yes
+mkdir -p "$T/recursive/overlay/usr/share/xml/scap/ssg"
+printf x > "$T/recursive/overlay/usr/share/xml/scap/ssg/example.xml"
+printf '%s\n' 'Name: avalonos-extra' '%files' '%{_datadir}/xml/' > "$T/recursive/packaging/rpm/avalonos-extra.spec"
+if "$CHK" --tree "$T/recursive" >"$T/out" 2>&1; then
+    nok "recursive Fedora-owned directory should fail"
+elif grep -q 'avalonos-extra owns Fedora-owned directory /usr/share/xml/scap/ssg' "$T/out"; then
+    ok "recursive Fedora-owned directory fails"
+else
+    nok "recursive Fedora-owned diagnostic"; sed 's/^/      /' "$T/out" | head -8
+fi
+
+# Exercise RPM and ISO modes without needing an RPM installation.
+mkdir -p "$T/bin" "$T/repo"
+touch "$T/repo/avalonos-test.rpm"
+cat > "$T/bin/rpm" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *'%{NAME}'*) printf 'avalonos-test' ;;
+    *) printf '40755\t/etc/audit\n100600\t/etc/audit/rules.d/test.rules\n' ;;
+esac
+EOF
+chmod +x "$T/bin/rpm"
+for mode in --rpm --iso-repo; do
+    target="$T/repo/avalonos-test.rpm"
+    [ "$mode" = --iso-repo ] && target="$T/repo"
+    if PATH="$T/bin:$PATH" "$CHK" "$mode" "$target" >"$T/out" 2>&1; then
+        nok "$mode Fedora-owned directory should fail"
+    elif grep -q 'avalonos-test owns Fedora-owned directory /etc/audit' "$T/out"; then
+        ok "$mode rejects Fedora-owned directory"
+    else
+        nok "$mode diagnostic"; sed 's/^/      /' "$T/out" | head -8
+    fi
+done
+
 echo "packaged-dirs-test: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

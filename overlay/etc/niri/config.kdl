@@ -88,7 +88,7 @@ binds {
     Mod+Shift+Slash { show-hotkey-overlay; }
     Mod+Return hotkey-overlay-title="Terminal" { spawn "avalonos-alacritty"; }
     Mod+D hotkey-overlay-title="Launcher" { spawn "avalonos-launcher"; }
-    Mod+P hotkey-overlay-title="Monitors" { spawn "/usr/share/AvalonOS/monitor-menu"; }
+    Mod+P hotkey-overlay-title="Monitors" { spawn "/usr/bin/avalonos-toggle" "--app-id" "AvalonOS-mon" "--" "/usr/share/AvalonOS/monitor-menu"; }
     Mod+Shift+Q { close-window; }
     Mod+Shift+C hotkey-overlay-title="Reload config" { spawn-sh "niri msg action load-config-file"; }
     Mod+Shift+E { quit; }
@@ -216,6 +216,18 @@ window-rule {
     default-column-width { fixed 420; }
     default-window-height { fixed 520; }
     default-floating-position x=12 y=8 relative-to="top-right"
+    // The menu draws its own 2px accent border from palette.env. niri's
+    // default 2px neon focus-ring stacked on that and looked too thick.
+    focus-ring { off; }
+}
+
+// AvalonOS Update Center (avalonos-update-center-launch). niri centers new
+// floating windows, so no default-floating-position; the VM must verify it.
+window-rule {
+    match app-id="^avalonos-update-center$"
+    open-floating true
+    default-column-width { fixed 1100; }
+    default-window-height { fixed 700; }
 }
 
 window-rule {

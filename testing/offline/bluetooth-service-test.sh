@@ -1,58 +1,35 @@
 #!/usr/bin/env bash
-# AOS-SEC-09: bluetooth.service must be disabled by default; bluez and blueman stay.
+# Bluetooth is masked by policy; bluez and blueman remain installed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-ks="$ROOT/kickstart/AvalonOS.ks"
-inc="$ROOT/kickstart/packages.inc"
+ks="${1:-$ROOT/kickstart/AvalonOS.ks}"
+inc="${2:-$ROOT/kickstart/packages.inc}"
 ok=0
 fail=0
 check() {
+    local description="$1"; shift
     if "$@"; then
-        echo "ok    $*"
-        ok=$((ok + 1))
+        echo "ok    $description"; ok=$((ok + 1))
     else
-        echo "FAIL  $*"
-        fail=$((fail + 1))
+        echo "FAIL  $description"; fail=$((fail + 1))
     fi
 }
-
-# packages remain
-grep -qx 'bluez' "$inc"
-echo "ok    packages.inc lists bluez"; ok=$((ok+1))
-grep -qx 'blueman' "$inc"
-echo "ok    packages.inc lists blueman"; ok=$((ok+1))
-
-# services --enabled must not include bluetooth
-if grep -E '^services ' "$ks" | grep -E -- '--enabled=[^[:space:]]*bluetooth' >/dev/null; then
-    echo "FAIL  services --enabled still lists bluetooth"
-    fail=$((fail+1))
-else
-    echo "ok    services --enabled does not list bluetooth"
-    ok=$((ok+1))
-fi
-if grep -E '^services ' "$ks" | grep -E -- '--disabled=[^[:space:]]*bluetooth' >/dev/null; then
-    echo "ok    services --disabled includes bluetooth"
-    ok=$((ok+1))
-else
-    echo "FAIL  services --disabled does not include bluetooth"
-    fail=$((fail+1))
-fi
-
-# %post must not enable the unit, and must disable it
-if grep -E 'systemctl[[:space:]]+enable[[:space:]].*bluetooth\.service' "$ks" >/dev/null; then
-    echo "FAIL  kickstart still systemctl enable bluetooth.service"
-    fail=$((fail+1))
-else
-    echo "ok    kickstart does not systemctl enable bluetooth.service"
-    ok=$((ok+1))
-fi
-if grep -E 'systemctl[[:space:]]+disable[[:space:]].*bluetooth\.service' "$ks" >/dev/null; then
-    echo "ok    kickstart systemctl disable bluetooth.service"
-    ok=$((ok+1))
-else
-    echo "FAIL  kickstart does not systemctl disable bluetooth.service"
-    fail=$((fail+1))
-fi
-
+no_enable() {
+    ! grep -Eq '^[[:space:]]*systemctl[[:space:]]+enable[[:space:]]+([^#]*[[:space:]])?bluetooth([.]service|[.]target)?([[:space:]]|$)' "$ks"
+}
+has_mask() {
+    grep -Eq "^[[:space:]]*systemctl[[:space:]]+mask[[:space:]]+([^#]*[[:space:]])?$1([[:space:]]|$)" "$ks"
+}
+mask_alias() {
+    [[ -L "$1" && "$(readlink "$1")" == /dev/null ]]
+}
+check 'packages.inc lists bluez' grep -qx 'bluez' "$inc"
+check 'packages.inc lists blueman' grep -qx 'blueman' "$inc"
+check 'services --disabled includes bluetooth' grep -Eq '^services[[:space:]].*--disabled=[^[:space:]]*bluetooth([,[:space:]]|$)' "$ks"
+check 'kickstart does not enable Bluetooth' no_enable
+for unit in bluetooth.service bluetooth.target; do
+    check "kickstart masks $unit" has_mask "${unit//./\\.}"
+    check "overlay masks $unit" mask_alias "$ROOT/overlay/etc/systemd/system/$unit"
+done
 echo "bluetooth-service-test: $ok ok, $fail failed"
 exit $(( fail == 0 ? 0 : 1 ))

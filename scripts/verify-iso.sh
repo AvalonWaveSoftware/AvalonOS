@@ -109,6 +109,19 @@ for k in ks.cfg ks-erase-all.cfg; do
 done
 chk "/ks.cfg (default) has no zerombr / clearpart --all" bash -c "! grep -Eq '(^|[^-])zerombr|clearpart --all' '$T/ks.cfg'"
 chk "/ks-erase-all.cfg is the erase kickstart" bash -c "grep -qx zerombr '$T/ks-erase-all.cfg' && grep -qx 'clearpart --all --initlabel' '$T/ks-erase-all.cfg'"
+# CIS LVM layout (DESIGN 8b421d51): explicit layout from the inlined generator, no autopart, no LUKS.
+for k in ks.cfg ks-erase-all.cfg; do
+    chk "/$k: explicit CIS LVM layout (no autopart/LUKS), %include of the %pre output, generator inlined without its CLI block, 32 GiB floor" \
+        bash -c "grep -qx '%include /tmp/avalonos-storage.ks' '$T/$k' && ! grep -Eqi 'autopart|--encrypted' '$T/$k' \
+            && grep -q '^avalonos_layout()' '$T/$k' && ! grep -q BASH_SOURCE '$T/$k' \
+            && grep -q '^AV_MIN_DISK_GIB=32[[:space:]]' '$T/$k' && grep -q '^MIN_GIB=32[[:space:]]' '$T/$k'"
+    chk "/$k: the layout %pre comes after the installer guard (the guard stays first)" bash -c "
+        test \"\$(grep -c '^%pre' '$T/$k')\" = 2 && sed -n '/^%pre/p' '$T/$k' | sed -n '1p' | grep -q avalonos-instguard.log &&
+        sed -n '/^%pre/p' '$T/$k' | sed -n '2p' | grep -Eq 'avalonos-(diskpick|erase-all).log'"
+done
+chk "/ks.cfg: tmp.mount drop-in (nosuid,nodev,noexec) and the /dev/shm fstab line (A6/A7)" \
+    bash -c "grep -q '^Options=mode=1777,strictatime,nosuid,nodev,noexec,size=50%,nr_inodes=1m\$' '$T/ks.cfg' && grep -q 'tmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0' '$T/ks.cfg'"
+chk "/ks-erase-all.cfg: no ignoredisk (it wipes every disk; the %pre only places the layout)" bash -c "! grep -q '^ignoredisk' '$T/ks-erase-all.cfg'"
 chk "/ks.cfg has rootpw --lock and no user/password line" \
     bash -c "grep -qx 'rootpw --lock' '$T/ks.cfg' && ! grep -Eq '^user |--iscrypted|--plaintext|--password' '$T/ks.cfg'"
 chk "/ks.cfg closes ssh and excludes openssh-server" \

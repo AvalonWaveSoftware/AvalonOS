@@ -11,7 +11,7 @@ ConditionPathExists=!/var/lib/avalonos/obsidian-flatpak.done
 StartLimitIntervalSec=0
 
 [Service]
-Type=oneshot
+Type=exec
 ExecStart=/usr/libexec/avalonos/flathub-obsidian
 # Keep retrying after a failed or offline attempt; do not give up after a burst.
 Restart=on-failure

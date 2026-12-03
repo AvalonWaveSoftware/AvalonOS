@@ -10,6 +10,7 @@
     "modules-center": ["clock"],
     "modules-right": [
         "mpris",
+        "custom/updates",
         "custom/hw",
         "custom/btop",
         "custom/brightness",
@@ -39,10 +40,15 @@
         "player-icons": { "default": "" },
         "status-icons": { "paused": "", "playing": "" }
     },
+    "custom/updates": {
+        "format": "",
+        "tooltip-format": "updates",
+        "on-click": "/usr/bin/avalonos-update-center-launch"
+    },
     "custom/hw": {
         "format": "",
         "tooltip-format": "hardware stats",
-        "on-click": "/usr/share/AvalonOS/hw-stats"
+        "on-click": "/usr/bin/avalonos-toggle --app-id AvalonOS-hw -- /usr/share/AvalonOS/hw-stats"
     },
     "custom/btop": {
         "format": "",
@@ -52,12 +58,12 @@
     "custom/net": {
         "format": "",
         "tooltip-format": "network",
-        "on-click": "/usr/share/AvalonOS/net-menu"
+        "on-click": "/usr/bin/avalonos-toggle --app-id AvalonOS-net -- /usr/share/AvalonOS/net-menu"
     },
     "custom/monitors": {
-        "format": "󰍹",
+        "format": "",
         "tooltip-format": "monitors",
-        "on-click": "/usr/share/AvalonOS/monitor-menu"
+        "on-click": "/usr/bin/avalonos-toggle --app-id AvalonOS-mon -- /usr/share/AvalonOS/monitor-menu"
     },
     "custom/brightness": {
         "format": " {}%",
@@ -65,7 +71,6 @@
         "interval": 1,
         "tooltip": true,
         "tooltip-format": "brightness",
-        "reverse-scrolling": true,
         "on-scroll-up": "brightnessctl set 5%+",
         "on-scroll-down": "brightnessctl set 5%-"
     },
@@ -73,10 +78,8 @@
         "format": "{icon} {volume}%",
         "format-muted": " mute",
         "format-icons": { "default": ["", "", ""] },
-        "on-click": "pavucontrol-qt",
+        "on-click": "/usr/bin/avalonos-toggle --app-id pavucontrol-qt -- pavucontrol-qt",
         "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
-        "reverse-scrolling": true,
-        "reverse-mouse-scrolling": true,
         "on-scroll-up": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05+",
         "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05-"
     },

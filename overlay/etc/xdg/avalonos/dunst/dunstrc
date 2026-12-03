@@ -13,6 +13,9 @@
     markup = full
     format = "<b>%s</b>\n%b"
     origin = top-right
+    mouse_left_click = do_action, close_current
+    mouse_middle_click = close_current
+    mouse_right_click = close_all
 
 [urgency_low]
     background = "#0A1628"

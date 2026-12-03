@@ -23,6 +23,12 @@ the network is up, Flathub is added and the Obsidian Flatpak
 - [[Monitors]] — monitor menu and kanshi profiles
 - [[Updates]] — DNF repository for AvalonOS packages
 - [[GPU]] — GPU selection, software rendering, and NVIDIA Secure Boot
+- [[Hardening]] — the AvalonOS hardening standard
+- [[Partitions]] — disk layout and mount options
+- [[First-boot]] — first-boot passwords
+- [[Bluetooth]] — policy and enabling Bluetooth
+- [[Waivers]] — four rules excluded from the tailored profile
+- [[Scan]] — run a hardening scan
 
 Open this folder in Obsidian if it is not already listed as a vault:
 `~/AvalonOS-Docs`.
@@ -33,3 +39,6 @@ not pre-register `~/AvalonOS-Docs` in the Flatpak's `obsidian.json`:
 that config path does not exist until Obsidian has been installed and
 first run, and writing it earlier could be overwritten. Open the
 folder in Obsidian if it is not already listed.
+
+Audit emails go to `root` through the loopback-only postfix on
+the machine; there is no off-machine collector.

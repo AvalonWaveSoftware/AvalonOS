@@ -1,9 +1,8 @@
 # Network
 
 The waybar network icon opens the AvalonOS network menu. It covers
-Wi-Fi and IPsec VPN connections. Bluetooth is handled with Blueman
-from the same waybar area (the README lists the waybar network item as
-"Wi-Fi picker, Bluetooth, connections").
+Wi-Fi and IPsec VPN connections. Bluetooth is disabled by policy; see [[Bluetooth]] for details and
+unmasking steps.
 
 ## Wi-Fi
 

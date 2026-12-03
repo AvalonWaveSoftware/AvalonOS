@@ -21,8 +21,8 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.1.1
-Release:        2%{?dist}
+Version:        0.2.0
+Release:        4%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -45,6 +45,8 @@ Requires:       %{name}-hw = %{version}-%{release}
 Requires:       %{name}-docs = %{version}-%{release}
 # Ships with the desktop (decision 2026-11-14 11:30 CT: "Ship avalonos-tailwhip").
 Requires:       %{name}-tailwhip = %{version}-%{release}
+Requires:       %{name}-update-center = %{version}-%{release}
+Requires:       %{name}-cis = %{version}-%{release}
 
 %description
 AvalonOS is a minimal Fedora-based desktop built on niri, greetd/tuigreet,
@@ -108,19 +110,31 @@ Summary:        AvalonOS first-boot user creation
 License:        Apache-2.0
 Requires:       %{name}-greeter = %{version}-%{release}
 Requires:       python3
+Requires:       python3-pwquality
+Requires:       cracklib-dicts
 Requires:       shadow-utils
 Requires:       util-linux
+Requires:       grub2-tools
 Requires:       xdg-user-dirs
 Requires:       flatpak
 Requires:       iproute
 %{?systemd_requires}
 
 %description firstboot
-On the first boot after installation, avalonos-firstboot-user.service runs
-avalonos-make-user on tty1 before the greeter starts. It asks for the daily
-user name and password and creates the user in the wheel group. root stays
-locked. No default credential ships and this package has no way to
-pre-seed a user.
+On the first boot after installation, avalonos-firstboot-user.service
+runs avalonos-make-user on tty1 before the greeter starts. It asks for
+the daily user name and password and creates the user in the wheel
+group, then prompts for the root password (T1 / D7) and a GRUB
+password (T4), per Master Chief 2026-11-29. This replaces the earlier
+"root stays locked" outcome when those prompts succeed. If T1 is
+skipped or fails, root stays locked, no GRUB password file is left,
+and first boot re-runs. If T1 succeeded and T4 then fails or is
+skipped, the new root password is kept; no completion marker is
+written, the GRUB password file is removed, and first boot resumes at the GRUB
+prompt (RELOCK_ROOT_ON_GRUB_FAILURE in avalonos-make-user). No default
+credential ships and this package has no way to pre-seed a user.
+Test-only ISOs (avalonos-testseed) may skip the T1/T4 prompts; they
+are not CIS-complete for those rules.
 
 When the network is up, avalonos-flathub-obsidian.service adds the Flathub
 remote and installs md.obsidian.Obsidian. It does not run before greetd, so
@@ -140,6 +154,7 @@ Requires:       libreswan
 Requires:       rofi
 Requires:       alacritty
 Requires:       btop
+Requires:       gnu-free-mono-fonts
 
 %description desktop-tools
 Grouped rofi application menus, the network menu and status, the hardware
@@ -217,10 +232,14 @@ Requires:       grubby
 
 %description hw
 hw-setup runs once from the installer: on machines with an NVIDIA GPU it
-installs the RPM Fusion akmod driver, sets the nvidia-drm kernel arguments
-and disables simpledrm; elsewhere it blocks the nvidia modules and leaves
-simpledrm enabled as the fallback display. Also a udev rule for the
-reference laptop's unused NVIDIA USB-C functions.
+installs the RPM Fusion kernel module package, sets the nvidia-drm kernel
+arguments and disables simpledrm; elsewhere it blocks the nvidia modules
+and leaves simpledrm enabled as the fallback display. Also a udev rule
+for the reference laptop's unused NVIDIA USB-C functions. Driver module
+builds use a cache directory under /var, because the system temporary
+directory does not allow programs to run from it, and Fedora 44 always
+creates those build scratch files there. systemd drop-ins and a wrapper
+used by hw-setup and by a manual rebuild apply that mapping.
 
 %package docs
 Summary:        AvalonOS user documentation
@@ -244,6 +263,65 @@ disk labeled AVTESTSEED. It contains a yescrypt hash, never a plaintext
 password, and never a root password. Installed with the desktop so QA can
 prepare seed disks; only QA test builds (avalonos-testseed) read them, a
 release system ignores them.
+
+%package update-center
+Summary:        AvalonOS Update Center: terminal UI for RPM and Flatpak updates
+License:        Apache-2.0
+Requires:       %{name}-branding = %{version}-%{release}
+Requires:       %{name}-desktop-tools = %{version}-%{release}
+Requires:       python3
+Requires:       python3-textual
+Requires:       python3-rich
+Requires:       python3-dasbus
+Requires:       python3-gobject-base
+Requires:       dnf5daemon-server
+Requires:       dnf5-plugins
+Requires:       polkit
+Requires:       alacritty
+Requires:       flatpak
+Requires:       /usr/bin/notify-send
+
+%description update-center
+A Textual terminal UI, opened in a floating Alacritty window, to review and
+install updates: the RPM update list with security advisories and
+multi-select, package details and change history, a full system update, manual
+Flatpak updates, and a banner when a restart is needed (notification only;
+it never restarts the machine). Updates go through dnf5daemon-server on the
+system bus; a polkit rule asks members of wheel for the administrator
+password on every transaction. Signature checking is never turned off.
+
+
+%package cis
+Summary:        AvalonOS CIS Workstation L2 hardening
+License:        Apache-2.0
+Requires:       %{name}-branding = %{version}-%{release}
+Requires:       %{name}-greeter = %{version}-%{release}
+Requires:       %{name}-firstboot = %{version}-%{release}
+Requires:       audit
+Requires:       aide
+Requires:       cronie
+Requires:       crontabs
+Requires:       postfix
+Requires:       systemd-journal-remote
+Requires:       sequoia-sq
+Requires:       fuse-overlayfs
+Requires:       firewalld
+Requires:       authselect
+Requires:       crypto-policies-scripts
+Requires:       pam
+Requires:       libpwquality
+Requires:       sudo
+Requires:       systemd
+Requires:       shadow-utils
+
+%description cis
+CIS Workstation Level 2 hardening for AvalonOS: the audit daemon, kernel
+parameters, module blocks (D1-D4 and the T3 ten extras), PAM faillock and
+pwquality, journald, crypto policy, core dumps, TMOUT, umask,
+sudoers, AIDE, cron, postfix (loopback only, T6 mail to root),
+fuse-overlayfs for Podman, and Bluetooth mask aliases (T2). Root and GRUB
+passwords are set at first boot (avalonos-firstboot), not by this package.
+SSH-server remains excluded.
 
 %if %{with testseed}
 %package testseed
@@ -308,6 +386,7 @@ cp -a docs/avalonos-docs-vault/. %{buildroot}%{_datadir}/avalonos/docs/
 # Session files (wayland-sessions) use DesktopNames, which
 # desktop-file-validate does not know; only application entries are checked.
 for f in %{buildroot}%{_datadir}/AvalonOS/xdg-data/applications/*.desktop \
+         %{buildroot}%{_datadir}/applications/avalonos-update-center.desktop \
          %{buildroot}%{_sysconfdir}/xdg/avalonos/autostart/*.desktop; do
     desktop-file-validate "$f"
 done
@@ -338,12 +417,128 @@ fi
 %systemd_postun avalonos-firstboot-user.service
 %systemd_postun avalonos-flathub-obsidian.service
 
+
+%post cis
+%systemd_post avalonos-aide-init.service
+%systemd_post avalonos-audit-refresh.service
+# P-I36-011: do not swallow cis-apply failures; log to the journal and
+# /var/log/avalonos-cis.log. Still do not fail the RPM transaction
+# (package layout must stay installed so an admin can repair).
+if [ -x %{_libexecdir}/avalonos/cis-apply ]; then
+    # P-I42-011: first redirect must not create a world-readable log.
+    # umask 077 yields 0600; /var/log already exists (no mkdir here).
+    ( umask 077
+      if ! %{_libexecdir}/avalonos/cis-apply >>/var/log/avalonos-cis.log 2>&1; then
+        echo "avalonos-cis: cis-apply failed; see /var/log/avalonos-cis.log and the journal" >&2
+        logger -t avalonos-cis "cis-apply failed; see /var/log/avalonos-cis.log" || :
+      fi
+    )
+fi
+%tmpfiles_create %{_tmpfilesdir}/50-avalonos-cis.conf
+
+%preun cis
+%systemd_preun avalonos-aide-init.service
+%systemd_preun avalonos-audit-refresh.service
+
+%postun cis
+%systemd_postun avalonos-aide-init.service
+%systemd_postun avalonos-audit-refresh.service
+
+%posttrans cis
+if [ -x %{_libexecdir}/avalonos/cis-remove-legacy-banner ]; then
+    %{_libexecdir}/avalonos/cis-remove-legacy-banner || \
+        echo "avalonos-cis: legacy banner cleanup failed in posttrans" >&2
+fi
+# P-L21-011: refresh privileged-program audit rules after this package's
+# transaction (new/removed setuid programs, or first install).
+if [ -x %{_libexecdir}/avalonos/avalonos-audit-refresh ]; then
+    %{_libexecdir}/avalonos/avalonos-audit-refresh || \
+        echo "avalonos-cis: audit-refresh failed in posttrans" >&2
+fi
+
+%triggerin cis -- cronie, crontabs
+# Restore package-owned cron permissions after either owning package is installed.
+# M-1: cronie/crontabs reset the cron dir and /etc/crontab modes on update.
+# cis-apply (idempotent) re-applies them via ensure_cron_perms. Log failures
+# like %%post cis; do not fail the transaction.
+if [ -x %{_libexecdir}/avalonos/cis-apply ]; then
+    ( umask 077
+      if ! %{_libexecdir}/avalonos/cis-apply >>/var/log/avalonos-cis.log 2>&1; then
+        echo "avalonos-cis: cis-apply (cron trigger) failed; see /var/log/avalonos-cis.log" >&2
+        logger -t avalonos-cis "cis-apply (cron trigger) failed; see /var/log/avalonos-cis.log" || :
+      fi
+    )
+fi
+
+# P-L21-011: re-run after any transaction that changes typical executable
+# locations, so new setuid programs get audit rules on this boot.
+%transfiletriggerin cis -- /usr/bin /usr/sbin /usr/libexec /bin /sbin /usr/lib /usr/lib64
+if [ -x %{_libexecdir}/avalonos/avalonos-audit-refresh ]; then
+    %{_libexecdir}/avalonos/avalonos-audit-refresh || \
+        echo "avalonos-cis: audit-refresh failed in file trigger" >&2
+fi
+
+
 %files
 %license LICENSE
 # Public half of the AvalonOS RPM signing key of this build kind (fingerprint
 # pinned in the kickstart; keys/PINNED-FINGERPRINTS, keys/TEST-KEY-FINGERPRINT).
 %{_sysconfdir}/pki/rpm-gpg/%{avalonos_key}
 %config(noreplace) %{_sysconfdir}/yum.repos.d/avalonos.repo
+
+
+%files cis
+%license LICENSE
+%dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/cis-apply
+%{_libexecdir}/avalonos/cis-remove-legacy-banner
+%{_libexecdir}/avalonos/avalonos-audit-refresh
+%dir %{_datadir}/avalonos
+%dir %{_datadir}/avalonos/cis
+%{_datadir}/avalonos/cis/auditd.conf
+%{_datadir}/avalonos/cis/faillock.conf
+%{_datadir}/avalonos/cis/pwhistory.conf
+%config(noreplace) %{_sysconfdir}/modprobe.d/avalonos-cis.conf
+%config(noreplace) %{_sysconfdir}/modprobe.d/avalonos-cis-extra.conf
+# T2: mask aliases (not config-noreplace: an upgrade remasks).
+%{_sysconfdir}/systemd/system/bluetooth.service
+%{_sysconfdir}/systemd/system/bluetooth.target
+# Journal forwarding is masked even when a unit has indirect install links.
+%{_sysconfdir}/systemd/system/systemd-journal-remote.service
+%{_sysconfdir}/systemd/system/systemd-journal-remote.socket
+%{_sysconfdir}/systemd/system/systemd-journal-upload.service
+%config(noreplace) %{_sysconfdir}/sysctl.d/99-avalonos-cis.conf
+%config(noreplace) %{_sysconfdir}/systemd/coredump.conf.d/50-avalonos-cis.conf
+%config(noreplace) %{_sysconfdir}/systemd/journald.conf.d/50-avalonos-cis.conf
+%config(noreplace) %{_sysconfdir}/profile.d/avalonos-tmout.sh
+%config(noreplace) %{_sysconfdir}/profile.d/avalonos-umask.sh
+%attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/50-avalonos-cis
+%config(noreplace) %{_sysconfdir}/security/limits.d/50-avalonos-cis.conf
+%config(noreplace) %{_sysconfdir}/security/pwquality.conf.d/50-avalonos.conf
+%config(noreplace) %{_sysconfdir}/containers/storage.conf.d/50-avalonos-cis.conf
+%config(noreplace) %{_sysconfdir}/crypto-policies/policies/modules/NO-SSHCBC.pmod
+%config(noreplace) %{_sysconfdir}/crypto-policies/policies/modules/NO-SSHWEAKCIPHERS.pmod
+%config(noreplace) %{_sysconfdir}/crypto-policies/policies/modules/NO-SSHWEAKMACS.pmod
+%config(noreplace) %{_sysconfdir}/crypto-policies/policies/modules/NO-WEAKMAC.pmod
+%config(noreplace) %{_sysconfdir}/cron.d/aide
+%config(noreplace) %{_sysconfdir}/aide.conf.d/50-avalonos-audit-tools.conf
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/01-initialize.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-perm-mod.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-delete.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-access.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-modules.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-export.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-time.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-system-locale.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/10-suid-execve.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/20-watches.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/30-privileged-fixed.rules
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/99-finalize.rules
+%{_tmpfilesdir}/50-avalonos-cis.conf
+%{_unitdir}/avalonos-aide-init.service
+%{_unitdir}/avalonos-audit-refresh.service
+%ghost %dir %attr(0750,root,root) /run/faillock
+%ghost %attr(0600,root,root) %{_localstatedir}/log/sudo.log
 
 %files branding
 %license LICENSE
@@ -412,6 +607,7 @@ fi
 %{_bindir}/avalonos-alacritty
 %{_bindir}/avalonos-xwayland-satellite
 %{_bindir}/avalonos-btop
+%{_bindir}/avalonos-toggle
 %{_datadir}/AvalonOS/hw-stats
 %{_datadir}/AvalonOS/net-menu
 %{_datadir}/AvalonOS/monitor-layout
@@ -466,7 +662,7 @@ fi
 
 %files firefox
 %license LICENSE
-%dir %{_sysconfdir}/firefox
+# /etc/firefox is owned by firefox; only own the policies drop-in directory.
 %dir %{_sysconfdir}/firefox/policies
 %config(noreplace) %{_sysconfdir}/firefox/policies/policies.json
 
@@ -479,13 +675,32 @@ fi
 %config(noreplace) %{_sysconfdir}/profile.d/nvim-vi.sh
 %{_datadir}/AvalonOS/nvim/
 %dir %{_datadir}/nvim/site
-%dir %{_datadir}/nvim/site/plugin
+# /usr/share/nvim/site/plugin is owned by fzf (in packages.inc).
 %{_datadir}/nvim/site/plugin/avalonos.lua
+
+%post hw
+# Create the driver-build cache directories from the packaged tmpfiles
+# snippet on first install and upgrades (rpmlint post-without-tmpfile-creation).
+%tmpfiles_create %{_tmpfilesdir}/10-avalonos-akmods-tmpdir.conf
 
 %files hw
 %license LICENSE
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/hw-setup
+%{_libexecdir}/avalonos/akmods-tmpdir-setup
+%{_libexecdir}/avalonos/akmods-run
+%{_unitdir}/avalonos-akmods-tmpdir.service
+%dir %{_unitdir}/akmods.service.d
+%{_unitdir}/akmods.service.d/10-avalonos-tmpdir.conf
+%dir %{_unitdir}/akmods@.service.d
+%{_unitdir}/akmods@.service.d/10-avalonos-tmpdir.conf
+%dir %{_unitdir}/akmods-shutdown.service.d
+%{_unitdir}/akmods-shutdown.service.d/10-avalonos-tmpdir.conf
+%{_tmpfilesdir}/10-avalonos-akmods-tmpdir.conf
+# /var/cache/akmods is owned by akmods; only ghost the inner tmp dir
+# (akmods does not own it). A helper may later tighten it to group
+# "akmods" when that group exists; do not list that group here.
+%ghost %dir %attr(1770,root,root) %{_localstatedir}/cache/akmods/tmp
 %{_udevrulesdir}/99-avalonos-nvidia-unused.rules
 
 %files docs
@@ -500,6 +715,20 @@ fi
 %license LICENSE
 %{_bindir}/tailwhip
 
+%files update-center
+%license LICENSE
+%{_bindir}/avalonos-update-center
+%{_bindir}/avalonos-update-center-launch
+%{_datadir}/avalonos-update-center/
+%dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/update-center-notify
+%{_userunitdir}/avalonos-update-center-notify.service
+%dir %{_userunitdir}/niri.service.wants
+%{_userunitdir}/niri.service.wants/avalonos-update-center-notify.service
+%{_datadir}/applications/avalonos-update-center.desktop
+%{_datadir}/polkit-1/rules.d/50-avalonos-update-center.rules
+%{_datadir}/dnf5/libdnf.conf.d/50-avalonos-update-center.conf
+
 %if %{with testseed}
 %files testseed
 %license LICENSE
@@ -510,7 +739,88 @@ fi
 %endif
 
 %changelog
+* Wed Dec 02 2026 AvalonOS <avalonos@localhost> - 0.2.0-4
+- H-1: avalonos-greeter no longer passes --greeting with --issue (tuigreet
+  0.9.1-7 rejects both); the CIS /etc/issue banner is kept; add
+  greeter-args-gate against Fedora 44 tuigreet
+- H-2: fix the niri config.kdl focus-ring syntax (off;); add
+  niri-validate-gate with the Fedora 44 niri package
+- M-1: authselect without-nullok; cron.d/daily/hourly/monthly/weekly 0700
+  and /etc/crontab 0600 (re-applied by a cronie/crontabs trigger); AIDE
+  audit tools in /etc/aide.conf; root minimum password age 1; pwquality
+  values mirrored in /etc/security/pwquality.conf; TMOUT as typeset -xr;
+  ForwardToSyslog=no in /etc/systemd/journald.conf; faillock watch on
+  /var/run/faillock
+- M-2/M-4: run-gates aggregate exits non-zero on any failed gate;
+  auditd-conf-gate reports a container parse-only result as PARSE-ONLY
+  (rc 3) unless --allow-parse-only; gate container deps include audit and
+  procps-ng
+- L-1: avalonos-flathub-obsidian.service is Type=exec so the network
+  install no longer holds boot
+- P-M3-011: the gitleaks datastream allowlist is regex-only; the allowlist
+  test plants synthetic tokens in the datastream path
+- Master Chief 2026-12-02 8:06 PM CT: drop the CIS login banner. avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text (cis-install-banner, banner.txt and the /etc/issue file trigger removed); avalonos-greeter returns to --greeting 'AvalonOS'; the banner rules are excluded in the avalonos-scap-l2 tailoring (0.1.0-3)
+
+- Clean up exact legacy banner matches in %%posttrans; because 0.2.0-4 is
+  unchanged, use dnf install --replacepkgs or dnf reinstall to run it.
+
+* Tue Dec 01 2026 AvalonOS <avalonos@localhost> - 0.2.0-3
+- Require cracklib-dicts for avalonos-firstboot; add a pwquality dictionary
+  install gate with weak dependencies off that rejects a missing dictionary
+  and accepts a 14-character GRUB-style password when it is present
+- Set auditd action_mail_acct to root because Fedora 44 rejects root@localhost;
+  add an auditd.conf validation gate
+- Rename the sysctl drop-in to /etc/sysctl.d/99-avalonos-cis.conf so
+  fs.suid_dumpable=0 and rp_filter=1 override Fedora 50-coredump.conf and
+  50-default.conf
+- Mask systemd-journal-remote and journal-upload units
+- Accept Fedora 44 built-in CAN (CONFIG_CAN=y) when blacklist and install
+  /bin/false directives are present and CAN is not loaded as a loadable
+  module (accepted by Master Chief, 2026-12-01 8:01 PM CT)
+
+* Tue Dec 01 2026 AvalonOS <avalonos@localhost> - 0.2.0-2
+- Fix directory ownership: avalonos-cis no longer owns /etc/audit or
+  /etc/audit/rules.d; scap-l2 no longer owns Fedora SCAP XML directories;
+  hw tmpfiles no longer creates /var/cache/akmods
+- Add rpm-install-gate
+- P-L22-011: audit-refresh uses print0 and skips odd names; include P-I38
+  through P-I42, btop SC1007, and ctrlc C2 EOF handling
+- Document first boot: GRUB minimum length 14, root remains 8, and retain
+  the root password if GRUB setup fails
+
+* Sun Nov 29 2026 AvalonOS <avalonos@localhost> - 0.2.0-1
+- New product version 0.2.0
+- CIS Workstation L2: avalonos-cis subpackage (auditd, sysctl, PAM, banners,
+  AIDE, Bluetooth mask aliases, first-boot root and GRUB password prompts).
+  avalonos-scap-l2 0.1.0-1 and openscap-scanner ship on the ISO; the meta
+  package does not Require avalonos-scap-l2 (it is installed in the
+  kickstart post from the ISO repo)
+- lsblk disk picker and erase-all parse KEY="value" pairs so an empty TRAN
+  (virtio-scsi) no longer skips a writable disk
+- Monitor menu: thin 2px accent border from palette.env, kanshi helper text
+  removed, niri focus-ring off for AvalonOS-mon so the border is not stacked
+- Waybar popups toggle a single instance (shared avalonos-toggle helper:
+  volume/pavucontrol-qt, hw-stats, btop, net-menu, monitor-menu)
+- Waybar volume and brightness scroll: up raises, down lowers (reverse-scroll
+  flags removed)
+- Install layout is XFS for /boot and every LV; /boot/efi stays vfat; xfsprogs
+  is in the installed package set
+- P-L16: strip controls from Update Center progress and errors; literal
+  markup on the beyond-selection notice
+- P-L17: transaction preview body scrolls; Continue/Cancel stay docked
+- P-L18: /dev/shm fstab rewrite keeps 0644, fails on grep/printf errors, and
+  replaces indented entries
+- P-I30: launcher refuses a missing XDG_RUNTIME_DIR, caps lock retries, sleeps
+  on rmdir failure
+- P-I31: akmods-tmpdir-setup uses chown -h
+- P-I32: obsolete packages are matched on (name, arch)
+- P-I33: nvim-parsers changelog tidy (repro notes under 0.1.0-3 only); sha256
+  list verified in the parsers prep section; Python grammar pinned by commit.
+  nvim-lsp stays 0.1.0-2; nvim-parsers is 0.1.0-4 (commit 293fdc02 / v0.25.0,
+  sha256-verified sources; python.so build-id changed with identical sources)
+
 * Fri Nov 27 2026 AvalonOS <avalonos@localhost> - 0.1.1-2
+- nvim-parsers is 0.1.0-3 (reproducible rebuild); nvim-lsp stays 0.1.0-2
 - New product version 0.1.1, rebased on released 0.1.0-9 (r8 / tree 608cfda6)
 - Ship Fedora kanshi (packages.inc + session Requires); start it with
   avalonos-kanshi.service under niri.service, not Fedora's kanshi.service
@@ -523,6 +833,15 @@ fi
   code (P-I45); gpu=sw inherits LIBGL_ALWAYS_SOFTWARE for niri-spawned
   clients (QA L-1); treat stopped iwd as fail-closed without D-Bus
   activation (QA L-2)
+- Low-fix round (QA update-center-on-r11-d / port-0.1.1-r12): monitor menu
+  closes on focus loss and paints its own window background (title was
+  hidden by niri's focus border); Braille font for btop (gnu-free-mono-fonts,
+  desktop-tools Requires + packages.inc) and Font Awesome glyphs for the
+  waybar updates and monitors icons; launcher single-instance lock; Update
+  Center refresh expires the cached metadata, so changes made outside it
+  show up, and obsoleted packages are labelled and confirmed; restart
+  notification uses the dunst "default" action (no dmenu); rofi sorts
+  with fzf so "update center" ranks Update Center first
 - nvim-lsp and nvim-parsers stay 0.1.0-2
 
 * Sun Nov 22 2026 AvalonOS <avalonos@localhost> - 0.1.0-9

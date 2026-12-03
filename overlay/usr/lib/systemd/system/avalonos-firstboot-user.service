@@ -6,9 +6,14 @@ Wants=network-online.target
 Before=greetd.service display-manager.service
 Conflicts=plymouth-quit-wait.service
 ConditionPathExists=!/var/lib/avalonos/user-ready
-# Restarts on failure (crash, tty gone): at most 10 starts per 10 minutes.
-StartLimitIntervalSec=600
-StartLimitBurst=10
+# P-M2-011: do not give up tty1 after a start-limit burst. greetd is already
+# gated on ConditionPathExists=/var/lib/avalonos/user-ready (see
+# greetd.service.d/10-avalonos.conf), so the greeter cannot start with setup
+# unfinished. If this unit also hit StartLimitBurst, tty1 would go idle with
+# root possibly still locked and no daily user — no way to log in. Disable
+# the start limit so first-boot setup keeps coming back on tty1 until the
+# FLAG exists. RestartSec avoids a tight crash loop.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -27,8 +32,9 @@ TTYVTDisallocate=no
 TimeoutStartSec=infinity
 # Ctrl-C/Ctrl-D are handled in avalonos-make-user; anything else that makes it
 # fail brings the user screen back instead of leaving tty1 dead.
+RestartPreventExitStatus=78
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 
 [Install]
 WantedBy=graphical.target

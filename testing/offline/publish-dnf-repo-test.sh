@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/rpms"
 printf 'dummy rpm\n' > "$tmp/rpms/foo-1-1.x86_64.rpm"
+printf 'scap fixture\n' > "$tmp/rpms/avalonos-scap-l2-0.1.0-1.noarch.rpm"
 if grep -En '(^|[;&|[:space:]])(git|gh|ssh|curl|pages)([[:space:]]|$)' "$script"; then
   printf 'Unexpected publish command in script\n' >&2; exit 1
 fi
@@ -55,6 +56,7 @@ repo=$tmp/out/repo/44/x86_64
 [[ $(cat "$tmp/createrepo-arg") == */repo/44/x86_64 ]]
 [[ $(cat "$tmp/createrepo-arg") != "$repo" ]]
 [[ -f $repo/foo-1-1.x86_64.rpm && -f $repo/repodata/repomd.xml && ! -e $repo/repodata/repomd.xml.asc ]]
+cmp "$tmp/rpms/avalonos-scap-l2-0.1.0-1.noarch.rpm" "$repo/avalonos-scap-l2-0.1.0-1.noarch.rpm"
 [[ -f $tmp/rpms/foo-1-1.x86_64.rpm && -f $tmp/out/RPM-GPG-KEY-avalonos ]]
 grep -q 'no key ID' "$tmp/stderr"
 "$script" --output "$tmp/signed" --rpms "$tmp/rpms" --releasever 44 --pubkey "$tmp/RPM-GPG-KEY-avalonos" --fingerprint "$key_id" --key-id "$key_id" --dry-run

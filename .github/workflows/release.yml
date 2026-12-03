@@ -75,6 +75,7 @@ jobs:
         # build machine runs scripts/sign-rpms.sh and attaches the signed repo
         # as avalonos-signed-repo.tar to the release for this tag;
         # build-iso.sh verifies it against the pinned public key in keys/.
+        # That tarball must include avalonos-scap-l2 (enforced by build-iso.sh).
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}

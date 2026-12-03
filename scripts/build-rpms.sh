@@ -51,7 +51,16 @@ tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 
 # ---- pinned upstream sources (parsers, language servers) ---------------------
 # Each spec's sources are fetched once into the cache and must match the
 # sha256 list next to it, else the build stops.
-SPECS=(avalonos.spec avalonos-nvim-parsers.spec avalonos-nvim-lsp.spec)
+SPECS=(avalonos.spec avalonos-nvim-parsers.spec avalonos-nvim-lsp.spec avalonos-scap-l2.spec)
+# Prebuilt AvalonOS-SCAP-content artifacts, pinned in packaging/rpm/scap-l2.sha256.
+# openscap-scanner is required for the package %check (oscap ds/xccdf validate).
+command -v oscap >/dev/null || { echo "build-rpms: oscap (Fedora package openscap-scanner) is required to build avalonos-scap-l2" >&2; exit 1; }
+while read -r sum file; do
+    [ -n "${sum:-}" ] && [ -n "${file:-}" ] || continue
+    echo "$sum  $ROOT/packaging/rpm/scap-l2/$file" | sha256sum -c --quiet \
+        || { echo "build-rpms: checksum mismatch: scap-l2/$file" >&2; exit 1; }
+    cp -p "$ROOT/packaging/rpm/scap-l2/$file" "$TOP/SOURCES/"
+done < "$ROOT/packaging/rpm/scap-l2.sha256"
 fetch_pinned() {  # SPEC SHA256FILE
     local spec="$ROOT/packaging/rpm/$1" sums="$ROOT/packaging/rpm/$2" sum file url
     while read -r sum file; do
@@ -67,6 +76,8 @@ fetch_pinned() {  # SPEC SHA256FILE
 }
 fetch_pinned avalonos-nvim-parsers.spec nvim-parsers.sha256
 fetch_pinned avalonos-nvim-lsp.spec nvim-lsp.sha256
+# P-I33: the parsers spec verifies this list in %%prep (Source10).
+cp -p "$ROOT/packaging/rpm/nvim-parsers.sha256" "$TOP/SOURCES/"
 
 # ---- rpmbuild ------------------------------------------------------------------
 for s in "${SPECS[@]}"; do
@@ -87,5 +98,7 @@ find "$REPO" -name '*.rpm' -exec touch -h -d "@$EPOCH" {} +
 if [ "$TEST_BUILD" = 0 ] && compgen -G "$REPO/avalonos-testseed-*" >/dev/null; then
     echo "build-rpms: release build produced avalonos-testseed" >&2; exit 1
 fi
+compgen -G "$REPO/avalonos-scap-l2-*" >/dev/null \
+    || { echo "build-rpms: avalonos-scap-l2 missing from the ISO repo" >&2; exit 1; }
 createrepo_c --quiet --revision "$EPOCH" --set-timestamp-to-revision "$REPO"
 echo "build-rpms: $(find "$REPO" -name '*.rpm' | wc -l) RPMs in $REPO"

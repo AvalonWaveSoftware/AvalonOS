@@ -1,0 +1,51 @@
+#!/bin/bash
+# Create /var/cache/akmods/tmp as 1770, root:akmods when that group exists,
+# otherwise 1770 root:root (machines without the akmods package). Fail closed
+# if the mode or owner cannot be set. Refuse symlink plants (P-L11-011).
+# /tmp is a noexec tmpfs (CIS); this dir is the non-noexec bind source.
+set -euo pipefail
+DIR="${AVALONOS_AKMODS_TMPDIR:-/var/cache/akmods/tmp}"
+PARENT="$(dirname -- "$DIR")"
+
+fail() { echo "akmods-tmpdir-setup: $*" >&2; exit 1; }
+
+[ ! -L "$PARENT" ] || fail "parent $PARENT is a symlink"
+if [ -L "$DIR" ]; then
+    fail "$DIR is a symlink"
+fi
+if [ -e "$DIR" ] && [ ! -d "$DIR" ]; then
+    fail "$DIR exists and is not a directory"
+fi
+
+if [ ! -d "$PARENT" ]; then
+    mkdir -m 0755 -p "$PARENT" || fail "cannot create $PARENT"
+    [ ! -L "$PARENT" ] || fail "parent $PARENT became a symlink"
+    # Only chown a parent we just created; an existing /var/cache/akmods may
+    # be owned by the akmods package.
+    if [ "$(id -u)" = 0 ]; then
+        chown -h root:root "$PARENT" || fail "cannot chown root:root $PARENT"
+        chmod 0755 "$PARENT" || fail "cannot chmod 0755 $PARENT"
+    fi
+fi
+[ -d "$PARENT" ] || fail "parent $PARENT is not a directory"
+
+if [ ! -d "$DIR" ]; then
+    mkdir -m 1770 "$DIR" || fail "cannot create $DIR"
+    [ ! -L "$DIR" ] || fail "$DIR became a symlink"
+fi
+
+# Prefer the akmods group when it exists so the unprivileged build user can
+# mktemp here after BindPaths remaps /tmp. Fail closed: no `|| true`.
+# chown to root requires uid 0 (the systemd unit and hw-setup); non-root
+# invocations (offline tests) still mkdir and chmod 1770 on a dir they own.
+want_group=root
+if getent group akmods >/dev/null 2>&1; then
+    want_group=akmods
+fi
+if [ "$(id -u)" = 0 ]; then
+    chown -h "root:$want_group" "$DIR" || fail "cannot chown root:$want_group $DIR"
+fi
+chmod 1770 "$DIR" || fail "cannot chmod 1770 $DIR"
+[ ! -L "$DIR" ] || fail "$DIR is a symlink"
+mode="$(stat -c '%a' "$DIR")" || fail "cannot stat $DIR"
+[ "$mode" = 1770 ] || fail "expected mode 1770 on $DIR, got $mode"

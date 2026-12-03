@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+workdir=
+replacement=
+cleanup() {
+    if [[ -n "$replacement" ]]; then rm -f -- "$replacement" || true; fi
+    if [[ -n "$workdir" ]]; then rm -rf -- "$workdir" || true; fi
+}
+trap 'exit 0' ERR
+trap cleanup EXIT
+
+workdir=$(mktemp -d)
+cat > "$workdir/banner" <<'BANNER'
+AUTHORIZED USE ONLY
+
+This computer system is for the use of authorized users only.
+Activity on this system may be monitored, recorded, and audited.
+By logging in, you consent to such monitoring and acknowledge
+that you have no expectation of privacy for activity on this system.
+Unauthorized access or use is prohibited and may result in
+disciplinary action and civil or criminal penalties.
+If you are not an authorized user, disconnect now.
+BANNER
+printf '%s\n' '\S' 'Kernel \r on \m (\l)' '' > "$workdir/issue"
+printf '%s\n' '\S' 'Kernel \r on \m (\l)' > "$workdir/issue.net"
+: > "$workdir/motd"
+for kind in issue issue.net motd; do
+    cat "$workdir/$kind" "$workdir/banner" > "$workdir/$kind-combined"
+done
+
+declare -A seen=()
+restore() {
+    local path=$1 kind=$2 target identity
+    [[ -e "$path" ]] || return 0
+    target=$(readlink -f -- "$path")
+    [[ -f "$target" && ! -L "$target" ]] || return 0
+    identity=$(stat -Lc '%d:%i' -- "$target")
+    [[ -z ${seen[$identity]+x} ]] || return 0
+    seen[$identity]=1
+    if cmp -s -- "$target" "$workdir/$kind"; then
+        return 0
+    fi
+    if ! cmp -s -- "$target" "$workdir/banner" && \
+       ! cmp -s -- "$target" "$workdir/$kind-combined"; then
+        echo "avalonos-cis: left $path alone; it is not the AvalonOS banner" >&2
+        return 0
+    fi
+    replacement=$(mktemp "${target%/*}/.avalonos-banner.XXXXXX")
+    cat "$workdir/$kind" > "$replacement"
+    chmod --reference="$target" "$replacement"
+    chown --reference="$target" "$replacement"
+    mv -f -- "$replacement" "$target"
+    replacement=
+    echo "avalonos-cis: restored Fedora default for $path" >&2
+}
+
+restore /usr/lib/issue issue
+restore /etc/issue issue
+restore /usr/lib/issue.net issue.net
+restore /etc/issue.net issue.net
+restore /etc/motd motd
+exit 0

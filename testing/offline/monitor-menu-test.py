@@ -847,6 +847,107 @@ class MonitorMenuCloseTests(unittest.TestCase):
                         popen.assert_not_called()
 
 
+class MonitorMenuPaintTests(unittest.TestCase):
+    """QA L-A: set_app_paintable(True) made GTK skip the CSS window background,
+    so niri's neon focus border showed through and hid the title."""
+
+    def _tree(self):
+        import ast
+        path = ROOT / "overlay/usr/share/AvalonOS/monitor-menu"
+        return ast.parse(path.read_text(), filename=str(path))
+
+    def test_no_set_app_paintable_call(self):
+        import ast
+        calls = [n for n in ast.walk(self._tree())
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                 and n.func.attr == "set_app_paintable"]
+        self.assertEqual(calls, [], "monitor-menu must let GTK paint the window background")
+
+    def test_css_paints_window_and_scrolled_background(self):
+        src = (ROOT / "overlay/usr/share/AvalonOS/monitor-menu").read_text()
+        self.assertIn("background: {BG};", src)
+        self.assertIn("scrolledwindow {{ background: {BG}; }}", src)
+        self.assertIn('label.title {{ color: {NEON}', src)
+
+
+
+class MonitorMenuChromeTests(unittest.TestCase):
+    """Master Chief 2026-11-29: drop kanshi helper copy; thin accent border from palette.env."""
+
+    def setUp(self):
+        self.src = (ROOT / "overlay/usr/share/AvalonOS/monitor-menu").read_text()
+        self.palette = (ROOT / "overlay/usr/share/AvalonOS/palette.env").read_text()
+
+    def test_kanshi_helper_lines_removed(self):
+        self.assertNotIn("Changes are temporary until saved as a kanshi profile", self.src)
+        self.assertNotIn("Writes ~/.config/kanshi/config (0600) and reloads kanshi.", self.src)
+        # The save action itself stays.
+        self.assertIn("Save as kanshi profile", self.src)
+
+    def test_palette_is_read_from_shipped_file(self):
+        self.assertIn("_load_palette", self.src)
+        self.assertIn("palette.env", self.src)
+        # Border colour comes from the ACCENT token, not a hardcoded neon.
+        self.assertIn("border: 2px solid {ACCENT}", self.src)
+        self.assertNotIn("#39FF14", self.src)
+        self.assertIn("AVALONOS_ACCENT=#C2185B", self.palette)
+
+    def test_borders_are_thin_and_use_accent(self):
+        import re
+        # Window chrome: 1 or 2 px accent.
+        self.assertRegex(self.src, r"border:\s*[12]px solid \{ACCENT\}")
+        # Widget outlines are 1px accent, never neon.
+        borders = re.findall(r"border:\s*(\d+)px solid \{(\w+)\}", self.src)
+        self.assertTrue(borders)
+        for width, color in borders:
+            self.assertIn(width, ("1", "2"))
+            self.assertEqual(color, "ACCENT")
+        self.assertNotRegex(self.src, r"border:\s*\d+px solid \{NEON\}")
+
+    def test_niri_does_not_stack_a_neon_focus_ring_on_the_menu(self):
+        kdl = (ROOT / "overlay/etc/niri/config.kdl").read_text()
+        # The AvalonOS-mon rule turns the default 2px neon focus-ring off so
+        # the menu's own 2px accent border is the only chrome.
+        mon = kdl.split('match app-id="^AvalonOS-mon$"')[1].split("window-rule")[0]
+        self.assertIn("focus-ring { off }", mon)
+
+    def test_load_palette_returns_shipped_accent(self):
+        # Execute just the palette helpers against the tree's palette.env.
+        import importlib.machinery, importlib.util, os
+        path = ROOT / "overlay/usr/share/AvalonOS/monitor-menu"
+        # Avoid Gtk import: compile and exec only the helpers by running the
+        # file with a stub gi if needed — _load_palette runs at import, so
+        # point the hook at the tree palette and stub gi.
+        import sys, types
+        gi = types.ModuleType("gi")
+        gi.require_version = lambda *a, **k: None
+        repo = types.ModuleType("gi.repository")
+        class _Dummy:
+            def __getattr__(self, name):
+                return type(name, (), {})
+        repo.Gtk = _Dummy()
+        repo.Gdk = _Dummy()
+        repo.GLib = _Dummy()
+        repo.Pango = _Dummy()
+        sys.modules.setdefault("gi", gi)
+        sys.modules.setdefault("gi.repository", repo)
+        os.environ["AVALONOS_TEST_HOOKS"] = "1"
+        os.environ["AVALONOS_PALETTE_ENV"] = str(ROOT / "overlay/usr/share/AvalonOS/palette.env")
+        os.environ.setdefault("XDG_RUNTIME_DIR", "/tmp")
+        loader = importlib.machinery.SourceFileLoader("avalonos_monitor_menu_palette", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        # monitor-menu also loads monitor-layout; that file is a sibling and has no gi.
+        try:
+            loader.exec_module(mod)
+        except SystemExit:
+            self.fail("palette load exited")
+        self.assertEqual(mod.ACCENT, "#C2185B")
+        self.assertEqual(mod.BG, "#0A1628")
+        self.assertEqual(mod.NEON, "#39FF14")
+        self.assertNotEqual(mod.ACCENT, mod.NEON)
+
+
 def main():
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2).run(suite)

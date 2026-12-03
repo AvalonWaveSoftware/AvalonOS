@@ -1,0 +1,456 @@
+#!/bin/bash
+# Idempotent CIS Workstation L2 apply for AvalonOS.
+# Called from the kickstart %post and from the avalonos-cis RPM %post.
+# Does not set a root password (T1/D7), does not change Bluetooth (T2),
+# does not set a GRUB password (T4), and does not install openssh-server.
+set -euo pipefail
+
+log() { printf 'avalonos-cis-apply: %s\n' "$*"; }
+die() { printf 'avalonos-cis-apply: ERROR: %s\n' "$*" >&2; exit 1; }
+
+
+install_cis_templates() {
+    local src=/usr/share/avalonos/cis dest
+    [ -d "$src" ] || return 0
+    if [ -f "$src/auditd.conf" ]; then
+        install -d -m 0750 /etc/audit
+        # Replace on each apply so keep_logs / T6 recipient (root) stay authoritative.
+        install -m 0640 "$src/auditd.conf" /etc/audit/auditd.conf
+        log "installed /etc/audit/auditd.conf from template"
+    fi
+    if [ -f "$src/faillock.conf" ]; then
+        install -d -m 0755 /etc/security
+        install -m 0644 "$src/faillock.conf" /etc/security/faillock.conf
+        log "installed /etc/security/faillock.conf from template"
+    fi
+    if [ -f "$src/pwhistory.conf" ]; then
+        install -d -m 0755 /etc/security
+        install -m 0644 "$src/pwhistory.conf" /etc/security/pwhistory.conf
+        log "installed /etc/security/pwhistory.conf from template"
+    fi
+}
+
+# --- dnf.conf: OVAL reads /etc/dnf/dnf.conf [main] ---
+ensure_dnf_conf() {
+    local f=/etc/dnf/dnf.conf
+    mkdir -p /etc/dnf
+    if [ ! -f "$f" ]; then
+        printf '[main]\ngpgcheck=1\ninstall_weak_deps=0\n' > "$f"
+        chmod 0644 "$f"
+        log "created $f"
+        return
+    fi
+    awk '
+        BEGIN { gc=0; wd=0; inmain=0 }
+        /^\[main\]/ { inmain=1 }
+        /^\[/ && !/^\[main\]/ { inmain=0 }
+        inmain && /^[[:space:]]*gpgcheck[[:space:]]*=/ { gc=1; print "gpgcheck=1"; next }
+        inmain && /^[[:space:]]*install_weak_deps[[:space:]]*=/ { wd=1; print "install_weak_deps=0"; next }
+        { print }
+        END {
+            if (!gc || !wd) {
+                if (!in_end_main) {}
+            }
+        }
+    ' "$f" > "$f.tmp"
+    # P-I36-011: only treat keys inside [main] as satisfying the policy
+    # (a match in another section must not skip the rewrite).
+    av_dnf_main_has() {
+        awk -v key="$1" -v val="$2" '
+            /^\[main\]/ { inmain=1; next }
+            /^\[/ && !/^\[main\]/ { inmain=0; next }
+            inmain && $0 ~ "^[[:space:]]*" key "[[:space:]]*=[[:space:]]*" val "([[:space:]]|$)" { found=1 }
+            END { exit !found }
+        ' "$f.tmp"
+    }
+    if ! av_dnf_main_has gpgcheck 1 || ! av_dnf_main_has install_weak_deps 0; then
+        awk '
+            BEGIN { gc=0; wd=0 }
+            /^\[main\]/ { print; inmain=1; seenmain=1; next }
+            /^\[/ && !/^\[main\]/ {
+                if (inmain) {
+                    if (!gc) print "gpgcheck=1"
+                    if (!wd) print "install_weak_deps=0"
+                    inmain=0
+                }
+                print; next
+            }
+            inmain && /^[[:space:]]*gpgcheck[[:space:]]*=/ { gc=1; print "gpgcheck=1"; next }
+            inmain && /^[[:space:]]*install_weak_deps[[:space:]]*=/ { wd=1; print "install_weak_deps=0"; next }
+            { print }
+            END {
+                if (!seenmain) {
+                    print "[main]"
+                    inmain=1
+                }
+                if (inmain) {
+                    if (!gc) print "gpgcheck=1"
+                    if (!wd) print "install_weak_deps=0"
+                }
+            }
+        ' "$f" > "$f.tmp"
+    fi
+    mv -f "$f.tmp" "$f"
+    chmod 0644 "$f"
+    log "ensured gpgcheck=1 and install_weak_deps=0 in $f"
+}
+
+# --- login.defs ---
+ensure_login_defs() {
+    local f=/etc/login.defs
+    [ -f "$f" ] || { printf 'UMASK 027\nPASS_MIN_DAYS 1\n' > "$f"; chmod 0644 "$f"; log "created $f"; return; }
+    if grep -qE '^[[:space:]]*UMASK[[:space:]]+' "$f"; then
+        sed -i 's/^[[:space:]]*UMASK[[:space:]].*/UMASK 027/' "$f"
+    else
+        printf '\nUMASK 027\n' >> "$f"
+    fi
+    if grep -qE '^[[:space:]]*PASS_MIN_DAYS[[:space:]]+' "$f"; then
+        sed -i 's/^[[:space:]]*PASS_MIN_DAYS[[:space:]].*/PASS_MIN_DAYS 1/' "$f"
+    else
+        printf 'PASS_MIN_DAYS 1\n' >> "$f"
+    fi
+    log "ensured UMASK 027 and PASS_MIN_DAYS 1 in $f"
+}
+
+# --- umask in /etc/profile and /etc/bashrc (OVAL reads these paths) ---
+ensure_umask_in() {
+    local f="$1"
+    [ -f "$f" ] || { printf 'umask 027\n' > "$f"; chmod 0644 "$f"; log "created $f"; return; }
+    # OVAL (accounts_umask_etc_bashrc) matches every uncommented
+    # "umask NNN", including Fedora's "[ `umask` -eq 0 ] && umask 022".
+    # Use the SSG form so every numeric umask on an uncommented line
+    # becomes 027; do not leave a 022 sitting beside a trailing 027.
+    if grep -qE '^[^#]*\bumask[[:space:]]+[[:digit:]]+' "$f"; then
+        sed -i -E 's/^([^#]*\bumask)[[:space:]]+[[:digit:]]+/\1 027/g' "$f"
+    fi
+    if ! grep -qE '^[^#]*\bumask[[:space:]]+027\b' "$f"; then
+        printf '\numask 027\n' >> "$f"
+    fi
+    log "ensured umask 027 in $f"
+}
+
+# --- empty su group "cis" (var_pam_wheel_group_for_su=cis); wheel stays for sudo ---
+ensure_cis_group() {
+    if ! getent group cis >/dev/null 2>&1; then
+        groupadd -r cis
+        log "created empty group cis"
+    fi
+    # Do not add users. If someone is in it, leave membership (do not silently strip) but warn.
+    local members
+    members="$(getent group cis | awk -F: '{print $4}')"
+    if [ -n "$members" ]; then
+        log "WARNING: group cis is not empty ($members); ensure_pam_wheel_group_empty will fail until members are removed"
+    fi
+}
+
+# --- authselect + pam_wheel in su ---
+ensure_authselect() {
+    if ! command -v authselect >/dev/null 2>&1; then
+        log "authselect not installed; skipping (package must be present on the installed system)"
+        return 0
+    fi
+    # OVAL accounts_password_pam_modules_in_authselect_profile reads
+    # /etc/authselect/<profile>/system-auth. The stock "local" profile
+    # lives under /usr/share/authselect/default/local, so a first line
+    # of "local" in authselect.conf does not resolve. A custom profile
+    # based on local (not sssd: we do not pull in sssd) puts the
+    # templates at /etc/authselect/custom/avalonos/.
+    if [ ! -d /etc/authselect/custom/avalonos ]; then
+        authselect create-profile avalonos -b local
+        log "created authselect profile custom/avalonos based on local"
+    fi
+    # --force is required so an upgrade re-applies the CIS profile. It
+    # overwrites a custom or SSSD-selected profile; that is accepted for
+    # this single-user desktop (P-I36-011). See docs/USER-IMPACT.md.
+    authselect select custom/avalonos with-faillock with-pwhistory without-nullok --force
+    log "authselect select custom/avalonos with-faillock with-pwhistory without-nullok"
+
+    # su: require membership of the empty cis group (not wheel).
+    # OVAL wants an uncommented "auth required pam_wheel.so ... use_uid"
+    # plus group=cis. Do not uncomment the "sufficient ... trust" line,
+    # and do not append group=cis only on comments.
+    local su=/etc/pam.d/su
+    if [ -f "$su" ]; then
+        if ! grep -qE '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so[[:space:]].*use_uid' "$su" ||
+           ! grep -qE '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so[[:space:]].*group=cis' "$su"; then
+            python3 - "$su" <<'PY'
+import re, sys
+path = sys.argv[1]
+lines = open(path).read().splitlines(keepends=True)
+wanted = "auth\trequired\tpam_wheel.so use_uid group=cis\n"
+req = re.compile(r"^\s*auth\s+required\s+pam_wheel\.so\b")
+out, added = [], False
+for line in lines:
+    if req.match(line):
+        out.append(wanted)
+        added = True
+    else:
+        out.append(line)
+if not added:
+    inserted = False
+    new = []
+    for line in out:
+        new.append(line)
+        if (not inserted) and re.match(r"^\s*auth\s+", line) and "pam_rootok" in line:
+            new.append(wanted)
+            inserted = True
+    if not inserted:
+        new.append(wanted)
+    out = new
+open(path, "w").writelines(out)
+PY
+            log "configured pam_wheel.so use_uid group=cis in $su"
+        fi
+    fi
+
+    # Remove nullok in the custom profile templates (durable) and in the
+    # generated files without breaking authselect symlinks (plain sed -i would).
+    local prof=/etc/authselect/custom/avalonos
+    local changed=0
+    for f in "$prof/system-auth" "$prof/password-auth" /etc/pam.d/system-auth /etc/pam.d/password-auth; do
+        [ -e "$f" ] || continue
+        if grep -q 'nullok' "$f"; then
+            sed -i --follow-symlinks -E 's/[[:space:]]+nullok//g' "$f"
+            log "removed nullok from $f"
+            changed=1
+        fi
+    done
+    if [ "$changed" -eq 1 ] && [ -d "$prof" ]; then
+        authselect apply-changes --force >/dev/null 2>&1 || authselect select custom/avalonos with-faillock with-pwhistory without-nullok --force
+        log "authselect apply-changes after nullok strip"
+    fi
+}
+
+ensure_useradd_inactive() {
+    if command -v useradd >/dev/null 2>&1; then
+        useradd -D -f 45 >/dev/null
+        log "useradd INACTIVE=45"
+    fi
+}
+
+ensure_crypto_policy() {
+    if command -v update-crypto-policies >/dev/null 2>&1; then
+        update-crypto-policies --set DEFAULT:NO-SSHCBC:NO-SSHWEAKCIPHERS:NO-SSHWEAKMACS:NO-WEAKMAC
+        log "update-crypto-policies DEFAULT:NO-SSHCBC:NO-SSHWEAKCIPHERS:NO-SSHWEAKMACS:NO-WEAKMAC"
+    else
+        log "update-crypto-policies not installed; skipping"
+    fi
+}
+
+ensure_postfix() {
+    local f=/etc/postfix/main.cf
+    [ -d /etc/postfix ] || return 0
+    [ -f "$f" ] || touch "$f"
+    if grep -qE '^[[:space:]]*inet_interfaces[[:space:]]*=' "$f"; then
+        sed -i 's/^[[:space:]]*inet_interfaces[[:space:]]*=.*/inet_interfaces = loopback-only/' "$f"
+    else
+        printf '\ninet_interfaces = loopback-only\n' >> "$f"
+    fi
+    if grep -qE '^[[:space:]]*mynetworks_style[[:space:]]*=' "$f"; then
+        sed -i 's/^[[:space:]]*mynetworks_style[[:space:]]*=.*/mynetworks_style = host/' "$f"
+    else
+        printf 'mynetworks_style = host\n' >> "$f"
+    fi
+    if grep -qE '^[[:space:]]*relayhost[[:space:]]*=' "$f"; then
+        sed -i '/^[[:space:]]*relayhost[[:space:]]*=/d' "$f"
+    fi
+    log "postfix loopback-only, mynetworks_style=host, no relayhost"
+}
+
+# M-1 file_permissions_cron_* / _crontab. cronie and crontabs own these;
+# the avalonos-cis %triggerin re-applies the modes after their upgrades.
+ensure_cron_perms() {
+    local path
+    for path in /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.monthly /etc/cron.weekly; do
+        [ -e "$path" ] || continue
+        chown root:root "$path"
+        chmod 0700 "$path"
+    done
+    if [ -e /etc/crontab ]; then
+        chown root:root /etc/crontab
+        chmod 0600 /etc/crontab
+    fi
+    log "cron.d/daily/hourly/monthly/weekly 0700, crontab 0600"
+}
+
+ensure_aide_audit_tools() {
+    # M-1 aide_check_audit_tools: Fedora's /etc/aide.conf has no include of
+    # /etc/aide.conf.d, and the SSG check reads /etc/aide.conf itself.
+    local f=/etc/aide.conf src=/etc/aide.conf.d/50-avalonos-audit-tools.conf
+    [ -f "$f" ] && [ -f "$src" ] || return 0
+    # Replace our block to keep it current and avoid duplicates. Build the
+    # result in a temporary file and only rewrite aide.conf if it changed,
+    # so repeated runs are byte-for-byte idempotent.
+    local tmp
+    tmp=$(mktemp "$f.avalonos.XXXXXX")
+    {
+        sed '/^# BEGIN AvalonOS CIS audit tools$/,/^# END AvalonOS CIS audit tools$/d' "$f"
+        printf '# BEGIN AvalonOS CIS audit tools\n'
+        grep -v -e '^#' -e '^[[:space:]]*$' "$src" || :
+        printf '# END AvalonOS CIS audit tools\n'
+    } > "$tmp"
+    if cmp -s "$tmp" "$f"; then
+        rm -f "$tmp"
+    else
+        chmod --reference="$f" "$tmp" && chown --reference="$f" "$tmp"
+        mv -f "$tmp" "$f"
+        log "updated AvalonOS audit tools block in $f"
+    fi
+}
+
+# M-1 accounts_password_set_min_life_existing (root min age was -1).
+ensure_password_min_days() {
+    local name hash minimum
+    while IFS=: read -r name hash _ minimum _; do
+        # Root is included even if locked; other accounts require a usable hash.
+        if [ "$name" != root ]; then
+            # Skip accounts without a usable password (empty, locked or disabled).
+            case "$hash" in ''|'!'*|'*'*) continue ;; esac
+        fi
+        case "$minimum" in ''|*[!0-9]*) chage -m 1 "$name" ;;
+            *) if [ "$minimum" -lt 1 ]; then chage -m 1 "$name"; fi ;;
+        esac
+    done < /etc/shadow
+}
+
+# M-1 journald_disable_forward_to_syslog: the SSG check reads only
+# /etc/systemd/journald.conf (Fedora 44 ships none; the drop-in stays).
+ensure_journald_main() {
+    local f=/etc/systemd/journald.conf
+    install -d -m 0755 /etc/systemd
+    if [ ! -f "$f" ]; then
+        printf '[Journal]\nForwardToSyslog=no\n' > "$f"
+        chmod 0644 "$f"
+    elif grep -qE '^[[:space:]]*ForwardToSyslog[[:space:]]*=' "$f"; then
+        sed -i -E 's/^[[:space:]]*ForwardToSyslog[[:space:]]*=.*/ForwardToSyslog=no/' "$f"
+    elif grep -q '^\[Journal\]' "$f"; then
+        sed -i '/^\[Journal\]/a ForwardToSyslog=no' "$f"
+    else
+        printf '\n[Journal]\nForwardToSyslog=no\n' >> "$f"
+    fi
+    log "ensured ForwardToSyslog=no in $f"
+}
+
+# M-1 accounts_password_pam_*: the SSG checks read /etc/security/pwquality.conf
+# only; mirror the 50-avalonos.conf drop-in values there.
+ensure_pwquality_main() {
+    local f=/etc/security/pwquality.conf key value
+    [ -f "$f" ] || return 0
+    while IFS='=' read -r key value; do
+        key=${key//[[:space:]]/}
+        [ -n "$key" ] || continue
+        sed -i -E "/^[[:space:]]*${key}([[:space:]]|=|$)/d" "$f"
+        if [ -n "$value" ]; then
+            printf '%s = %s\n' "$key" "${value//[[:space:]]/}" >> "$f"
+        else
+            printf '%s\n' "$key" >> "$f"
+        fi
+    done <<'EOF'
+minlen=14
+difok=2
+maxrepeat=3
+maxsequence=3
+dictcheck=1
+enforce_for_root
+EOF
+}
+
+ensure_cron_at_allow() {
+    install -d -m 0755 /etc
+    printf 'root\n' > /etc/cron.allow
+    chmod 0600 /etc/cron.allow
+    printf 'root\n' > /etc/at.allow
+    chmod 0600 /etc/at.allow
+    rm -f /etc/cron.deny /etc/at.deny
+    log "wrote /etc/cron.allow and /etc/at.allow (root only); removed deny files"
+}
+
+ensure_firewalld_loopback() {
+    if command -v firewall-offline-cmd >/dev/null 2>&1; then
+        firewall-offline-cmd --zone=trusted --add-interface=lo 2>/dev/null || \
+            firewall-offline-cmd --zone=trusted --add-interface=lo
+        log "firewall-offline-cmd: lo in trusted zone"
+    elif command -v firewall-cmd >/dev/null 2>&1; then
+        firewall-cmd --permanent --zone=trusted --add-interface=lo || true
+        log "firewall-cmd: lo in trusted zone (permanent)"
+    else
+        log "firewalld not installed; skipping loopback trust"
+    fi
+}
+
+ensure_services() {
+    # Enable/disable units if systemd is available. Do not touch bluetooth.
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl enable auditd.service 2>/dev/null || log "could not enable auditd (may not be installed yet)"
+        systemctl enable crond.service 2>/dev/null || log "could not enable crond"
+        systemctl enable postfix.service 2>/dev/null || log "could not enable postfix"
+        systemctl disable systemd-journal-remote.socket 2>/dev/null || true
+        systemctl disable systemd-journal-remote.service 2>/dev/null || true
+        systemctl disable systemd-journal-upload.service 2>/dev/null || true
+        systemctl mask systemd-journal-remote.socket systemd-journal-remote.service systemd-journal-upload.service 2>/dev/null || log "could not mask journal remote units"
+        log "enabled auditd, crond, postfix; journal remote units masked"
+    fi
+}
+
+ensure_watch_paths() {
+    mkdir -p /etc/selinux /usr/share/selinux /etc/NetworkManager/system-connections \
+             /etc/sudoers.d /etc/pam.d /run/faillock /etc/security
+    mkdir -p /etc/sysconfig
+    touch /etc/sysconfig/network
+    touch /etc/security/opasswd /etc/pam.conf /etc/hostname /etc/hosts \
+          /var/log/lastlog /var/log/btmp /var/log/wtmp /var/log/sudo.log
+    chmod 0600 /etc/security/opasswd 2>/dev/null || true
+    chmod 0600 /var/log/sudo.log 2>/dev/null || true
+}
+
+ensure_storage_conf() {
+    # Belt-and-suspenders if a containers-storage build ignores drop-ins.
+    local f=/etc/containers/storage.conf
+    [ -d /etc/containers ] || return 0
+    if [ -f "$f" ] && grep -q 'mount_program' "$f"; then
+        log "storage.conf already mentions mount_program"
+        return 0
+    fi
+    # Drop-in is shipped; nothing else required when the file is absent (vendor default + drop-in).
+    log "containers storage drop-in is shipped at /etc/containers/storage.conf.d/50-avalonos-cis.conf"
+}
+
+install_cis_templates
+ensure_dnf_conf
+ensure_login_defs
+ensure_password_min_days
+ensure_pwquality_main
+ensure_aide_audit_tools
+ensure_journald_main
+ensure_umask_in /etc/profile
+# Fedora uses /etc/bashrc; some images only have /etc/bash.bashrc.
+if [ -f /etc/bashrc ]; then
+    ensure_umask_in /etc/bashrc
+elif [ -f /etc/bash.bashrc ]; then
+    ensure_umask_in /etc/bash.bashrc
+else
+    ensure_umask_in /etc/bashrc
+fi
+ensure_cis_group
+ensure_authselect
+ensure_useradd_inactive
+ensure_crypto_policy
+ensure_postfix
+ensure_cron_at_allow
+ensure_cron_perms
+ensure_firewalld_loopback
+ensure_services
+# A blocklist prevents future loads but does not remove a module already loaded.
+# Fedora 44 builds can in (CONFIG_CAN=y); /sys/module/can exists for builtins
+# and modprobe -r cannot unload them. Only try if it is a loaded module.
+if command -v modprobe >/dev/null 2>&1 && awk '$1=="can"{found=1} END{exit !found}' /proc/modules 2>/dev/null; then
+    modprobe -r can 2>/dev/null || log "could not unload can; it may be in use"
+fi
+ensure_watch_paths
+ensure_storage_conf
+
+if [ -x /usr/libexec/avalonos/avalonos-audit-refresh ]; then
+    /usr/libexec/avalonos/avalonos-audit-refresh || log "audit-refresh returned $?"
+fi
+
+log "done"

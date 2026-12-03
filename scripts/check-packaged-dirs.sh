@@ -21,15 +21,29 @@ os_owned() {
             return 0 ;;
         /usr/lib/systemd|/usr/lib/systemd/system|/usr/lib/systemd/user|/usr/lib/systemd/system-preset|/usr/lib/udev|/usr/lib/udev/rules.d)
             return 0 ;;
-        /usr/lib/environment.d|/usr/lib/NetworkManager|/usr/lib/NetworkManager/conf.d|/usr/lib/sysctl.d)
+        /usr/lib/environment.d|/usr/lib/NetworkManager|/usr/lib/NetworkManager/conf.d|/usr/lib/sysctl.d|/usr/lib/tmpfiles.d)
             return 0 ;;
         /etc|/etc/pki|/etc/pki/rpm-gpg|/etc/yum.repos.d|/etc/xdg|/etc/systemd|/etc/systemd/system|/etc/systemd/user)
             return 0 ;;
-        /etc/profile.d|/etc/skel|/etc/greetd)
+        /etc/profile.d|/etc/skel|/etc/greetd|/etc/pam.d|/etc/dnf|/etc/firefox)
+            return 0 ;;
+        /etc/modprobe.d|/etc/sysctl.d|/etc/sudoers.d|/etc/cron.d|/etc/security|/etc/security/limits.d|/etc/security/pwquality.conf.d)
+            return 0 ;;
+        /etc/audit|/etc/audit/rules.d|/etc/aide.conf.d|/etc/systemd/coredump.conf.d|/etc/systemd/journald.conf.d)
+            return 0 ;;
+        /etc/containers|/etc/containers/storage.conf.d|/etc/crypto-policies|/etc/crypto-policies/policies|/etc/crypto-policies/policies/modules)
+            return 0 ;;
+        # filesystem owns /run and /var/log; packages may %ghost paths under
+        # them (with a tmpfiles.d snippet) but must not claim the parents.
+        /var|/var/cache|/var/cache/akmods|/var/log|/run)
             return 0 ;;
         /usr/share/wayland-sessions|/usr/share/color-schemes|/usr/share/qt6ct|/usr/share/qt6ct/colors)
             return 0 ;;
-        /usr/share/rofi|/usr/share/rofi/themes|/usr/share/nvim|/usr/share/licenses|/usr/share/doc)
+        /usr/share/rofi|/usr/share/rofi/themes|/usr/share/nvim|/usr/share/nvim/site/plugin|/usr/share/licenses|/usr/share/doc|/usr/share/xml|/usr/share/xml/scap|/usr/share/xml/scap/ssg)
+            return 0 ;;
+        # filesystem owns applications/; polkit (required by
+        # avalonos-update-center) owns polkit-1/rules.d.
+        /usr/share/applications|/usr/share/polkit-1|/usr/share/polkit-1/rules.d|/usr/share/dnf5|/usr/share/dnf5/libdnf.conf.d)
             return 0 ;;
         *)
             return 1 ;;
@@ -67,7 +81,7 @@ expand_macros() {
 
 check_rpm() {
     local rpm="$1" fail=0 path mode name
-    local -A owned=()
+    local -a owned=()
     local -a files=()
     if ! command -v rpm >/dev/null 2>&1; then
         echo "check-packaged-dirs: SKIP $rpm (rpm not installed)" >&2
@@ -82,15 +96,22 @@ check_rpm() {
         [ -n "$path" ] || continue
         files+=("$path")
         case "$mode" in
-            4*|d*) owned["$path"]=1 ;;
+            4*|d*) owned+=("$path") ;;
         esac
     done < <(rpm -qp --nosignature --qf '[%{FILEMODES:octal}\t%{FILENAMES}\n]' "$rpm" 2>/dev/null)
 
     # Also treat a trailing-slash name in the file list as a directory.
     for path in "${files[@]}"; do
         case "$path" in
-            */) owned["${path%/}"]=1 ;;
+            */) owned+=("${path%/}") ;;
         esac
+    done
+
+    for path in "${owned[@]}"; do
+        if os_owned "$path"; then
+            echo "check-packaged-dirs: FAIL $name owns Fedora-owned directory $path ($rpm)" >&2
+            fail=1
+        fi
     done
 
     for path in "${files[@]}"; do
@@ -102,7 +123,11 @@ check_rpm() {
             if os_owned "$p"; then
                 break
             fi
-            if [ -z "${owned[$p]+x}" ]; then
+            local found=0 dir
+            for dir in "${owned[@]}"; do
+                if [ "$dir" = "$p" ]; then found=1; break; fi
+            done
+            if [ "$found" -eq 0 ]; then
                 echo "check-packaged-dirs: FAIL $rpm does not own directory $p (needed for $path)" >&2
                 fail=1
                 break
@@ -149,6 +174,9 @@ MACROS = {
     "%{_prefix}": "/usr",
     "%{_bindir}": "/usr/bin",
     "%{_libexecdir}": "/usr/libexec",
+    "%{_libdir}": "/usr/lib64",
+    "%{_tmpfilesdir}": "/usr/lib/tmpfiles.d",
+    "%{_localstatedir}": "/var",
     "%{_datadir}": "/usr/share",
     "%{_userunitdir}": "/usr/lib/systemd/user",
     "%{_unitdir}": "/usr/lib/systemd/system",
@@ -166,14 +194,26 @@ OS_OWNED = {
     "/usr/lib/systemd/system-preset",
     "/usr/lib/udev", "/usr/lib/udev/rules.d",
     "/usr/lib/environment.d", "/usr/lib/NetworkManager", "/usr/lib/NetworkManager/conf.d",
-    "/usr/lib/sysctl.d",
+    "/usr/lib/sysctl.d", "/usr/lib/tmpfiles.d",
     "/etc", "/etc/pki", "/etc/pki/rpm-gpg", "/etc/yum.repos.d", "/etc/xdg",
     "/etc/systemd", "/etc/systemd/system", "/etc/systemd/user",
-    "/etc/profile.d", "/etc/skel", "/etc/greetd",
+    "/etc/profile.d", "/etc/skel", "/etc/greetd", "/etc/pam.d", "/etc/dnf",
+    "/etc/firefox",
+    "/etc/modprobe.d", "/etc/sysctl.d", "/etc/sudoers.d", "/etc/cron.d",
+    "/etc/security", "/etc/security/limits.d", "/etc/security/pwquality.conf.d",
+    "/etc/audit", "/etc/audit/rules.d", "/etc/aide.conf.d",
+    "/etc/systemd/coredump.conf.d", "/etc/systemd/journald.conf.d",
+    "/etc/containers", "/etc/containers/storage.conf.d",
+    "/etc/crypto-policies", "/etc/crypto-policies/policies",
+    "/etc/crypto-policies/policies/modules",
+    "/var", "/var/cache", "/var/cache/akmods", "/var/log", "/run",
     "/usr/share/wayland-sessions", "/usr/share/color-schemes",
     "/usr/share/qt6ct", "/usr/share/qt6ct/colors",
     "/usr/share/rofi", "/usr/share/rofi/themes",
-    "/usr/share/nvim", "/usr/share/licenses", "/usr/share/doc",
+    "/usr/share/nvim", "/usr/share/nvim/site/plugin", "/usr/share/licenses", "/usr/share/doc",
+    "/usr/share/xml", "/usr/share/xml/scap", "/usr/share/xml/scap/ssg",
+    "/usr/share/applications", "/usr/share/polkit-1", "/usr/share/polkit-1/rules.d",
+    "/usr/share/dnf5", "/usr/share/dnf5/libdnf.conf.d",
 }
 
 def expand(s: str) -> str:
@@ -184,34 +224,37 @@ def expand(s: str) -> str:
 def os_owned(p: str) -> bool:
     return p in OS_OWNED
 
-text = spec_path.read_text()
-# Drop %if/%endif blocks for testseed when reading required dirs of the
-# always-built packages: keep lines, but skip a %files testseed section.
+# Parse every spec, retaining package identity for ownership diagnostics.
 sections = []
-cur = None
-cond_skip = False
-for raw in text.splitlines():
-    line = raw.strip()
-    if line.startswith("%if"):
-        # only the testseed gate is used at the end of this spec
-        if "testseed" in line:
-            cond_skip = True
-        continue
-    if line.startswith("%endif"):
-        cond_skip = False
-        continue
-    if cond_skip:
-        continue
-    if line.startswith("%files"):
-        cur = []
-        sections.append(cur)
-        continue
-    if line.startswith("%changelog") or line.startswith("%package") or line.startswith("%post") or line.startswith("%pre") or line.startswith("%description") or line.startswith("%install") or line.startswith("%prep") or line.startswith("%build"):
-        cur = None
-        continue
-    if cur is None or not line or line.startswith("#"):
-        continue
-    cur.append(line)
+for spec in sorted(spec_path.parent.glob("*.spec")):
+    text = spec.read_text()
+    name_line = next((line for line in text.splitlines() if line.startswith("Name:")), "")
+    base_name = name_line.partition(":")[2].strip() or spec.stem
+    local_macros = dict(MACROS)
+    for raw in text.splitlines():
+        parts = raw.strip().split(None, 2)
+        if len(parts) == 3 and parts[0] in ("%global", "%define"):
+            value = parts[2]
+            for k, v in local_macros.items():
+                value = value.replace(k, v)
+            local_macros["%{" + parts[1] + "}"] = value
+    cur = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("%files") and (len(line) == 6 or line[6].isspace()):
+            args = line.split()[1:]
+            package = base_name
+            if args:
+                package = args[1] if args[0] == "-n" and len(args) > 1 else base_name + "-" + args[0]
+            cur = (package, local_macros, [])
+            sections.append(cur)
+            continue
+        if line.startswith(("%changelog", "%package", "%post", "%pre", "%description", "%install", "%prep", "%build", "%check")):
+            cur = None
+            continue
+        if cur is None or not line or line.startswith(("#", "%if", "%else", "%endif")):
+            continue
+        cur[2].append(line)
 
 owned_dirs = set()
 recursive_dirs = set()
@@ -246,7 +289,7 @@ def expand_glob(path: str):
     ov = overlay_abs(base)
     if ov.exists() or ov.is_symlink():
         yield base, ov.is_dir()
-        if rec and ov.is_dir():
+        if ov.is_dir() and not ov.is_symlink():
             for dirpath, dirnames, filenames in os.walk(ov, followlinks=False):
                 rel = "/" + str(Path(dirpath).relative_to(overlay))
                 yield rel, True
@@ -256,7 +299,8 @@ def expand_glob(path: str):
     # Generated at %install (not in overlay): still a payload path.
     yield base, rec
 
-for sec in sections:
+violations = set()
+for package, local_macros, sec in sections:
     for line in sec:
         flags = line.split()
         if not flags:
@@ -266,16 +310,22 @@ for sec in sections:
         is_dir_flag = any(t == "%dir" for t in flags[:-1]) or path_tok.startswith("%dir")
         if path_tok.startswith("%dir"):
             path_tok = flags[-1] if len(flags) > 1 and flags[0] == "%dir" else path_tok.split(None, 1)[-1]
-        path = expand(path_tok)
+        path = path_tok
+        for k, v in local_macros.items():
+            path = path.replace(k, v)
         rec = path.endswith("/")
         if is_dir_flag:
-            mark_dir(expand(path), recursive=False)
+            mark_dir(path, recursive=False)
+            if os_owned(path.rstrip("/")):
+                violations.add((package, path.rstrip("/")))
             continue
         for p, is_dir in expand_glob(path):
             if not p.startswith("/"):
                 continue
             if is_dir or rec or p.endswith("/"):
-                mark_dir(p, recursive=rec or path.endswith("/"))
+                mark_dir(p, recursive=rec or is_dir)
+                if os_owned(p.rstrip("/")):
+                    violations.add((package, p.rstrip("/")))
             else:
                 payload_files.append(p)
 
@@ -310,6 +360,9 @@ def is_owned(d: str) -> bool:
     return False
 
 fail = 0
+for package, path in sorted(violations):
+    print(f"check-packaged-dirs: FAIL {package} owns Fedora-owned directory {path}", file=sys.stderr)
+    fail = 1
 needed = set()
 for f in payload_files:
     if not f.startswith("/"):

@@ -1,6 +1,7 @@
 #!/bin/sh
 # AvalonOS TUI greeter. stdout must stay on the VT.
 # Palette 0=navy 10=neon 5=accent 15=fg after avalonos-console-setup.
+# --greeting shows the AvalonOS name; tuigreet forbids combining it with --issue (the login banner was dropped from CIS).
 exec /usr/bin/tuigreet \
     --time \
     --time-format '%a %b %d   %H:%M' \

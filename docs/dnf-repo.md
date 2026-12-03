@@ -35,3 +35,6 @@ After reviewing the staged directory, QA publishes it to Pages using their
 existing process outside this script. The script only writes local files; it
 never enables Pages or pushes changes. TEST builds must not be published to the
 production Pages URL.
+
+The same signed AvalonOS repo publishes `avalonos-scap-l2` SCAP content.
+New package versions are picked up by `sudo dnf upgrade` and the Update Center.

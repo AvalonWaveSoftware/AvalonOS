@@ -1,0 +1,46 @@
+#!/usr/bin/python3
+"""Notify about a pending restart; never perform one."""
+import json
+import os
+import subprocess
+
+
+def main():
+    dnf, notify, launch = "/usr/bin/dnf5", "/usr/bin/notify-send", "/usr/bin/avalonos-update-center-launch"
+    if os.environ.get("AVALONOS_TEST_HOOKS") == "1":
+        dnf = os.environ.get("AVALONOS_DNF5") or dnf
+        notify = os.environ.get("AVALONOS_NOTIFY_SEND") or notify
+        launch = os.environ.get("AVALONOS_LAUNCH") or launch
+    try:
+        result = subprocess.run([dnf, "-q", "--disablerepo=*", "needs-restarting", "--json"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        # dnf5 needs-restarting exits 1 when a restart is needed (DNF 4 -r
+        # compatible); anything else is an error. The JSON decides.
+        if result.returncode not in (0, 1):
+            return
+        data = json.loads(result.stdout)
+        entries = data if isinstance(data, list) else [data]
+        matches = [e for e in entries if isinstance(e, dict) and e.get("type") == "reboot" and e.get("reboot_required") is True]
+        if not matches:
+            return
+        packages = []
+        for e in matches:
+            p = e.get("packages", [])
+            if isinstance(p, list):
+                for item in p:
+                    name = item if isinstance(item, str) else item.get("name") if isinstance(item, dict) else None
+                    if isinstance(name, str) and name.strip():
+                        packages.append(name.strip())
+        summary = ", ".join(packages) if packages else "Updated packages"
+        action = subprocess.run([notify, "--app-name=AvalonOS Update Center", "--urgency=normal",
+                                 "--action=default=Open Update Center", "--wait", "Restart required",
+                                 summary + "; restart when convenient. AvalonOS never restarts automatically."],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        if action.returncode == 0 and action.stdout.decode("utf-8", "replace").strip() == "default":
+            os.execv(launch, [launch])
+    except (OSError, ValueError, TypeError):
+        return
+
+
+if __name__ == "__main__":
+    main()

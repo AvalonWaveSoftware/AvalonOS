@@ -1201,6 +1201,10 @@ class NetWin(Gtk.Window):
             b = Gtk.Button(label=label)
             b.connect("clicked", lambda _w, f=fn: f())
             box.pack_start(b, False, False, 0)
+        self.home_status = Gtk.Label(label="")
+        self.home_status.set_xalign(0)
+        self.home_status.set_line_wrap(True)
+        box.pack_start(self.home_status, False, False, 0)
         return box
 
     def _wifi_page(self):
@@ -1787,8 +1791,7 @@ class NetWin(Gtk.Window):
         Gtk.main_quit()
 
     def bluetooth(self):
-        spawn("blueman-manager")
-        Gtk.main_quit()
+        self.home_status.set_text("Bluetooth is disabled by policy")
 
     def copy_ip(self):
         ip = ipv4()

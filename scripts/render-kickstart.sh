@@ -4,8 +4,14 @@
 #   render-kickstart.sh --erase-all OUT     /ks-erase-all.cfg (ERASES ALL DISKS entry only)
 # - AUTH     -> "rootpw --lock" (no user line, no hash: the user is created at
 #               first boot; decision 2026-11-14 9:40 CT)
-# - STORAGE  -> default: %include of the picker's output; erase-all: static lines
-# - PRE      -> default: %pre running kickstart/avalonos-diskpick.sh; erase-all: none
+# - STORAGE  -> default: %include of the picker's output; erase-all: static
+#               zerombr + clearpart --all --initlabel, then %include of the
+#               output of its non-interactive %pre
+# - PRE      -> default: %pre running kickstart/avalonos-diskpick.sh; erase-all:
+#               %pre running kickstart/avalonos-erase-all-pre.sh. Both inline
+#               kickstart/avalonos-storage-layout.sh (explicit CIS LVM layout,
+#               no autopart; CLI block stripped) and kickstart/avalonos-lsblk.sh
+#               (lsblk -P parser)
 # - PACKAGES -> kickstart/packages.inc (comments and blank lines dropped)
 # - INSTGUARD -> both: first %pre, kickstart/avalonos-instguard.sh plus the
 #               sha256 manifest of /avalonos/updates.img (P-M1r)
@@ -26,11 +32,21 @@ case "$TEST_BUILD" in 0|1) ;; *) echo "render-kickstart: AVALONOS_TEST_BUILD mus
 # shellcheck source=scripts/avalonos-keys.sh
 . "$ROOT/scripts/avalonos-keys.sh"   # AV_KEY_NAME / AV_KEY_PIN for this build kind (P-L11)
 SEED_RE='avalonos[.-]testseed|AVTESTSEED|testseed-user'
-BOOTARGS='rhgb quiet'
+BOOTARGS='rhgb quiet audit=1 audit_backlog_limit=8192'
 AV_PACKAGES="$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/kickstart/packages.inc")"
+# Explicit CIS LVM layout generator (replaces autopart), inlined into both %pre
+# scripts: shebang, "set" line and the CLI test block are dropped.
+AV_LAYOUT="$(sed -e '1{/^#!/d}' -e '/^set -uo pipefail$/d' -e '/^# AV-CLI-BEGIN/,/^# AV-CLI-END/d' "$ROOT/kickstart/avalonos-storage-layout.sh")"
+AV_LSBLK="$(sed -e '1{/^#!/d}' "$ROOT/kickstart/avalonos-lsblk.sh")"
+grep -q '^avalonos_layout()' <<<"$AV_LAYOUT" && ! grep -q 'BASH_SOURCE' <<<"$AV_LAYOUT" \
+    || { echo "render-kickstart: storage layout generator missing or CLI block not stripped" >&2; exit 1; }
+grep -q '^av_lsblk_eligible()' <<<"$AV_LSBLK" \
+    || { echo "render-kickstart: lsblk parser helper missing" >&2; exit 1; }
 if [ "$mode" = interactive ]; then
     AV_STORAGE='%include /tmp/avalonos-storage.ks'
     AV_PRE="$(printf '%s\n' '%pre --interpreter=/usr/bin/bash --erroronfail --log=/tmp/avalonos-diskpick.log'
+              printf '%s\n' "$AV_LAYOUT"
+              printf '%s\n' "$AV_LSBLK"
               sed '1{/^#!/d}' "$ROOT/kickstart/avalonos-diskpick.sh"
               printf '%s\n' '%end')"
 else
@@ -38,9 +54,13 @@ else
         '# ERASES ALL DISKS (menu entry "AUTOMATIC INSTALL - ERASES ALL DISKS" only).' \
         'zerombr' \
         'clearpart --all --initlabel' \
-        'autopart --type=lvm' \
-        "bootloader --location=mbr --timeout=5 --append=\"$BOOTARGS\"")"
-    AV_PRE='# (no %pre: the erase-all kickstart has no disk picker)'
+        '# CIS LVM layout and bootloader line: written by the erase-all %pre below.' \
+        '%include /tmp/avalonos-storage.ks')"
+    AV_PRE="$(printf '%s\n' '%pre --interpreter=/usr/bin/bash --erroronfail --log=/tmp/avalonos-erase-all.log'
+              printf '%s\n' "$AV_LAYOUT"
+              printf '%s\n' "$AV_LSBLK"
+              sed '1{/^#!/d}' "$ROOT/kickstart/avalonos-erase-all-pre.sh"
+              printf '%s\n' '%end')"
 fi
 # %post signature verifier, written to /root by the main %post (P-M1).
 grep -qx 'AVALONOS_SIGCHECK_EOF' "$ROOT/kickstart/avalonos-sigcheck.py" \

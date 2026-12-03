@@ -126,7 +126,9 @@ if lspci -n 2>/dev/null | grep -q ' 10de:'; then
             dnf --setopt=install_weak_deps=False -y install "kernel-devel-$k" >> "$LOG" 2>&1 \
                 || nvidia_fail "kernel-devel-$k not installable"
         fi
-        akmods --force --kernels "$k" >> "$LOG" 2>&1 || nvidia_fail "akmods build for $k"
+        # /tmp is noexec; Fedora 44 akmods hardcodes mktemp -d -p /tmp.
+        # akmods-run bind-mounts a non-noexec dir over /tmp in a private namespace.
+        /usr/libexec/avalonos/akmods-run --force --kernels "$k" >> "$LOG" 2>&1 || nvidia_fail "akmods build for $k"
         # akmods can exit 0 without a module; require the module itself.
         mod="$(find "/lib/modules/$k" -name 'nvidia.ko*' -print -quit 2>/dev/null)"
         [ -n "$mod" ] || nvidia_fail "no nvidia.ko for kernel $k after akmods"

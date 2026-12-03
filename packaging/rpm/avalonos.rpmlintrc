@@ -2,7 +2,7 @@
 # Every filter has a reason; anything not listed here must be fixed instead.
 
 # Proper nouns, product and file names, not misspellings.
-addFilter(r"spelling-error .*'(niri|greetd|tuigreet|rofi|waybar|btop|Neovim|lua|treesitter|vimdoc|kickstart|json|cpp|yescrypt|testseed|tailwhip|swrast|simpledrm|plaintext|nvidia|kms|iwd|wpa|gpu|drm|conf|akmod|pre|flathub|Flathub|md|libreswan|Libreswan|kanshi|hotplug)'")
+addFilter(r"spelling-error .*'(niri|greetd|tuigreet|rofi|waybar|btop|Neovim|lua|treesitter|vimdoc|kickstart|json|cpp|yescrypt|testseed|tailwhip|swrast|simpledrm|plaintext|nvidia|kms|iwd|wpa|gpu|drm|conf|akmod|pre|flathub|Flathub|md|libreswan|Libreswan|kanshi|hotplug|auditd|sysctl|faillock|pwquality|journald|umask|sudoers|cron|postfix|loopback|overlayfs|TMOUT|AIDE|Podman|Bluetooth|GRUB|CIS|PAM|localhost|firstboot)'")
 # Bundled plugin licence texts are installed twice on purpose: in the plugin
 # tree (Neovim and the plugins expect them there) and under %license.
 addFilter(r"files-duplicate /usr/share/licenses/avalonos-nvim/")
@@ -44,3 +44,35 @@ addFilter(r"avalonos-nvim-lsp\.x86_64: E: explicit-lib-dependency libicu$")
 # the explicit Requires is for /usr/sbin/ipsec and the pluto service
 # (NetworkManager-libreswan does not start pluto by itself).
 addFilter(r"explicit-lib-dependency libreswan$")
+
+# avalonos-hw ghosts /var/cache/akmods/tmp at mode 1770 root:root to match
+# the packaged tmpfiles snippet (sticky and group-writable, not world-writable).
+# rpmlint treats only 0755 as a "standard" directory mode.
+addFilter(r"avalonos-hw\.noarch: E: non-standard-dir-perm /var/cache/akmods/tmp 1770")
+
+# CIS audit rules must be mode 0600 (CIS / auditd convention); sudoers.d
+# fragments must be 0440. These are not world-readable by design.
+addFilter(r"avalonos-cis\.noarch: E: non-readable /etc/audit/rules\.d/.* 600")
+addFilter(r"avalonos-cis\.noarch: E: non-readable /etc/sudoers\.d/50-avalonos-cis 440")
+
+# libpwquality ships pam_pwquality.so and reads /etc/security/pwquality.conf.d;
+# the explicit Requires is for that module, not a shared-library soname.
+addFilter(r"avalonos-cis\.noarch: E: explicit-lib-dependency libpwquality$")
+
+# /run/faillock is 0750 (CIS / pam_faillock); rpmlint only accepts 0755
+# as a "standard" directory mode.
+addFilter(r"avalonos-cis\.noarch: E: non-standard-dir-perm /run/faillock 750")
+
+# sudo.log is created at runtime by tmpfiles (ghosted at 0600). A packaged
+# /etc/logrotate.d fragment for it tripped logrotate-log-dir-not-packaged
+# and incoherent-logrotate-file; rotate policy can be added later if wanted.
+addFilter(r"avalonos-cis\.noarch: W: log-files-without-logrotate")
+
+# T2: systemd mask aliases are /dev/null symlinks under /etc/systemd/system
+# so a bluez upgrade cannot unmask them. This is the documented mask layout.
+addFilter(r"dangling-symlink /etc/systemd/system/bluetooth\.(service|target) /dev/null")
+addFilter(r"systemd-unit-in-etc /etc/systemd/system/bluetooth\.(service|target)")
+# CIS: journal-remote and journal-upload are masked the same way so
+# systemctl is-enabled is masked, not indirect (Also= on the service).
+addFilter(r"dangling-symlink /etc/systemd/system/systemd-journal-(remote\.(service|socket)|upload\.service) /dev/null")
+addFilter(r"systemd-unit-in-etc /etc/systemd/system/systemd-journal-(remote\.(service|socket)|upload\.service)")

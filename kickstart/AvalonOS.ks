@@ -5,8 +5,11 @@
 # Rendered twice: /ks.cfg (default, interactive disk picker; never wipes
 # unattended) and /ks-erase-all.cfg (only the "ERASES ALL DISKS" menu entry).
 #
-# No credential is baked in (decision 2026-11-14 9:40 CT): root is locked and
-# the daily user is created at first boot by avalonos-firstboot-user.service.
+# No credential is baked in (decision 2026-11-14 9:40 CT). root starts locked
+# (rootpw --lock). First boot (avalonos-firstboot-user.service) creates the
+# daily user and, per Master Chief 2026-11-29, prompts for the root password
+# (T1 / D7) and a GRUB password (T4). If those prompts are skipped or fail,
+# root stays locked and first boot re-runs. No password is ever on the ISO.
 # AvalonOS's own files come as RPMs from the local repo on this ISO
 # (/avalonos/repo), installed in %post; Fedora packages come from the network.
 
@@ -173,7 +176,7 @@ for r in /etc/yum.repos.d/*.repo; do
 done
 echo "AvalonOS: signing keys pinned; every installed package verified against them"
 
-# AvalonOS RPMs (avalonos meta-package and its subpackages) from the ISO repo.
+# AvalonOS RPMs (avalonos meta-package, its subpackages, and avalonos-scap-l2) from the ISO repo.
 # Signed with the AvalonOS RPM signing key (pinned above); the repo metadata
 # carries a detached signature (repodata/repomd.xml.asc). Both are checked.
 dnf -y --setopt=install_weak_deps=False \
@@ -182,10 +185,10 @@ dnf -y --setopt=install_weak_deps=False \
     --setopt=avalonos-local.repo_gpgcheck=1 \
     --setopt=avalonos-local.gpgkey=file:///etc/pki/rpm-gpg/@AVALONOS_KEY_NAME@ \
     --setopt=avalonos-local.skip_if_unavailable=0 \
-    install avalonos
+    install avalonos avalonos-scap-l2
 audit_signatures
 echo "AvalonOS: avalonos RPMs installed; all packages still verified against pinned keys"
-rpm -q avalonos avalonos-session avalonos-greeter avalonos-firstboot
+rpm -q avalonos avalonos-session avalonos-greeter avalonos-firstboot avalonos-scap-l2
 
 # Guard against --ignoremissing silently dropping a renamed package.
 missing=0
@@ -218,8 +221,50 @@ systemctl enable NetworkManager.service NetworkManager-wait-online.service iwd.s
 # H-1: NM-libreswan does not start pluto.
 systemctl enable ipsec.service
 systemctl disable bluetooth.service
+systemctl mask bluetooth.service bluetooth.target
 systemctl enable switcheroo-control.service 2>/dev/null || true
 systemctl mask lightdm.service 2>/dev/null || true
+
+# CIS: /tmp is a tmpfs with nodev,nosuid,noexec and /dev/shm gets the same
+# options (SCAP rows A6/A7; DESIGN 8b421d51). The LVM mounts (/home, /var,
+# /var/tmp, /var/log, /var/log/audit) get their options from the logvol lines.
+install -d -m 0755 /etc/systemd/system/tmp.mount.d
+cat > /etc/systemd/system/tmp.mount.d/10-avalonos-cis.conf <<'AVALONOS_TMP_EOF'
+# AvalonOS CIS: /tmp is a tmpfs, nodev,nosuid,noexec (installed by the kickstart %post).
+[Mount]
+Options=mode=1777,strictatime,nosuid,nodev,noexec,size=50%,nr_inodes=1m
+AVALONOS_TMP_EOF
+chmod 0644 /etc/systemd/system/tmp.mount.d/10-avalonos-cis.conf
+systemctl enable tmp.mount
+# CIS /dev/shm options (P-L10-011): replace any existing entry, including a
+# weaker line already written by Anaconda. Comments are kept.
+# AVALONOS_SHM_FSTAB_BEGIN
+_avalonos_shm='tmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0'
+_avalonos_fstab=/etc/fstab
+touch "$_avalonos_fstab"
+_avalonos_tmp="$(mktemp "${_avalonos_fstab}.XXXXXX")" || exit 1
+grep -Ev '^[[:space:]]*[^#[:space:]]+[[:space:]]+/dev/shm[[:space:]]' "$_avalonos_fstab" > "$_avalonos_tmp" && _avalonos_rc=0 || _avalonos_rc=$?
+if [ "$_avalonos_rc" -gt 1 ]; then exit 1; fi
+printf '%s\n' "$_avalonos_shm" >> "$_avalonos_tmp" || exit 1
+chmod 0644 "$_avalonos_tmp" || exit 1
+chown root:root "$_avalonos_tmp" 2>/dev/null || true
+mv -f "$_avalonos_tmp" "$_avalonos_fstab" || exit 1
+unset _avalonos_shm _avalonos_fstab _avalonos_tmp _avalonos_rc
+# AVALONOS_SHM_FSTAB_END
+
+# CIS Workstation L2. Bluetooth is masked in this %post and by RPM aliases
+# (T2). Root and GRUB passwords are set at first boot (T1/T4), not here.
+# SSH stays removed.
+if [ -x /usr/libexec/avalonos/cis-apply ]; then
+    /usr/libexec/avalonos/cis-apply
+else
+    echo "AvalonOS: cis-apply missing" >&2; exit 1
+fi
+# AIDE database last among hardening steps (adds a few minutes to the install).
+if command -v aide >/dev/null 2>&1; then
+    aide --init && mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+fi
+systemctl enable avalonos-aide-init.service avalonos-audit-refresh.service 2>/dev/null || true
 
 # Release builds: nothing here. QA test builds (AVALONOS_TEST_BUILD=1) only:
 # the test-seed package and its kernel flag (scripts/render-kickstart.sh).

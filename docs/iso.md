@@ -33,7 +33,8 @@ Pipeline (`scripts/build-iso.sh`):
 1. `scripts/fetch-upstream.sh`: download + verify the upstream ISO
    (`gpgv` against `keys/fedora-44.gpg`, sha256 pinned in `upstream.env`).
 2. `scripts/render-kickstart.sh` twice: `/ks.cfg` (default, interactive disk
-   picker) and `--erase-all` → `/ks-erase-all.cfg`. The renderer refuses to
+   picker) and `--erase-all` → `/ks-erase-all.cfg` (each with the CIS layout
+   generator inlined, see "Disk layout"). The renderer refuses to
    write a credential/hash, and refuses `zerombr`/`clearpart --all` in `/ks.cfg`.
    Both start with the installer guard `%pre` (P-M1r, below), which carries
    the sha256 manifest of `updates.img`.
@@ -193,6 +194,37 @@ name (and `ERASE` when required) must still be typed (P-L1). Removable/USB
 disks are refused there unless `avalonos.disk.allow-removable=1` is also
 given. Fully unattended VM installs (QA) use the ERASES ALL DISKS entry.
 
+### Disk layout (explicit CIS LVM, no autopart)
+
+Both kickstarts get the same layout from `kickstart/avalonos-storage-layout.sh`
+(inlined into the `%pre` of each by `render-kickstart.sh`; it replaces
+`autopart --type=lvm`). The picker (`avalonos-diskpick.sh`) writes it for the
+chosen disk; `/ks-erase-all.cfg` has a non-interactive `%pre`
+(`avalonos-erase-all-pre.sh`, after the installer guard) that puts it on the
+**largest** eligible disk (not removable/USB, writable, not the installer
+medium, at least 32 GiB; ties by name) while `clearpart --all` still wipes every
+disk. With no eligible disk the `%pre` fails before any storage action, so no
+disk is touched.
+
+- **Minimum disk 32 GiB** (`MIN_GIB` 32 in the picker and `AV_MIN_DISK_GIB` in the
+  generator; the math minimum is 30.6 GiB). A 31 GiB disk is refused.
+- GPT; ESP 600 MiB vfat (UEFI) or 1 MiB biosboot (BIOS); `/boot` 2 GiB XFS; one LVM PV
+  with VG `avalonos` (4 MiB extents). All data filesystems are XFS. No LUKS, no swap
+  LV (zram only), no hibernation. XFS volumes cannot shrink; grow with `lvextend -r`.
+- LVs (min / % of VG / max): `/` 10 GiB / 12% / 32 GiB; `/var` 5 GiB / 10% / 40 GiB
+  (`nodev,nosuid`); `/var/tmp` 2 GiB / 2% / 8 GiB, `/var/log` 2 GiB / 2% / 8 GiB
+  and `/var/log/audit` 4 GiB / 4% / 12 GiB (`nodev,nosuid,noexec`); `/home` 5 GiB
+  minimum (`nodev,nosuid`).
+- **Free space (decision O2-B, no cap):** reserve = min(25% of the VG, VG - fixed
+  LVs - 5 GiB), rounded down to 4 MiB. That is about 5% at 32 GiB, 16% at 36 GiB and
+  the full 25% from 40 GiB up, with `/home` at its 5 GiB minimum below 40 GiB. `/home`
+  gets `--maxsize` whenever a reserve is kept. The reserve stays unallocated for
+  `lvextend -r` and pre-upgrade snapshots.
+- `/tmp` is a tmpfs (`/etc/systemd/system/tmp.mount.d/10-avalonos-cis.conf`:
+  `nosuid,nodev,noexec`, size 50%) and `/dev/shm` has `nodev,nosuid,noexec`
+  (a line in `/etc/fstab`); both are written by the kickstart `%post`.
+- Test: `testing/offline/partition-layout-test.sh`.
+
 ## What is on the ISO
 
 | Path on ISO | What |
@@ -246,7 +278,15 @@ Everything else is the unmodified upstream file.
 - `firewall --remove-service=ssh`; `openssh-server` excluded (clients kept)
 - `hw-setup` (avalonos-hw): NVIDIA akmod only with a `10de` GPU, **fails
   closed** (nouveau stays unless `nvidia.ko` built for every kernel); log
-  `/var/log/avalonos-hw.log`
+  `/var/log/avalonos-hw.log`. Akmod builds run with `/tmp` bound to
+  `/var/cache/akmods/tmp` (`/tmp` and `/var/tmp` are noexec; `/var` is
+  not). Fedora 44 `akmods` 0.6.2-14 hardcodes `mktemp -d -p /tmp` and
+  unsets `TMPDIR`, so a systemd `Environment=TMPDIR=` is not enough:
+  drop-ins on `akmods.service`, `akmods@.service` (kernel updates) and
+  `akmods-shutdown.service` use `BindPaths=`, and `hw-setup` calls
+  `/usr/libexec/avalonos/akmods-run`. A manual `akmods --force` does
+  **not** inherit those unit settings; use `akmods-run --force` (or
+  `hw-setup`) instead. Test: `testing/offline/akmods-tmpdir-test.sh`.
 - **Secure Boot on NVIDIA machines: turn it off** (decision 2026-11-14 10:30
   CT; steps in How-to-Install.md §3). The akmod module is unsigned (or signed
   by a local akmods key the firmware does not trust) and a Secure Boot

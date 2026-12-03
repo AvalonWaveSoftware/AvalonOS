@@ -33,3 +33,6 @@ Ordinary updates:
 ```
 sudo dnf upgrade
 ```
+
+The same signed AvalonOS repo publishes `avalonos-scap-l2` SCAP content.
+New package versions are picked up by `sudo dnf upgrade` and the Update Center.

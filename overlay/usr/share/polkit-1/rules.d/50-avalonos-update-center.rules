@@ -1,0 +1,31 @@
+// AvalonOS Update Center: dnf5daemon-server authorization.
+// Filename 50-avalonos-update-center.rules sorts BEFORE
+// org.rpm.dnf.v0.rules (optional dnf5daemon-server-polkit, which would
+// return YES with no prompt for Repo.confirm_key and
+// execute_trusted_transaction). Do not install or Require that package.
+//
+// Non-root + wheel: AUTH_ADMIN (password every time) for the two
+// transaction actions; everyone else, NO.
+// Non-root: NO for Repo.confirm_key and base.Config.override — no silent
+// key import and no gpgcheck override, even when dnf5daemon-server-polkit
+// is installed. Key import is denied by polkit, not by a later D-Bus call.
+// root: NOT_HANDLED (upstream default).
+polkit.addRule(function(action, subject) {
+    var deny = (action.id === "org.rpm.dnf.v0.rpm.Repo.confirm_key" ||
+                action.id === "org.rpm.dnf.v0.base.Config.override");
+    var transact = (action.id === "org.rpm.dnf.v0.rpm.execute_transaction" ||
+                    action.id === "org.rpm.dnf.v0.rpm.execute_trusted_transaction");
+    if (!deny && !transact) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (subject.user === "root") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (deny) {
+        return polkit.Result.NO;
+    }
+    if (subject.isInGroup("wheel")) {
+        return polkit.Result.AUTH_ADMIN;
+    }
+    return polkit.Result.NO;
+});

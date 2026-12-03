@@ -31,6 +31,7 @@ check "unit Wants=network-online.target" grep -q '^Wants=network-online.target$'
 check "unit is not Before=greetd" sh -c '! grep -qi "^Before=.*greetd" "$0"' "$unit"
 check "unit is not Before=display-manager" sh -c '! grep -qi "^Before=.*display-manager" "$0"' "$unit"
 check "unit WantedBy=multi-user.target" grep -q '^WantedBy=multi-user.target$' "$unit"
+check "unit starts asynchronously" grep -q '^Type=exec$' "$unit"
 check "unit retries on failure" grep -q '^Restart=on-failure$' "$unit"
 check "unit does not start-limit-out after a burst" grep -q '^StartLimitIntervalSec=0$' "$unit"
 # L-2: StartLimitIntervalSec belongs in [Unit], not [Service].

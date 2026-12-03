@@ -1,0 +1,28 @@
+<?xml version='1.0' encoding='utf-8'?>
+<xccdf-1.2:Tailoring xmlns:xccdf-1.2="http://checklists.nist.gov/xccdf/1.2" id="xccdf_auto_tailoring_default">
+	<xccdf-1.2:benchmark href="ssg-avalonos-ds.xml" />
+	<xccdf-1.2:version time="2026-11-29T15:54:07.403910">1</xccdf-1.2:version>
+	<xccdf-1.2:Profile id="xccdf_com.avalonwavesoftware_profile_avalonos_workstation_l2_tailored" extends="xccdf_org.ssgproject.content_profile_avalonos_workstation_l2">
+		<xccdf-1.2:title override="true">AvalonOS Workstation L2 - 4 allowed waivers (Master Chief 2026-11-27); login banner rules excluded (Master Chief 2026-12-02)</xccdf-1.2:title>
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_accounts_maximum_age_login_defs" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_accounts_password_pam_minclass" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_accounts_password_set_max_life_existing" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_service_systemd-journal-upload_enabled" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_avalonos_banner_text_approved" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_avalonos_tuigreet_issue_banner" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_banner_etc_issue_cis" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_banner_etc_issue_net_cis" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_banner_etc_motd_cis" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_dconf_gnome_banner_enabled" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_dconf_gnome_login_banner_text" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_groupowner_etc_issue" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_groupowner_etc_issue_net" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_groupowner_etc_motd" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_owner_etc_issue" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_owner_etc_issue_net" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_owner_etc_motd" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_permissions_etc_issue" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_permissions_etc_issue_net" selected="false" />
+		<xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_file_permissions_etc_motd" selected="false" />
+	</xccdf-1.2:Profile>
+</xccdf-1.2:Tailoring>

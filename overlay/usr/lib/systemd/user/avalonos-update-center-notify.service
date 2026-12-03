@@ -1,0 +1,11 @@
+[Unit]
+Description=AvalonOS Update Center restart notification
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/avalonos/update-center-notify
+
+[Install]
+WantedBy=niri.service

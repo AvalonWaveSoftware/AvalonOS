@@ -110,6 +110,13 @@ google-noto-sans-fonts
 google-noto-sans-mono-fonts
 jetbrains-mono-fonts
 fontawesome-6-free-fonts
+# Braille (U+2800) for btop graphs in Alacritty: no other shipped font has it.
+# dejavu-sans-mono-fonts does NOT cover Braille; FreeMono does, with the same
+# 600/1000 advance as JetBrains Mono.
+gnu-free-mono-fonts
+
+# Filesystem tools for the XFS install layout (/ and /boot; ESP stays vfat).
+xfsprogs
 
 # Editor / CLI
 neovim
@@ -130,6 +137,26 @@ switcheroo-control
 
 # Dev tools dropped (decision 9:33 CT): clang-tools-extra, python3-lsp-server,
 # tree-sitter-cli are simply not listed (nothing else pulls them in).
+
+# CIS Workstation L2 (SCAP). Do not add openssh-server. Bluetooth packages stay.
+audit
+aide
+cronie
+cronie-anacron
+postfix
+systemd-journal-remote
+sequoia-sq
+fuse-overlayfs
+firewalld
+authselect
+crypto-policies-scripts
+# openscap-scanner is a Fedora package, resolved during %packages.
+openscap-scanner
+# avalonos-scap-l2 comes from the ISO local repo (/avalonos/repo), not Fedora.
+# %packages repos are network-only, so --ignoremissing skips this line;
+# the kickstart %post installs the package from that repo before the
+# packages.inc completeness check.
+avalonos-scap-l2
 
 # No SSH server (decision 9:20 CT); @core would pull it in.
 -openssh-server

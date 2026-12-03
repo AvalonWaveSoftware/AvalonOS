@@ -1,5 +1,14 @@
 #!/usr/bin/python3
-"""First-boot TUI: create the AvalonOS daily user. root stays locked (sudo via wheel).
+"""First-boot TUI: create the daily user and set root and GRUB passwords.
+T1/T4 (Master Chief, 2026-11-29 10:19 AM CT): the user sets the root
+password (D7) and a GRUB password at first boot. This replaces the
+earlier "root stays locked" outcome when those prompts succeed. If the root prompt (T1) is skipped or fails, root stays
+locked, no GRUB user.cfg is left behind, and first boot re-runs.
+If T1 succeeded and the GRUB prompt (T4) is then skipped or fails,
+the new root password is kept (not re-locked); no FLAG is written,
+user.cfg is removed, and first boot resumes at the GRUB prompt.
+See RELOCK_ROOT_ON_GRUB_FAILURE for the one-line change if that
+decision is reversed.
 
 No default credential ships, and release builds have no way to pre-seed a user
 (decision 2026-11-14 11:31 CT). QA test builds (AVALONOS_TEST_BUILD=1) add
@@ -18,6 +27,7 @@ import signal
 import subprocess
 import sys
 import time
+import tempfile
 
 FLAG = "/var/lib/avalonos/user-ready"
 RESERVED = {
@@ -37,20 +47,15 @@ def has_usable_password(name: str) -> bool:
 
 
 def already_done() -> bool:
-    """The marker is the only "done" signal. A pre-existing uid 1000 (older
-    installs that made the user in the kickstart) counts only when it has a
-    usable password; otherwise first boot runs again."""
-    if os.path.exists(FLAG):
-        return True
+    """Only the completion marker indicates that all first-boot steps succeeded."""
+    return os.path.exists(FLAG)
+
+
+def daily_user_ready() -> bool:
     try:
-        name = pwd.getpwuid(1000).pw_name
+        return has_usable_password(pwd.getpwuid(1000).pw_name)
     except KeyError:
         return False
-    if has_usable_password(name):
-        os.makedirs("/var/lib/avalonos", exist_ok=True)
-        open(FLAG, "a").close()
-        return True
-    return False
 
 
 def valid_name(name: str) -> str | None:
@@ -68,6 +73,8 @@ def valid_name(name: str) -> str | None:
 
 
 def valid_password(name: str, password: str | None) -> str | None:
+    """Daily-user and root password check. Root stays at 8 characters
+    (P-L19-011: Master Chief deferred pwquality for root)."""
     if not password:
         return "enter a password"
     if len(password) < 8:
@@ -77,13 +84,121 @@ def valid_password(name: str, password: str | None) -> str | None:
     return None
 
 
+# Default location of the shipped drop-in (minlen is not hard-coded in this
+# program). Overridable so offline tests can point at the tree's copy.
+PWQUALITY_CONF_D = "/etc/security/pwquality.conf.d/50-avalonos.conf"
+
+
+def pwquality_conf_path() -> str:
+    return os.environ.get("AVALONOS_PWQUALITY_CONF", PWQUALITY_CONF_D)
+
+
+def valid_grub_password(password: str | None) -> str | None:
+    """P-L19-011 (Master Chief): GRUB must satisfy the shipped pwquality
+    policy (currently read from
+    pwquality.conf / conf.d, not hard-coded). The password is only passed
+    in-process or on stdin, never on argv, and is never logged."""
+    if not password:
+        return "enter a password"
+    return pwquality_error(password, "")
+
+
+def pwquality_error(password: str, user: str) -> str | None:
+    """Return a reason if the password fails the shipped pwquality policy."""
+    return _pwquality_impl(password, user)
+
+
+class MissingPwquality(Exception):
+    """The required Python binding is missing from the installation."""
+
+
+def _pwquality_impl(password: str, user: str) -> str | None:
+    conf = pwquality_conf_path()
+    try:
+        import pwquality
+    except ImportError:
+        pwquality = None
+    if pwquality is None and not os.environ.get("AVALONOS_PWQUALITY_CONF"):
+        raise MissingPwquality
+    if pwquality is not None:
+        settings = pwquality.PWQSettings()
+        try:
+            if conf and os.path.isfile(conf):
+                settings.read_config(conf)
+            else:
+                settings.read_config()
+        except pwquality.PWQError:
+            return "password quality policy cannot be loaded"
+        try:
+            settings.check(password, user or None, None)
+            return None
+        except pwquality.PWQError as exc:
+            # libpwquality raises (code, message); show the message only.
+            parts = exc.args
+            if len(parts) >= 2 and parts[1]:
+                msg = str(parts[1])
+            else:
+                msg = str(exc) or "does not meet the password quality policy"
+            if password and password in msg:
+                msg = "does not meet the password quality policy"
+            return msg
+    pwscore = shutil.which("pwscore")
+    if pwscore:
+        env = os.environ.copy()
+        # pwscore reads the system conf; tests can still use the binding.
+        result = subprocess.run(
+            [pwscore] + ([user] if user else []),
+            input=password,
+            text=True,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        if result.returncode == 0:
+            return None
+        reason = (result.stderr or result.stdout or "").strip().splitlines()
+        msg = reason[-1] if reason else "does not meet the password quality policy"
+        if password and password in msg:
+            msg = "does not meet the password quality policy"
+        return msg
+    # Offline tests may set AVALONOS_PWQUALITY_CONF to the tree's drop-in
+    # when libpwquality is not installed on the builder. Production leaves
+    # the env unset and requires python3-pwquality or pwscore (fail closed).
+    if os.environ.get("AVALONOS_PWQUALITY_CONF"):
+        minlen = pwquality_minlen()
+        if minlen is not None and len(password) < minlen:
+            return "password must be at least %d characters" % minlen
+        if minlen is not None:
+            return None
+    return "password quality policy cannot be checked (pwquality/pwscore missing)"
+
+
+def pwquality_minlen(conf_path: str | None = None) -> int | None:
+    """Read minlen from the shipped pwquality conf (not a hard-coded default)."""
+    path = conf_path or pwquality_conf_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+    found = None
+    for line in lines:
+        s = line.split("#", 1)[0].strip()
+        if s.startswith("minlen"):
+            _, _, rest = s.partition("=")
+            try:
+                found = int(rest.strip())
+            except ValueError:
+                continue
+    return found
+
+
 class NameTaken(Exception):
     """useradd exit 9: the name appeared after validation; not ours to remove."""
 
 
 def create_user(name: str, password: str | None, pw_hash: str | None = None) -> None:
-    """Create the user; the marker FLAG is written only if every step worked.
-    Any failure removes the half-made user, so the next boot asks again."""
+    """Create the daily user transactionally; completion is marked separately."""
     if valid_name(name):  # defence in depth: callers validate too
         raise ValueError("invalid user name")
     if pw_hash is None:
@@ -100,16 +215,9 @@ def create_user(name: str, password: str | None, pw_hash: str | None = None) -> 
         if r.returncode != 0:
             raise subprocess.CalledProcessError(r.returncode, "useradd")
         _finish_user(name, password, pw_hash)
-        os.makedirs(os.path.dirname(FLAG), exist_ok=True)
-        open(FLAG, "a").close()
     except NameTaken:
         raise ValueError("that user already exists") from None
     except BaseException:
-        # Marker creation itself may have been interrupted after opening it.
-        try:
-            os.unlink(FLAG)
-        except FileNotFoundError:
-            pass
         subprocess.run(["userdel", "-r", "--", name], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         raise
@@ -187,6 +295,32 @@ def ensure_kanshi_config_dir(home: str, uid: int, gid: int) -> str | None:
     return dest
 
 
+def harden_home_init_files(home: str) -> None:
+    """CIS file_permission_user_init_files (all_dotfiles): top-level dotfiles
+    mode 0740 or less permissive; directories 0700. Does not follow symlinks.
+    Root password setup is handled separately.
+    """
+    import re
+    pat = re.compile(r"^\.[\w\- ]+$")
+    try:
+        names = os.listdir(home)
+    except OSError:
+        return
+    for fn in names:
+        if not pat.match(fn):
+            continue
+        path = os.path.join(home, fn)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            os.chmod(path, 0o700)
+        elif stat.S_ISREG(st.st_mode):
+            os.chmod(path, st.st_mode & 0o740)
+
 def _finish_user(name: str, password: str | None, pw_hash: str | None) -> None:
     if pw_hash is not None:
         # Pre-hashed (crypt(3)) password, set via chpasswd -e on stdin (never argv).
@@ -205,6 +339,8 @@ def _finish_user(name: str, password: str | None, pw_hash: str | None) -> None:
     uid, gid = pwd.getpwnam(name).pw_uid, pwd.getpwnam(name).pw_gid
     install_docs_vault(home, uid, gid)
     ensure_kanshi_config_dir(home, uid, gid)
+    harden_home_init_files(home)
+    subprocess.run(["chage", "-m", "1", "--", name], check=True)
     if shutil.which("xdg-user-dirs-update"):
         subprocess.run(
             ["su", "-s", "/bin/bash", "-c", "xdg-user-dirs-update", name],
@@ -222,7 +358,7 @@ CTRL_KEYS = {3: "ctrl-c", 4: "ctrl-d", 26: "ctrl-z", 28: "ctrl-\\"}
 MAX_READ_ERRORS = 50  # consecutive getch() errors (tty gone): exit, unit restarts
 
 
-def run_ui(stdscr) -> int:
+def daily_ui(stdscr) -> int:
     curses.curs_set(1)
     curses.noecho()
     curses.raw()
@@ -244,7 +380,7 @@ def run_ui(stdscr) -> int:
     idx = 0
     err = ""
     read_errors = 0
-    hint = "tab / arrows  ·  enter to create  ·  admin via sudo (root stays locked)"
+    hint = "tab / arrows  ·  enter to create  ·  root and GRUB passwords next"
 
     while True:
         h, w = stdscr.getmaxyx()
@@ -331,6 +467,8 @@ def run_ui(stdscr) -> int:
             ch = stdscr.getch()
         except KeyboardInterrupt:  # belt and braces: SIGINT is ignored in main()
             ch = 3
+        except EOFError:  # retain the current form if input reports Ctrl-D as EOF
+            ch = 4
         if ch == -1:  # read error / hangup: do not spin
             read_errors += 1
             if read_errors >= MAX_READ_ERRORS:
@@ -338,6 +476,8 @@ def run_ui(stdscr) -> int:
             time.sleep(0.1)
             continue
         read_errors = 0
+        if ch == getattr(curses, "KEY_EOF", -2):
+            ch = 4  # keypad mode may translate Ctrl-D through terminfo
         if ch in CTRL_KEYS:
             err = f"{CTRL_KEYS[ch]} ignored: create your user to continue"
             continue
@@ -381,8 +521,224 @@ def run_ui(stdscr) -> int:
     return 1
 
 
+# Paths can be overridden for offline tests and installations with other layouts.
+# P-H2-011: Fedora 34+ unified GRUB (BIOS and UEFI) reads /boot/grub2/user.cfg.
+# Do not also write /boot/efi/EFI/fedora/user.cfg: the ESP is vfat and cannot
+# hold a reliable 0600 mode, so a 0600 check there would loop first boot.
+GRUB_USER_CFG = os.environ.get("AVALONOS_GRUB_USER_CFG", "/boot/grub2/user.cfg")
+GRUB_CONFIG = os.environ.get("AVALONOS_GRUB_CONFIG", "/boot/grub2/grub.cfg")
+HASH_RE = re.compile(r"grub\.pbkdf2\.sha512\.[0-9]+\.[0-9A-Fa-f]+\.[0-9A-Fa-f]+")
+
+
+def grub_paths():
+    return [GRUB_USER_CFG]
+
+
+def _fstype(path: str) -> str:
+    """Filesystem type of the mount that contains path, or empty if unknown."""
+    try:
+        import os
+        want = os.path.realpath(path)
+        best = ""
+        fstype = ""
+        with open("/proc/mounts", encoding="ascii") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mnt, typ = parts[1], parts[2]
+                # restore octal escapes used in /proc/mounts
+                mnt = mnt.encode("utf-8").decode("unicode_escape")
+                if want == mnt or want.startswith(mnt.rstrip("/") + "/"):
+                    if len(mnt) >= len(best):
+                        best, fstype = mnt, typ
+        return fstype
+    except OSError:
+        return ""
+
+
+def _mode_enforced(path: str) -> bool:
+    """0600 is required on filesystems that honor Unix modes; not on vfat/exfat/msdos."""
+    typ = _fstype(path)
+    if typ in {"vfat", "msdos", "exfat", "fuseblk"}:
+        return False
+    return True
+
+
+def grub_ready():
+    try:
+        for path in grub_paths():
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if _mode_enforced(path) and stat.S_IMODE(st.st_mode) != 0o600:
+                return False
+            with open(path, encoding="ascii") as f:
+                if not re.fullmatch(r"GRUB2_PASSWORD=" + HASH_RE.pattern + r"\n", f.read()):
+                    return False
+        return True
+    except (OSError, UnicodeError):
+        return False
+
+
+def clear_grub():
+    for path in grub_paths():
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def set_root_password(password):
+    try:
+        if valid_password("root", password):
+            raise ValueError("invalid password")
+        subprocess.run(["chpasswd", "-c", "YESCRYPT"], input="root:" + password + "\n",
+                       text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not has_usable_password("root"):
+            raise RuntimeError("root password not configured")
+    except BaseException:
+        subprocess.run(["passwd", "-l", "root"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise
+
+
+# OPEN for Master Chief (P-I37-011): if the GRUB step (T4) fails after the
+# root password (T1) was set, should root be re-locked?
+# Current behavior: KEEP the new root password (do not re-lock). Fail-safe
+# still runs passwd -l root when T1 itself is skipped or fails.
+# Flip the next line to True to re-lock root on T4 failure (one-line change).
+RELOCK_ROOT_ON_GRUB_FAILURE = False
+
+
+def maybe_relock_root_after_grub_failure() -> None:
+    """Apply RELOCK_ROOT_ON_GRUB_FAILURE; the only place that decision is enacted."""
+    if RELOCK_ROOT_ON_GRUB_FAILURE:
+        subprocess.run(["passwd", "-l", "root"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def set_grub_password(password):
+    try:
+        err = valid_grub_password(password)
+        if err:
+            raise ValueError(err)
+        # start_new_session=True drops the controlling tty so getpass()
+        # cannot open /dev/tty (which would ignore our stdin pipe and
+        # prompt on the first-boot VT). The password is only on stdin.
+        result = subprocess.run(["grub2-mkpasswd-pbkdf2"], input=password + "\n" + password + "\n",
+                                text=True, capture_output=True, check=True,
+                                start_new_session=True)
+        matches = HASH_RE.findall(result.stdout)
+        if len(matches) != 1:
+            raise RuntimeError("GRUB hash generation failed")
+        for path in grub_paths():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd, temp = tempfile.mkstemp(prefix=".user.cfg-", dir=os.path.dirname(path))
+            try:
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.write("GRUB2_PASSWORD=" + matches[0] + "\n")
+                os.replace(temp, path)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+        if shutil.which("grub2-mkconfig"):
+            # Fedora's EFI grub.cfg is a vendor shim; generate the main config only.
+            subprocess.run(["grub2-mkconfig", "-o", GRUB_CONFIG], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not grub_ready():
+            raise RuntimeError("GRUB password not configured")
+    except BaseException:
+        clear_grub()
+        raise
+
+
+def secret_ui(stdscr, label):
+    """Read two masked fields. Empty submission skips this step."""
+    values = ["", ""]
+    idx, error, read_errors = 0, "", 0
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        lines = ["Set " + label + " password", "Enter password (empty to skip):",
+                 "•" * len(values[0]), "Confirm password:", "•" * len(values[1]),
+                 "Tab to switch; Enter to continue", error]
+        for i, line in enumerate(lines):
+            try:
+                stdscr.addstr(i, 0, line[:max(0, w - 1)])
+            except curses.error:
+                pass
+        try:
+            stdscr.move(2 + idx * 2, min(len(values[idx]), max(0, w - 1)))
+        except curses.error:
+            pass
+        stdscr.refresh()
+        ch = stdscr.getch()
+        if ch == -1:
+            read_errors += 1
+            if read_errors >= MAX_READ_ERRORS:
+                return None
+            time.sleep(0.1)
+            continue
+        read_errors = 0
+        if ch in (9, curses.KEY_DOWN, curses.KEY_UP, curses.KEY_BTAB, 353):
+            idx = 1 - idx
+        elif ch in (10, 13, curses.KEY_ENTER):
+            if not values[0]:
+                return None
+            if idx == 0:
+                idx = 1
+                continue
+            if label.lower() == "grub":
+                error = valid_grub_password(values[0]) or ""
+            else:
+                error = valid_password(label.lower(), values[0]) or ""
+            if not error and values[0] != values[1]:
+                error = "passwords do not match"
+            if not error:
+                return values[0]
+        elif ch in (curses.KEY_BACKSPACE, 127, 8):
+            values[idx] = values[idx][:-1]
+        elif 32 <= ch <= 126 and len(values[idx]) < 64:
+            values[idx] += chr(ch)
+
+
+def run_ui(stdscr):
+    # daily_ui initializes curses; initialize it here as well for resumed flows.
+    curses.noecho()
+    curses.raw()
+    stdscr.keypad(True)
+    if not daily_user_ready() and daily_ui(stdscr) != 0:
+        return 1
+    if not grub_ready():
+        clear_grub()
+    if not has_usable_password("root"):
+        password = secret_ui(stdscr, "Root")
+        try:
+            set_root_password(password)
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+            return 1
+        finally:
+            password = None
+    if not grub_ready():
+        password = secret_ui(stdscr, "GRUB")
+        try:
+            set_grub_password(password)
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+            maybe_relock_root_after_grub_failure()
+            return 1
+        finally:
+            password = None
+    os.makedirs(os.path.dirname(FLAG), exist_ok=True)
+    # Exclusive creation prevents a partially written marker from signaling success.
+    with open(FLAG, "x"):
+        pass
+    return 0
+
+
 def upgrade_and_reboot() -> None:
-    sys.stdout.write("\naccount created.\nwaiting for network...\n")
+    sys.stdout.write("\nfirst-boot setup complete.\nwaiting for network...\n")
     sys.stdout.flush()
     subprocess.run(["nm-online", "-t", "90"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sys.stdout.write("updating packages (this can take a few minutes)...\n\n")
@@ -417,6 +773,9 @@ def main() -> int:
                 rc = 0
                 break
             continue  # failed transactions were rolled back
+        except MissingPwquality:
+            print("avalonos-make-user: required python3-pwquality is missing; repair the installation and restart first-boot setup.", file=sys.stderr)
+            return 78
         except curses.error:
             print("avalonos-make-user: need a real TTY", file=sys.stderr)
             return 1

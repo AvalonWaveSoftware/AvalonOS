@@ -18,6 +18,13 @@ def child(log, kbi_first=False, read_failure=False):
     mu.valid_name = lambda n: None if n else "enter a username"
     mu.create_user = lambda n, p, h=None: open(log, "a").write(f"create {n} {p}\n")
     mu.upgrade_and_reboot = lambda: open(log, "a").write("upgrade\n")
+    # T1/T4 prompts run after the daily user; stub them so this Ctrl-C
+    # suite stays focused on the user form and does not hang in secret_ui.
+    mu.secret_ui = lambda *a, **k: "x" * 8
+    mu.set_root_password = lambda p: None
+    mu.set_grub_password = lambda p: None
+    mu.has_usable_password = lambda n: False
+    mu.grub_ready = lambda: False
     if kbi_first:  # a KeyboardInterrupt escaping curses once must re-prompt
         real, n = mu.curses.wrapper, [0]
         def wrapper(f):

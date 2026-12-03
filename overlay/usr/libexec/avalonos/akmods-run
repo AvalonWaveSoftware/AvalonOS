@@ -1,0 +1,39 @@
+#!/bin/bash
+# Run akmods with /tmp bound to a non-noexec directory in a *private* mount
+# namespace. Used by hw-setup (installer %post and install-nvidia.sh) and for
+# a manual rebuild:  sudo /usr/libexec/avalonos/akmods-run --force
+#
+# A systemd Environment=TMPDIR=... does NOT relocate Fedora 44 akmods
+# (0.6.2-14 hardcodes mktemp -d -p /tmp and unsets TMPDIR). The unit drop-ins
+# use BindPaths= for boot, kernel-install (akmods@.service) and shutdown;
+# this wrapper is the equivalent for a direct invocation. unshare is used so
+# the bind does not replace the host/installer /tmp (propagation is private).
+set -euo pipefail
+SETUP=/usr/libexec/avalonos/akmods-tmpdir-setup
+# When this file is run from the source tree (offline tests, install-nvidia.sh
+# fallback), prefer the sibling setup script.
+if [ ! -x "$SETUP" ]; then
+    SETUP="$(cd "$(dirname "$0")" && pwd)/akmods-tmpdir-setup"
+fi
+if [ -x "$SETUP" ]; then
+    "$SETUP"
+else
+    echo "akmods-run: missing akmods-tmpdir-setup" >&2
+    exit 1
+fi
+DIR="${AVALONOS_AKMODS_TMPDIR:-/var/cache/akmods/tmp}"
+AKMODS="${AVALONOS_AKMODS:-}"
+if [ -z "$AKMODS" ]; then
+    AKMODS="$(command -v akmods 2>/dev/null || true)"
+fi
+if [ -z "$AKMODS" ]; then
+    echo "akmods-run: akmods not found on PATH" >&2
+    exit 1
+fi
+# Harmless on F44 (ignored); kept for a later akmods that honors TMPDIR.
+export TMPDIR="$DIR"
+# New mount namespace, private propagation, then bind. exec so we don't
+# leave a wrapper process around the build.
+exec unshare --mount --propagation private /bin/bash -c \
+    'mount --bind "$1" /tmp && shift && exec "$@"' \
+    bash "$DIR" "$AKMODS" "$@"

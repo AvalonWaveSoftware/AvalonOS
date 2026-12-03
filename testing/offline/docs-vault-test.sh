@@ -13,7 +13,7 @@ nok() { echo "FAIL  $*"; fails=$((fails+1)); }
 for f in app.json appearance.json core-plugins.json; do
     [ -f "$VAULT/.obsidian/$f" ] && ok "obsidian $f" || nok "missing .obsidian/$f"
 done
-for f in Welcome.md Install.md Network.md Monitors.md Updates.md GPU.md; do
+for f in Welcome.md Install.md Network.md Monitors.md Updates.md GPU.md Hardening.md Partitions.md First-boot.md Bluetooth.md Waivers.md Scan.md; do
     [ -s "$VAULT/$f" ] && ok "note $f" || nok "missing note $f"
 done
 
@@ -101,6 +101,25 @@ if grep -q 'os.path.lexists(dest)' "$MU" \
     ok "make-user copy is no-overwrite, no-follow, lchown"
 else
     nok "make-user copy safety"
+fi
+
+if grep -Fq '`openscap-scanner` and `avalonos-scap-l2` are installed by default.' "$VAULT/Scan.md" \
+        && grep -Fq 'openscap-scanner` comes from Fedora' "$VAULT/Scan.md"; then
+    ok "Scan.md says both packages are installed by default (scanner from Fedora)"
+else
+    nok "Scan.md missing default-install / Fedora scanner wording"
+fi
+
+# P-L20-011: reports must not go to world-readable /tmp.
+if grep -E -- '/tmp/avalonos-scap' "$VAULT/Scan.md"; then
+    nok "Scan.md must not write reports under /tmp"
+elif grep -Fq 'install -d -m 0700 /root/avalonos-scap' "$VAULT/Scan.md" \
+        && grep -Fq 'umask 077' "$VAULT/Scan.md" \
+        && grep -Fq '/root/avalonos-scap/arf.xml' "$VAULT/Scan.md" \
+        && grep -Fiq 'review the report before sharing' "$VAULT/Scan.md"; then
+    ok "Scan.md writes reports under a 0700 /root/avalonos-scap directory"
+else
+    nok "Scan.md missing 0700 report directory / review-before-sharing wording"
 fi
 
 echo "docs-vault-test: $pass passed, $fails failed"

@@ -92,6 +92,20 @@ class NetMenuTests(unittest.TestCase):
         exec(code, namespace)
         return namespace
 
+    def test_bluetooth_action_shows_policy_notice(self):
+        menu = self.load()
+        window = types.SimpleNamespace(home_status=Mock())
+        menu["spawn"] = Mock(side_effect=AssertionError("must not launch a process"))
+        menu["Gtk"].main_quit = Mock(side_effect=AssertionError("must not quit"))
+        menu["NetWin"].bluetooth(window)
+        window.home_status.set_text.assert_called_once_with("Bluetooth is disabled by policy")
+        menu["spawn"].assert_not_called()
+        menu["Gtk"].main_quit.assert_not_called()
+        # The home page creates the status label and connects the button to this action.
+        source = TARGET.read_text()
+        self.assertIn('("Bluetooth", self.bluetooth)', source)
+        self.assertIn('box.pack_start(self.home_status, False, False, 0)', source)
+
     def test_missing_runtime_exits_without_tmp_fallback(self):
         for value in (None, ""):
             with self.subTest(runtime=value), patch.dict(os.environ):

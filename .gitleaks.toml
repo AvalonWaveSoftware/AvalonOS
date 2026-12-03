@@ -16,3 +16,13 @@ regexes = [
   '''(?m)^36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6  Fedora \(44\) <fedora-44-primary@fedoraproject\.org>          /etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-44-x86_64$''',
   '''(?m)^\s*revision = '[0-9a-f]{40}',\s*$''',
 ]
+
+# P-I34-011: the ComplianceAsCode OCIL sample in the tailored datastream is
+# documentation, not a live credential. The regex is anchored to the full line
+# so only that sample form is allowed anywhere.
+[[allowlists]]
+description = "P-I34-011: CaC OCIL sample GRUB2_PASSWORD in ssg-avalonos-ds.xml"
+regexTarget = "line"
+regexes = [
+  '''(?m)^GRUB2_PASSWORD=grub\.pbkdf2\.sha512\.10000\.[0-9A-Fa-f]+$''',
+]

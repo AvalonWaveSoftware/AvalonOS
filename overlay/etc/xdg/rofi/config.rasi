@@ -3,6 +3,8 @@ configuration {
     icon-theme: "Candy";
     font: "Noto Sans 12";
     matching: "fuzzy";
+    sort: true;
+    sorting-method: "fzf";
     case-sensitive: false;
     sidebar-mode: true;
     hover-select: false;

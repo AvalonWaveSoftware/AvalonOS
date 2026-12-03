@@ -13,9 +13,16 @@
   Fusion mirrors.
 - A USB stick written raw from a verified ISO (BIOS or UEFI).
 - On a machine with an NVIDIA GPU: Secure Boot off (see step 3).
-- A disk you are willing to erase. The default menu entry asks which
-  disk to install to and **erases that whole disk** after you type its
-  name. Back up first.
+- A disk you are willing to erase, **at least 32 GiB** (the installer does
+  not offer smaller disks; a "32 GB" disk is only about 29.8 GiB and is too
+  small). The default menu entry asks which disk to install to and **erases
+  that whole disk** after you type its name. Back up first.
+- The disk layout is fixed and not encrypted: `/boot`, `/boot/efi` (UEFI), and
+  an LVM volume group with separate `/`, `/var`, `/var/tmp`, `/var/log`,
+  `/var/log/audit` and `/home` (CIS hardening). About a quarter of the volume
+  group is left free for growth and snapshots on disks of 40 GiB and up (less
+  on 32-39 GiB disks). Swap is compressed RAM (zram); there is no hibernation.
+  Details: `docs/iso.md`, "Disk layout".
 
 ## 1. Get the ISO
 
@@ -79,6 +86,15 @@ later, turn Secure Boot off, boot AvalonOS and run:
 sudo /usr/libexec/avalonos/hw-setup && sudo dracut -f --regenerate-all && sudo reboot
 ```
 
+The installer and later kernel updates build the NVIDIA module with
+`/tmp` remapped to `/var/cache/akmods/tmp`. `/tmp` itself is a noexec
+tmpfs (CIS) and Fedora's `akmods` always builds under `/tmp`, so a
+plain `sudo akmods --force` will fail. Use the setup script above, or:
+
+```bash
+sudo /usr/libexec/avalonos/akmods-run --force
+```
+
 Machines without an NVIDIA GPU can keep Secure Boot on.
 
 Plug in wired Ethernet before you start; you need an internet connection to install AvalonOS.
@@ -101,8 +117,13 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 ## 5. First login
 
 On the first boot a text screen on tty1 asks for a **username and password**
-(no default account exists; root stays locked, admin via `sudo`). After that
-the machine updates, reboots, and tuigreet shows the login screen.
+(no default account exists), then for a **root password** and a **GRUB
+password**. This replaces the earlier "root stays locked" outcome when those
+prompts succeed (Master Chief, 2026-11-29). Admin via `sudo` still works.
+If a prompt is skipped or fails, root stays locked, GRUB is left without a
+password file, and the screen returns at the next boot. No password is
+stored on the ISO. After a successful first boot the machine updates,
+reboots, and tuigreet shows the login screen.
 
 The installer image includes the Fedora `flatpak` package only. When a
 network route is up, first boot adds the Flathub remote and installs

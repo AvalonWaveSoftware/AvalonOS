@@ -104,7 +104,9 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 ## 5. First login
 
 On the first boot a text screen on tty1 asks for a **username and password**
-(no default account exists; root stays locked, admin via `sudo`). After that
+for the daily account, then a root password and a GRUB password (no default
+account exists; admin via `sudo` still works). See [[First-boot]] for what
+happens if a prompt is skipped or fails. After a successful first boot
 the machine updates, reboots, and tuigreet shows the login screen.
 
 The installer image includes the Fedora `flatpak` package only. When a
@@ -116,8 +118,8 @@ available. The ISO does not contain Flathub content.
 First-boot user creation also copies the AvalonOS-Docs Obsidian vault
 from `/usr/share/avalonos/docs` to `~/AvalonOS-Docs` (it will not
 overwrite that folder if it already exists). Open that folder in
-Obsidian to read the install guide, network, monitor, updates, and GPU
-notes.
+Obsidian to read the install guide, network, monitor, updates, GPU,
+and hardening notes.
 
 Machines with an NVIDIA GPU build `akmod-nvidia` during install (Secure Boot
 off; see step 3); the first boot may take a little longer.

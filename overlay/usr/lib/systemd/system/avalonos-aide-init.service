@@ -1,0 +1,15 @@
+[Unit]
+Description=Initialize the AIDE database once if it is missing
+Documentation=file:///usr/share/avalonos/docs
+After=local-fs.target
+ConditionPathExists=!/var/lib/aide/aide.db.gz
+ConditionPathExists=/usr/sbin/aide
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/bin/bash -c 'aide --init && mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

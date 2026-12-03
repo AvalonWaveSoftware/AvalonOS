@@ -1,8 +1,53 @@
+# AvalonOS 0.2.0
+
+This file is the source for the v0.2.0 GitHub Release notes. It is not the
+published v0.1.1, v0.1.0-7 or v0.1.0-8 notes, and it must not be used to edit
+those releases or their tags. 0.2.0 is a new product version based on the
+0.1.1-2 tree. The 0.1.1 and 0.1.0-9 sections below are history and are not
+rewritten as if this work shipped in those versions. AvalonOS packages are 0.2.0-4; avalonos-scap-l2 is 0.1.0-3. nvim-lsp stays 0.1.0-2;
+nvim-parsers is 0.1.0-4. The Python grammar is pinned to commit 293fdc02
+(v0.25.0) with sha256-verified sources; the python.so build-id changed with
+identical sources.
+
+## What changed
+
+- **Monitor menu:** the kanshi helper lines are gone. The window uses a thin
+  2px accent border from the shipped `palette.env`, and niri's neon focus-ring
+  is off for `AvalonOS-mon` so it does not stack on that border. The green
+  panel paint fix is unchanged.
+- **Waybar popups toggle:** left-click on volume opens or closes a single
+  `pavucontrol-qt`. hw-stats, btop, net-menu and the monitor menu use the same
+  `avalonos-toggle` helper (niri app-id lookup, a lock, close by window id or
+  our own PID). Right-click mute is unchanged.
+- **Scroll direction:** scrolling up on volume or brightness raises the value;
+  scrolling down lowers it.
+- **Install filesystems are XFS** for `/boot` and every LV; `/boot/efi` stays
+  vfat. Sizes, CIS mount options, the 32 GiB floor, LVM without LUKS, `/tmp`
+  on tmpfs, and zram are unchanged. `xfsprogs` is in the package set. XFS
+  volumes cannot shrink.
+- **Disk picker parses `lsblk -P`:** an empty TRAN (virtio-scsi) no longer
+  skips a writable disk in erase-all or the interactive picker.
+- **CIS Workstation L2:** `avalonos-cis` ships auditd, sysctl, PAM,
+  AIDE, and Bluetooth mask aliases. First boot prompts for the root and GRUB
+  passwords. `avalonos-scap-l2` 0.1.0-3 and `openscap-scanner` are on the
+  ISO; the meta package does not Require `avalonos-scap-l2`.
+- **Login banner dropped (Master Chief 2026-12-02):** avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text and the tuigreet greeter shows 'AvalonOS' again; the 16 banner rules are excluded in the avalonos-scap-l2 0.1.0-3 tailoring. A cleanup scriptlet restores Fedora issue and motd defaults when the files contain exactly the old AvalonOS banner (also accepting the Fedora default followed by that banner), and leaves admin-edited files alone. Because the packages remain at 0.2.0-4, a normal upgrade will not run it: use `dnf install --replacepkgs` or `dnf reinstall` for the combined-i packages, without mixing 0.2.0-4 RPMs from an earlier freeze.
+- **Update Center (P-L16, P-L17):** daemon progress and error text have
+  control characters stripped; the beyond-selection notice is literal; a large
+  transaction preview scrolls while Continue and Cancel stay on screen.
+- **Kickstart (P-L18):** the `/dev/shm` fstab rewrite keeps mode 0644, fails
+  closed on grep or printf errors, and replaces indented entries.
+- **Infos P-I30 to P-I33:** the Update Center launcher refuses a missing
+  `XDG_RUNTIME_DIR` and caps lock retries; akmods tmpdir setup uses
+  `chown -h`; obsoletes match on (name, arch); nvim-parsers verifies its
+  sha256 list in prep and pins the Python grammar by commit; the package
+  is 0.1.0-4 because python.so's build-id changed with identical sources.
+
 # AvalonOS 0.1.1
 
-This file is the source for the v0.1.1 GitHub Release notes. It is not the
+This file was the source for the v0.1.1 GitHub Release notes. It is not the
 published v0.1.0-7 or v0.1.0-8 notes, and it must not be used to edit those
-releases or their tags. 0.1.1 is a new product version based on the released
+releases or their tags. 0.1.1 is a product version based on the released
 0.1.0-9 tree (v0.1.0-9 / r8 WRITE-TREE 608cfda6); the 0.1.0-9 and 0.1.0-8
 sections below are history and are not rewritten as if this work shipped in
 those versions. nvim-lsp and nvim-parsers stay 0.1.0-2 (P-I17).

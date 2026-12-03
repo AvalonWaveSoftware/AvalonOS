@@ -32,21 +32,66 @@ if not _runtime:
     sys.exit("avalonos-monitor-menu: XDG_RUNTIME_DIR is not set")
 PIDFILE = Path(_runtime) / "avalonos-mon.pid"
 
-BG, FG, NEON, ACCENT, ALT, IDLE = (
-    "#0A1628",
-    "#D4FFD4",
-    "#39FF14",
-    "#C2185B",
-    "#102445",
-    "#7AA88A",
-)
+def _palette_path() -> Path:
+    # Test hook only; production reads the shipped file next to this script
+    # (and at /usr/share/AvalonOS/palette.env when installed).
+    if os.environ.get("AVALONOS_TEST_HOOKS") == "1" and os.environ.get("AVALONOS_PALETTE_ENV"):
+        return Path(os.environ["AVALONOS_PALETTE_ENV"])
+    shipped = Path("/usr/share/AvalonOS/palette.env")
+    nearby = Path(__file__).resolve().parent / "palette.env"
+    return shipped if shipped.is_file() else nearby
+
+
+def _load_palette() -> dict:
+    """Read KEY=#RRGGBB from the shipped palette (ADR 0016). Never source it."""
+    import re
+    path = _palette_path()
+    required = ("AVALONOS_BG", "AVALONOS_BG_ALT", "AVALONOS_BORDER_IDLE",
+                "AVALONOS_FG", "AVALONOS_NEON", "AVALONOS_ACCENT")
+    line_re = re.compile(r"^(AVALONOS_[A-Z0-9_]+)=(#[0-9A-Fa-f]{6})\s*$")
+    out = {}
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = line_re.match(line)
+            if not m:
+                continue
+            out[m.group(1)] = m.group(2).upper()
+    missing = [k for k in required if k not in out]
+    if missing:
+        raise SystemExit("avalonos-monitor-menu: palette %s lacks %s" % (path, ", ".join(missing)))
+    return out
+
+
+_PAL = _load_palette()
+def _blend(a: str, b: str, t: float) -> str:
+    """Mix two #RRGGBB colours; t=1 keeps a. Used for dim text, from the palette only."""
+    def parts(c):
+        c = c[1:]
+        return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+    ar, ag, ab = parts(a)
+    br, bg, bb = parts(b)
+    return "#%02X%02X%02X" % (round(ar*t+br*(1-t)), round(ag*t+bg*(1-t)), round(ab*t+bb*(1-t)))
+
+
+BG = _PAL["AVALONOS_BG"]
+FG = _PAL["AVALONOS_FG"]
+NEON = _PAL["AVALONOS_NEON"]
+ACCENT = _PAL["AVALONOS_ACCENT"]
+ALT = _PAL["AVALONOS_BG_ALT"]
+IDLE = _blend(FG, BG, 0.55)
 
 CSS = f"""
-window {{ background: {BG}; }}
+window {{
+  background: {BG};
+  border: 2px solid {ACCENT};
+}}
 button {{
   background: {ALT};
   color: {FG};
-  border: 1px solid {NEON};
+  border: 1px solid {ACCENT};
   border-radius: 8px;
   padding: 8px 12px;
   font-family: "JetBrains Mono";
@@ -61,7 +106,7 @@ label.out.on {{ color: {NEON}; }}
 entry {{
   background: {ALT};
   color: {FG};
-  border: 1px solid {NEON};
+  border: 1px solid {ACCENT};
   border-radius: 8px;
   padding: 6px 8px;
   font-family: "JetBrains Mono";
@@ -146,16 +191,11 @@ class MonitorMenu(Gtk.Window):
         title = Gtk.Label(label="Monitors")
         title.get_style_context().add_class("title")
         title.set_xalign(0)
-        hint = Gtk.Label(label="Changes are temporary until saved as a kanshi profile.")
-        hint.get_style_context().add_class("dim")
-        hint.set_xalign(0)
-        hint.set_line_wrap(True)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_vexpand(True)
         scroll.add(self.body)
         box.pack_start(title, False, False, 0)
-        box.pack_start(hint, False, False, 0)
         box.pack_start(scroll, True, True, 0)
         box.pack_start(self.err, False, False, 0)
         return box
@@ -296,13 +336,8 @@ class MonitorMenu(Gtk.Window):
         name.set_placeholder_text("profile name")
         save = Gtk.Button(label="Save as kanshi profile")
         save.connect("clicked", self.on_save, name)
-        hint = Gtk.Label(label="Writes ~/.config/kanshi/config (0600) and reloads kanshi.")
-        hint.get_style_context().add_class("dim")
-        hint.set_xalign(0)
-        hint.set_line_wrap(True)
         box.pack_start(name, False, False, 0)
         box.pack_start(save, False, False, 0)
-        box.pack_start(hint, False, False, 0)
         return box
 
     @staticmethod
@@ -459,7 +494,9 @@ def main() -> int:
         Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
     win = MonitorMenu()
-    win.set_app_paintable(True)
+    # Do not call set_app_paintable(True): GTK would then skip painting the CSS
+    # window background and niri's focus border colour (neon green) shows
+    # through, hiding the title (QA L-A). net-menu does not call it either.
     win.show_all()
     def _on_sigterm(_signum, _frame):
         win.destroy()

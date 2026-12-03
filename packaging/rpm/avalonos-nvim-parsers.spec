@@ -9,14 +9,16 @@
 %global commit_json       254c42a6476413b776221e03982ac8ae159eeb72
 %global commit_lua        10fe0054734eec83049514ea2e718b2a56acd0c9
 %global commit_markdown   a0a00f817d02412bd92c54d316f164d827b57b5c
-%global tag_python        0.25.0
+# v0.25.0 (annotated tag) points at this commit; parser-info stays 'v0.25.0'
+# to match nvim-treesitter's revision pin.
+%global commit_python    293fdc02038ee2bf0e2e206711b69c90ac0d413f
 %global commit_query      8e9e223812ff30854fbc912adbec696ba5f0e023
 %global commit_vim        039c8d0aa1deae00ddeb0374dd70bcc0ec56938d
 %global commit_vimdoc     23daa416c1ff5d15f59a1aa648f031d6e3ee15c5
 
 Name:           avalonos-nvim-parsers
 Version:        0.1.0
-Release:        2%{?dist}
+Release:        4%{?dist}
 Summary:        Tree-sitter parsers for the AvalonOS Neovim setup
 # bash, c, cpp, json, lua, markdown, markdown_inline, python, vim: MIT;
 # query, vimdoc: Apache-2.0
@@ -28,10 +30,11 @@ Source2:        https://github.com/tree-sitter/tree-sitter-cpp/archive/%{commit_
 Source3:        https://github.com/tree-sitter/tree-sitter-json/archive/%{commit_json}/tree-sitter-json-%{commit_json}.tar.gz
 Source4:        https://github.com/tree-sitter-grammars/tree-sitter-lua/archive/%{commit_lua}/tree-sitter-lua-%{commit_lua}.tar.gz
 Source5:        https://github.com/tree-sitter-grammars/tree-sitter-markdown/archive/%{commit_markdown}/tree-sitter-markdown-%{commit_markdown}.tar.gz
-Source6:        https://github.com/tree-sitter/tree-sitter-python/archive/v%{tag_python}/tree-sitter-python-%{tag_python}.tar.gz
+Source6:        https://github.com/tree-sitter/tree-sitter-python/archive/%{commit_python}/tree-sitter-python-%{commit_python}.tar.gz
 Source7:        https://github.com/tree-sitter-grammars/tree-sitter-query/archive/%{commit_query}/tree-sitter-query-%{commit_query}.tar.gz
 Source8:        https://github.com/tree-sitter-grammars/tree-sitter-vim/archive/%{commit_vim}/tree-sitter-vim-%{commit_vim}.tar.gz
 Source9:        https://github.com/neovim/tree-sitter-vimdoc/archive/%{commit_vimdoc}/tree-sitter-vimdoc-%{commit_vimdoc}.tar.gz
+Source10:       nvim-parsers.sha256
 
 BuildRequires:  gcc
 BuildRequires:  binutils
@@ -44,6 +47,16 @@ configuration, compiled from the upstream grammar sources pinned by the
 bundled nvim-treesitter.
 
 %prep
+# P-I33: a direct rpmbuild must still honour the sha256 pins (not only
+# build-rpms.sh). Paths come from Source macros, not the rpm
+# source-directory path, so rpmlint stays clean.
+mkdir -p .source-check
+install -m 0644 \
+    %{SOURCE0} %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} \
+    %{SOURCE5} %{SOURCE6} %{SOURCE7} %{SOURCE8} %{SOURCE9} \
+    %{SOURCE10} .source-check/
+( cd .source-check && sha256sum -c --strict nvim-parsers.sha256 )
+rm -rf .source-check
 %setup -q -c -T
 for s in %{SOURCE0} %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} \
          %{SOURCE5} %{SOURCE6} %{SOURCE7} %{SOURCE8} %{SOURCE9}; do
@@ -51,13 +64,23 @@ for s in %{SOURCE0} %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} \
 done
 
 %build
+# The prefix map removes the build directory from the debug info, so there are
+# no source paths left to collect into a -debugsource package (it is not shipped).
+%undefine _debugsource_packages
 # name : grammar directory (relative to the extracted tree)
 build_one() {
     local name="$1" dir="$2" srcs top l
     srcs="$dir/src/parser.c"
     top="${dir%%%%/*}"
     [ -f "$dir/src/scanner.c" ] && srcs="$srcs $dir/src/scanner.c"
-    gcc %{optflags} %{build_ldflags} -fPIC -shared -I"$dir/src" $srcs -o "parser/$name.so"
+    # Reproducible build (QA L-1). -flto (part of the distro optflags) names file-local
+    # symbols "parser.c.<hash>" from the build directory and a random seed, and
+    # the debug info records the build directory, so the build-id of two
+    # builds of the same sources differed. A fixed seed plus a prefix map make
+    # the output independent of where it is built; the code sections are
+    # identical with or without them.
+    gcc %{optflags} -frandom-seed="tree-sitter-$name" -ffile-prefix-map="$PWD"=. \
+        %{build_ldflags} -fPIC -shared -I"$dir/src" $srcs -o "parser/$name.so"
     printf '%s\n' "$3" > "parser-info/$name.revision"
     for l in "$top"/LICENSE*; do install -pm 0644 "$l" "licenses/$(basename "$l")-tree-sitter-$name"; done
 }
@@ -69,7 +92,7 @@ build_one json            tree-sitter-json-%{commit_json}                       
 build_one lua             tree-sitter-lua-%{commit_lua}                              %{commit_lua}
 build_one markdown        tree-sitter-markdown-%{commit_markdown}/tree-sitter-markdown        %{commit_markdown}
 build_one markdown_inline tree-sitter-markdown-%{commit_markdown}/tree-sitter-markdown-inline %{commit_markdown}
-build_one python          tree-sitter-python-%{tag_python}                           v%{tag_python}
+build_one python          tree-sitter-python-%{commit_python}                        v0.25.0
 build_one query           tree-sitter-query-%{commit_query}                          %{commit_query}
 build_one vim             tree-sitter-vim-%{commit_vim}                              %{commit_vim}
 build_one vimdoc          tree-sitter-vimdoc-%{commit_vimdoc}                        %{commit_vimdoc}
@@ -90,6 +113,15 @@ done
 %{_libdir}/avalonos/nvim-parsers/
 
 %changelog
+* Sun Nov 29 2026 AvalonOS <avalonos@localhost> - 0.1.0-4
+- Python grammar is pinned to commit 293fdc02 (v0.25.0) with sha256-verified
+  sources; the python.so build-id changed with identical sources
+
+* Sat Nov 28 2026 AvalonOS <avalonos@localhost> - 0.1.0-3
+- Rebuild reproducibly: the build path is removed from LTO symbol names and
+  debug info (-frandom-seed and -ffile-prefix-map), and the empty debugsource
+  package is dropped, so two builds in a fixed directory are byte-identical
+
 * Sat Nov 14 2026 AvalonOS <avalonos@localhost> - 0.1.0-2
 - Install licence files mode 0644 (Code Security P-I1)
 

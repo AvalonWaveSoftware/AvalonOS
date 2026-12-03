@@ -92,6 +92,9 @@ def main() -> int:
     if not seed:
         return 0
     mu.create_user(seed["user"], None, seed["hash"])
+    os.makedirs(os.path.dirname(mu.FLAG), exist_ok=True)
+    with open(mu.FLAG, "a"):
+        pass
     print(f"testseed-user: created test user {seed['user']}", file=sys.stderr)
     if shutil.which("grubby"):  # one-shot: drop the test flag again
         subprocess.run(["grubby", "--update-kernel=ALL", f"--remove-args={SEED_ARG}"], check=False)

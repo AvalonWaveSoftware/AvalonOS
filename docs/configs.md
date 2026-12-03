@@ -58,6 +58,10 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/share/AvalonOS/rofi-modes/` | per-category wrappers (`all`, `internet`, …) |
 | `usr/local/bin/avalonos-launcher` | Super+D; search + category tabs, programs on the right |
 | `usr/share/AvalonOS/hw-stats` | GTK hardware popup |
+| `usr/bin/avalonos-update-center` | Update Center TUI (Textual; package in `usr/share/avalonos-update-center/`): RPM updates via dnf5daemon-server, security flags, info/changelog, full update, Flatpak tab, restart banner (notify-only) |
+| `usr/bin/avalonos-update-center-launch` | the one launcher (rofi entry, waybar `custom/updates`, restart notification): floating Alacritty, class `avalonos-update-center`, colours from `palette.env`; single instance (a second start focuses the open window; start-up is serialized by a lock under `$XDG_RUNTIME_DIR`) |
+| `usr/share/polkit-1/rules.d/50-avalonos-update-center.rules` | dnf5daemon transactions: wheel = admin password every time, others denied |
+| `usr/libexec/avalonos/update-center-notify` + `usr/lib/systemd/user/avalonos-update-center-notify.service` | at login / after an update: "Restart required" notification; clicking it (dunst `default` action) opens Update Center; never restarts |
 | `usr/share/AvalonOS/net-menu` | network popup (Wi-Fi list, IPsec VPN, Bluetooth, connections) |
 | `usr/share/AvalonOS/net-status` | leftover status helper (not on the bar) |
 | `usr/share/AvalonOS/monitor-menu` | monitor popup (mode, scale, position, rotation, on/off; save kanshi profile) |
@@ -67,6 +71,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/lib/systemd/user/avalonos-kanshi.service` | user unit, WantedBy `niri.service` |
 | `usr/local/share/applications/blueman-*.desktop` | hide Bluetooth Manager/Adapters from rofi |
 | `usr/local/bin/avalonos-btop` | themed btop in floating alacritty |
+| `usr/bin/avalonos-toggle` | waybar popup toggle (volume, hw, btop, net, monitors) |
 | `usr/share/AvalonOS/btop.conf` | btop config |
 | `usr/share/AvalonOS/btop.theme` | btop theme |
 | `usr/share/AvalonOS/btop-themes/avalonos.theme` | named theme file |
@@ -77,7 +82,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 
 Waybar modules (right): `mpris`, `custom/hw`, `custom/btop`,
 `custom/brightness` (lightbulb + percent; tooltip `brightness`),
-`pulseaudio` (left-click `pavucontrol-qt`, right-click mute),
+`pulseaudio` (left-click toggles `pavucontrol-qt`, right-click mute),
 `custom/net`, `custom/monitors` (monitor menu), `battery`, `tray`.
 
 The kickstart carries no credential (root locked; the user is created at

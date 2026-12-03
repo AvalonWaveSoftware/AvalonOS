@@ -6,3 +6,7 @@ enable avalonos-gpu-select.service
 enable avalonos-flathub-obsidian.service
 # H-1: NM-libreswan does not start pluto; enable Fedora ipsec.service so IPsec works on a fresh install.
 enable ipsec.service
+# AvalonOS CIS: initialize AIDE if the db is missing; refresh privileged audit rules.
+enable avalonos-aide-init.service
+enable avalonos-audit-refresh.service
+# Bluetooth masks are shipped as /etc/systemd/system/ aliases to /dev/null.

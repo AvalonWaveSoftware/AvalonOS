@@ -92,6 +92,8 @@ else
     grep -qx 'avalonos-testseed' <<<"$names" \
         || die "test build: the repo has no avalonos-testseed (build it with AVALONOS_TEST_BUILD=1)"
 fi
+grep -qx 'avalonos-scap-l2' <<<"$names" \
+    || die "the signed repo has no avalonos-scap-l2; rebuild and sign the repo with SCAP content"
 install -m 0644 "$ROOT/kickstart/packages.inc" "$WORK/payload/avalonos/packages.inc"
 install -m 0644 "$AV_KEY_FILE" "$WORK/payload/avalonos/$AV_KEY_NAME"
 chmod -R u=rwX,go=rX "$WORK/payload/avalonos"

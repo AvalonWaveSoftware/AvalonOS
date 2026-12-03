@@ -1,0 +1,134 @@
+#!/bin/sh
+term=/usr/bin/avalonos-alacritty
+palette=/usr/share/AvalonOS/palette.env
+niri=niri
+if [ "${AVALONOS_TEST_HOOKS:-}" = 1 ]; then
+    term=${AVALONOS_TERM:-$term}
+    palette=${AVALONOS_PALETTE_ENV:-$palette}
+    niri=${AVALONOS_NIRI:-$niri}
+fi
+lockdir=${XDG_RUNTIME_DIR:-/tmp}/avalonos-update-center-launch-$(id -u).lock
+if [ "${AVALONOS_TEST_HOOKS:-}" = 1 ]; then
+    lockdir=${AVALONOS_LOCK_DIR:-$lockdir}
+fi
+have_niri=0
+if [ -n "${NIRI_SOCKET:-}" ] && command -v "$niri" >/dev/null 2>&1; then
+    have_niri=1
+fi
+window_id() {
+    "$niri" msg --json windows 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+try:
+    for w in json.load(sys.stdin):
+        if isinstance(w, dict) and w.get("app_id") == "avalonos-update-center" and type(w.get("id")) is int and w["id"] >= 0:
+            print(w["id"]); break
+except (ValueError, TypeError):
+    pass
+' 2>/dev/null
+}
+if [ "$have_niri" = 1 ]; then
+    # P-I30: the /tmp fallback is predictable. Production always has
+    # XDG_RUNTIME_DIR (logind); refuse rather than lock under /tmp.
+    if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ "${AVALONOS_TEST_HOOKS:-}" != 1 ]; then
+        printf '%s\n' 'avalonos-update-center-launch: XDG_RUNTIME_DIR is not set' >&2
+        exit 1
+    fi
+    tries=0
+    while ! mkdir "$lockdir" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 200 ]; then
+            printf '%s\n' 'avalonos-update-center-launch: could not acquire the launch lock' >&2
+            exit 1
+        fi
+        # An owner may be between mkdir and writing its pid; give it time.
+        if /usr/bin/python3 - "$lockdir" <<'PYLOCK'
+import os, sys, time
+p = sys.argv[1]
+try:
+    age = time.time() - os.stat(p).st_mtime
+    try:
+        with open(os.path.join(p, "pid")) as f: pid = int(f.read())
+        try: os.kill(pid, 0); dead = False
+        except ProcessLookupError: dead = True
+        except PermissionError: dead = False
+    except (OSError, ValueError): dead = age > 2
+    sys.exit(0 if dead or age > 15 else 1)
+except OSError: sys.exit(1)
+PYLOCK
+        then
+            rm -f "$lockdir/pid" 2>/dev/null
+            # If rmdir loses a race, sleep so we cannot spin (P-I30).
+            rmdir "$lockdir" 2>/dev/null || sleep 0.1
+        else
+            sleep 0.1
+        fi
+    done
+    printf '%s\n' "$$" > "$lockdir/pid"
+    trap 'rm -f "$lockdir/pid"; rmdir "$lockdir" 2>/dev/null || :' 0
+    trap 'exit 1' HUP INT TERM
+    id=$(window_id)
+    if [ -n "$id" ]; then
+        "$niri" msg action focus-window --id "$id" >/dev/null 2>&1
+        exit 0
+    fi
+fi
+# The parser emits only validated, whitespace-free TOML assignments.
+overrides=$(/usr/bin/python3 -c '
+import os, re, stat, sys
+try:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.path.islink(sys.argv[1]): raise ValueError()
+    fd = os.open(sys.argv[1], flags)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536: raise ValueError()
+        data = f.read(65537)
+    if len(data) > 65536: raise ValueError()
+    values = {}
+    for line in data.decode("utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"): continue
+        m = re.fullmatch(r"(AVALONOS_[A-Z0-9_]+)=(#[0-9A-Fa-f]{6})", line)
+        if not m or m[1] in values: raise ValueError()
+        values[m[1]] = m[2]
+    slots = [("primary.background", "BG"), ("primary.foreground", "FG"),
+        ("cursor.text", "BG"), ("cursor.cursor", "NEON"),
+        ("selection.text", "BG"), ("selection.background", "NEON")]
+    names = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+    slots += [("normal."+n, t) for n,t in zip(names, ("BG", "ACCENT", "NEON", "FG", "BORDER_IDLE", "ACCENT_DIM", "BG_ALT", "FG"))]
+    slots += [("bright."+n, t) for n,t in zip(names, ("BORDER_IDLE", "ACCENT", "NEON", "FG", "BG_ALT", "ACCENT", "NEON", "FG"))]
+    print("\n".join("colors.%s=\"%s\"" % (slot, values["AVALONOS_"+token]) for slot,token in slots))
+except (OSError, ValueError, UnicodeError, KeyError):
+    sys.exit(1)
+' "$palette" 2>/dev/null) || overrides=
+if [ -z "$overrides" ]; then
+    printf '%s\n' 'avalonos-update-center-launch: unusable palette; using terminal colors' >&2
+    set -- --class avalonos-update-center -e /usr/bin/avalonos-update-center
+else
+    # Validated output contains no shell metacharacters requiring evaluation.
+    set -f
+    old_ifs=$IFS
+    IFS='
+'
+    set -- $overrides
+    IFS=$old_ifs
+    args_count=$#
+    while [ "$args_count" -gt 0 ]; do
+        value=$1
+        shift
+        set -- "$@" -o "$value"
+        args_count=$((args_count - 1))
+    done
+    set -- --class avalonos-update-center "$@" -e /usr/bin/avalonos-update-center
+fi
+if [ "$have_niri" = 0 ]; then
+    exec "$term" "$@"
+fi
+"$term" "$@" &
+# Bound the lock hold even if the terminal fails to create a window.
+i=0
+while [ "$i" -lt 50 ]; do
+    [ -n "$(window_id)" ] && break
+    sleep 0.1
+    i=$((i + 1))
+done
+exit 0

@@ -245,20 +245,20 @@ if grep -qx 'nwg-displays' "$ROOT/kickstart/packages.inc"     || grep -E -q '^\s
 else
     ok "no-nwg-displays"
 fi
-if grep -q '^Version:[[:space:]]*0.1.1' "$ROOT/packaging/rpm/avalonos.spec" \
+if grep -q '^Version:[[:space:]]*0.2.0' "$ROOT/packaging/rpm/avalonos.spec" \
     && grep -q 'Requires:[[:space:]]*kanshi' "$ROOT/packaging/rpm/avalonos.spec"; then
     ok "spec-version-kanshi"
 else
     bad "spec-version-kanshi" "Version/Requires missing"
 fi
-# nvim stays 0.1.0-2
+# nvim-lsp stays 0.1.0-2; nvim-parsers is 0.1.0-4.
 if grep -q '^Version:[[:space:]]*0.1.0' "$ROOT/packaging/rpm/avalonos-nvim-lsp.spec" \
     && grep -q '^Release:[[:space:]]*2' "$ROOT/packaging/rpm/avalonos-nvim-lsp.spec" \
     && grep -q '^Version:[[:space:]]*0.1.0' "$ROOT/packaging/rpm/avalonos-nvim-parsers.spec" \
-    && grep -q '^Release:[[:space:]]*2' "$ROOT/packaging/rpm/avalonos-nvim-parsers.spec"; then
-    ok "nvim-stays-0.1.0-2"
+    && grep -q '^Release:[[:space:]]*4' "$ROOT/packaging/rpm/avalonos-nvim-parsers.spec"; then
+    ok "nvim-lsp-0.1.0-2-parsers-0.1.0-4"
 else
-    bad "nvim-stays-0.1.0-2" "nvim package version changed"
+    bad "nvim-lsp-0.1.0-2-parsers-0.1.0-4" "nvim-lsp or nvim-parsers version/release is wrong"
 fi
 
 # 8. Default niri config has no output { } blocks

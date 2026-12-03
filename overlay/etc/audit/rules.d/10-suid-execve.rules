@@ -1,0 +1,3 @@
+# execve when euid != uid (audit_rules_suid_auid_privilege_function).
+-a always,exit -F arch=b32 -S execve -C euid!=uid -F auid!=unset -F key=setuid
+-a always,exit -F arch=b64 -S execve -C euid!=uid -F auid!=unset -F key=setuid

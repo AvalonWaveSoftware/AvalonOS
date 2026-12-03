@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Install offline QA dependencies in a Fedora gate container.
+set -euo pipefail
+if (( EUID != 0 )); then
+    echo "Run as root in the Fedora gate container." >&2
+    exit 1
+fi
+# auditd-conf-gate also needs --cap-add SYS_ADMIN (unshare) and SYS_NICE.
+dnf install -y python3-pwquality cracklib-dicts parted audit procps-ng util-linux util-linux-script tuigreet niri openscap-scanner
+printf '%s\n' 'For signed RPMs, set AVALONOS_RPMLINT_PUBKEY to the path of a trusted public key before running rpmlint-all-test.sh.'
