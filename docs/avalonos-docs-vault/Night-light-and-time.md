@@ -2,20 +2,15 @@
 
 ## Night light
 
-Click the moon button in Waybar to turn the night light on or off. It is off on a new install. Once you turn it on, it stays on at every login until you turn it off. It uses `wlsunset`: the screen turns warmer (4000 K) after sunset and goes back to normal (6500 K) after sunrise.
+Click the moon button in Waybar to turn the night light on or off. It uses `wlsunset` at a fixed warm temperature of 4000 K by default. It does not use sunset, sunrise, location or time-zone lookups. The button enables or disables a systemd user unit, so the setting stays on or off across logout and reboot.
 
-Sunrise and sunset come from your time zone's location in the Fedora time zone database, so no network is needed. If the zone is UTC or unknown, it uses 06:30 and 19:30. To change this, create `~/.config/avalonos/nightlight.conf` with any of these lines:
+To change the warm temperature, create `~/.config/avalonos/nightlight.conf` with one line, replacing the value with a temperature from 1000 to 25000 K:
 
 ```
 TEMP_LOW=3500
-TEMP_HIGH=6500
-LATITUDE=41.85
-LONGITUDE=-87.65
-SUNRISE=06:30
-SUNSET=19:30
 ```
 
-Lines that are not valid are ignored. Turn the night light off and on again to apply changes.
+Turn the night light off and on again to apply the change. Legacy `SUNRISE`, `SUNSET`, `LATITUDE`, `LONGITUDE` and `TEMP_HIGH` lines from 0.3.0 are ignored and may be deleted.
 
 ## Time zone
 

@@ -1,0 +1,21 @@
+#!/bin/bash
+# Refresh active sessions without changing their enabled state.
+set -euo pipefail
+[[ -d ${AVALONOS_NIGHTLIGHT_MIGRATE_SYSTEMD_DIR:-/run/systemd/system} ]] || exit 0
+bounded() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 10 "$@"
+    else
+        "$@"
+    fi
+}
+users=$(bounded loginctl list-users --no-legend) || exit 0
+while read -r uid user _; do
+    [[ $uid =~ ^[0-9]+$ && $user =~ ^[a-z_][a-z0-9_.-]*$ ]] || continue
+    if bounded systemctl --user --machine="$user@.host" is-active --quiet avalonos-nightlight.service; then
+        if bounded systemctl --user --machine="$user@.host" try-restart avalonos-nightlight.service; then
+            printf 'nightlight-migrate: restarted night light for %s\n' "$user" >&2 || :
+        fi
+    fi
+done <<< "$users"
+exit 0

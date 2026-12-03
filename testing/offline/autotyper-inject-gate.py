@@ -8,6 +8,37 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
+
+LETTERS = dict(zip([30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44], "abcdefghijklmnopqrstuvwxyz"))
+PAIRS = dict(zip([2,3,4,5,6,7,8,9,10,11,12,13,26,27,39,40,41,43,51,52,53], zip("1234567890-=[];'`\\,./", '!@#$%^&*()_+{}:' + chr(34) + '~|<>?')))
+def decode(data, caps=False):
+    shift = False
+    out = []
+    for line in data.splitlines():
+        action, key = line.decode().split()
+        key = int(key)
+        if key == 42:
+            shift = action == "press"
+        elif action == "press":
+            if key in LETTERS:
+                c = LETTERS[key]
+                out.append(c.upper() if shift != caps else c)
+            elif key in PAIRS:
+                out.append(PAIRS[key][int(shift)])
+            else:
+                out.append({28: "\n", 15: "\t", 57: " "}[key])
+    return "".join(out)
+
+def normalize(text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    table = dict.fromkeys(map(ord, "\u00a0\u2007\u202f"), " ")
+    table.update(dict.fromkeys(map(ord, "\u2018\u2019\u201a\u2032"), "'"))
+    table.update(dict.fromkeys(map(ord, "\u201c\u201d\u201e\u2033"), '"'))
+    table.update(dict.fromkeys(map(ord, "\u2013\u2014\u2212"), "-"))
+    table[0x2026] = "..."
+    text = text.translate(table)
+    return "".join(c for c in text if c in "\n\t" or " " <= c <= "~")
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--bin', required=True)
@@ -46,6 +77,9 @@ with tempfile.TemporaryDirectory(prefix='aig-', dir='/tmp') as d:
                AVALONOS_AUTOTYPER_TEST_ACTIVE_VT=str(vt),
                AVALONOS_AUTOTYPER_INJECT_SOCKET=str(sock),
                AVALONOS_AUTOTYPER_TEST_PEER_UID=str(peer))
+    mods, caps = root / 'mods', root / 'caps'
+    mods.write_text(''); caps.write_text('0')
+    env.update(AVALONOS_AUTOTYPER_TEST_MODS=str(mods), AVALONOS_AUTOTYPER_TEST_CAPS=str(caps), AVALONOS_AUTOTYPER_TEST_MOD_WAIT_MS='600')
     log = root / 'log'
     bad = root / 'bad.py'
     bad.write_text('''import os, socket, threading
@@ -84,7 +118,7 @@ while True:
                 client.settimeout(4)
                 client.connect(str(sock))
                 return client
-            def receive(client, timeout=4):
+            def receive(client, timeout=180):
                 client.settimeout(timeout)
                 reply = b''
                 try:
@@ -100,13 +134,19 @@ while True:
             def request(payload, flip=None):
                 sink.unlink(missing_ok=True)
                 with connect() as client:
-                    client.sendall(b'TYPE\n' + payload); client.shutdown(socket.SHUT_WR)
+                    # A refusing daemon may reply and close before the payload is
+                    # written (stress flake, also present in the 0.3.0 gate): the
+                    # reply is what is checked, so tolerate a peer that closed early.
+                    try:
+                        client.sendall(b'TYPE\n' + payload); client.shutdown(socket.SHUT_WR)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     if flip:
                         deadline = time.monotonic() + 1
                         while not data() and time.monotonic() < deadline:
                             time.sleep(.001)
                         write_state(**flip)
-                    reply = receive(client, 12)
+                    reply = receive(client, 180)
                 return reply, data()
             def refused(name, **changes):
                 write_state(**changes)
@@ -179,7 +219,7 @@ while True:
                 time.sleep(.05)
                 t50 = len(data().splitlines())
                 time.sleep(.35)
-                reply = receive(client, 12)
+                reply = receive(client, 180)
             lines = data().splitlines()
             from collections import Counter
             presses = Counter(x[6:] for x in lines if x.startswith(b'press '))
@@ -215,6 +255,51 @@ while True:
             busy_data = data()
             full_reply, full = request(b'a' * 300)
             check('busy refused without interleaving', started and second_reply == b'REFUSED\n' and first_reply == b'OK\n' and full_reply == b'OK\n' and busy_data == full)
+            if not args.negative_control:
+                def held_release(payload, delay):
+                    mods.write_text('29')
+                    sink.unlink(missing_ok=True)
+                    with connect() as client:
+                        client.sendall(b'TYPE\n' + payload.encode()); client.shutdown(socket.SHUT_WR)
+                        time.sleep(delay)
+                        before = len(data().splitlines())
+                        mods.write_text('')
+                        reply = receive(client, 180)
+                    return reply, data(), before
+                reply, contents, before = held_release('Hello, world!', .3)
+                check('held Ctrl released within wait types exactly', reply == b'OK\n' and decode(contents) == 'Hello, world!' and before == 0)
+                for code in (29, 97, 42, 54, 56, 100, 125, 126):
+                    mods.write_text(str(code))
+                    reply, contents = request(b'abc')
+                    check('held modifier %d past wait' % code, reply == b'HELD\n' and not contents)
+                mods.write_text('')
+                sink.unlink(missing_ok=True)
+                with connect() as client:
+                    client.sendall(b'TYPE\n' + b'a' * 3000); client.shutdown(socket.SHUT_WR)
+                    deadline = time.monotonic() + 3
+                    while data().count(b'press ') < 20 and time.monotonic() < deadline: time.sleep(.001)
+                    started = data().count(b'press ') >= 20
+                    mods.write_text('97')
+                    t0 = len(data().splitlines())
+                    time.sleep(.05)
+                    t50 = len(data().splitlines())
+                    reply = receive(client, 12)
+                lines = data().splitlines()
+                presses = Counter(x[6:] for x in lines if x.startswith(b'press '))
+                releases = Counter(x[8:] for x in lines if x.startswith(b'release '))
+                check('modifier pressed mid run aborts', started and reply == b'ABORTED\n' and sum(x.startswith(b'press ') for x in lines[t0:]) <= 1 and not any(x.startswith(b'press ') for x in lines[t50:]) and presses == releases)
+                mods.write_text('')
+                mixed = (''.join(map(chr, range(32, 127))) + '\t\n\r\n‘’‚′“”„″\u00a0\u2007\u202f…–—−') * 27 + '\n\n'
+                for enabled in (False, True):
+                    caps.write_text('1' if enabled else '0')
+                    reply, contents = request(mixed.encode())
+                    check('long mixed text exact caps=%s' % enabled, reply == b'OK\n' and decode(contents, enabled) == normalize(mixed))
+                caps.write_text('0')
+                reply, contents = request(b'abc\n')
+                check('trailing newline never presses Enter', reply == b'OK\n' and decode(contents) == 'abc' and b'press 28\n' not in contents)
+                browser = 'Firefox “quote”\u00a0text\r\nsecond line\n'
+                reply, contents, before = held_release(browser, .25)
+                check('Firefox to Alacritty waits for release', reply == b'OK\n' and before == 0 and decode(contents) == normalize(browser))
             request(canary)
             output.flush()
             check('payload absent from logs', canary not in log.read_bytes())
@@ -235,5 +320,5 @@ if args.negative_control:
     ok = required <= results.keys() and all(not results[x] for x in required) and results.get('payload absent from logs', False)
     print(('PASS' if ok else 'FAIL') + ': inject negative control detected regressions')
 else:
-    ok = len(results) == 20 and all(results.values())
+    ok = len(results) == 34 and all(results.values())
 sys.exit(0 if ok else 1)

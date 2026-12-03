@@ -39,6 +39,10 @@ LimitCORE=0
 UMask=0077
 DevicePolicy=closed
 DeviceAllow=/dev/uinput rw
+# 0.3.1: read-only access to evdev nodes so the typist can ask the kernel
+# whether Ctrl/Shift/Alt/Super is held (ioctl EVIOCGKEY/EVIOCGLED only; it never
+# reads input events) and wait until they are released before typing.
+DeviceAllow=char-input r
 RuntimeDirectory=avalonos-autotyper
 RuntimeDirectoryMode=0755
 # System bus for logind session checks (LockedHint): ProtectSystem=strict keeps

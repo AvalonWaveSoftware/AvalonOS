@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Replace only byte-identical historical AvalonOS defaults.
+set -euo pipefail
+exec python3 - "$@" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+import tempfile
+
+OLD_HASHES = frozenset((
+    '14b343bed6f8b0b04e153712f74296efde836101ee57a15623bb8d0c8064d103',
+    '2c4bf5db34ae5cc5456f6d170e7e43a8b307ff1ce6a8d78fa9146aee09c8e540',
+))
+check = sys.argv[1:] == ['--check']
+if sys.argv[1:] and not check:
+    sys.exit(0)
+home = os.environ.get('HOME', '')
+config_home = os.environ.get('XDG_CONFIG_HOME') or (os.path.join(home, '.config') if home else '')
+if not config_home:
+    if check:
+        print('absent')
+    sys.exit(0)
+path = os.path.join(config_home, 'rofi', 'config.rasi')
+skel = os.environ.get('AVALONOS_ROFI_SKEL', '/etc/skel/.config/rofi/config.rasi')
+result = 'keep'
+tmp = None
+try:
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        result = 'absent'
+    else:
+        if stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and before.st_size < 65536:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as source:
+                opened = os.fstat(source.fileno())
+                current = os.lstat(path)
+                identity = lambda s: (s.st_dev, s.st_ino, s.st_uid, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                if (stat.S_ISREG(opened.st_mode) and stat.S_ISREG(current.st_mode)
+                        and identity(before) == identity(opened) == identity(current)
+                        and opened.st_uid == os.getuid() and opened.st_size < 65536
+                        and hashlib.sha256(source.read(65536)).hexdigest() in OLD_HASHES):
+                    with open(skel, 'rb') as template:
+                        content = template.read()
+                    result = 'migrate'
+                    if not check:
+                        out_fd, tmp = tempfile.mkstemp(prefix='.rofi-config-migrate-', dir=os.path.dirname(path))
+                        with os.fdopen(out_fd, 'wb') as out:
+                            out.write(content)
+                            os.fchmod(out.fileno(), 0o644)
+                        current = os.lstat(path)
+                        if stat.S_ISREG(current.st_mode) and identity(opened) == identity(current):
+                            os.replace(tmp, path)
+                            tmp = None
+                            print('rofi-config-migrate: updated ' + path, file=sys.stderr)
+except (OSError, KeyError):
+    result = 'keep'
+finally:
+    if tmp is not None:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+if check:
+    print(result)
+PY

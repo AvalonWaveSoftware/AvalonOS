@@ -21,7 +21,7 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
@@ -174,8 +174,8 @@ Summary:        AvalonOS defaults for waybar, dunst, GTK, Qt, rofi and alacritty
 License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       %{name}-desktop-tools = %{version}-%{release}
+Requires:       python3
 Requires:       wlsunset
-Requires:       tzdata
 
 %description desktop-config
 System-wide default configuration for the AvalonOS desktop. Files that
@@ -682,6 +682,7 @@ fi
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/nightlight
 %{_libexecdir}/avalonos/nightlight-toggle
+%{_libexecdir}/avalonos/nightlight-migrate
 %{_userunitdir}/avalonos-nightlight.service
 %dir %{_sysconfdir}/xdg/avalonos
 %dir %{_datadir}/AvalonOS
@@ -702,12 +703,23 @@ fi
 %config(noreplace) %{_sysconfdir}/xdg/mimeapps.list
 %dir %{_sysconfdir}/xdg/qt6ct
 %config(noreplace) %{_sysconfdir}/xdg/qt6ct/qt6ct.conf
+%config(noreplace) %{_sysconfdir}/rofi.rasi
+%{_libexecdir}/avalonos/rofi-config-migrate
 %dir %{_sysconfdir}/xdg/rofi
 %config(noreplace) %{_sysconfdir}/xdg/rofi/config.rasi
 %dir %{_sysconfdir}/skel/.config
 %config(noreplace) %{_sysconfdir}/skel/.config/qt6ct/
 %config(noreplace) %{_sysconfdir}/skel/.config/rofi/
 %{_datadir}/AvalonOS/xdg-data/
+
+%posttrans desktop-config
+# 0.3.1-1: the night light is a plain on/off toggle at a fixed temperature.
+# A 0.3.0 wlsunset that is already running still follows the old sunset
+# schedule; restart it (only where it is active) so it picks up the new
+# wrapper. Never enables, disables or starts anything; user files untouched.
+if [ -x %{_libexecdir}/avalonos/nightlight-migrate ]; then
+    %{_libexecdir}/avalonos/nightlight-migrate || :
+fi
 
 %post network
 # 0.3.0-a2: ipsec.service is not enabled at boot. Do not %%systemd_post
@@ -805,6 +817,24 @@ fi
 %endif
 
 %changelog
+* Sat Dec 05 2026 AvalonOS <avalonos@localhost> - 0.3.1-1
+- NVR: all avalonos subpackages move to 0.3.1-1 (avalonos-scap-l2 unchanged).
+- waybar: flush top, 26 px tall, 5 px side margins (Master Chief preview).
+- rofi: streamlined theme (840x440, top center under the bar, 11pt); system
+  defaults in /etc/rofi.rasi; thin skel config; rofi-config-migrate rewrites
+  only byte-identical shipped defaults at session start.
+- Launcher: two-pane selector (Left/Shift+Tab to categories, Up/Down there,
+  Right/Tab/Enter back to programs; mouse clicks in both panes).
+- P-L34: session-guard and avalonos-session session id robustness.
+- Night light (Master Chief, Dec 5 8:54 AM CT): plain on/off toggle at a
+  fixed warm temperature (TEMP_LOW, default 4000 K). No sunrise/sunset, no
+  latitude/longitude, no time zone lookup. The waybar button still
+  enables/disables avalonos-nightlight.service, so on/off persists across
+  logout and reboot. Schedule keys in ~/.config/avalonos/nightlight.conf are
+  ignored. nightlight-migrate (%%posttrans) restarts a running 0.3.0 instance.
+  avalonos-desktop-config no longer Requires tzdata (only the night light used
+  it; avalonos-firstboot still does).
+
 * Thu Dec 03 2026 AvalonOS <avalonos@localhost> - 0.3.0-1
 - QA L-10/L-1: avalonos-session stops niri.service on SIGTERM/SIGHUP, and the
   new avalonos-session-guard user unit stops niri when its logind session

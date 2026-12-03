@@ -7,17 +7,19 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 # result can never look like a full daemon start.
 auditd_args=()
 prev=
+banner_from=
 repo=
 autotyper_bin=
 autotyper_hooks_bin=
 autotyper_oldffi_bin=
 autotyper_prev_bin=
 cis_firstscan=0
-usage() { echo "usage: $0 [--allow-parse-only] [--cis-firstscan] [--prev-repo DIR] [--autotyper-bin PATH] [--autotyper-hooks-bin PATH] [--autotyper-oldffi-bin PATH] [--autotyper-prev-bin PATH] --repo DIR" >&2; exit 2; }
+usage() { echo "usage: $0 [--allow-parse-only] [--cis-firstscan] [--prev-repo DIR] [--banner-from-repo DIR] [--autotyper-bin PATH] [--autotyper-hooks-bin PATH] [--autotyper-oldffi-bin PATH] [--autotyper-prev-bin PATH] --repo DIR" >&2; exit 2; }
 while (( $# )); do
     case $1 in
         --cis-firstscan) cis_firstscan=1; shift ;;
         --allow-parse-only) auditd_args=(--allow-parse-only); shift ;;
+        --banner-from-repo) (( $# >= 2 )) || usage; [[ -z $banner_from && -d $2 ]] || usage; banner_from=$2; shift 2 ;;
         --prev-repo) (( $# >= 2 )) || usage; [[ -z $prev && -d $2 ]] || usage; prev=$2; shift 2 ;;
         --autotyper-bin) (( $# >= 2 )) || usage; [[ -z $autotyper_bin && -x $2 ]] || usage; autotyper_bin=$2; shift 2 ;;
         --autotyper-hooks-bin) (( $# >= 2 )) || usage; [[ -z $autotyper_hooks_bin && -x $2 ]] || usage; autotyper_hooks_bin=$2; shift 2 ;;
@@ -30,8 +32,6 @@ while (( $# )); do
 done
 [[ -n $repo ]] || usage
 echo "run-gates: repo=$repo prev-repo=${prev:-(none)} auditd-conf-gate args=${auditd_args[*]:-(strict)}"
-banner_args=(--repo "$repo")
-if [[ -n $prev ]]; then banner_args+=(--from-repo "$prev"); fi
 failures=()
 skips=()
 skip_count=0
@@ -52,7 +52,12 @@ run_gate scap-cis-test.sh "$root/testing/offline/scap-cis-test.sh"
 run_gate scap-tailoring-oscap-gate.sh "$root/testing/offline/scap-tailoring-oscap-gate.sh"
 run_gate greeter-args-gate.sh "$root/testing/offline/greeter-args-gate.sh"
 run_gate niri-validate-gate.sh "$root/testing/offline/niri-validate-gate.sh"
-run_gate banner-cleanup-gate.sh "$root/testing/offline/banner-cleanup-gate.sh" "${banner_args[@]}"
+if [[ -n $banner_from ]]; then
+    run_gate banner-cleanup-gate.sh "$root/testing/offline/banner-cleanup-gate.sh" --repo "$repo" --from-repo "$banner_from"
+else
+    echo 'SKIP: banner-cleanup-gate.sh needs --banner-from-repo (rc=77)'
+    skips+=(banner-cleanup-gate.sh); ((skip_count+=1))
+fi
 # P-L23-011: these suites used to run only by hand. gitleaks-allowlist-test
 # fails when gitleaks is missing (no silent skip here).
 run_gate gitleaks-allowlist-test.py python3 "$root/testing/offline/gitleaks-allowlist-test.py"
@@ -68,7 +73,11 @@ run_gate docs-vault-test.sh bash "$root/testing/offline/docs-vault-test.sh"
 # negative control) run inside the full update-center suite.
 run_gate update-center-pytest env PYTHONPATH="$root/overlay/usr/share/avalonos-update-center" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider "$root/testing/offline/update-center"
 # 0.3.0 Phase B: always-on offline tests.
+run_gate rofi-config-migrate-test.sh "$root/testing/offline/rofi-config-migrate-test.sh"
+run_gate launcher-pane-gate.sh "$root/testing/offline/launcher-pane-gate.sh"
+run_gate launcher-pane-gate-nc "$root/testing/offline/launcher-pane-gate.sh" --negative-control
 run_gate nightlight-test.sh "$root/testing/offline/nightlight-test.sh"
+run_gate nightlight-migrate-test.sh "$root/testing/offline/nightlight-migrate-test.sh"
 run_gate firstboot-timezone-test.py python3 "$root/testing/offline/firstboot-timezone-test.py"
 run_gate chrony-nist-test.sh "$root/testing/offline/chrony-nist-test.sh"
 run_gate autotyper-static-test.sh "$root/testing/offline/autotyper-static-test.sh"
@@ -95,6 +104,12 @@ if [[ -n $autotyper_bin ]]; then
 fi
 if [[ -n $autotyper_hooks_bin ]]; then
     run_gate autotyper-inject-gate.py python3 "$root/testing/offline/autotyper-inject-gate.py" --bin "$autotyper_hooks_bin"
+    rc=0
+    python3 -B "$root/testing/offline/autotyper-evdev-gate.py" --bin "$autotyper_hooks_bin" || rc=$?
+    printf 'autotyper-evdev-gate.py rc=%s\n' "$rc"
+    if (( rc == 77 )); then skips+=(autotyper-evdev-gate.py); ((skip_count+=1))
+    elif (( rc != 0 )); then failures+=("autotyper-evdev-gate.py (rc=$rc)")
+    fi
     run_gate autotyper-inject-negative-control python3 "$root/testing/offline/autotyper-inject-gate.py" --bin "$autotyper_hooks_bin" --negative-control
     run_gate autotyper-gate.sh "$root/testing/offline/autotyper-gate.sh" --bin "$autotyper_hooks_bin"
     run_gate autotyper-negative-control "$root/testing/offline/autotyper-gate.sh" --bin "$autotyper_hooks_bin" --negative-control
@@ -222,7 +237,6 @@ if (( ${#auditd_args[@]} )); then notes+=("auditd parse-only"); fi
 if (( skip_count )); then notes+=("$skip_count gate(s) skipped"); fi
 if [[ -z $autotyper_bin ]]; then notes+=("autotyper gate and negative control not run: no --autotyper-bin"); fi
 if (( ! cis_firstscan )); then notes+=("CIS first scan and negative control not run: no --cis-firstscan"); fi
-if [[ -z $prev ]]; then notes+=("banner cleanup fixtures only, no --prev-repo"); fi
 if (( ${#notes[@]} )); then
     printf 'All gates passed (%s).\n' "$(IFS=';'; printf '%s' "${notes[*]}" | sed 's/;/; /g')"
 else

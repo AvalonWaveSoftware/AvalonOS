@@ -117,7 +117,7 @@ if [[ -n $from && -n $repo ]]; then
     # (dnf reinstalls if requested by the installed package state). Exactly one RPM per package.
     rpm_new() {
         local rpms=() r p
-        for p in cis greeter branding firstboot rs autotyper; do
+        for p in cis greeter branding firstboot rs autotyper scap-l2; do
             mapfile -t r < <(find "$repo" -maxdepth 1 -type f -name "avalonos-$p-[0-9]*.*.rpm")
             (( ${#r[@]} == 1 )) || { echo "need exactly one avalonos-$p RPM in $repo" >&2; return 1; }
             rpms+=("${r[0]}")

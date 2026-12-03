@@ -1,7 +1,10 @@
+/* rofi 2 does not read this path; kept for tools that look here. */
+/* AvalonOS system rofi defaults; rofi loads this before ~/.config/rofi/config.rasi;
+ * put personal overrides in your own config. */
 configuration {
     show-icons: true;
     icon-theme: "Candy";
-    font: "Noto Sans 12";
+    font: "Noto Sans 11";
     matching: "fuzzy";
     sort: true;
     sorting-method: "fzf";

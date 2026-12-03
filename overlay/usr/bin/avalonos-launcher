@@ -1,10 +1,74 @@
 #!/bin/sh
 # Left column: search + category tabs. Right column: programs.
 # Default tab is All, so the search box fuzzy-filters every program.
+#
+# Two panes, one selector (0.3.1). rofi keeps keyboard focus on its list, so
+# the categories pane is a second rofi state:
+#   programs pane:   Up/Down move the program selector; Left or Shift+Tab move
+#                    the selector to the categories pane.
+#   categories pane: Up/Down move the category selector (the programs list
+#                    follows); Right, Tab or Enter move the selector back to
+#                    the programs of that category.
+# The mouse works in both: click a category to show it, click a program to
+# start it. A pane switch is a custom key that rofi hands to rofi-grouped,
+# which records the requested pane in $AVALONOS_LAUNCHER_STATE and closes
+# rofi; this loop reopens rofi on that pane and category.
 modi="$(/usr/share/AvalonOS/rofi-grouped --modi)"
-exec rofi -show All \
-    -modi "$modi" \
-    -show-icons \
-    -matching fuzzy \
-    -i \
-    -sidebar-mode
+rt=${XDG_RUNTIME_DIR:-}
+if [ -z "$rt" ] || [ ! -d "$rt" ] || [ -L "$rt" ]; then
+    rt=$(mktemp -d) || exit 1
+    cleanup_dir=$rt
+fi
+state=$(mktemp "$rt/avalonos-launcher.XXXXXX") || exit 1
+trap 'rm -f "$state"; [ -n "${cleanup_dir:-}" ] && rmdir "$cleanup_dir" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM HUP
+export AVALONOS_LAUNCHER_STATE="$state"
+
+# Categories pane look: the category list carries the selector, the program
+# highlight steps back.
+cats_theme='nav { border-color: @neon; } dropdown-panel { border-color: @idle; } element selected, element selected.normal, element selected.active { background-color: @bg-panel; text-color: @fg; }'
+
+pane=programs
+mode=All
+rounds=0
+while :; do
+    : > "$state"
+    if [ "$pane" = categories ]; then
+        set -- \
+            -kb-row-up "Control+p" -kb-row-down "Control+n" \
+            -kb-mode-previous "Up,Shift+Left,Control+ISO_Left_Tab" \
+            -kb-mode-next "Down,Shift+Right,Control+Tab" \
+            -kb-element-next "" -kb-element-prev "" \
+            -kb-move-char-forward "Control+f" \
+            -kb-accept-entry "Control+j,Control+m" \
+            -kb-custom-1 "" \
+            -kb-custom-2 "Right,Tab,Return,KP_Enter" \
+            -theme-str "$cats_theme"
+    else
+        set -- \
+            -kb-move-char-back "Control+b" \
+            -kb-element-prev "" \
+            -kb-custom-1 "Left,ISO_Left_Tab,Shift+Tab" \
+            -kb-custom-2 ""
+    fi
+    if [ -n "${AVALONOS_LAUNCHER_TRACE:-}" ]; then
+        printf 'open pane=%s mode=%s\n' "$pane" "$mode" >> "$AVALONOS_LAUNCHER_TRACE"
+    fi
+    rofi -show "$mode" \
+        -modi "$modi" \
+        -show-icons \
+        -matching fuzzy \
+        -i \
+        -sidebar-mode \
+        "$@"
+    # rofi-grouped wrote "<pane><TAB><category>" for a pane switch; empty
+    # means rofi closed for good (Escape, or a program was started).
+    next=$(cat "$state" 2>/dev/null)
+    [ -n "$next" ] || break
+    pane=${next%%"	"*}
+    mode=${next#*"	"}
+    case $pane in programs|categories) ;; *) break ;; esac
+    # Never loop forever if something keeps asking for a switch.
+    rounds=$((rounds + 1))
+    [ "$rounds" -lt 500 ] || break
+done

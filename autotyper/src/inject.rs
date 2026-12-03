@@ -15,6 +15,11 @@
 //! then the kernel's active VT (see session.rs), so a VT switch stops typing
 //! before logind has noticed it.
 //!
+//! 0.3.1: typing starts only once no Ctrl/Shift/Alt/Super key is physically
+//! held (EVIOCGKEY, see modifiers.rs; reply HELD after MOD_WAIT), a modifier
+//! pressed mid-run aborts the run, the text is normalized first
+//! (normalize.rs) and the uinput device is kept between runs.
+//!
 //! Authorization (P-M6): see session.rs. The peer identity is SO_PEERCRED (uid,
 //! pid); when the kernel supports SO_PEERPIDFD the pid is bound to a pidfd (so a
 //! reused pid cannot be confused with the peer) and a run is aborted if the peer
@@ -45,8 +50,9 @@ use std::{
 #[cfg(feature = "test-hooks")]
 use crate::sink::FileSink;
 use crate::{
+    modifiers, normalize,
     session::{self, Checker, SessionState},
-    sink::{self, KeySink, UinputSink},
+    sink::{self, KeySink},
     uinput::Device,
 };
 
@@ -214,12 +220,35 @@ fn delays() -> (Duration, Duration) {
     }
 }
 
+/// 0.3.1: the uinput keyboard is created on the first run and kept for the
+/// life of the service, so the compositor already knows it when a later run
+/// starts (a device created per run could lose its first keys on a busy
+/// machine). Runs are serialized, so the lock is never contended.
+static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
+
+struct SharedUinput(std::sync::MutexGuard<'static, Option<Device>>);
+impl KeySink for SharedUinput {
+    fn event(&mut self, key: u16, pressed: bool) -> io::Result<()> {
+        let dev = self.0.as_mut().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+        let r = dev.event(key, pressed);
+        if r.is_err() {
+            // A broken device is recreated by the next run.
+            *self.0 = None;
+        }
+        r
+    }
+}
+
 fn make_sink() -> io::Result<Box<dyn KeySink>> {
     #[cfg(feature = "test-hooks")]
     if let Some(path) = session::test_sink() {
         return Ok(Box::new(FileSink::new(&path)?));
     }
-    Ok(Box::new(UinputSink(Device::new()?)))
+    let mut guard = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(Device::new()?);
+    }
+    Ok(Box::new(SharedUinput(guard)))
 }
 
 /// Allowed now? Same session id as `start` when given, and the peer has not
@@ -244,17 +273,56 @@ impl Drop for TypingGuard {
 }
 
 fn type_run(bytes: &[u8], ctx: &Ctx, checker: &mut Checker, peer: &Peer, start: &SessionState) -> io::Result<&'static [u8]> {
+    // 0.3.1: CRLF, trailing newline (never Enter), browser punctuation.
+    let (text, _skipped) = normalize::normalize(bytes);
+    // 0.3.1: never type while Ctrl/Shift/Alt/Super is physically held (the
+    // user is often still holding Ctrl from Ctrl+1). Wait for the release, up
+    // to MOD_WAIT; still held -> HELD and nothing is typed. Keyboard state that
+    // cannot be read fails closed.
+    let Ok(mut mods) = modifiers::open() else {
+        eprintln!("keyboard state unavailable");
+        return Ok(b"REFUSED\n");
+    };
+    let limit = modifiers::wait_limit();
+    let waited = Instant::now();
+    loop {
+        if ctx.stop.load(Ordering::SeqCst) || peer.exited() {
+            return Ok(b"ABORTED\n");
+        }
+        match mods.held() {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(_) => {
+                eprintln!("keyboard state unavailable");
+                return Ok(b"REFUSED\n");
+            }
+        }
+        if waited.elapsed() >= limit {
+            return Ok(b"HELD\n");
+        }
+        thread::sleep(modifiers::MOD_POLL);
+    }
+    let Ok(caps) = mods.caps_lock() else {
+        eprintln!("keyboard state unavailable");
+        return Ok(b"REFUSED\n");
+    };
+    if text.is_empty() {
+        return Ok(b"OK\n");
+    }
     let mut sink = make_sink()?;
     let (initial, per_key) = delays();
     let mut aborted = false;
-    sink::type_text(sink.as_mut(), bytes, &mut |_| {}, initial, per_key, &mut || {
+    sink::type_text(sink.as_mut(), &text, caps, &mut |_| {}, initial, per_key, &mut || {
         // Re-checked before EVERY key: stop request, peer gone, and the peer
         // user's display session must still be the same allowed session.
-        // M-3: the kernel's active VT is checked last, right before the press,
-        // because the kernel switches VT before logind reports the change.
+        // M-3: the kernel's active VT is checked after logind, right before the
+        // press, because the kernel switches VT before logind reports it.
+        // 0.3.1: last, no modifier may be held (a modifier pressed mid-run
+        // aborts, so an injected key never combines into a hotkey).
         let ok = !ctx.stop.load(Ordering::SeqCst)
             && !peer.exited()
-            && authorized(checker, peer, Some(&start.id)).map(|s| checker.on_session_vt(&s)).unwrap_or(false);
+            && authorized(checker, peer, Some(&start.id)).map(|s| checker.on_session_vt(&s)).unwrap_or(false)
+            && matches!(mods.held(), Ok(false));
         if !ok {
             aborted = true;
             true

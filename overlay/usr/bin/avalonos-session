@@ -15,6 +15,13 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; th
     export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
 fi
 
+# Migrate unmodified historical rofi defaults before starting niri.
+if command -v timeout >/dev/null 2>&1; then
+    timeout 5 /usr/libexec/avalonos/rofi-config-migrate || true
+else
+    /usr/libexec/avalonos/rofi-config-migrate || true
+fi
+
 # greetd already opened a PAM session and set XDG_VTNR/SEAT. A login-shell
 # re-exec can drop those and leave niri importing the wrong DRM node.
 if [ -z "${XDG_VTNR:-}" ]; then
@@ -46,14 +53,31 @@ if systemctl --user -q is-active niri.service; then
 fi
 
 systemctl --user reset-failed >/dev/null 2>&1 || true
+if ! systemctl --user unset-environment XDG_SESSION_ID >/dev/null 2>&1; then
+    echo 'AvalonOS: could not clear previous session ID; guard may use a stale ID.' >&2
+fi
 systemctl --user import-environment \
-    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID XDG_SEAT XDG_VTNR \
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SEAT XDG_VTNR \
     XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS HOME USER LOGNAME SHELL PATH \
     >/dev/null 2>&1 || true
+# Do not let an earlier linger session supply a stale ID to the guard.
+case ${XDG_SESSION_ID:-} in
+    ''|-*|*[!A-Za-z0-9_.-]*) echo 'AvalonOS: missing or invalid session ID; guard may be disabled.' >&2 ;;
+    *)
+        if [ "${#XDG_SESSION_ID}" -le 64 ]; then
+            if ! systemctl --user import-environment XDG_SESSION_ID >/dev/null 2>&1 ||
+                ! systemctl --user show-environment 2>/dev/null | grep -Fx -- "XDG_SESSION_ID=$XDG_SESSION_ID" >/dev/null; then
+                echo 'AvalonOS: could not import session ID; guard may be disabled.' >&2
+            fi
+        else
+            echo 'AvalonOS: invalid session ID; guard may be disabled.' >&2
+        fi
+        ;;
+esac
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --systemd \
         XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR XDG_VTNR XDG_SEAT \
-        XDG_SESSION_ID DBUS_SESSION_BUS_ADDRESS HOME USER \
+        DBUS_SESSION_BUS_ADDRESS HOME USER \
         >/dev/null 2>&1 || true
 fi
 

@@ -11,29 +11,35 @@ pub struct FileSink(File);
 impl FileSink { pub fn new(path: &std::ffi::OsStr) -> io::Result<Self> { Ok(Self(OpenOptions::new().create(true).append(true).open(path)?)) } }
 #[cfg(feature = "test-hooks")]
 impl KeySink for FileSink { fn event(&mut self, key: u16, pressed: bool) -> io::Result<()> { writeln!(self.0, "{} {}", if pressed { "press" } else { "release" }, key) } }
-/// Production timing: 350 ms before the first key, 8 ms between key events.
+/// Production timing (0.3.1): 350 ms before the first key; every key event
+/// (each followed by EV_SYN/SYN_REPORT in the uinput sink) is followed by a
+/// 10 ms pause, so a key is held 10 ms and the next press comes 10 ms after
+/// the release. Shift is pressed 10 ms before the shifted key.
 pub const INITIAL_DELAY: Duration = Duration::from_millis(350);
-pub const KEY_DELAY: Duration = Duration::from_millis(8);
-pub fn type_text(sink: &mut dyn KeySink, bytes: &[u8], log: &mut dyn FnMut(&str), delay: Duration, key_delay: Duration, abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+pub const KEY_DELAY: Duration = Duration::from_millis(10);
+/// `bytes` must already be normalized (normalize.rs): ASCII only. `caps_lock`
+/// inverts Shift for letters so the typed text stays exact with Caps Lock on.
+pub fn type_text(sink: &mut dyn KeySink, bytes: &[u8], caps_lock: bool, log: &mut dyn FnMut(&str), delay: Duration, key_delay: Duration, abort: &mut dyn FnMut() -> bool) -> io::Result<bool> {
     thread::sleep(delay);
     let mut skipped = false;
-    // M-3: `abort` runs immediately before EVERY key press (the Shift press
-    // too), never only after a key. A release of a key that is already down is
-    // always sent so nothing stays stuck; a release types nothing.
+    // M-3 / 0.3.1: `abort` runs immediately before EVERY key press (the Shift
+    // press too), never only after a key. A release of a key that is already
+    // down is always sent so nothing stays stuck; a release types nothing.
     for &b in bytes {
         if b == b'\r' { continue; }
-        if let Some((key, shift)) = keymap::map(b) {
-            if abort() { log("typing interrupted"); return Ok(()); }
+        if let Some((key, mut shift)) = keymap::map(b) {
+            if caps_lock && b.is_ascii_alphabetic() { shift = !shift; }
+            if abort() { log("typing interrupted"); return Ok(false); }
             if shift {
                 emit(sink, keymap::KEY_LEFTSHIFT, true, key_delay)?;
-                if abort() { emit(sink, keymap::KEY_LEFTSHIFT, false, Duration::ZERO)?; log("typing interrupted"); return Ok(()); }
+                if abort() { emit(sink, keymap::KEY_LEFTSHIFT, false, Duration::ZERO)?; log("typing interrupted"); return Ok(false); }
             }
             emit(sink, key, true, key_delay)?; emit(sink, key, false, key_delay)?;
             if shift { emit(sink, keymap::KEY_LEFTSHIFT, false, key_delay)?; }
         } else { skipped = true; }
     }
     if skipped { log("skipped non-ASCII characters"); }
-    log("typed"); Ok(())
+    log("typed"); Ok(true)
 }
 fn emit(sink: &mut dyn KeySink, key: u16, pressed: bool, key_delay: Duration) -> io::Result<()> { sink.event(key, pressed)?; thread::sleep(key_delay); Ok(()) }
 #[cfg(test)] mod tests {
@@ -52,7 +58,7 @@ fn emit(sink: &mut dyn KeySink, key: u16, pressed: bool, key_delay: Duration) ->
             let seen = ev.clone();
             let mut switched_at: Option<usize> = None;
             // "Hello, World!" mixes shifted and plain keys.
-            type_text(&mut sink, b"Hello, World! AbC", &mut |_| {}, Duration::ZERO, Duration::ZERO, &mut || {
+            type_text(&mut sink, b"Hello, World! AbC", false, &mut |_| {}, Duration::ZERO, Duration::ZERO, &mut || {
                 let presses = seen.borrow().iter().filter(|e| e.1).count();
                 if presses >= switch_after && switched_at.is_none() { switched_at = Some(seen.borrow().len()); }
                 switched_at.is_some()
@@ -70,13 +76,23 @@ fn emit(sink: &mut dyn KeySink, key: u16, pressed: bool, key_delay: Duration) ->
         let ev = Rc::new(RefCell::new(Vec::new()));
         let mut sink = Rec(ev.clone());
         let mut calls = 0;
-        type_text(&mut sink, b"A", &mut |_| {}, Duration::ZERO, Duration::ZERO, &mut || { calls += 1; calls == 2 }).unwrap();
+        type_text(&mut sink, b"A", false, &mut |_| {}, Duration::ZERO, Duration::ZERO, &mut || { calls += 1; calls == 2 }).unwrap();
         assert_eq!(*ev.borrow(), vec![(keymap::KEY_LEFTSHIFT, true), (keymap::KEY_LEFTSHIFT, false)]);
     }
     #[test] fn never_logs_capture() {
         let canary = format!("fake-canary-{}", std::process::id()); let mut lines = Vec::new();
         let mut bytes = canary.as_bytes().to_vec(); bytes.extend_from_slice("é".as_bytes());
-        type_text(&mut Null, &bytes, &mut |s| lines.push(s.to_owned()), Duration::ZERO, Duration::ZERO, &mut || false).unwrap();
+        type_text(&mut Null, &bytes, false, &mut |s| lines.push(s.to_owned()), Duration::ZERO, Duration::ZERO, &mut || false).unwrap();
         assert!(lines.iter().all(|line| !line.contains(&canary))); assert!(lines.iter().any(|line| line == "skipped non-ASCII characters"));
+    }
+    #[test] fn caps_lock_inverts_letters_only() {
+        let ev = Rc::new(RefCell::new(Vec::new()));
+        type_text(&mut Rec(ev.clone()), b"aB1!", true, &mut |_| {}, Duration::ZERO, Duration::ZERO, &mut || false).unwrap();
+        let s = keymap::KEY_LEFTSHIFT;
+        assert_eq!(*ev.borrow(), vec![(s,true),(30,true),(30,false),(s,false),(48,true),(48,false),(2,true),(2,false),(s,true),(2,true),(2,false),(s,false)]);
+    }
+    #[test] fn returns_false_when_aborted() {
+        assert!(!type_text(&mut Null, b"ab", false, &mut |_| {}, Duration::ZERO, Duration::ZERO, &mut || true).unwrap());
+        assert!(type_text(&mut Null, b"ab", false, &mut |_| {}, Duration::ZERO, Duration::ZERO, &mut || false).unwrap());
     }
 }

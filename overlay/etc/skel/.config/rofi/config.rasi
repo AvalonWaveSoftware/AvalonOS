@@ -1,16 +1,3 @@
-configuration {
-    show-icons: true;
-    icon-theme: "Candy";
-    font: "Noto Sans 12";
-    matching: "fuzzy";
-    sort: true;
-    sorting-method: "fzf";
-    case-sensitive: false;
-    sidebar-mode: true;
-    hover-select: false;
-    me-select-entry: "";
-    me-accept-entry: "MousePrimary";
-    kb-accept-entry: "Return,KP_Enter,Control+j,Control+m";
-}
-
+/* Defaults come from /etc/rofi.rasi, loaded automatically.
+ * Put user overrides below. */
 @theme "AvalonOS"

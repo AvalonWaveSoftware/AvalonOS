@@ -1,3 +1,43 @@
+# AvalonOS 0.3.1 (draft, unreleased)
+
+Draft only: not a published release and not tagged. avalonos, avalonos-rs and
+avalonos-autotyper packages are 0.3.1-1 (avalonos-rs only follows the suite
+version: its programs are unchanged); avalonos-nvim-lsp 0.1.0-2,
+avalonos-nvim-parsers 0.1.0-4 and avalonos-scap-l2 0.1.0-3 are unchanged.
+
+- **Thinner top bar:** waybar sits flush against the top edge, 26 px tall
+  (was 42), with 5 px side margins. No modules removed.
+- **Streamlined launcher:** the rofi launcher is smaller (840x440), opens top
+  center 5 px under the bar, with flatter rows, tighter corners and an 11pt
+  font. System defaults now live in /etc/rofi.rasi (rofi always loads it);
+  a user's ~/.config/rofi/config.rasi is migrated to a thin file only when it
+  is byte-identical to a shipped default, so personal edits are never
+  overwritten.
+- **Launcher navigation fixed:** the selector moves between the categories
+  and the programs. Left or Shift+Tab moves it to the categories; there
+  Up/Down pick a category and Right, Tab or Enter move it back to that
+  category's programs. Clicking a category or a program works in both.
+- **Auto typer:** Ctrl+1 now waits until Ctrl, Shift, Alt and Super are
+  physically released (up to 4 s; otherwise nothing is typed and a
+  notification says why), and pressing a modifier mid-run stops typing, so
+  typed text never fires application shortcuts. Steadier pacing, a virtual
+  keyboard kept between runs, Caps Lock handling, browser punctuation and CRLF
+  normalization, and a trailing newline never presses Enter.
+- **Session guard (P-L34):** stale session ids are cleared before import,
+  ids and the poll interval are validated, unexpected logind states end the
+  session and every stop command is time-bounded.
+- **Gates (QA-L1):** banner-cleanup-gate takes a real old-banner repo via
+  run-gates --banner-from-repo (skipped otherwise) and installs
+  avalonos-scap-l2 with the new packages.
+- **Night light is a plain on/off toggle:** the moon button in the top bar
+  turns it on or off at a fixed warm temperature (4000 K by default). It no
+  longer follows sunset or sunrise and uses no location or time zone. On or
+  off is remembered across logout and reboot. If you set `TEMP_LOW` in
+  `~/.config/avalonos/nightlight.conf` that still sets the warm temperature;
+  the old `SUNRISE`, `SUNSET`, `LATITUDE`, `LONGITUDE` and `TEMP_HIGH` lines
+  are ignored. On upgrade from 0.3.0, a night light that is on is restarted
+  once so it holds the fixed temperature right away.
+
 # AvalonOS 0.3.0 (Phase A draft, unreleased)
 
 Draft only: not a published release and not tagged. AvalonOS packages are

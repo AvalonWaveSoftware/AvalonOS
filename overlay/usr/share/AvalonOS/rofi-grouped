@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,8 @@ def emit_header(mode: str) -> None:
     # Rofi 2 uses the script prompt as the mode-switcher tab label.
     sys.stdout.write(f"\0prompt\x1f{LABELS.get(mode, mode)}\n")
     sys.stdout.write("\0markup-rows\x1ffalse\n")
+    # 0.3.1: hand the launcher's pane keys (kb-custom-1/2) to this script.
+    sys.stdout.write("\0use-hot-keys\x1ftrue\n")
 
 
 def emit_row(
@@ -270,6 +273,34 @@ def mode_from_argv() -> tuple[str, str]:
     return mode, selected
 
 
+# rofi ROFI_RETV for the launcher's pane keys (kb-custom-1 / kb-custom-2).
+RETV_TO_CATEGORIES = "10"
+RETV_TO_PROGRAMS = "11"
+
+
+def request_pane(pane: str, mode: str) -> bool:
+    """Ask avalonos-launcher to reopen rofi on `pane` (0.3.1 pane selector).
+
+    Writes "<pane>\t<category label>" into the launcher's private state file
+    and prints nothing, which closes rofi. Only an existing regular file the
+    caller owns is written (no symlink is followed)."""
+    path = os.environ.get("AVALONOS_LAUNCHER_STATE", "")
+    if not path:
+        return False
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        os.write(fd, f"{pane}\t{LABELS.get(mode, 'All')}\n".encode())
+        return True
+    finally:
+        os.close(fd)
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "--modi":
         sys.stdout.write(modi_spec() + "\n")
@@ -279,8 +310,24 @@ def main() -> None:
     shown = apps_for_mode(apps, mode)
     retv = os.environ.get("ROFI_RETV", "0")
     info = os.environ.get("ROFI_INFO", "")
+    trace = os.environ.get("AVALONOS_LAUNCHER_TRACE", "")
+    if trace and retv != "0":
+        # Test aid (launcher gate): the event and category only, never the
+        # typed text or the selected row.
+        try:
+            with open(trace, "a", encoding="utf-8") as fh:
+                fh.write(f"script retv={retv} mode={mode}\n")
+        except OSError:
+            pass
 
     if retv == "0":
+        list_apps(shown, mode)
+        return
+
+    if retv in (RETV_TO_CATEGORIES, RETV_TO_PROGRAMS):
+        pane = "categories" if retv == RETV_TO_CATEGORIES else "programs"
+        if request_pane(pane, mode):
+            return  # no rows: rofi closes and the launcher reopens it
         list_apps(shown, mode)
         return
 

@@ -1,5 +1,5 @@
 Name:           avalonos-autotyper
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        AvalonOS clipboard auto typer
 License:        Apache-2.0 AND (MIT OR Apache-2.0) AND (Apache-2.0 OR MIT)
@@ -77,6 +77,14 @@ fi
 %{_libexecdir}/avalonos/autotyper-toggle
 
 %changelog
+* Sat Dec 05 2026 AvalonOS <avalonos@localhost> - 0.3.1-1
+- Wait until no Ctrl/Shift/Alt/Super key is physically held before typing
+  (EVIOCGKEY; up to 4 s, reply HELD and a notification otherwise) and abort
+  if one is pressed mid-run. The inject unit gains DeviceAllow=char-input r.
+- Text normalization (CRLF, trailing newline never Enter, browser
+  punctuation), Caps Lock handling, 10 ms key pacing, uinput device kept
+  for the life of the service.
+
 * Thu Dec 03 2026 AvalonOS <avalonos@localhost> - 0.3.0-1
 - QA H-2: the inject unit no longer bind-mounts /run/dbus/system_bus_socket.
   SELinux (enforcing) denies init_t mounton system_dbusd_var_run_t, so the

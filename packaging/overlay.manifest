@@ -3129,3 +3129,6 @@ f	0755	1796257500	./usr/share/AvalonOS/net-menu.rs-shim
 f	0644	1796257500	./usr/lib/systemd/user/avalonos-session-guard.service
 f	0644	1796257500	./usr/lib/systemd/user/niri.service.d/20-avalonos-session-guard.conf
 f	0755	1796257500	./usr/libexec/avalonos/session-guard
+f	0644	1796257500	./etc/rofi.rasi
+f	0755	1796257500	./usr/libexec/avalonos/rofi-config-migrate
+f	0755	1796257500	./usr/libexec/avalonos/nightlight-migrate

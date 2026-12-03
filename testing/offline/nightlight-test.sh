@@ -7,7 +7,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/config/avalonos"
 export PATH="$tmp/bin:$PATH" XDG_CONFIG_HOME="$tmp/config" WAYLAND_DISPLAY=wayland-test
-export AVALONOS_NIGHTLIGHT_DRY_RUN=1 AVALONOS_NIGHTLIGHT_ZONE_TAB="$root/testing/offline/fixtures/nightlight/zone1970.tab"
+export AVALONOS_NIGHTLIGHT_DRY_RUN=1
 cat > "$tmp/bin/timedatectl" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$TEST_ZONE"
@@ -26,31 +26,61 @@ printf '%s\n' "$*" >> "$TEST_LOG"
 STUB
 export TEST_LOG="$tmp/actions"
 chmod +x "$tmp/bin/"*
-check_zone() {
-    local result
-    result=$(TEST_ZONE=$1 "$wrapper")
-    [[ $result == "$2" ]] || { printf 'unexpected result for %s: %s\n' "$1" "$result" >&2; return 1; }
+expected() {
+    printf 'wlsunset\n-t\n%s\n-T\n%s\n-S\n00:00\n-s\n00:00\n-d\n0\n' "$1" "$(( $1 + 1 ))"
 }
-check_zone America/Chicago $'wlsunset\n-t\n4000\n-T\n6500\n-l\n41.850000\n-L\n-87.650000'
-check_zone Europe/London $'wlsunset\n-t\n4000\n-T\n6500\n-l\n51.508333\n-L\n-0.125278'
-check_zone Asia/Kolkata $'wlsunset\n-t\n4000\n-T\n6500\n-l\n22.533333\n-L\n88.366667'
-check_zone Australia/Sydney $'wlsunset\n-t\n4000\n-T\n6500\n-l\n-33.866667\n-L\n151.216667'
-for zone in UTC Unknown/Zone; do
-    check_zone "$zone" $'wlsunset\n-t\n4000\n-T\n6500\n-S\n06:30\n-s\n19:30'
+check_output() {
+    local temperature=$1
+    "$wrapper" > "$tmp/output" 2> "$tmp/warnings"
+    expected "$temperature" > "$tmp/expected"
+    diff -u "$tmp/expected" "$tmp/output"
+}
+for zone in America/Chicago Europe/London Asia/Kolkata Australia/Sydney UTC Unknown/Zone; do
+    export TEST_ZONE=$zone
+    check_output 4000
+    [[ ! -s $tmp/warnings ]]
+done
+for temperature in 3500 25000; do
+    printf 'TEMP_LOW=%s\n' "$temperature" > "$tmp/config/avalonos/nightlight.conf"
+    check_output "$temperature"
+    [[ ! -s $tmp/warnings ]]
+done
+for value in 999 25001 nonnumeric '$(touch MARKER)'; do
+    value=${value/MARKER/$tmp\/marker}
+    printf 'TEMP_LOW=%s\n' "$value" > "$tmp/config/avalonos/nightlight.conf"
+    check_output 4000
+    printf '%s\n' 'avalonos-nightlight: ignoring invalid configuration line' > "$tmp/expected-warnings"
+    diff -u "$tmp/expected-warnings" "$tmp/warnings"
+    [[ ! -e $tmp/marker ]]
 done
 cat > "$tmp/config/avalonos/nightlight.conf" <<'CONFIG'
-TEMP_LOW=$(touch /tmp/pwned)
-TEMP_HIGH=7000
+TEMP_LOW=3500
 LATITUDE=-33.5
 LONGITUDE=151.2
-BROKEN=oops
+SUNRISE=07:15
+SUNSET=20:45
+TEMP_HIGH=6500
 CONFIG
-check_zone UTC $'wlsunset\n-t\n4000\n-T\n7000\n-l\n-33.5\n-L\n151.2' 2> "$tmp/warnings"
-[[ $(wc -l < "$tmp/warnings") -eq 2 ]]
-# Use a unique runtime marker to avoid relying on any pre-existing /tmp file.
-printf 'TEMP_LOW=$(touch %s/marker)\nSUNRISE=07:15\nSUNSET=20:45\n' "$tmp" > "$tmp/config/avalonos/nightlight.conf"
-check_zone UTC $'wlsunset\n-t\n4000\n-T\n6500\n-S\n07:15\n-s\n20:45' 2>/dev/null
-[[ ! -e $tmp/marker ]]
+check_output 3500
+for key in LATITUDE LONGITUDE SUNRISE SUNSET TEMP_HIGH; do
+    printf 'avalonos-nightlight: ignoring legacy schedule setting %s (night light is a plain on/off toggle)\n' "$key"
+done > "$tmp/expected-warnings"
+diff -u "$tmp/expected-warnings" "$tmp/warnings"
+rm "$tmp/config/avalonos/nightlight.conf"
+# Scheduling must not be consulted or configured by the wrapper or unit.
+if grep -En 'timedatectl|zone1970|/etc/localtime|geoclue' "$wrapper"; then
+    echo 'wrapper contains scheduling code' >&2; exit 1
+fi
+if grep -En 'LATITUDE=' "$wrapper" | grep -Ev 'LATITUDE=.*(LONGITUDE|SUNRISE|SUNSET|TEMP_HIGH)|(^|[|[:space:]])LATITUDE=\*\)'; then
+    echo 'wrapper contains scheduling code' >&2; exit 1
+fi
+if grep -En 'Timer|OnCalendar' "$root/overlay/usr/lib/systemd/user/avalonos-nightlight.service"; then
+    echo 'nightlight service contains timer settings' >&2; exit 1
+fi
+if find "$root/overlay" -type f -iname '*nightlight*.timer' -print | grep -q .; then
+    echo 'nightlight timer found' >&2; exit 1
+fi
+[[ $(grep -c 'exec /usr/bin/wlsunset' "$wrapper") -eq 1 ]]
 for state in 0 1; do
     TEST_ACTIVE=$state "$toggle" status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(d)=={"text","tooltip","class"}; assert d["class"]==sys.argv[1]' "$( [[ $state == 1 ]] && echo on || echo off )"
 done
@@ -92,7 +122,10 @@ while i < len(source):
 json.loads(''.join(out))
 PY
 if [[ ${NIGHTLIGHT_NEGATIVE_CONTROL:-0} != 1 ]]; then
-    sed 's/low=4000 high=6500/low=4001 high=6500/' "$wrapper" > "$tmp/broken"
+    sed 's/-S 00:00/-S 06:30/' "$wrapper" > "$tmp/broken"
+    if cmp -s "$wrapper" "$tmp/broken"; then
+        echo 'negative control did not alter wrapper' >&2; exit 1
+    fi
     chmod +x "$tmp/broken"
     if NIGHTLIGHT_NEGATIVE_CONTROL=1 NIGHTLIGHT_WRAPPER="$tmp/broken" "$0" >/dev/null 2>&1; then
         echo 'negative control unexpectedly passed' >&2; exit 1

@@ -69,9 +69,22 @@ fn forward_inject(bytes: &[u8]) -> io::Result<()> {
     // after the reply was delivered; the bytes read so far are what counts.
     let _ = stream.read_to_end(&mut reply);
     if reply == b"OK\n" { eprintln!("typed"); }
-    else if reply == b"ABORTED\n" { eprintln!("typing interrupted"); }
+    else if reply == b"ABORTED\n" { eprintln!("typing interrupted"); notify("Typing stopped."); }
+    else if reply == b"HELD\n" { eprintln!("typing cancelled: modifier keys held"); notify("Release Ctrl, Shift, Alt and Super, then press Ctrl+1 again."); }
     else { eprintln!("typing unavailable"); }
     Ok(())
+}
+/// Desktop notification with a FIXED text (never the captured text). Best
+/// effort: no notification daemon or no notify-send is not an error.
+fn notify(body: &str) {
+    #[cfg(feature = "test-hooks")]
+    let program = env::var_os("AVALONOS_AUTOTYPER_NOTIFY").unwrap_or_else(|| "notify-send".into());
+    #[cfg(not(feature = "test-hooks"))]
+    let program = std::ffi::OsString::from("/usr/bin/notify-send");
+    if let Ok(mut child) = Command::new(program).args(["-a", "Auto typer", "Auto typer", body]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        // Reap it off the main loop so a slow notification daemon never blocks.
+        thread::spawn(move || { let _ = child.wait(); });
+    }
 }
 #[cfg_attr(not(feature = "test-hooks"), allow(unused_variables))]
 fn handle(mut stream: UnixStream, store: &mut Store<BootClock>, signal: &OwnedFd) -> io::Result<()> {
@@ -87,7 +100,9 @@ fn handle(mut stream: UnixStream, store: &mut Store<BootClock>, signal: &OwnedFd
                 #[cfg(feature = "test-hooks")]
                 if let Some(path) = local_test_sink() {
                     let mut sink = FileSink::new(&path)?;
-                    sink::type_text(&mut sink, bytes, &mut |line| eprintln!("{line}"), Duration::from_millis(350), Duration::from_millis(8), &mut || signal_pending(signal))?;
+                    let (text, skipped) = crate::normalize::normalize(bytes);
+                    if skipped { eprintln!("skipped non-ASCII characters"); }
+                    sink::type_text(&mut sink, &text, false, &mut |line| eprintln!("{line}"), Duration::from_millis(350), Duration::from_millis(10), &mut || signal_pending(signal))?;
                     return Ok(());
                 }
                 if forward_inject(bytes).is_err() {

@@ -173,6 +173,9 @@ try:
 
     env = {k: v for k, v in os.environ.items() if not k.startswith('AVALONOS_AUTOTYPER_')}
     env.update(AVALONOS_AUTOTYPER_TEST_SINK=str(sink), AVALONOS_AUTOTYPER_INJECT_SOCKET=str(sock), AVALONOS_AUTOTYPER_TEST_ACTIVE_VT=str(vt_file))
+    mods = work / 'mods'
+    write(mods, '')
+    env.update(AVALONOS_AUTOTYPER_TEST_MODS=str(mods), AVALONOS_AUTOTYPER_TEST_MOD_WAIT_MS='600')
     log = work / 'typist.log'
     def start(binary):
         sock.unlink(missing_ok=True)
@@ -302,6 +305,33 @@ try:
                 sum(x.startswith(b'press ') for x in lines[t0:]) <= 1 and
                 not any(x.startswith(b'press ') for x in lines[t50:]) and presses == releases)
 
+    def held_modifier():
+        reset(); write(mods, '29')
+        try:
+            reply, contents = ask(U1, 'abc')
+            return reply == 'HELD\n' and not contents
+        finally:
+            write(mods, '')
+
+    def modifier_switch():
+        reset(); sink.unlink(missing_ok=True)
+        cmd = ['setpriv', '--reuid=%d' % U1, '--regid=%d' % U1, '--clear-groups',
+               sys.executable, '-c', CLIENT, str(sock), 'a' * 3000, '-', '-']
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 3
+        while (not sink.exists() or sink.read_bytes().count(b'press ') < 20) and time.monotonic() < deadline: time.sleep(.001)
+        started = sink.exists() and sink.read_bytes().count(b'press ') >= 20
+        write(mods, '97')
+        t0 = len(sink.read_bytes().splitlines()) if sink.exists() else 0
+        time.sleep(.05)
+        t50 = len(sink.read_bytes().splitlines()) if sink.exists() else 0
+        reply, _ = p.communicate(timeout=120)
+        lines = sink.read_bytes().splitlines() if sink.exists() else []
+        write(mods, '')
+        presses = Counter(x[6:] for x in lines if x.startswith(b'press '))
+        releases = Counter(x[8:] for x in lines if x.startswith(b'release '))
+        return started and reply == 'ABORTED\n' and sum(x.startswith(b'press ') for x in lines[t0:]) <= 1 and not any(x.startswith(b'press ') for x in lines[t50:]) and presses == releases
+
     IDLE = r'''import socket,sys,time
 s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(sys.argv[1]); print('ready',flush=True)
 try:
@@ -346,6 +376,8 @@ for t in threads: t.join()
         return successes >= 19
 
     if not args.negative_control:
+        check('held modifier past wait', held_modifier())
+        check('modifier pressed mid run aborts', modifier_switch())
         check('vt switch before logind aborts with no press after the switch', vt_switch())
         reset(); write(vt_file, 'tty2\n'); r, contents = ask(U1, 'abc')
         check('vt mismatch refused before typing', r in ('REFUSED\n', 'ABORTED\n') and not contents)
@@ -372,7 +404,7 @@ for t in threads: t.join()
         if args.prev_bin:
             typist.terminate(); typist.wait(3)
             typist = start(args.prev_bin)
-            for name, outcome in (('VT switch', vt_switch()), ('inactive user flood', flood())):
+            for name, outcome in (('VT switch', vt_switch()), ('inactive user flood', flood()), ('held modifier', held_modifier()), ('modifier mid run', modifier_switch())):
                 ok = not outcome
                 results['NEGATIVE CONTROL ' + name] = ok
                 print(('ok' if ok else 'FAIL') + ': NEGATIVE CONTROL ' + name, flush=True)

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# L-10/L-1: stop niri (and with it the auto typer daemon and its clipboard
+# watcher, which are bound to niri.service) when the logind session that
+# started it ends, e.g. `loginctl terminate-session`. With linger the user
+# manager outlives the session, so nothing else would stop niri.service.
+set -euo pipefail
+# avalonos-session imports the CURRENT XDG_SESSION_ID into the user manager
+# before it starts niri.service, and this guard starts after niri.service, so
+# the value is never one from an earlier login.
+if [[ -z ${XDG_SESSION_ID:-} ]]; then
+    # Fail open: this guard is a cleanup aid, not a security control (the root
+    # typist refuses on its own when there is no active display session).
+    echo 'AvalonOS session guard: no XDG_SESSION_ID; guard disabled.' >&2
+    exit 0
+fi
+interval=${AVALONOS_SESSION_GUARD_INTERVAL:-2}
+misses=0
+while :; do
+    if state=$(loginctl show-session "$XDG_SESSION_ID" -p State --value 2>/dev/null); then
+        misses=0
+    else
+        # Two misses in a row: one transient bus error must not end a desktop.
+        misses=$((misses + 1))
+        state=gone
+    fi
+    if [[ $state == closing ]] || (( misses >= 2 )); then
+        echo "AvalonOS session guard: session $XDG_SESSION_ID ended ($state); stopping niri." >&2
+        systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target || true
+        systemctl --user stop niri.service || true
+        exit 0
+    fi
+    sleep "$interval"
+done

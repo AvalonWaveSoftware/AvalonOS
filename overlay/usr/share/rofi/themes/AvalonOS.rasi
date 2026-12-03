@@ -19,28 +19,29 @@
     idle:             #1A3A5C;
     background-color: transparent;
     text-color:       @fg;
-    font:             "Noto Sans 12";
+    font:             "Noto Sans 11";
 }
 
 window {
-    /* Top-center, just under floating waybar (margin-top 6 + height 42 + 2). */
+    /* Top-center. rofi is a layer-shell overlay, so y-offset counts from the
+       bottom of the waybar exclusive zone (flush, 26px tall): 5px gap. */
     location:         north;
     anchor:           north;
     x-offset:         0px;
-    y-offset:         50px;
-    width:            52em;
-    height:           28em;
-    border:           2px;
+    y-offset:         5px;
+    width:            42em;
+    height:           22em;
+    border:           1px;
     border-color:     @neon;
-    border-radius:    18px;
+    border-radius:    6px;
     background-color: @bg;
-    padding:          14px;
+    padding:          8px;
     children:         [ mainbox ];
 }
 
 mainbox {
     orientation:      horizontal;
-    spacing:          12px;
+    spacing:          8px;
     background-color: transparent;
     children:         [ nav, dropdown-panel ];
 }
@@ -49,13 +50,13 @@ mainbox {
 nav {
     orientation:      vertical;
     expand:           false;
-    width:            16em;
-    spacing:          10px;
-    padding:          14px;
+    width:            13em;
+    spacing:          6px;
+    padding:          8px;
     background-color: @bg-alt;
     border:           1px;
     border-color:     @idle;
-    border-radius:    14px;
+    border-radius:    4px;
     children:         [ inputbar, mode-switcher ];
 }
 
@@ -72,7 +73,7 @@ textbox-search-label {
     expand:           false;
     content:          "search";
     text-color:       @neon;
-    font:             "Noto Sans Bold 11";
+    font:             "Noto Sans Bold 10";
     horizontal-align: 0.0;
     padding:          0 0 2px 0;
 }
@@ -82,14 +83,14 @@ prompt {
 }
 
 entry {
-    padding:          10px 12px;
+    padding:          5px 10px;
     background-color: @bg;
     text-color:       @fg;
     placeholder:      "search programs";
     placeholder-color: @idle;
     border:           1px;
     border-color:     @neon;
-    border-radius:    10px;
+    border-radius:    3px;
 }
 
 mode-switcher {
@@ -102,15 +103,15 @@ mode-switcher {
 }
 
 button {
-    padding:          8px 12px;
+    padding:          5px 10px;
     background-color: @bg-panel;
     text-color:       @fg;
     border:           1px;
     border-color:     @idle;
-    border-radius:    10px;
+    border-radius:    3px;
     horizontal-align: 0.0;
     vertical-align:   0.5;
-    font:             "Noto Sans 12";
+    font:             "Noto Sans 11";
 }
 
 button selected,
@@ -128,34 +129,33 @@ dropdown-panel {
     orientation:      vertical;
     expand:           true;
     spacing:          8px;
-    padding:          12px;
+    padding:          8px;
     background-color: @bg-alt;
     border:           1px;
     border-color:     @idle;
-    border-radius:    14px;
+    border-radius:    4px;
     children:         [ listview ];
 }
 
 listview {
     enabled:          true;
-    lines:            12;
+    lines:            10;
     dynamic:          true;
     cycle:            true;
     scrollbar:        false;
-    spacing:          8px;
+    spacing:          2px;
     background-color: transparent;
     padding:          2px;
 }
 
 element {
     orientation:      horizontal;
-    padding:          10px 12px;
-    spacing:          12px;
+    padding:          5px 10px;
+    spacing:          8px;
     background-color: @bg-panel;
     text-color:       @fg;
-    border:           1px;
-    border-color:     @idle;
-    border-radius:    10px;
+    border:           0px;
+    border-radius:    3px;
 }
 
 element selected {
@@ -165,7 +165,7 @@ element selected {
 }
 
 element-icon {
-    size:             1.6em;
+    size:             1.3em;
     background-color: inherit;
 }
 
@@ -176,16 +176,16 @@ element-text {
 }
 
 message {
-    padding:          10px;
+    padding:          6px;
     background-color: @bg-alt;
-    border-radius:    10px;
+    border-radius:    3px;
     border:           1px;
     border-color:     @accent;
 }
 
 error-message {
-    padding:          10px;
+    padding:          6px;
     background-color: @bg;
     text-color:       @accent;
-    border-radius:    10px;
+    border-radius:    3px;
 }

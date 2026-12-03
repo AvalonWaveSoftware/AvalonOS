@@ -1,11 +1,11 @@
 # Fedora 44 rust/cargo 1.100.0; use the packaged registry, never a vendor tree.
 Name:           avalonos-rs
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        AvalonOS Rust desktop and first-boot programs
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
 License:        Apache-2.0 AND MIT AND (Apache-2.0 WITH LLVM-exception) AND BSL-1.0 AND Unicode-3.0 AND Unicode-DFS-2016 AND (MIT OR Unlicense) AND Zlib
-Source0:        avalonos-rs-0.3.0.tar.gz
+Source0:        avalonos-rs-0.3.1.tar.gz
 # The product and its Fedora build are currently targeted at x86_64.
 ExclusiveArch:  x86_64
 # Reproducible binaries (QA I-1): rustc puts the absolute build directory into
@@ -73,6 +73,10 @@ cd rust
 %{_bindir}/avalonos-update-center
 
 %changelog
+* Sat Dec 05 2026 AvalonOS <avalonos@localhost> - 0.3.1-1
+- Version follows the AvalonOS 0.3.1 suite (avalonos Requires
+  avalonos-rs = %%{version}-%%{release}); no program changes.
+
 * Thu Dec 03 2026 AvalonOS <avalonos@localhost> - 0.3.0-1
 - QA H-1: Requires libglvnd-gles%%{?_isa} (GTK4 loads libGLESv2 at run time;
   without it the net and monitor menus abort at launch).

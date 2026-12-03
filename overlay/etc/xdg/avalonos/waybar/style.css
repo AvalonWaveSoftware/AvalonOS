@@ -2,7 +2,7 @@
 
 * {
     font-family: "JetBrains Mono", "Font Awesome 6 Free", "Font Awesome 6 Free Solid", sans-serif;
-    font-size: 13px;
+    font-size: 12px;
     border: none;
     border-radius: 0;
     min-height: 0;
@@ -16,7 +16,8 @@ window#waybar {
 window#waybar > box {
     background: @avalonos-bg;
     border: 1px solid @avalonos-neon;
-    border-radius: 14px;
+    border-top: none;
+    border-radius: 0 0 8px 8px;
     padding: 0 4px;
 }
 
@@ -35,8 +36,8 @@ window#waybar > box {
     background: @avalonos-bg-alt;
     color: @avalonos-fg;
     border-radius: 8px;
-    padding: 0 12px;
-    margin: 6px 3px;
+    padding: 0 8px;
+    margin: 3px 2px;
 }
 
 #workspaces {
@@ -45,7 +46,7 @@ window#waybar > box {
 
 #workspaces button {
     color: @avalonos-fg;
-    padding: 0 8px;
+    padding: 0 6px;
     background: transparent;
     border-radius: 6px;
 }
@@ -81,8 +82,8 @@ window#waybar > box {
 #custom-nightlight.off {
     background: @avalonos-bg-alt;
     border-radius: 8px;
-    padding: 0 12px;
-    margin: 6px 3px;
+    padding: 0 8px;
+    margin: 3px 2px;
 }
 
 #custom-nightlight.on {

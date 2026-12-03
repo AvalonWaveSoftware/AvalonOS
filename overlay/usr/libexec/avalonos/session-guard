@@ -4,29 +4,38 @@
 # started it ends, e.g. `loginctl terminate-session`. With linger the user
 # manager outlives the session, so nothing else would stop niri.service.
 set -euo pipefail
-# avalonos-session imports the CURRENT XDG_SESSION_ID into the user manager
-# before it starts niri.service, and this guard starts after niri.service, so
-# the value is never one from an earlier login.
-if [[ -z ${XDG_SESSION_ID:-} ]]; then
-    # Fail open: this guard is a cleanup aid, not a security control (the root
-    # typist refuses on its own when there is no active display session).
-    echo 'AvalonOS session guard: no XDG_SESSION_ID; guard disabled.' >&2
+# Fail open: this guard is a cleanup aid, not an authorization control.
+if [[ ! ${XDG_SESSION_ID:-} =~ ^[A-Za-z0-9_.-]{1,64}$ || $XDG_SESSION_ID == -* ]]; then
+    echo 'AvalonOS session guard: missing or invalid XDG_SESSION_ID; guard disabled.' >&2
     exit 0
 fi
-interval=${AVALONOS_SESSION_GUARD_INTERVAL:-2}
+interval=${AVALONOS_SESSION_GUARD_INTERVAL-2}
+if [[ $interval =~ ^0*([1-9]|[1-5][0-9]|60)$ ]]; then
+    interval=${BASH_REMATCH[1]}
+else
+    echo 'AvalonOS session guard: invalid interval; using 2 seconds.' >&2
+    interval=2
+fi
 misses=0
+first=1
 while :; do
-    if state=$(loginctl show-session "$XDG_SESSION_ID" -p State --value 2>/dev/null); then
+    if state=$(timeout 5 loginctl show-session -p State --value -- "$XDG_SESSION_ID" 2>/dev/null); then
         misses=0
+        case $state in
+            active|online) ;;
+            opening) if (( ! first )); then state=ended; fi ;;
+            *) state=ended ;;
+        esac
     else
-        # Two misses in a row: one transient bus error must not end a desktop.
+        # Two failed lookups in a row tolerate a transient bus error.
         misses=$((misses + 1))
         state=gone
     fi
-    if [[ $state == closing ]] || (( misses >= 2 )); then
+    first=0
+    if [[ $state == ended ]] || (( misses >= 2 )); then
         echo "AvalonOS session guard: session $XDG_SESSION_ID ended ($state); stopping niri." >&2
-        systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target || true
-        systemctl --user stop niri.service || true
+        timeout 10 systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target || true
+        timeout 10 systemctl --user stop niri.service || true
         exit 0
     fi
     sleep "$interval"

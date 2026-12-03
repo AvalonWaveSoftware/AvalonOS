@@ -22,12 +22,14 @@ impl Device {
         for ev in [EV_SYN, EV_KEY] { ioctl_value(fd, UI_SET_EVBIT, ev as libc::c_int)?; }
         for key in keymap::keys() { ioctl_value(fd, UI_SET_KEYBIT, key as libc::c_int)?; }
         let mut setup = UinputSetup { id: InputId { bustype: BUS_VIRTUAL, vendor: 1, product: 1, version: 1 }, name: [0; 80], ff_effects_max: 0 };
-        let name = b"AvalonOS auto typer"; setup.name[..name.len()].copy_from_slice(name);
+        let name = crate::modifiers::OWN_NAME; setup.name[..name.len()].copy_from_slice(name);
         // SAFETY: fd is an open uinput device and setup points to the correctly laid out live structure.
         if unsafe { libc::ioctl(fd, UI_DEV_SETUP, &setup) } < 0 { return Err(io::Error::last_os_error()); }
         // SAFETY: UI_DEV_CREATE takes no argument and fd is an open configured uinput device.
         if unsafe { libc::ioctl(fd, UI_DEV_CREATE) } < 0 { return Err(io::Error::last_os_error()); }
-        thread::sleep(Duration::from_millis(200)); Ok(Self(file))
+        // 0.3.1: created once per service; give udev and the compositor time to
+        // add it before the first key (was 200 ms per run).
+        thread::sleep(Duration::from_millis(500)); Ok(Self(file))
     }
     pub fn event(&mut self, key: u16, pressed: bool) -> io::Result<()> {
         self.write_event(EV_KEY, key, i32::from(pressed))?; self.write_event(EV_SYN, 0, 0)
