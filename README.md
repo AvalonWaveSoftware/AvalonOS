@@ -39,9 +39,9 @@ move, and numbered workspaces, plus i3-style tabbed stacking.
 > **You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it's the most reliable option.
 
 <p align="center">
-  <img src="docs/screenshots/0.3.0/keybind-overlay.png" alt="The niri Important Hotkeys overlay over the AvalonOS wallpaper, listing the AvalonOS shortcuts, including Super+Shift+P for a snip, Ctrl+1 for the auto typer and Super+Ctrl+Shift+P for screen recording." width="820">
+  <img src="docs/screenshots/0.3.1/keybind-overlay.png" alt="The niri Important Hotkeys overlay over the AvalonOS wallpaper, listing the AvalonOS shortcuts, including Super+Shift+P for a snip, Ctrl+1 for the auto typer and Super+Ctrl+Shift+P for screen recording." width="820">
   <br>
-  <sub>Super+Shift+/ shows every shortcut. This is the 0.3.0 list.</sub>
+  <sub>Super+Shift+/ shows every shortcut. This is the 0.3.1 list.</sub>
 </p>
 
 ## What you get
@@ -56,9 +56,9 @@ move, and numbered workspaces, plus i3-style tabbed stacking.
   profile. The Update Center is a terminal interface for system and
   Flatpak updates, opened from the launcher. All three, and the
   first-boot setup form, are written in Rust.
-- **Night light.** Click the moon in the top bar. The screen warms to
-  4000 K after sunset and returns to 6500 K after sunrise. It is off
-  until you turn it on.
+- **Night light.** Click the moon in the top bar to turn it on or off.
+  When it is on, the screen stays at a fixed warm temperature of
+  4000 K. It is off by default.
 - **Snips and screen recording.** Super+Shift+P grabs an area, saves it
   to `~/Pictures` and copies it to the clipboard. Super+Ctrl+Shift+P
   records a region to an MP4 in `~/Videos`; press it again to stop.
@@ -104,29 +104,48 @@ full list.
 ## See it
 
 <p align="center">
-  <img src="docs/screenshots/0.3.0/waybar.png" alt="The AvalonOS top bar: workspaces and window title on the left, the clock in the center, and btop, brightness, volume, network, monitors, night light and auto typer buttons on the right." width="820">
+  <img src="docs/screenshots/0.3.1/waybar.png" alt="The AvalonOS top bar: workspaces and window title on the left, the clock in the center, and btop, brightness, volume, network, monitors, night light and auto typer buttons on the right." width="820">
   <br>
   <sub>The top bar. btop, brightness, volume, network, monitors, night light and the auto typer each have an icon.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/0.3.1/launcher.png" alt="The AvalonOS application launcher, sitting top-center just under the top bar, with category tabs on the left and a list of programs on the right. Alacritty is selected." width="820">
+  <br>
+  <sub>The launcher (Super+D). Categories on the left, programs on the right.</sub>
 </p>
 
 <table>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/0.3.0/net-menu.png" alt="The AvalonOS network menu with buttons for Edit connections, Bluetooth, Wifi, VPN, Copy IPv4, nmtui and Disconnect." width="380"><br>
+      <img src="docs/screenshots/0.3.1/net-menu.png" alt="The AvalonOS network menu with buttons for Edit connections, Bluetooth, Wifi, VPN, Copy IPv4, nmtui and Disconnect." width="380"><br>
       <sub>The network menu</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/0.3.0/monitor-menu.png" alt="The AvalonOS monitor menu for one display, with mode, scale, rotation and position controls and a Save as kanshi profile button." width="380"><br>
+      <img src="docs/screenshots/0.3.1/monitor-menu.png" alt="The AvalonOS monitor menu for one display, with mode, scale, rotation and position controls and a Save as kanshi profile button." width="380"><br>
       <sub>The monitor menu (Super+P)</sub>
     </td>
   </tr>
 </table>
 
 <p align="center">
-  <img src="docs/screenshots/0.3.0/update-center.png" alt="The AvalonOS Update Center in a terminal window, with System and Flatpak tabs, an empty package list and key hints along the bottom." width="820">
+  <img src="docs/screenshots/0.3.1/update-center.png" alt="The AvalonOS Update Center in a terminal window, with System and Flatpak tabs, an empty package list and key hints along the bottom." width="820">
   <br>
   <sub>The Update Center. Space selects, u updates, q quits.</sub>
 </p>
+
+<table>
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/0.3.1/nightlight-off.png" alt="The AvalonOS desktop with night light off. The moon button in the top bar is pale." width="380"><br>
+      <sub>Night light off</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/0.3.1/nightlight-on.png" alt="The AvalonOS desktop with night light on. The moon button in the top bar is green." width="380"><br>
+      <sub>Night light on</sub>
+    </td>
+  </tr>
+</table>
 
 <p align="center">
   <img src="docs/screenshots/0.3.0/firstboot-create-user.png" alt="The AvalonOS first-boot screen, Create your user, with fields for username, password, root password (leave empty to keep root locked) and GRUB password." width="820">
@@ -141,6 +160,9 @@ full list.
 </p>
 
 <sub>These screenshots come from a virtual machine, which is why the monitor menu lists a QEMU display.</sub>
+
+<!-- PLACEHOLDER: first-login CIS report screenshot (~/AvalonOS-CIS-report.html opened in a browser). -->
+<!-- PLACEHOLDER: screen-recording capture. None exists as an image yet. -->
 
 ## Get it
 
