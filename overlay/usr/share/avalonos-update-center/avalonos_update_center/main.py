@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import signal
 
 from . import __version__
 
@@ -31,6 +32,29 @@ def main(argv=None) -> int:
     except BackendError as exc:
         print("avalonos-update-center: %s" % exc, file=sys.stderr)
         return 1
-    from .ui import UpdateCenterApp
-    UpdateCenterApp(services).run()
-    return 0
+    from .daemons import stop_helper_daemons
+    app = None
+    previous = {}
+
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        from .ui import UpdateCenterApp
+        app = UpdateCenterApp(services)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, terminate)
+        app.run()
+        return 0
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if app is not None and app.transaction_running:
+            print("update-center: transaction running; helper cleanup skipped", file=sys.stderr)
+        else:
+            try:
+                services.rpm.close()
+            except Exception as exc:
+                print("update-center: session close: %s" % exc, file=sys.stderr)
+            finally:
+                stop_helper_daemons()

@@ -39,7 +39,7 @@ rm -rf "$TOP" "$REPO"; mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS} "$REPO" 
 # ---- Source0: the AvalonOS tree --------------------------------------------
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/avalonos-$VER"
-(cd "$ROOT" && cp -a --parents LICENSE README.md INDEX.md How-to-Install.md docs overlay \
+(cd "$ROOT" && cp -a --parents LICENSE README.md INDEX.md How-to-Install.md docs overlay autotyper \
     kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/80-avalonos.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
     "keys/$AV_KEY_NAME" ${TESTSRC[@]+"${TESTSRC[@]}"} \
     "$stage/avalonos-$VER/")
@@ -48,10 +48,30 @@ tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 
     --no-selinux --no-xattrs --no-acls --format=gnu -cf - "avalonos-$VER" \
     | gzip -n -9 > "$TOP/SOURCES/avalonos-$VER.tar.gz"
 
+# Rust Source0 contains the workspace (with its lockfile) and test-only fixtures.
+# Pin rust/cargo 1.100.0; install the generated SRPM's dependencies first
+# using scripts/rust-builddeps.sh. Run rpmbuild in a network-disabled build root.
+[ -f "$ROOT/rust/Cargo.lock" ] || { echo "build-rpms: Rust Cargo.lock missing" >&2; exit 1; }
+# Layout: avalonos-rs-0.3.0/rust/ (workspace) plus the read-only files its tests
+# read via ../../ (fixtures, niri config, palette env/css, waybar style.css, Update Center
+# launcher, polkit rules, dnf drop-in, avalonos.spec).
+mkdir -p "$stage/avalonos-rs-0.3.0/rust"
+cp -a "$ROOT/rust/." "$stage/avalonos-rs-0.3.0/rust/"
+rm -rf "$stage/avalonos-rs-0.3.0/rust/target"
+(cd "$ROOT" && tar -cf - testing/offline/fixtures/rust-parity overlay/etc/niri/config.kdl \
+    overlay/usr/share/AvalonOS/palette.env overlay/usr/share/AvalonOS/palette.css \
+    overlay/etc/xdg/avalonos/waybar/style.css overlay/usr/bin/avalonos-update-center-launch \
+    overlay/usr/share/polkit-1/rules.d \
+    overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec) \
+    | tar -C "$stage/avalonos-rs-0.3.0" -xf -
+tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner \
+    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.3.0 \
+    | gzip -n -9 > "$TOP/SOURCES/avalonos-rs-0.3.0.tar.gz"
+
 # ---- pinned upstream sources (parsers, language servers) ---------------------
 # Each spec's sources are fetched once into the cache and must match the
 # sha256 list next to it, else the build stops.
-SPECS=(avalonos.spec avalonos-nvim-parsers.spec avalonos-nvim-lsp.spec avalonos-scap-l2.spec)
+SPECS=(avalonos-rs.spec avalonos-autotyper.spec avalonos.spec avalonos-nvim-parsers.spec avalonos-nvim-lsp.spec avalonos-scap-l2.spec)
 # Prebuilt AvalonOS-SCAP-content artifacts, pinned in packaging/rpm/scap-l2.sha256.
 # openscap-scanner is required for the package %check (oscap ds/xccdf validate).
 command -v oscap >/dev/null || { echo "build-rpms: oscap (Fedora package openscap-scanner) is required to build avalonos-scap-l2" >&2; exit 1; }
@@ -100,5 +120,7 @@ if [ "$TEST_BUILD" = 0 ] && compgen -G "$REPO/avalonos-testseed-*" >/dev/null; t
 fi
 compgen -G "$REPO/avalonos-scap-l2-*" >/dev/null \
     || { echo "build-rpms: avalonos-scap-l2 missing from the ISO repo" >&2; exit 1; }
+compgen -G "$REPO/avalonos-autotyper-*.rpm" >/dev/null \
+    || { echo "build-rpms: avalonos-autotyper missing from the ISO repo" >&2; exit 1; }
 createrepo_c --quiet --revision "$EPOCH" --set-timestamp-to-revision "$REPO"
 echo "build-rpms: $(find "$REPO" -name '*.rpm' | wc -l) RPMs in $REPO"

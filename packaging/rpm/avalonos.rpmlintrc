@@ -2,7 +2,7 @@
 # Every filter has a reason; anything not listed here must be fixed instead.
 
 # Proper nouns, product and file names, not misspellings.
-addFilter(r"spelling-error .*'(niri|greetd|tuigreet|rofi|waybar|btop|Neovim|lua|treesitter|vimdoc|kickstart|json|cpp|yescrypt|testseed|tailwhip|swrast|simpledrm|plaintext|nvidia|kms|iwd|wpa|gpu|drm|conf|akmod|pre|flathub|Flathub|md|libreswan|Libreswan|kanshi|hotplug|auditd|sysctl|faillock|pwquality|journald|umask|sudoers|cron|postfix|loopback|overlayfs|TMOUT|AIDE|Podman|Bluetooth|GRUB|CIS|PAM|localhost|firstboot)'")
+addFilter(r"spelling-error .*'(niri|greetd|tuigreet|rofi|waybar|btop|Neovim|lua|treesitter|vimdoc|kickstart|json|cpp|yescrypt|testseed|tailwhip|swrast|simpledrm|plaintext|nvidia|kms|iwd|wpa|gpu|drm|conf|akmod|pre|flathub|Flathub|md|libreswan|Libreswan|kanshi|hotplug|auditd|sysctl|faillock|pwquality|journald|logind|umask|sudoers|cron|postfix|loopback|overlayfs|TMOUT|AIDE|Podman|Bluetooth|GRUB|CIS|PAM|localhost|firstboot)'")
 # Bundled plugin licence texts are installed twice on purpose: in the plugin
 # tree (Neovim and the plugins expect them there) and under %license.
 addFilter(r"files-duplicate /usr/share/licenses/avalonos-nvim/")
@@ -15,8 +15,6 @@ addFilter(r"hidden-file-or-dir /etc/skel/\.config")
 addFilter(r"hidden-file-or-dir /usr/share/avalonos/docs/\.obsidian")
 # Masking a user unit with a /dev/null symlink is how systemd masks units.
 addFilter(r"dangling-symlink /etc/systemd/user/xdg-desktop-autostart\.target /dev/null")
-# udev rules and systemd units live under /usr/lib by design.
-addFilter(r"only-non-binary-in-usr-lib")
 # Source0 is generated from the AvalonOS tree by scripts/build-rpms.sh; there
 # is no public release tarball URL yet. This filter applies when linting the
 # spec or SRPM (invalid-url Source0: avalonos-*.tar.gz). It is unused on a
@@ -59,9 +57,8 @@ addFilter(r"avalonos-cis\.noarch: E: non-readable /etc/sudoers\.d/50-avalonos-ci
 # the explicit Requires is for that module, not a shared-library soname.
 addFilter(r"avalonos-cis\.noarch: E: explicit-lib-dependency libpwquality$")
 
-# /run/faillock is 0750 (CIS / pam_faillock); rpmlint only accepts 0755
-# as a "standard" directory mode.
-addFilter(r"avalonos-cis\.noarch: E: non-standard-dir-perm /run/faillock 750")
+# Search-only access lets all users' screen lockers update their own tallies.
+addFilter(r"avalonos-cis\.noarch: E: non-standard-dir-perm /run/faillock 711")
 
 # sudo.log is created at runtime by tmpfiles (ghosted at 0600). A packaged
 # /etc/logrotate.d fragment for it tripped logrotate-log-dir-not-packaged
@@ -76,3 +73,13 @@ addFilter(r"systemd-unit-in-etc /etc/systemd/system/bluetooth\.(service|target)"
 # systemctl is-enabled is masked, not indirect (Also= on the service).
 addFilter(r"dangling-symlink /etc/systemd/system/systemd-journal-(remote\.(service|socket)|upload\.service) /dev/null")
 addFilter(r"systemd-unit-in-etc /etc/systemd/system/systemd-journal-(remote\.(service|socket)|upload\.service)")
+
+# 0.3.0-a2: firstboot %post removes the one-shot stamp
+# /var/lib/avalonos/ipsec-preset-was-enabled after disabling ipsec.service
+# once on upgrade from a preset that enabled it. The stamp holds no secret.
+addFilter(r"avalonos-firstboot\.noarch: W: dangerous-command-in-%post rm")
+
+# GTK4 loads libGLESv2 at run time through libepoxy (dlopen), so rpm cannot
+# generate this dependency from ELF NEEDED (QA H-1). The explicit Requires is
+# for libglvnd-gles, not a mistaken soname pin.
+addFilter(r"avalonos-rs\.x86_64: E: explicit-lib-dependency libglvnd-gles\(x86-64\)$")

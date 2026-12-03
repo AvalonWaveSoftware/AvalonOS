@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""P-L22: exact fingerprint line forms are allowed; planted tokens are not."""
+"""P-L22: exact fingerprint line forms are allowed; planted tokens are not.
+
+P-L23-011: a missing gitleaks binary is a failure unless --allow-skip is
+given (then the summary says SKIPPED, never a plain pass). Planted tokens
+are also checked outside the datastream path. P-I47-011: a full GRUB
+pbkdf2 value is reported by the custom rule; the OCIL sample is not.
+"""
 import json
 import re
 import secrets
@@ -10,6 +16,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+ALLOW_SKIP = "--allow-skip" in sys.argv[1:]
+if any(a != "--allow-skip" for a in sys.argv[1:]):
+    print("usage: gitleaks-allowlist-test.py [--allow-skip]")
+    sys.exit(2)
+skipped = False
 TQ = chr(39) * 3
 cfg = (ROOT / ".gitleaks.toml").read_text().splitlines()
 pats = []
@@ -66,13 +77,13 @@ elif re.search(r"(?m)^\s*paths\s*=", p_i34[0]):
 else:
     print("ok    P-I34-011 allowlist has no paths")
     ok += 1
-grub_pats = [re.compile(p) for p in pats if "GRUB2_PASSWORD" in p]
+grub_pats = [re.compile(p) for p in pats if p.startswith("(?m)^GRUB2_PASSWORD")]
 if len(grub_pats) != 1:
     print(f"FAIL  expected one GRUB sample regex, got {len(grub_pats)}")
     fail += 1
 else:
     ds = ROOT / "packaging/rpm/scap-l2/ssg-avalonos-ds.xml"
-    sample_lines = [l for l in ds.read_text().splitlines() if l.startswith("GRUB2_PASSWORD=grub.pbkdf2.sha512.")]
+    sample_lines = [l for l in ds.read_text().splitlines() if l.startswith("GRUB2_" + "PASSWORD=" + "grub.pbkdf2.sha512.")]
     if len(sample_lines) != 1:
         print(f"FAIL  expected one GRUB2_PASSWORD sample line, got {len(sample_lines)}")
         fail += 1
@@ -100,7 +111,12 @@ else:
 # Exercise gitleaks against the actual datastream path in a scratch tree.
 gitleaks = shutil.which("gitleaks")
 if not gitleaks:
-    print("skip  gitleaks integration cases: gitleaks binary not found")
+    if ALLOW_SKIP:
+        print("SKIP  gitleaks integration cases: gitleaks binary not found (--allow-skip)")
+        skipped = True
+    else:
+        print("FAIL  gitleaks binary not found (pass --allow-skip to skip the integration cases)")
+        fail += 1
 else:
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
@@ -113,10 +129,15 @@ else:
 
         real_ds = (ROOT / "packaging/rpm/scap-l2/ssg-avalonos-ds.xml").read_text()
 
-        def scan(content):
+        outside = scratch / "overlay/etc/avalonos-planted.conf"
+        outside.parent.mkdir(parents=True)
+
+        def scan(content, other=""):
             # P-M3-011 / SEC 5: scan a scratch copy of the real datastream with
             # the planted lines appended, at the datastream's repo path.
+            # P-L23-011: `other` is planted in a file outside that path.
             datastream.write_text(real_ds + content + "\n")
+            outside.write_text(other + "\n")
             report.unlink(missing_ok=True)
             result = subprocess.run(
                 [gitleaks, "detect", "--no-git", "--source", str(scratch),
@@ -138,6 +159,59 @@ else:
             else:
                 print("FAIL  synthetic tokens in datastream were not both reported")
                 fail += 1
+            aws2 = "AKIA" + "".join(secrets.choice(alphabet) for _ in range(16))
+            findings = scan("", "AWS_ACCESS_KEY_ID=" + aws2)
+            if aws2 in {item.get("Secret") for item in findings}:
+                print("ok    synthetic AWS token outside the datastream path is reported")
+                ok += 1
+            else:
+                print("FAIL  synthetic AWS token outside the datastream path was not reported")
+                fail += 1
+            hexd = "0123456789ABCDEF"
+            grub = ("grub.pbkdf2.sha512.10000."
+                    + "".join(secrets.choice(hexd) for _ in range(64)) + "."
+                    + "".join(secrets.choice(hexd) for _ in range(128)))
+            findings = scan("", "GRUB2_PASSWORD=" + grub)
+            if any(item.get("RuleID") == "avalonos-grub-pbkdf2" for item in findings):
+                print("ok    full-form GRUB pbkdf2 value is reported (P-I47)")
+                ok += 1
+            else:
+                print("FAIL  full-form GRUB pbkdf2 value was not reported (P-I47)")
+                fail += 1
+            # L-11: scan each original false-positive line at its exact path,
+            # with a separate key and then a key appended to that line.
+            l11 = [block for block in blocks[1:] if 'L-11-011:' in block]
+            if len(l11) != 1:
+                raise ValueError("expected one L-11 allowlist")
+            if "paths" in l11[0]:
+                # gitleaks 8.30: a paths entry allowlists the whole file.
+                print("FAIL  L-11 allowlist must not use paths")
+                fail += 1
+            else:
+                print("ok    L-11 allowlist has no paths")
+                ok += 1
+            lines = [line.strip()[3:-4] for line in l11[0].splitlines()
+                     if line.strip().startswith(TQ + "(?m)^")]
+            if len(lines) != 3:
+                raise ValueError("expected three L-11 line patterns")
+            originals = [re.sub(r"\\(.)", r"\1", pattern[5:-1]) for pattern in lines]
+            cases = list(zip(["testing/offline/gitleaks-allowlist-test.py",
+                              "testing/offline/rust-parity-make-user.py",
+                              "testing/offline/rust-parity-make-user.py"], originals))
+            for rel, original in cases:
+                target = scratch / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                for suffix in ("\n", " "):
+                    token = "".join(secrets.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") for _ in range(40))
+                    target.write_text(original + suffix + "api_key = \"" + token + "\"\n")
+                    findings = scan("")
+                    if any(token in str(item.get("Secret", "")) or token in str(item.get("Match", "")) for item in findings):
+                        print(f"ok    L-11 planted key reported in {rel} (separator {suffix!r})")
+                        ok += 1
+                    else:
+                        print(f"FAIL  L-11 planted key hidden in {rel} (separator {suffix!r})")
+                        fail += 1
+                target.unlink()
             findings = scan("")
             if findings:
                 print("FAIL  unmodified datastream (OCIL sample) was reported: "
@@ -150,5 +224,5 @@ else:
             print(f"FAIL  gitleaks integration: {exc}")
             fail += 1
 
-print(f"summary: {ok} ok, {fail} failed")
+print(f"summary: {ok} ok, {fail} failed" + (" (gitleaks integration SKIPPED)" if skipped else ""))
 sys.exit(0 if fail == 0 else 1)

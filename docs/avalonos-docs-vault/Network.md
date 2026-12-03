@@ -17,7 +17,9 @@ menu does not start iwd behind your back.
 
 The menu can create and start IPsec connections through
 NetworkManager-libreswan. Pre-shared key (PSK) and certificate
-authentication are supported.
+authentication are supported. `ipsec.service` is not enabled at boot;
+NetworkManager-libreswan starts pluto when you connect. The libreswan
+packages stay installed.
 
 **EAP username and password are not supported.** Fedora's libreswan
 implements EAP-TLS only, not EAP-MSCHAPv2. The username/password

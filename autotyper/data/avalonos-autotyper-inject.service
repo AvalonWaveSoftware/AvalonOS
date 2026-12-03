@@ -1,0 +1,52 @@
+[Unit]
+Description=AvalonOS auto typer inject service
+Documentation=file:///usr/share/doc/avalonos-docs/Auto-typer.md
+After=systemd-logind.service systemd-udevd.service
+Requires=systemd-logind.service
+# L-9: start-limit keys belong in [Unit]; systemd ignores them in [Service].
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/avalonos-autotyper inject
+Restart=on-failure
+# Drop privileges and restrict system calls.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=yes
+# Isolate network and IPC resources.
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+# Protect host-wide kernel and system settings.
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw
+RuntimeDirectory=avalonos-autotyper
+RuntimeDirectoryMode=0755
+# System bus for logind session checks (LockedHint): ProtectSystem=strict keeps
+# /run visible read-only and connect() on an AF_UNIX socket needs no write
+# access to the mount, so no bind mount is used (H-2: SELinux denies init_t
+# mounton system_dbusd_var_run_t, which failed the unit with 226/NAMESPACE).
+# Do not add BindPaths/BindReadOnlyPaths, TemporaryFileSystem=/run or
+# InaccessiblePaths=/run/dbus here.
+
+[Install]
+WantedBy=multi-user.target

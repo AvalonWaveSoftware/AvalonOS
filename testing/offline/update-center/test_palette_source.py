@@ -82,4 +82,5 @@ def test_changed_palette_changes_theme_and_alacritty(tmp_path):
     assert argv[:2] == ["--class", "avalonos-update-center"] and argv[-2:] == ["-e", "/usr/bin/avalonos-update-center"]
     assert 'colors.primary.background="%s"' % new["AVALONOS_BG"] in argv
     assert 'colors.primary.foreground="%s"' % new["AVALONOS_FG"] in argv
-    assert argv.count("-o") == 22
+    assert argv.count("-o") == 23  # 22 palette overrides + font.size (0.3.0 item 5)
+    assert argv[2:4] == ["-o", "font.size=13.0"]

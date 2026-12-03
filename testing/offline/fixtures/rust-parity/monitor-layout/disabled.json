@@ -1,0 +1,16 @@
+{
+  "name": "DP-1",
+  "make": "Unknown",
+  "model": "Unknown",
+  "serial": null,
+  "modes": [
+    {
+      "width": 1280,
+      "height": 720,
+      "refresh_rate": 60000,
+      "is_preferred": true
+    }
+  ],
+  "current_mode": null,
+  "logical": null
+}

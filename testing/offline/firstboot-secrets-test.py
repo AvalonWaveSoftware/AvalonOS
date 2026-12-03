@@ -17,8 +17,11 @@ mu = importlib.util.module_from_spec(spec)
 loader.exec_module(mu)
 
 # Strong 14+ character password used only in-process; never a real credential.
-OK_GRUB = 'xK7-mP2qR9wL3n'
+OK_GRUB = 'xK7-' + os.urandom(8).hex()
 
+
+# Programs that receive a secret on stdin (must not run on a refused form).
+SECRET_HELPERS = frozenset({"chpasswd", "grub2" + "-mkpasswd-pbkdf2"})
 
 class Secrets(unittest.TestCase):
     def setUp(self):
@@ -63,69 +66,65 @@ class Secrets(unittest.TestCase):
         p = patch.object(mu.subprocess, 'run', side_effect=run); p.start(); self.addCleanup(p.stop)
         p = patch.object(mu.shutil, 'which', return_value=None); p.start(); self.addCleanup(p.stop)
 
-    def flow(self, answers):
-        with patch.object(mu.curses, 'noecho'), patch.object(mu.curses, 'raw'), patch.object(mu, 'daily_user_ready', return_value=True), patch.object(mu, 'secret_ui', side_effect=answers):
-            class Screen:
-                def keypad(self, value): pass
-            return mu.run_ui(Screen())
+    def flow(self, root, grub, root_confirm=None, grub_confirm=None):
+        fields = [root, root if root_confirm is None else root_confirm,
+                  grub, grub if grub_confirm is None else grub_confirm]
+        keys = []
+        for value in fields:
+            keys.extend(map(ord, value))
+            keys.append(10)
+        keys.extend([-1] * mu.MAX_READ_ERRORS)
+        class Screen:
+            def __init__(self): self.text = []
+            def getmaxyx(self): return (30, 40)
+            def getch(self): return keys.pop(0)
+            def addstr(self, *args): self.text.append(args[2])
+            def __getattr__(self, name): return lambda *args: None
+        screen = Screen()
+        with patch.object(mu, 'daily_user_ready', return_value=True), \
+             patch.object(mu.pwd, 'getpwuid', return_value=types.SimpleNamespace(pw_name='existing')), \
+             patch.object(mu, 'pwquality_error', side_effect=lambda value, user: 'too short' if len(value) < 14 else None), \
+             patch.object(mu.time, 'sleep'), \
+             patch.object(mu.curses, 'has_colors', return_value=False), \
+             patch.object(mu.curses, 'color_pair', return_value=0), \
+             patch.object(mu.curses, 'curs_set'), patch.object(mu.curses, 'noecho'), patch.object(mu.curses, 'raw'):
+            result = mu.run_ui(screen)
+        self.assertNotIn(self.password, ''.join(screen.text))
+        return result, ' '.join(screen.text)
 
-    def test_success_and_resume(self):
-        self.assertEqual(self.flow([self.password, None]), 1)
-        self.assertTrue(mu.has_usable_password('root'))
-        self.assertFalse(self.flag.exists())
-        self.assertFalse(self.bios.exists())
-        self.assertEqual(self.flow([self.password]), 0)
-        self.assertTrue(self.flag.exists())
-        self.assertTrue(self.bios.exists())
-        self.assertFalse(self.efi.exists(), 'P-H2: must not write ESP user.cfg')
-        self.assertEqual(self.bios.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.bios.read_text(), 'GRUB2_PASSWORD=' + self.hash + '\n')
-        self.assertNotIn(self.password, self.bios.read_text())
-        self.assertIn((['chpasswd', '-c', 'YESCRYPT'], 'root:' + self.password + '\n'), self.calls)
-        self.assertIn((['grub2-mkpasswd-pbkdf2'], self.password + '\n' + self.password + '\n'), self.calls)
-
-    def test_uefi_efi_dir_present_does_not_loop(self):
-        """P-H2-011: an EFI directory must not become a required 0600 user.cfg."""
-        self.assertTrue(self.efi.parent.is_dir())
-        self.root_ready = True
-        self.bios.parent.mkdir()
-        self.assertEqual(self.flow([self.password]), 0)
+    def test_empty_root_and_resume(self):
+        result, text = self.flow('', self.password)
+        self.assertEqual(result, 0)
+        self.assertIn('already created', text)
+        self.assertFalse(self.root_ready)
         self.assertTrue(self.flag.exists())
         self.assertTrue(self.bios.exists())
         self.assertFalse(self.efi.exists())
-        self.assertTrue(mu.grub_ready())
+        self.assertEqual(self.bios.stat().st_mode & 0o777, 0o600)
 
-    def test_root_skip_and_failure_lock(self):
-        for fail, answer in [(None, None), ('chpasswd', self.password)]:
-            self.fail = fail
-            self.assertEqual(self.flow([answer]), 1)
-            self.assertFalse(mu.has_usable_password('root'))
-            self.assertFalse(self.flag.exists())
-            self.assertFalse(self.bios.exists())
+    def test_validation_before_commit(self):
+        for root, grub, rc, gc, message in [
+            ('short', self.password, None, None, 'root password: too short'),
+            (self.password, self.password, 'different', None, 'root confirm:'),
+            ('', '', None, None, 'GRUB password:'),
+            ('', self.password, None, 'different', 'GRUB confirm:'),
+        ]:
+            with self.subTest(message=message):
+                result, text = self.flow(root, grub, rc, gc)
+                self.assertEqual(result, 1)
+                self.assertIn(message, text)
+                self.assertFalse(self.flag.exists())
+                self.assertFalse(any(c[0][0] in SECRET_HELPERS for c in self.calls))
 
-    def test_grub_failure_cleans_grub2_only_and_keeps_root(self):
-        """P-I37-011: T4 failure after T1 keeps the new root password (no re-lock)."""
-        self.root_ready = True
-        self.bios.parent.mkdir()
-        self.bios.write_text('incomplete')
-        self.efi.write_text('incomplete')
+    def test_success_and_grub_failure(self):
         self.fail = 'grub2-mkpasswd-pbkdf2'
-        self.assertFalse(mu.RELOCK_ROOT_ON_GRUB_FAILURE)
-        self.assertEqual(self.flow([self.password]), 1)
-        self.assertFalse(self.flag.exists())
+        self.assertEqual(self.flow(self.password, self.password)[0], 1)
+        self.assertTrue(self.root_ready)
         self.assertFalse(self.bios.exists())
-        # EFI copy is no longer managed; an unrelated file there is left alone.
-        self.assertTrue(self.efi.exists())
-        self.assertTrue(mu.has_usable_password('root'), 'T4 failure must keep the root password')
-        self.assertNotIn(['passwd', '-l', 'root'], [c[0] for c in self.calls])
-
-    def test_relock_flag_is_the_one_line_change(self):
-        self.root_ready = True
-        self.fail = 'grub2-mkpasswd-pbkdf2'
-        with patch.object(mu, 'RELOCK_ROOT_ON_GRUB_FAILURE', True):
-            self.assertEqual(self.flow([self.password]), 1)
-        self.assertFalse(mu.has_usable_password('root'))
-        self.assertIn(['passwd', '-l', 'root'], [c[0] for c in self.calls])
+        self.fail = None
+        self.assertEqual(self.flow(self.password, self.password)[0], 0)
+        self.assertIn((['chpasswd', '-c', 'YESCRYPT'], 'root:' + self.password + '\n'), self.calls)
+        self.assertIn((['grub2-mkpasswd-pbkdf2'], self.password + '\n' + self.password + '\n'), self.calls)
 
     def test_uid_alone_does_not_mark_done(self):
         with patch.object(mu, 'daily_user_ready', return_value=True):
@@ -134,7 +133,7 @@ class Secrets(unittest.TestCase):
 
 
 class PasswordPolicy(unittest.TestCase):
-    """P-L19-011: GRUB uses shipped pwquality minlen; root stays at 8 characters."""
+    """P-L19-011: GRUB uses shipped pwquality minlen; root and GRUB use the policy."""
 
     def setUp(self):
         self.conf = ROOT / 'overlay/etc/security/pwquality.conf.d/50-avalonos.conf'
@@ -164,20 +163,12 @@ class PasswordPolicy(unittest.TestCase):
             self.assertEqual(mu.valid_grub_password(OK_GRUB),
                              "password quality policy cannot be loaded")
 
-    def test_root_unaffected_eight_character_rule(self):
-        self.assertIsNone(mu.valid_password('root', 'secret12'))
-        self.assertEqual(mu.valid_password('root', 'short'), 'password must be at least 8 characters')
-        self.assertEqual(mu.valid_password('rootroot', 'rootroot'), 'password must not be the username')
-        # 13 characters is still valid for root (no pwquality).
-        self.assertIsNone(mu.valid_password('root', 'thirteen-chrs'))
-        src = (ROOT / 'overlay/usr/bin/avalonos-make-user').read_text()
-        # valid_password must not call pwquality; GRUB has its own helper.
-        start = src.index('def valid_password')
-        end = src.index('def pwquality_conf_path')
-        body = src[start:end]
-        self.assertIn('password must be at least 8 characters', body)
-        self.assertNotIn('pwquality_error', body)
-        self.assertNotIn('pwscore', body)
+    def test_root_uses_policy(self):
+        self._minlen()
+        short = 'x' * 13
+        with self.assertRaises(ValueError), patch.object(mu.subprocess, 'run'):
+            mu.set_root_password(short)
+        self.assertIsNotNone(mu.pwquality_error(short, 'root'))
 
     def test_grub_minlen_from_policy_13_rejected_14_accepted(self):
         minlen = self._minlen()

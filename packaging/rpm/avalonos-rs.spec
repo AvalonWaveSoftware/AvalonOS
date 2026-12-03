@@ -1,0 +1,84 @@
+# Fedora 44 rust/cargo 1.100.0; use the packaged registry, never a vendor tree.
+Name:           avalonos-rs
+Version:        0.3.0
+Release:        1%{?dist}
+Summary:        AvalonOS Rust desktop and first-boot programs
+URL:            https://github.com/AvalonWaveSoftware/AvalonOS
+License:        Apache-2.0 AND MIT AND (Apache-2.0 WITH LLVM-exception) AND BSL-1.0 AND Unicode-3.0 AND Unicode-DFS-2016 AND (MIT OR Unlicense) AND Zlib
+Source0:        avalonos-rs-0.3.0.tar.gz
+# The product and its Fedora build are currently targeted at x86_64.
+ExclusiveArch:  x86_64
+# Reproducible binaries (QA I-1): rustc puts the absolute build directory into
+# symbol hashes and panic paths, so the payload depended on the rpmbuild top
+# directory. Map it to a fixed prefix. The remapped sources are no longer
+# where debugedit looks, so the (never shipped) -debugsource subpackage is off.
+%global build_rustflags %{build_rustflags} --remap-path-prefix=%%{_builddir}=/builddir/build/BUILD
+%undefine _debugsource_packages
+BuildRequires:  cargo-rpm-macros >= 28.5
+BuildRequires:  rust
+BuildRequires:  cargo
+BuildRequires:  gtk4-devel
+# %%check only: update-center tests run a fake dnf5daemon on a private session bus.
+BuildRequires:  dbus-daemon
+BuildRequires:  python3-gobject-base
+# %%check only: update-center sanitize_rich tests compare against rich.text.Text.
+BuildRequires:  python3-rich
+# GTK4 loads libGLESv2 at run time through libepoxy (dlopen), so rpm cannot
+# generate this dependency; without it avalonos-net-menu and
+# avalonos-monitor-menu abort at launch on a system with weak deps off.
+Requires:       libglvnd-gles%{?_isa}
+
+%description
+Rust programs used by AvalonOS desktop tools, first boot and Update Center.
+
+%generate_buildrequires
+cd rust
+%cargo_generate_buildrequires
+
+%prep
+%autosetup
+# Source0 = rust/ workspace plus the read-only test fixtures/overlay files its
+# tests read through ../../ paths; build in rust/.
+cd rust
+%cargo_prep
+
+%build
+cd rust
+%cargo_build
+%{cargo_license_summary}
+# The macro prints the absolute build directory of each workspace crate as
+# "( OR tmp OR dir OR crate)" (it turns the slashes into " OR "), so the file
+# would differ between rpmbuild top directories. Drop that suffix, sort in the C
+# locale, and fail if any build path remains.
+set -o pipefail
+%{cargo_license} | sed -E 's/ \( OR [^)]*\)$//' | LC_ALL=C sort > LICENSE.dependencies
+if grep -q '( OR ' LICENSE.dependencies; then echo 'LICENSE.dependencies still contains a build path' >&2; exit 1; fi
+
+%install
+install -Dpm 0755 rust/target/rpm/avalonos-monitor-menu %{buildroot}%{_libexecdir}/avalonos/avalonos-monitor-menu
+install -Dpm 0755 rust/target/rpm/avalonos-net-menu %{buildroot}%{_libexecdir}/avalonos/avalonos-net-menu
+install -Dpm 0755 rust/target/rpm/avalonos-make-user %{buildroot}%{_bindir}/avalonos-make-user
+install -Dpm 0755 rust/target/rpm/avalonos-update-center %{buildroot}%{_bindir}/avalonos-update-center
+
+%check
+cd rust
+%cargo_test
+
+%files
+%license rust/LICENSE.dependencies
+%dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/avalonos-monitor-menu
+%{_libexecdir}/avalonos/avalonos-net-menu
+%{_bindir}/avalonos-make-user
+%{_bindir}/avalonos-update-center
+
+%changelog
+* Thu Dec 03 2026 AvalonOS <avalonos@localhost> - 0.3.0-1
+- QA H-1: Requires libglvnd-gles%%{?_isa} (GTK4 loads libGLESv2 at run time;
+  without it the net and monitor menus abort at launch).
+- QA I-1: LICENSE.dependencies no longer contains the rpmbuild directory and
+  rustc maps it to a fixed prefix (--remap-path-prefix), so the package is
+  identical when built from different rpmbuild top directories.
+- AvalonOS 0.3.0: new package. Rust ports of monitor-layout/monitor-menu,
+  net-menu, avalonos-make-user and avalonos-update-center (Fedora 44 crates,
+  offline build).

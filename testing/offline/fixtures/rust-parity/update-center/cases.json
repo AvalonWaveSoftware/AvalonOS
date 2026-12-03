@@ -1,0 +1,125 @@
+[
+  {
+    "op": "strip_controls",
+    "value": "\u001b]52;c;fake\u0007 café"
+  },
+  {
+    "op": "sanitize_text",
+    "value": "\u001b[/x]\u0007\n\tcafé",
+    "keep_newlines": false
+  },
+  {
+    "op": "summary",
+    "updates": 5,
+    "security": 2,
+    "selected": 3,
+    "advisory_error": ""
+  },
+  {
+    "op": "summary",
+    "updates": 5,
+    "security": 0,
+    "selected": 3,
+    "advisory_error": "unavailable"
+  },
+  {
+    "op": "restart",
+    "stdout": "[{\"type\":\"reboot\",\"reboot_required\":true,\"packages\":[{\"name\":\"kernel\"},\"kernel\",\"glibc\"]}]",
+    "rc": 0
+  },
+  {
+    "op": "restart",
+    "stdout": "bad",
+    "rc": 2
+  },
+  {
+    "op": "palette"
+  },
+  {
+    "op": "strip_controls",
+    "value": "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"
+  },
+  {
+    "op": "strip_controls",
+    "value": "openssl-libs café SECURITY"
+  },
+  {
+    "op": "strip_controls",
+    "value": "\u001b]52;c;BASE64\u0007"
+  },
+  {
+    "op": "strip_controls",
+    "value": "\u001b]0;title\u0007\u001b[31m"
+  },
+  {
+    "op": "strip_controls",
+    "value": ""
+  },
+  {
+    "op": "sanitize_text",
+    "value": "[/x]",
+    "keep_newlines": true
+  },
+  {
+    "op": "sanitize_text",
+    "value": "[bold]x[/bold]",
+    "keep_newlines": true
+  },
+  {
+    "op": "sanitize_text",
+    "value": "[link=https://evil]x[/link]",
+    "keep_newlines": true
+  },
+  {
+    "op": "sanitize_text",
+    "value": "café",
+    "keep_newlines": true
+  },
+  {
+    "op": "sanitize_text",
+    "value": "\u001b[/x]\u0007\n\tcafé",
+    "keep_newlines": true
+  },
+  {
+    "op": "sanitize_text",
+    "value": "\u001b[/x]\u0007\n\tcafé",
+    "keep_newlines": false
+  },
+  {
+    "op": "summary",
+    "updates": 3,
+    "security": 2,
+    "selected": 1,
+    "advisory_error": ""
+  },
+  {
+    "op": "summary",
+    "updates": 3,
+    "security": 0,
+    "selected": 1,
+    "advisory_error": "advisory data unavailable"
+  },
+  {
+    "op": "restart",
+    "stdout": "[{\"type\":\"reboot\",\"reboot_required\":true,\"packages\":[{\"name\":\"kernel-core\"},\"glibc\"]}]",
+    "rc": 1
+  },
+  {
+    "op": "restart",
+    "stdout": "[{\"type\":\"reboot\",\"reboot_required\":false,\"packages\":[]}]",
+    "rc": 0
+  },
+  {
+    "op": "restart",
+    "stdout": "oops",
+    "rc": 2
+  },
+  {
+    "op": "strip_controls",
+    "value": null
+  },
+  {
+    "op": "strip_controls",
+    "value": 123
+  }
+]

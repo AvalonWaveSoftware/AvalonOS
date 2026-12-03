@@ -1,0 +1,2 @@
+profile x {
+	output "foo

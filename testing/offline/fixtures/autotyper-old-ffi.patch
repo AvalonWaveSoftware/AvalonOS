@@ -1,0 +1,29 @@
+--- a/autotyper/src/session.rs	2026-12-04 14:37:07.129380672 +0000
++++ b/autotyper/src/session.rs	2026-12-04 14:37:11.398358951 +0000
+@@ -178,7 +178,7 @@
+     type SdBusOpenSystem = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+     type SdBusUnref = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+     type SdBusSetTimeout = unsafe extern "C" fn(*mut c_void, u64) -> c_int;
+-    type SdBusPathEncode = unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_char) -> c_int;
++    type SdBusPathEncode = unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_char) -> *mut c_char;
+     type SdBusGetPropertyTrivial = unsafe extern "C" fn(
+         *mut c_void,
+         *const c_char,
+@@ -352,6 +352,7 @@
+             let id_c = CString::new(id).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "session id"))?;
+             let mut path: *mut c_char = ptr::null_mut();
+             // SAFETY: prefix and id are NUL-terminated; path receives a malloc'd string iff r >= 0.
++            // OLD BUG (negative control): the int return value was used as a pointer.
+             let r = unsafe {
+                 (self.path_encode)(
+                     b"/org/freedesktop/login1/session\0".as_ptr() as *const c_char,
+@@ -359,7 +360,8 @@
+                     &mut path,
+                 )
+             };
+-            if r < 0 || path.is_null() {
++            path = r;
++            if path.is_null() {
+                 return Err(io::Error::new(io::ErrorKind::Other, "session path"));
+             }
+             let mut locked: c_int = 1;

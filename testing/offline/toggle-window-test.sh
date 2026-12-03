@@ -185,7 +185,6 @@ assert p["on-click-right"] == "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
 assert "0.05+" in p["on-scroll-up"] and "0.05-" in p["on-scroll-down"]
 assert "reverse-scrolling" not in p and "reverse-mouse-scrolling" not in p
 for key, app, cmd in (
-    ("custom/hw", "AvalonOS-hw", "/usr/share/AvalonOS/hw-stats"),
     ("custom/net", "AvalonOS-net", "/usr/share/AvalonOS/net-menu"),
     ("custom/monitors", "AvalonOS-mon", "/usr/share/AvalonOS/monitor-menu"),
 ):

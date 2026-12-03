@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+runtime=${XDG_RUNTIME_DIR:-}
+if [[ -z $runtime || ! -d $runtime || -L $runtime ]] || [[ $(stat -c '%u %a' -- "$runtime") != "$(id -u) 700" ]]; then
+    echo 'Invalid XDG_RUNTIME_DIR' >&2
+    exit 1
+fi
+proc=${AVALONOS_SR_PROC:-/proc}
+pidfile=$runtime/avalonos-screen-record.pid
+exec 9>"$runtime/avalonos-screen-record.lock"
+flock -n 9 || exit 0
+notify() {
+    local command=${AVALONOS_SR_NOTIFY:-notify-send}
+    if command -v "$command" >/dev/null 2>&1; then
+        "$command" -a AvalonOS -t 3000 "$1" >/dev/null 2>&1 || :
+    fi
+}
+# Read field 22 after stripping the parenthesized comm, which can contain spaces.
+identity() {
+    local p=$1 statline rest
+    [[ $p =~ ^[1-9][0-9]*$ && -r $proc/$p/stat && -r $proc/$p/comm ]] || return 1
+    [[ $(stat -c '%u' -- "$proc/$p") == "$(id -u)" ]] || return 1
+    [[ $(<"$proc/$p/comm") == wf-recorder ]] || return 1
+    IFS= read -r statline < "$proc/$p/stat" || return 1
+    rest=${statline##*) }
+    # shellcheck disable=SC2086
+    set -- $rest
+    [[ $# -ge 20 && $1 != Z && ${20} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${20}"
+}
+if [[ -f $pidfile ]]; then
+    pid='' start='' path='' extra=''
+    { IFS=' ' read -r pid start extra || :; IFS= read -r path || :; } < "$pidfile"
+    if [[ -z $extra && $start =~ ^[0-9]+$ && -n $path ]] && current=$(identity "$pid") && [[ $current == "$start" ]]; then
+        kill -INT "$pid" 2>/dev/null || :
+        timeout=${AVALONOS_SR_STOP_TIMEOUT:-5}
+        [[ $timeout =~ ^[0-9]+$ && ${#timeout} -le 3 ]] || timeout=5
+        for ((i=0; i<timeout*10; i++)); do
+            current=$(identity "$pid") || break
+            [[ $current == "$start" ]] || break
+            sleep 0.1
+        done
+        if current=$(identity "$pid") && [[ $current == "$start" ]]; then kill -TERM "$pid" 2>/dev/null || :; fi
+        rm -f -- "$pidfile"
+        notify "Recording saved: $path"
+        exit 0
+    fi
+    rm -f -- "$pidfile"
+fi
+geom=$("${AVALONOS_SR_SLURP:-slurp}" -d) || exit 0
+[[ $geom =~ ^(-?[0-9]+),(-?[0-9]+)\ ([0-9]+)x([0-9]+)$ ]] || exit 0
+x=${BASH_REMATCH[1]} y=${BASH_REMATCH[2]} w=${BASH_REMATCH[3]} h=${BASH_REMATCH[4]}
+# Bound the dimensions before arithmetic to avoid overflow on malformed output.
+[[ ${#w} -le 6 && ${#h} -le 6 ]] || exit 0
+w=$((10#$w / 2 * 2)); h=$((10#$h / 2 * 2))
+(( w >= 2 && h >= 2 )) || exit 0
+geom="$x,$y ${w}x${h}"
+mkdir -p -- "$HOME/Videos"
+base="$HOME/Videos/AvalonOS-recording-$(date +%Y%m%d-%H%M%S)"
+out=$base.mp4
+n=0
+while [[ -e $out || -L $out ]]; do n=$((n+1)); out="$base-$n.mp4"; done
+setsid "${AVALONOS_SR_WF_RECORDER:-wf-recorder}" -g "$geom" -c libvpx-vp9 -p deadline=realtime -p cpu-used=8 -p row-mt=1 -f "$out" </dev/null >"$runtime/avalonos-screen-record.log" 2>&1 9>&- &
+pid=$!
+# Allow the new process to exec before reading its identity.
+start=
+for ((i=0; i<50; i++)); do
+    start=$(identity "$pid") && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.01
+done
+if [[ -z $start ]]; then
+    notify 'Recording failed'
+    exit 1
+fi
+tmp=$(mktemp "$runtime/avalonos-screen-record.pid.XXXXXXXX")
+printf '%s %s\n%s\n' "$pid" "$start" "$out" > "$tmp"
+mv -f -- "$tmp" "$pidfile"
+sleep 0.5
+if ! current=$(identity "$pid") || [[ $current != "$start" ]]; then
+    rm -f -- "$pidfile"
+    notify 'Recording failed'
+    exit 1
+fi
+notify 'Recording started'

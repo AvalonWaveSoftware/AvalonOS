@@ -15,4 +15,4 @@ oscap xccdf eval \
   /usr/share/xml/scap/ssg/ssg-avalonos-ds.xml'
 ```
 
-The example writes the ARF and HTML report under a root-only directory (`install -d -m 0700 /root/avalonos-scap`, with `umask 077`) so they are not world-readable in `/tmp`. Review the report before sharing it. Open the HTML report in a browser. Exit code 0 means every selected rule passed; 2 means the scan finished but some rules failed; 1 means an error. Rules may also show `notapplicable` when not relevant to the system or `notselected`, including the four [[Waivers]].
+The example writes the ARF and HTML report under a root-only directory (`install -d -m 0700 /root/avalonos-scap`, with `umask 077`) so they are not world-readable in `/tmp`. Review the report before sharing it. Open the HTML report in a browser. Exit code 0 means every selected rule passed; 2 means the scan finished but some rules failed; 1 means an error. Rules may also show `notapplicable` when not relevant to the system or `notselected`, including the four [[Waivers]]. With root locked (the first-boot default), `ensure_root_password_configured` (CIS 5.4.2.4) reports `fail`; see [[Root-account]].

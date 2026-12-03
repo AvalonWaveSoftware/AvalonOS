@@ -30,11 +30,27 @@ for kind in issue issue.net motd; do
 done
 
 declare -A seen=()
+# P-I53-011: the resolved file must be one of the files the old installer
+# wrote through: the path itself, or for /etc/issue{,.net} the Fedora
+# /usr/lib/issue{,.net} referent. Anything else is left alone.
+allowed_target() {
+    local path=$1 target=$2
+    [[ "$target" == "$path" ]] && return 0
+    case "$path" in
+        /etc/issue) [[ "$target" == /usr/lib/issue ]] ;;
+        /etc/issue.net) [[ "$target" == /usr/lib/issue.net ]] ;;
+        *) return 1 ;;
+    esac
+}
 restore() {
     local path=$1 kind=$2 target identity
     [[ -e "$path" ]] || return 0
     target=$(readlink -f -- "$path")
     [[ -f "$target" && ! -L "$target" ]] || return 0
+    if ! allowed_target "$path" "$target"; then
+        echo "avalonos-cis: left $path alone; it resolves to an unexpected file" >&2
+        return 0
+    fi
     identity=$(stat -Lc '%d:%i' -- "$target")
     [[ -z ${seen[$identity]+x} ]] || return 0
     seen[$identity]=1
@@ -48,10 +64,15 @@ restore() {
     fi
     replacement=$(mktemp "${target%/*}/.avalonos-banner.XXXXXX")
     cat "$workdir/$kind" > "$replacement"
-    chmod --reference="$target" "$replacement"
+    # P-I54-011: owner before mode (chown can clear set-id bits), then
+    # restore the default SELinux context (QA Info: unconfined_u).
     chown --reference="$target" "$replacement"
+    chmod --reference="$target" "$replacement"
     mv -f -- "$replacement" "$target"
     replacement=
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -F -- "$target" 2>/dev/null || true
+    fi
     echo "avalonos-cis: restored Fedora default for $path" >&2
 }
 

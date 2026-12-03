@@ -24,7 +24,6 @@ window#waybar > box {
 #window,
 #clock,
 #mpris,
-#custom-hw,
 #custom-btop,
 #custom-net,
 #custom-monitors,
@@ -72,9 +71,32 @@ window#waybar > box {
     color: @avalonos-accent;
 }
 
-#custom-hw,
 #custom-btop,
 #custom-net,
 #custom-monitors {
     min-width: 1.4em;
+}
+
+#custom-nightlight.on,
+#custom-nightlight.off {
+    background: @avalonos-bg-alt;
+    border-radius: 8px;
+    padding: 0 12px;
+    margin: 6px 3px;
+}
+
+#custom-nightlight.on {
+    color: @avalonos-neon;
+}
+
+#custom-nightlight.off {
+    color: @avalonos-fg;
+}
+
+#custom-autotyper.on {
+    color: @avalonos-neon;
+}
+
+#custom-autotyper.off {
+    color: @avalonos-fg;
 }

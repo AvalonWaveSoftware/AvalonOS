@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Guest-side observations for the 0.2.0 niri live checklist. Does not start QEMU.
 # Default is read-only. Pass --toggle-mute only when you intend to flip mute.
+# P-I49-011: the binding checks below are PRESENCE checks (independent greps
+# for the key and the action); they do not prove the key is bound to that
+# action. `niri validate` and the manual checklist cover behaviour.
 set -uo pipefail
 fail=0
 say() { printf '%s\n' "$*"; }
@@ -34,18 +37,18 @@ else
         failm "natural-scroll is not set in $cfg"
     fi
     if grep -q 'Mod+P' "$cfg" && grep -q 'monitor-menu' "$cfg"; then
-        pass "Mod+P is bound to monitor-menu"
+        pass "presence: Mod+P and monitor-menu both appear"
     else
         failm "Mod+P / monitor-menu binding not found"
     fi
     if grep -q 'XF86AudioMute' "$cfg" && grep -q 'set-mute @DEFAULT_AUDIO_SINK@ toggle' "$cfg"; then
-        pass "XF86AudioMute toggles the default sink"
+        pass "presence: XF86AudioMute and the default-sink mute toggle both appear"
     else
         failm "XF86AudioMute toggle binding not found"
     fi
     if grep -q 'Mod+WheelScrollDown' "$cfg" && grep -q 'focus-column-right' "$cfg" \
        && grep -q 'Mod+WheelScrollUp' "$cfg" && grep -q 'focus-column-left' "$cfg"; then
-        pass "Mod+WheelScrollDown/Up map to focus-column-right/left"
+        pass "presence: Mod+WheelScrollDown/Up and focus-column-right/left all appear"
     else
         failm "Mod+wheel column-focus bindings not found"
     fi
@@ -54,8 +57,11 @@ fi
 if command -v wpctl >/dev/null 2>&1; then
     say "Audio state: $(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>&1)"
     if [ "$toggle" = 1 ]; then
-        wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
-        say "After toggle: $(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>&1)"
+        if wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle; then
+            say "After toggle: $(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>&1)"
+        else
+            failm "wpctl set-mute toggle failed (rc=$?)"
+        fi
         say "Toggle once more to restore if you are done observing."
     fi
 else

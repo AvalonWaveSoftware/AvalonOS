@@ -1,129 +1,159 @@
-# AvalonOS
+<p align="center">
+  <img src="overlay/usr/share/AvalonOS/wallpaper.png" alt="The default AvalonOS wallpaper: a neon spiral, two planets and a small ship on a dark background." width="720">
+</p>
+
+<h1 align="center">AvalonOS</h1>
+
+<p align="center">
+  <b>Practical security, on by default. Hardened to a tailored CIS Level 2 Workstation profile.</b><br>
+  Fedora 44 underneath. niri on top. Your i3 muscle memory intact.
+</p>
+
+<p align="center">
+  <img alt="Fedora 44 base" src="https://img.shields.io/badge/base-Fedora%2044-51A2DA">
+  <img alt="Wayland session on niri" src="https://img.shields.io/badge/session-Wayland%20%2F%20niri-7B61FF">
+  <img alt="Hardening: tailored CIS Level 2 Workstation" src="https://img.shields.io/badge/hardening-CIS%20L2%20Workstation%20(tailored)-2E7D32">
+  <img alt="Architecture x86_64" src="https://img.shields.io/badge/arch-x86__64-555555">
+  <img alt="License Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-blue">
+</p>
 
 AvalonOS is a lean desktop Linux distribution from
-[AvalonWave Software](https://avalonwavesoftware.com). It is built on
+[AvalonWave Software](https://avalonwavesoftware.com) built around
+**practical security that is on by default**. It ships hardened to a
+tailored **CIS Red Hat Enterprise Linux 10 Level 2 Workstation**
+profile, applied where it makes sense on a desktop: SELinux is Enforcing, no SSH server is installed, root stays
+locked unless you choose a password, GRUB is password-protected, and
+AvalonOS packages and repository metadata are signed. On your first
+login it scans itself and hands you a hardening report. Every waiver is
+listed openly in [Hardening.md](docs/avalonos-docs-vault/Hardening.md).
+
+Underneath, it is built on
 **Fedora 44** so you can rely on Fedora packages, and it takes some of
 Omarchy's quality-of-life ideas while staying leaner. The session is
 Wayland-only and uses the **niri** compositor (scrollable tiling). The
 default config is set up for people coming from i3: stock i3-style
 keybindings for the terminal, launcher, closing a window, focus and
-move, and numbered workspaces, plus i3-style tabbed stacking (one
-window visible in a column, the others as tabs).
+move, and numbered workspaces, plus i3-style tabbed stacking.
 
 > [!IMPORTANT]
 > **You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it's the most reliable option.
 
-![Installer disk picker listing /dev/vda, a 25 GiB virtio disk.](docs/screenshots/installer-disk-picker.png)
+<p align="center">
+  <img src="docs/screenshots/0.3.0/keybind-overlay.png" alt="The niri Important Hotkeys overlay over the AvalonOS wallpaper, listing the AvalonOS shortcuts, including Super+Shift+P for a snip, Ctrl+1 for the auto typer and Super+Ctrl+Shift+P for screen recording." width="820">
+  <br>
+  <sub>Super+Shift+/ shows every shortcut. This is the 0.3.0 list.</sub>
+</p>
 
-The installer disk picker. The chosen disk is erased completely; other disks are not touched.
+## What you get
 
-![First-boot create-your-user screen, with empty username, password, and confirm fields.](docs/screenshots/firstboot-create-user.png)
+- **A desktop that is already set up.** niri, Waybar, a Rofi launcher
+  (Super+D) with category tabs, dunst notifications, PipeWire audio, and
+  a swayidle and swaylock screen lock. Firefox, Alacritty, Neovim and the
+  Dolphin file manager are installed.
+- **Menus that do one job.** The network menu handles Wi-Fi, IPsec VPN
+  and saved connections. The monitor menu (Super+P) sets a display's
+  mode, scale, rotation and position and saves the layout as a kanshi
+  profile. The Update Center is a terminal interface for system and
+  Flatpak updates, opened from the launcher. All three, and the
+  first-boot setup form, are written in Rust.
+- **Night light.** Click the moon in the top bar. The screen warms to
+  4000 K after sunset and returns to 6500 K after sunrise. It is off
+  until you turn it on.
+- **Snips and screen recording.** Super+Shift+P grabs an area, saves it
+  to `~/Pictures` and copies it to the clipboard. Super+Ctrl+Shift+P
+  records a region to an MP4 in `~/Videos`; press it again to stop.
+- **An auto typer for VM consoles.** Copy text, click into the console,
+  press Ctrl+1, and AvalonOS types it for you. It only works for you,
+  in your own active, unlocked desktop session.
+- **A time zone that suggests itself.** First boot suggests a zone from
+  your public IP address. You confirm it or pick another.
+- **A hardening report on day one.** About two minutes after your first
+  login, AvalonOS runs one read-only scan against its tailored CIS
+  Workstation Level 2 profile and leaves the report in your home folder.
+  It shows what passes and what does not.
+- **The small things.** fastfetch, bash-completion, btop on a top-bar
+  button, ripgrep, fzf and fd.
 
-First boot: create your user. Root stays locked; admin is via sudo.
+## Keys
 
-## Features
+Super is the Windows key. These are the defaults; the overlay shows the
+full list.
 
-- Fedora 44 base. Official Fedora packages, with RPM Fusion used only
-  for the NVIDIA driver (`akmod-nvidia`).
-- Wayland session on niri, with X11 applications through
-  xwayland-satellite. Press Super+Shift+/ for the on-screen keybind
-  overlay.
-- i3-style default binds (Super+Return terminal, Super+D launcher,
-  Super+Shift+Q close, Super+j/k/l/; or arrows to focus, Super+Shift
-  plus those keys to move, Super+1…0 workspaces) and tabbed stacking.
-  niri is still a scrollable-tiling compositor, not an i3 clone.
-- AvalonOS RPMs and repository metadata are signed. The installer
-  checks signatures during installation.
-- Root is locked. The daily user is created on first boot. The SSH
-  server is not installed.
-- The default installer entry offers a disk picker and asks you to
-  type the chosen disk's name before erasing it.
-- Desktop tools include Firefox, Dolphin, Alacritty, Neovim, Waybar,
-  Rofi, PipeWire, and NetworkManager with iwd. The network menu can
-  also set up a Libreswan IPsec VPN with a pre-shared key or a
-  certificate already in the NSS database. IKEv2 EAP
-  username/password is unsupported.
-- Dolphin file manager.
-- When a network route is up on first boot, Flathub is added and
-  Obsidian is installed. An offline install still reaches login and
-  gets Obsidian later. The ISO itself stays RPM-signed only.
-- `bluez` and `blueman` are installed; `bluetooth.service` is disabled
-  by default. Enable the unit if you want Bluetooth.
-- SELinux is Enforcing.
+| Keys | Action |
+| --- | --- |
+| Super+Return | Terminal |
+| Super+D | Launcher |
+| Super+Shift+Q | Close window |
+| Super+J / K / L / ; or arrows | Focus |
+| Super+Shift+(same keys) | Move |
+| Super+1 … 0 | Workspaces |
+| Super+V / Super+S | Stack a window to the right / stack all windows in the workspace |
+| Super+P | Monitor menu |
+| Super+Shift+X | Lock the screen |
+| Super+Shift+P | Snip an area |
+| Print | Screenshot the whole screen |
+| Super+Ctrl+Shift+P | Start or stop region recording |
+| Ctrl+1 | Auto typer: type your last copy |
+| Super+Shift+/ | Show all shortcuts |
 
-## Quality-of-life tools
+> [!NOTE]
+> Ctrl+1 belongs to AvalonOS system-wide. Applications no longer receive
+> it, so Firefox's "first tab" shortcut is gone. Details are in
+> [Auto-typer.md](docs/avalonos-docs-vault/Auto-typer.md).
 
-AvalonOS includes a few custom tools for everyday desktop use.
+## See it
 
-![The AvalonOS launcher, with a search box and category tabs on the left, All selected, and programs with icons on the right.](docs/screenshots/qol/rofi-launcher.png)
+<p align="center">
+  <img src="docs/screenshots/0.3.0/waybar.png" alt="The AvalonOS top bar: workspaces and window title on the left, the clock in the center, and btop, brightness, volume, network, monitors, night light and auto typer buttons on the right." width="820">
+  <br>
+  <sub>The top bar. btop, brightness, volume, network, monitors, night light and the auto typer each have an icon.</sub>
+</p>
 
-The launcher (Super+D). Search and category tabs are on the left;
-programs for the selected tab are on the right. The default tab is
-All, which lists every installed program.
+<table>
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/0.3.0/net-menu.png" alt="The AvalonOS network menu with buttons for Edit connections, Bluetooth, Wifi, VPN, Copy IPv4, nmtui and Disconnect." width="380"><br>
+      <sub>The network menu</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/0.3.0/monitor-menu.png" alt="The AvalonOS monitor menu for one display, with mode, scale, rotation and position controls and a Save as kanshi profile button." width="380"><br>
+      <sub>The monitor menu (Super+P)</sub>
+    </td>
+  </tr>
+</table>
 
-![The AvalonOS launcher with the System tab selected, listing Alacritty, btop++ and Dolphin.](docs/screenshots/qol/rofi-launcher-category.png)
+<p align="center">
+  <img src="docs/screenshots/0.3.0/update-center.png" alt="The AvalonOS Update Center in a terminal window, with System and Flatpak tabs, an empty package list and key hints along the bottom." width="820">
+  <br>
+  <sub>The Update Center. Space selects, u updates, q quits.</sub>
+</p>
 
-The same launcher with the System tab selected, listing Alacritty,
-btop++ and Dolphin.
+<p align="center">
+  <img src="docs/screenshots/0.3.0/firstboot-create-user.png" alt="The AvalonOS first-boot screen, Create your user, with fields for username, password, root password (leave empty to keep root locked) and GRUB password." width="820">
+  <br>
+  <sub>First boot: one form for your user, an optional root password and the GRUB password.</sub>
+</p>
 
-![The AvalonOS top bar, with workspaces on the left, the clock in the center, and tool icons on the right.](docs/screenshots/qol/waybar.png)
+<p align="center">
+  <img src="docs/screenshots/installer-disk-picker.png" alt="Installer disk picker listing /dev/vda, a 25 GiB virtio disk." width="820">
+  <br>
+  <sub>The installer disk picker. The chosen disk is erased completely; other disks are not touched.</sub>
+</p>
 
-The top bar, with no menus open. Workspaces are on the left, the clock
-is in the center, and the right side has the hardware, btop,
-brightness, volume, network, and monitors icons.
-
-![The AvalonOS network menu, titled network, with buttons for Edit connections, Bluetooth, Wifi, VPN, Copy IPv4, nmtui, and Disconnect.](docs/screenshots/qol/net-menu.png)
-
-The network icon in the top bar opens the network menu. From there you
-can manage Wi-Fi, IPsec VPN, Bluetooth, and saved connections.
-Bluetooth Manager opens from the Bluetooth item; the Bluetooth service
-is off until you turn it on.
-
-![The AvalonOS Wi-Fi page, listing two nearby networks and a Refresh button.](docs/screenshots/qol/net-menu-wifi.png)
-
-The Wi-Fi page lists nearby networks. You can join, forget, or
-reconnect to them.
-
-![The AvalonOS hardware window, titled hardware, showing cpu, load, memory, swap, disk, temp, and uptime.](docs/screenshots/qol/hw-stats.png)
-
-The hardware icon in the top bar opens a small window with CPU, load,
-memory, swap, disk, temperature, and uptime.
-
-![The niri Important Hotkeys overlay, listing AvalonOS keyboard shortcuts.](docs/screenshots/qol/keybind-overlay.png)
-
-Press Super+Shift+/ for the on-screen keybind overlay (niri's
-Important Hotkeys). It lists binds such as Super+D for the launcher,
-Super+P for the monitor menu, and Super+Enter for the terminal.
-
-<!-- add once fixed: monitor-menu.png
-     Left out of this revision: the menu background renders neon green
-     and the title is invisible (Low, with Architect).
-     Intended caption: The monitor menu (Super+P, or the display icon
-     in the top bar) can change a display's mode, scale, position,
-     rotation, and power, and save that layout as a kanshi profile.
-     Image: docs/screenshots/qol/monitor-menu.png
--->
-
-<!-- add once fixed: btop.png
-     Left out of this revision: graph glyphs show as empty boxes.
-     Intended caption: The btop icon in the top bar opens a themed
-     btop window in Alacritty. Click the icon again to close it.
-     Image: docs/screenshots/qol/btop.png
--->
+<sub>These screenshots come from a virtual machine, which is why the monitor menu lists a QEMU display.</sub>
 
 ## Get it
 
 > [!WARNING]
 > **Internet connection required.** The AvalonOS ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs, so you need a working internet connection during installation. A wired Ethernet connection is the most reliable option.
 
-The current release is **[v0.1.1](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.1.1)**
-(published 28 November 2026, 12:49 PM CT, America/Chicago).
+The current release is **[v0.3.0](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.3.0)**.
 
 Download these two files into the same directory:
 
-- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.1.1/AvalonOS-netinst-x86_64.iso)
-  (about 1.24 GB)
-- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.1.1/AvalonOS-netinst-x86_64.iso.sha256)
+- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.0/AvalonOS-netinst-x86_64.iso)
+  (about **1.2** GB)
+- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.0/AvalonOS-netinst-x86_64.iso.sha256)
 
 Then verify the ISO:
 
@@ -134,7 +164,7 @@ sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
 The expected SHA-256 is:
 
 ```text
-6627955d256b25c1f7afd28afb8f8811f40aaa7f5b9ba7e6f886ba040d35c5f7
+6200e2cbde23f5b936c332e9cb0f67a40c41cbce1a1f02b2da8348b8e5fd0547
 ```
 
 A checksum downloaded with the ISO detects corruption. It does not by
@@ -143,28 +173,100 @@ itself prove who published the file. The release also includes
 `F0AA82E5FEB779364658A18D96508B1357FDAB48`). Check that fingerprint
 before importing the key.
 
-The image is a remaster of the Fedora 44 Everything netinst ISO.
-Installation needs a network connection (see the note above).
+The image is a remaster of the Fedora 44 Everything netinst ISO. How to
+write it to a USB stick (BIOS and UEFI), first login, and
+troubleshooting are in [How-to-Install.md](How-to-Install.md).
 
-How to write the image to a USB stick (BIOS and UEFI), first login,
-and troubleshooting are in [How-to-Install.md](How-to-Install.md).
+Already running AvalonOS? Updates come from AvalonOS's own signed DNF
+repository; see [Updates.md](docs/avalonos-docs-vault/Updates.md).
 
-## Before you install
+### Before you install
 
 - Connect to the internet first, wired Ethernet if you can. The
   installer can't finish without it.
 - Architecture: x86_64.
 - The default menu entry erases the whole disk you select after you
-  type its name. Back up first. Do not use the separate
-  “AUTOMATIC INSTALL - ERASES ALL DISKS” entry unless you intend to
-  wipe every disk.
+  type its name. Back up first. Disks smaller than 32 GiB are refused.
+  Do not use the separate "AUTOMATIC INSTALL - ERASES ALL DISKS" entry
+  unless you intend to wipe every disk.
 - If you want the NVIDIA akmod driver, turn Secure Boot off in
   firmware before installing. That driver is unsigned and will not
   load with Secure Boot enabled; otherwise the system stays on
   nouveau. Machines without an NVIDIA GPU can leave Secure Boot on.
 - The desktop needs a display adapter with a render device. Basic
-  adapters (for example QEMU `-vga std`) can show a “no render
-  device” message instead of a desktop. In a VM, use a virtio GPU.
+  adapters (for example QEMU `-vga std`) can show a "no render
+  device" message instead of a desktop. In a VM, use a virtio GPU.
+
+<details>
+<summary><b>Under the hood</b>: security, privacy and the honest fine print</summary>
+
+<br>
+
+**Accounts**
+
+- Root is locked unless you set a password at first boot. Leave the
+  root fields empty and you administer the machine with `sudo`. A locked
+  root fails one rule in the hardening scan (CIS 5.4.2.4), and the
+  report says so. See
+  [Root-account.md](docs/avalonos-docs-vault/Root-account.md).
+- Root never ends up with an empty password.
+- The GRUB password is required at first boot.
+- The SSH server is not installed. SELinux is Enforcing.
+- AvalonOS RPMs and repository metadata are signed, and the installer
+  checks signatures during installation.
+
+**Hardening**
+
+- The standard is CIS Red Hat Enterprise Linux 10 Benchmark v1.0.1,
+  Level 2 Workstation, tailored for AvalonOS. It is not endorsed by CIS.
+- Four rules are waived and the login banner rules are excluded. The
+  list is in [Hardening.md](docs/avalonos-docs-vault/Hardening.md) and
+  [Waivers.md](docs/avalonos-docs-vault/Waivers.md).
+- Some rules may fail on a fresh install. The first-login report names
+  each one and how to fix it. The scan checks the system and changes
+  nothing. Details: [CIS-first-scan.md](docs/avalonos-docs-vault/CIS-first-scan.md).
+- Merging a separate system volume into `/` fails the partition checks.
+  [Resizing-partitions.md](docs/avalonos-docs-vault/Resizing-partitions.md)
+  explains what to grow and what to avoid.
+- Bluetooth is off by policy. See
+  [Bluetooth.md](docs/avalonos-docs-vault/Bluetooth.md).
+
+**The auto typer**
+
+- It keeps its own copy of your last copy for 30 seconds, then wipes it.
+  Your normal clipboard is never changed, and the text is never written
+  to the journal or to disk.
+- A system service does the typing and refuses root, the login screen,
+  text consoles, ssh and other users' sessions. It stops on lock or
+  logout. A program running as you in your own unlocked desktop session
+  can ask it to type, so treat copied text as visible to your own
+  processes.
+- It starts only when you click the keyboard button in the top bar.
+
+**Network calls and time**
+
+- The first-boot time zone suggestion makes one request to
+  `ipinfo.io` with no account or token. If you are offline, or it takes
+  more than about four seconds, it suggests America/Chicago.
+- chrony uses Fedora's pool and `time.nist.gov`.
+- The IPsec VPN in the network menu supports a pre-shared key or a
+  certificate already in the NSS database. IKEv2 EAP username and
+  password is unsupported. `ipsec.service` is not enabled at boot.
+- Screen recordings capture everything in the region, including any
+  passwords on screen, and have no audio.
+
+**Layout and base**
+
+- GPT disk, LVM, XFS on every volume, no LUKS, swap on zram only.
+  XFS volumes can grow but cannot shrink. See
+  [Partitions.md](docs/avalonos-docs-vault/Partitions.md).
+- Official Fedora packages, with RPM Fusion used only for the NVIDIA
+  driver (`akmod-nvidia`).
+- When a network route is up on first boot, Flathub is added and
+  Obsidian is installed. An offline install still reaches login and
+  gets Obsidian later.
+
+</details>
 
 ## Help
 
@@ -172,7 +274,7 @@ and troubleshooting are in [How-to-Install.md](How-to-Install.md).
 - [AvalonWave Software](https://avalonwavesoftware.com)
 
 On an installed system, user documentation is also copied to
-`~/AvalonOS-Docs`.
+`~/AvalonOS-Docs`. It is an Obsidian vault; start at `Welcome`.
 
 ## Contributing
 
@@ -187,7 +289,10 @@ AvalonOS is licensed under the [Apache License 2.0](LICENSE).
 ## Further documentation
 
 - [How-to-Install.md](How-to-Install.md) — USB install, first login, troubleshooting
-- [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md) — release notes for v0.1.1
+- [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md) — release notes
+- [docs/avalonos-docs-vault/](docs/avalonos-docs-vault/) — the user docs vault, including
+  [Root-account.md](docs/avalonos-docs-vault/Root-account.md) and
+  [Resizing-partitions.md](docs/avalonos-docs-vault/Resizing-partitions.md)
 - [docs/iso.md](docs/iso.md) — installer ISO, signature checks, and rebuilds
 - [docs/decisions/](docs/decisions/) — design decisions (including niri and the first-boot Obsidian exception)
 - [docs/hardware.md](docs/hardware.md) — reference laptop used in development, not a minimum-spec list

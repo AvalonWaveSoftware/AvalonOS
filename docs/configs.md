@@ -32,7 +32,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `etc/greetd/config.toml` | tuigreet via avalonos-greeter, user `greetd` |
 | `etc/sysctl.d/20-avalonos-console.conf` | quieter kernel printk on the login VT |
 | `etc/udev/rules.d/99-avalonos-nvidia-unused.rules` | drop unused NVIDIA USB/UCSI functions |
-| `etc/niri/config.kdl` | distro niri config (no PCI/output pin; no `output { }` blocks — kanshi / wlr-output-management owns layouts) |
+| `etc/niri/config.kdl` | distro niri config (no PCI/output pin; no `output { }` blocks — kanshi / wlr-output-management owns layouts); 0.3.0 binds: **Ctrl+1** auto typer (global, `allow-inhibiting=false`: apps no longer receive Ctrl+1), **Super+Ctrl+Shift+P** region screen recording toggle |
 | `etc/xdg/waybar/config.jsonc` | bar |
 | `etc/xdg/waybar/style.css` | palette |
 | `etc/xdg/dunst/dunstrc` | notifications |
@@ -57,9 +57,8 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/share/AvalonOS/rofi-grouped` | script mode: programs for one category |
 | `usr/share/AvalonOS/rofi-modes/` | per-category wrappers (`all`, `internet`, …) |
 | `usr/local/bin/avalonos-launcher` | Super+D; search + category tabs, programs on the right |
-| `usr/share/AvalonOS/hw-stats` | GTK hardware popup |
 | `usr/bin/avalonos-update-center` | Update Center TUI (Textual; package in `usr/share/avalonos-update-center/`): RPM updates via dnf5daemon-server, security flags, info/changelog, full update, Flatpak tab, restart banner (notify-only) |
-| `usr/bin/avalonos-update-center-launch` | the one launcher (rofi entry, waybar `custom/updates`, restart notification): floating Alacritty, class `avalonos-update-center`, colours from `palette.env`; single instance (a second start focuses the open window; start-up is serialized by a lock under `$XDG_RUNTIME_DIR`) |
+| `usr/bin/avalonos-update-center-launch` | the one launcher (rofi entry, restart notification): floating Alacritty, class `avalonos-update-center`, colours from `palette.env`; single instance (a second start focuses the open window; start-up is serialized by a lock under `$XDG_RUNTIME_DIR`) |
 | `usr/share/polkit-1/rules.d/50-avalonos-update-center.rules` | dnf5daemon transactions: wheel = admin password every time, others denied |
 | `usr/libexec/avalonos/update-center-notify` + `usr/lib/systemd/user/avalonos-update-center-notify.service` | at login / after an update: "Restart required" notification; clicking it (dunst `default` action) opens Update Center; never restarts |
 | `usr/share/AvalonOS/net-menu` | network popup (Wi-Fi list, IPsec VPN, Bluetooth, connections) |
@@ -71,7 +70,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/lib/systemd/user/avalonos-kanshi.service` | user unit, WantedBy `niri.service` |
 | `usr/local/share/applications/blueman-*.desktop` | hide Bluetooth Manager/Adapters from rofi |
 | `usr/local/bin/avalonos-btop` | themed btop in floating alacritty |
-| `usr/bin/avalonos-toggle` | waybar popup toggle (volume, hw, btop, net, monitors) |
+| `usr/bin/avalonos-toggle` | waybar popup toggle (volume, net, monitors) |
 | `usr/share/AvalonOS/btop.conf` | btop config |
 | `usr/share/AvalonOS/btop.theme` | btop theme |
 | `usr/share/AvalonOS/btop-themes/avalonos.theme` | named theme file |
@@ -80,7 +79,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/share/AvalonOS/nvim/` | colorscheme, packpath, treesitter parsers |
 | `usr/share/nvim/site/plugin/avalonos.lua` | site plugin hook |
 
-Waybar modules (right): `mpris`, `custom/hw`, `custom/btop`,
+Waybar modules (right): `mpris`, `custom/btop`,
 `custom/brightness` (lightbulb + percent; tooltip `brightness`),
 `pulseaudio` (left-click toggles `pavucontrol-qt`, right-click mute),
 `custom/net`, `custom/monitors` (monitor menu), `battery`, `tray`.

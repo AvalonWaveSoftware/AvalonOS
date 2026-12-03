@@ -245,7 +245,7 @@ if grep -qx 'nwg-displays' "$ROOT/kickstart/packages.inc"     || grep -E -q '^\s
 else
     ok "no-nwg-displays"
 fi
-if grep -q '^Version:[[:space:]]*0.2.0' "$ROOT/packaging/rpm/avalonos.spec" \
+if grep -q '^Version:[[:space:]]*0.3.0' "$ROOT/packaging/rpm/avalonos.spec" \
     && grep -q 'Requires:[[:space:]]*kanshi' "$ROOT/packaging/rpm/avalonos.spec"; then
     ok "spec-version-kanshi"
 else

@@ -1,3 +1,30 @@
+# AvalonOS 0.3.0 (Phase A draft, unreleased)
+
+Draft only: not a published release and not tagged. AvalonOS packages are
+0.3.0-1; avalonos-scap-l2 stays 0.1.0-3.
+
+- **First boot:** one window for the daily user, an optional root password
+  (empty keeps root locked) and the required GRUB password. Root is never
+  left with an empty password. Locked root fails CIS 5.4.2.4 in the scan;
+  see `Root-account` in the docs vault.
+- **Update Center:** opened from the rofi launcher only (not waybar), with a
+  13pt font. Closing it stops `dnf5daemon-server` and
+  `flatpak-system-helper` unless an update transaction is running.
+- **Waybar:** the hardware tab is removed (btop stays). Touchpad scrolling on
+  brightness and volume now goes the right way (scroll up raises the level).
+- **IPsec:** `ipsec.service` is no longer enabled at boot. The net-menu VPN
+  still works on demand (NetworkManager-libreswan starts pluto). An upgrade
+  from 0.2.0-4 disables the unit once if our preset had enabled it. QA should
+  retest the IPsec VPN.
+- **Snip:** the area screenshot moved from Super+Print to Super+Shift+P. Print
+  (whole screen) is unchanged.
+- **fastfetch** and **bash-completion** are installed by default. AvalonOS
+  adds no login hook or MOTD for fastfetch.
+- **Docs vault:** new `Root-account` and `Resizing-partitions` notes.
+- **Audit:** the 64-bit time-change rule loads again (it named `stime`,
+  which x86_64 rejects). The Fedora stock `audit.rules` that disables
+  syscall auditing is moved aside by `cis-apply` when it is unmodified.
+
 # AvalonOS 0.2.0
 
 This file is the source for the v0.2.0 GitHub Release notes. It is not the
@@ -31,7 +58,7 @@ identical sources.
   AIDE, and Bluetooth mask aliases. First boot prompts for the root and GRUB
   passwords. `avalonos-scap-l2` 0.1.0-3 and `openscap-scanner` are on the
   ISO; the meta package does not Require `avalonos-scap-l2`.
-- **Login banner dropped (Master Chief 2026-12-02):** avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text and the tuigreet greeter shows 'AvalonOS' again; the 16 banner rules are excluded in the avalonos-scap-l2 0.1.0-3 tailoring. A cleanup scriptlet restores Fedora issue and motd defaults when the files contain exactly the old AvalonOS banner (also accepting the Fedora default followed by that banner), and leaves admin-edited files alone. Because the packages remain at 0.2.0-4, a normal upgrade will not run it: use `dnf install --replacepkgs` or `dnf reinstall` for the combined-i packages, without mixing 0.2.0-4 RPMs from an earlier freeze.
+- **Login banner dropped (Master Chief 2026-12-02):** avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text and the tuigreet greeter shows 'AvalonOS' again; the 16 banner rules are excluded in the avalonos-scap-l2 0.1.0-3 tailoring. A cleanup scriptlet restores Fedora issue and motd defaults when the files contain exactly the old AvalonOS banner (also accepting the Fedora default followed by that banner), and leaves admin-edited files alone. A normal `dnf upgrade` to 0.3.0-1 runs the cleanup scriptlet.
 - **Update Center (P-L16, P-L17):** daemon progress and error text have
   control characters stripped; the beyond-selection notice is literal; a large
   transaction preview scrolls while Continue and Cancel stay on screen.
@@ -224,7 +251,17 @@ AvalonOS 0.1.0-9 ships the post-0.1.0-8 fix batch listed below. The v0.1.0-8 tag
 - **IKEv2 EAP stack:** the menu offers IKEv2 EAP (username and password) through NetworkManager-libreswan's documented `leftusername` / `leftxauthusername` and `xauthpassword` keys with `ikev2=insist`. Libreswan itself currently implements EAP-TLS, not EAP-MSCHAPv2; a gateway that requires EAP-MSCHAPv2 (or another password EAP method) may not complete. This is a limitation of the signed Fedora stack, not a missing menu field. Certificate profiles need the nickname of a certificate already installed in the NSS database.
 - **Obsidian when offline:** if first boot has no network, Obsidian is not installed until a default route appears and the first-boot unit retries successfully.
 - **Open Info (unchanged):** P-I1 (sigcheck on an empty rpmdb), P-I2 (`key_trusted` substring match), P-I4 (zizmor cache / persist-credentials), P-I5 (Anaconda 44 repo dirs), P-I6 (stale `overlay.manifest`), P-I7 (SIGKILL mid-create can leave an account), P-I8 (needs rpm ≥ 6), P-I9 (Architect scratch fixture, not in the tree), P-I11 (test vs release nvim-parsers builds differ), P-I14 (scratch make-user harness, not in the tree).
-- **P-M5 / P-M6:** unchanged (already decided by Master Chief).
+- **Auto typer (P-M5, P-M6):** A root system service owns uinput. It types only for the user whose own logind display session is active, unlocked, class `user`, type wayland or x11, on seat0; it checks again before every key and stops on lock, logout, session change or when the requesting process exits. It refuses root, the greeter, text consoles (getty), ssh sessions, other users' sessions and other seats. The check was reworked in this round (the first version could never authorize anyone in production). The service unit is further sandboxed (empty capability set, system-call allow list, no network or IPC namespace sharing). Test hooks are compiled out of the shipped binary.
+- **Auto typer limits (P-L28):** each request has 2 seconds to arrive, oversize requests are refused at once, at most 8 connections are served at a time and only one typing run at a time.
+- **Auto typer on SELinux (H-2):** the typist service starts on enforcing installs again. It no longer bind-mounts the D-Bus socket (SELinux refused that mount); the bus is reached through the existing read-only view of `/run`. No SELinux policy is added and the sandbox is otherwise unchanged.
+- **Auto typer and VT switches (M-3):** before every key press the typist also checks the kernel's active virtual terminal, so switching to another VT stops typing before logind reports the change. At most one character can still land at the exact instant of a switch or lock.
+- **Auto typer fairness (P-L32):** at most 2 connections per user, with 2 of the 8 slots kept for the user at the seat, so another local user cannot crowd out Ctrl+1.
+- **Auto typer trust boundary (P-L33):** any process running as you can ask the typist to type into your own active, unlocked desktop; see `Auto-typer` in the docs vault for what is and is not protected.
+- **Logout cleanup (L-10):** ending a desktop session (including `loginctl terminate-session`) now stops niri, the auto typer and its clipboard watcher.
+- **CIS first scan (L-8):** runs only after your first desktop login, not at boot from the login screen.
+- **Screen-lock lockout (P-M7):** `/run/faillock` is `0711 root:root`, so failed screen-lock (swaylock) attempts and existing lockouts apply to every account, including users who are not in `wheel`. Other users can still not list or write the directory, but can read the size of a tally file if they know its name (CWE-203, minor).
+- **Known limitation (P-L30):** a user can reset their own failed-login tally by truncating their own tally file (it is owned by that user so the unprivileged screen locker can update it). Malware already running as that user can therefore try unlimited screen-lock/sudo password guesses, limited only by pam_unix's failure delay and the 14-character minimum. Splitting the tally directories would break lockout carry-over and was not done.
+- **Supply-chain gate (P-L31):** the offline `cargo-deny` gate now checks all unmaintained and unsound advisories, pins cargo-deny 0.21.0 and requires the advisory snapshot to cover every crate name; the `lru` ignore has a review date (2027-03-04).
 - **Not detectable by the ISO key scan (by design):** encrypted, XOR-ed or custom-encoded data, raw deflate streams without a header, and base32 or ascii85 encodings. The installed system still trusts only the keys the kickstart `%post` pins.
 
 ## Build notes
@@ -273,7 +310,7 @@ AvalonOS 0.1.0-8 is a post-release Low batch on the released 0.1.0-7 tree. It sh
 - **P-L9 residual:** Language-server binaries are pinned upstream builds, not rebuilt from source; user Mason installs are unpinned.
 - **AOS-SEC-09:** `bluetooth.service` is enabled on every install, by design of ADR 0006b.
 - **Open Info (unchanged in 0.1.0-8):** P-I1 (sigcheck on an empty rpmdb), P-I2 (`key_trusted` substring match), P-I4 (zizmor cache / persist-credentials), P-I5 (Anaconda 44 repo dirs), P-I6 (stale `overlay.manifest`), P-I7 (SIGKILL mid-create can leave an account), P-I8 (needs rpm ≥ 6), P-I9 (Architect scratch fixture, not in the tree), P-I11 (test vs release nvim-parsers builds differ), P-I14 (scratch make-user harness, not in the tree).
-- **P-M5 / P-M6:** unchanged (already decided by Master Chief).
+- **P-M5:** A root system service owns uinput and restricts typing to the active, unlocked seat0 session. **P-M6:** unchanged.
 - **Not detectable by the ISO key scan (by design):** encrypted, XOR-ed or custom-encoded data, raw deflate streams without a header, and base32 or ascii85 encodings. The installed system still trusts only the keys the kickstart `%post` pins.
 
 ## Build notes

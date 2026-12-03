@@ -4,9 +4,14 @@ enable avalonos-firstboot-user.service
 enable avalonos-gpu-select.service
 # AvalonOS: add Flathub and install Obsidian when the network is up (does not block greetd).
 enable avalonos-flathub-obsidian.service
-# H-1: NM-libreswan does not start pluto; enable Fedora ipsec.service so IPsec works on a fresh install.
-enable ipsec.service
+# 0.3.0-a2 (Master Chief, 2026-12-03 11:19 PM CT): do not start pluto at
+# boot. NetworkManager-libreswan starts it on demand for the net-menu IPsec VPN.
+disable ipsec.service
 # AvalonOS CIS: initialize AIDE if the db is missing; refresh privileged audit rules.
 enable avalonos-aide-init.service
 enable avalonos-audit-refresh.service
 # Bluetooth masks are shipped as /etc/systemd/system/ aliases to /dev/null.
+# AvalonOS: select the time zone before first-boot user setup.
+enable avalonos-firstboot-timezone.service
+# AvalonOS: root-owned auto typer injects only into the active unlocked seat0 session.
+enable avalonos-autotyper-inject.service

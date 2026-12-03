@@ -1,0 +1,3178 @@
+[
+  {
+    "fn": "wifi_on",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "radio",
+          "wifi"
+        ],
+        "rc": 0,
+        "stdout": "enabled\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "wifi_device",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "DEVICE,TYPE,STATE"
+        ],
+        "rc": 0,
+        "stdout": "enp0:ethernet:connected\nwlan0:wifi:disconnected\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "ipv4",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "IP4.ADDRESS"
+        ],
+        "rc": 0,
+        "stdout": "IP4.ADDRESS[1]:192.0.2.5/24\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "saved_wifi",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "NAME,TYPE"
+        ],
+        "rc": 0,
+        "stdout": "QA\\:Colon\\:Net:802-11-wireless\nother:vpn\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "wifi_profile_ssid",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "802-11-wireless.ssid"
+        ],
+        "rc": 0,
+        "stdout": "QA:Colon:Net\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "wifi_uuids_for_ssid",
+    "args": [
+      "QA:Colon:Net"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE"
+        ],
+        "rc": 0,
+        "stdout": "12345678-1234-1234-1234-123456789abc:802-11-wireless\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "802-11-wireless.ssid"
+        ],
+        "rc": 0,
+        "stdout": "QA:Colon:Net\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "list_aps",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "IN-USE,SSID,SECURITY,SIGNAL"
+        ],
+        "rc": 0,
+        "stdout": "*:QA\\:Colon\\:Net:WPA2:60\n:Other:--:90\n:Other:--:20\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "iwd_service_is_active",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "known_network_show_present",
+    "args": [
+      "HomeNet.psk"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "HomeNet.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "HomeNet"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 3,
+        "stdout": "inactive\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "connect_wifi",
+    "args": [
+      "open network",
+      null
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE"
+        ],
+        "rc": 0,
+        "stdout": "12345678-1234-1234-1234-123456789abc:802-11-wireless\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "802-11-wireless.ssid"
+        ],
+        "rc": 0,
+        "stdout": "open network\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up",
+          "uuid",
+          "12345678-1234-1234-1234-123456789abc"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "connect_wifi",
+    "args": [
+      "open network",
+      null
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "device",
+          "wifi",
+          "connect",
+          "open network"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "failed"
+      }
+    ]
+  },
+  {
+    "fn": "connect_wifi",
+    "args": [
+      "test",
+      "short"
+    ],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind_for_uuid",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "right=203.0.113.10, ikev2=insist, authby=secret",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "active_vpn_uuids",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE",
+          "connection",
+          "show",
+          "--active"
+        ],
+        "rc": 0,
+        "stdout": "12345678-1234-1234-1234-123456789abc:vpn\nother:ethernet\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "list_libreswan_profiles",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE,NAME"
+        ],
+        "rc": 0,
+        "stdout": "12345678-1234-1234-1234-123456789abc:vpn:public-test-vpn\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.service-type"
+        ],
+        "rc": 0,
+        "stdout": "org.freedesktop.NetworkManager.libreswan\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "right = 203.0.113.10, ikev2 = insist, authby = secret",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "connect_libreswan",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {
+      "psk": "public-test-vpn-psk!"
+    },
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "right=host, authby=secret",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up",
+          "uuid",
+          "12345678-1234-1234-1234-123456789abc"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "connect_libreswan",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {
+      "password": "public-test-eap-password!"
+    },
+    "fake_runner": []
+  },
+  {
+    "fn": "disconnect_libreswan",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "down",
+          "uuid",
+          "12345678-1234-1234-1234-123456789abc"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "test error"
+      }
+    ]
+  },
+  {
+    "fn": "add_libreswan_connection",
+    "args": [
+      "bad,name",
+      "203.0.113.10",
+      "psk"
+    ],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "add_libreswan_connection",
+    "args": [
+      "test",
+      "203.0.113.10",
+      "certificate"
+    ],
+    "kwargs": {
+      "cert": "bad,cert"
+    },
+    "fake_runner": []
+  },
+  {
+    "fn": "connect_wifi",
+    "args": [
+      "public-test-ssid",
+      "public-test-psk: with spaces!"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "add"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up",
+          "uuid"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "configure_and_connect_libreswan",
+    "args": [
+      "public-test-vpn",
+      "203.0.113.10",
+      "psk"
+    ],
+    "kwargs": {
+      "psk": "public-test-vpn-psk!"
+    },
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "add"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "right=203.0.113.10, authby=secret",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up",
+          "uuid"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "configure_and_connect_libreswan",
+    "args": [
+      "public-test-vpn",
+      "203.0.113.10",
+      "certificate"
+    ],
+    "kwargs": {
+      "cert": "public-test-nss-nick"
+    },
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "add"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "right=203.0.113.10, leftcert=public-test-nss-nick",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up",
+          "uuid"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "test connection failure"
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete",
+          "uuid"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "run",
+    "args": [
+      "nmcli",
+      "radio",
+      "wifi"
+    ],
+    "kwargs": {
+      "capture": true
+    },
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "radio",
+          "wifi"
+        ],
+        "rc": 0,
+        "stdout": " enabled \n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "run",
+    "args": [
+      "nmcli",
+      "radio",
+      "wifi"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "radio",
+          "wifi"
+        ],
+        "rc": 9,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "_nmcli_up_passwd_file",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc",
+      [
+        "vpn.secrets.pskvalue:public-test-vpn-psk!"
+      ]
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up",
+          "uuid",
+          "12345678-1234-1234-1234-123456789abc"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "connect_libreswan",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "LEFTXAUTHUSER=alice",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "connect_libreswan",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "add_libreswan_connection",
+    "args": [
+      "test",
+      "203.0.113.10",
+      "eap"
+    ],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "configure_and_connect_libreswan",
+    "args": [
+      "test",
+      "203.0.113.10",
+      "eap"
+    ],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "-hSSID"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "-hSSID"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "-hSSID"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "-hSSID.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "--other"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "--other"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "--other"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "--other.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "two  spaces"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "two  spaces"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "help",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "two  spaces"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "two  spaces.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      }
+    ]
+  },
+  {
+    "fn": "list_libreswan_profiles",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE,NAME"
+        ],
+        "rc": 0,
+        "stdout": "12345678-1234-1234-1234-123456789abc:vpn:third-party\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.service-type"
+        ],
+        "rc": 0,
+        "stdout": "org.freedesktop.NetworkManager.libreswan",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "add_libreswan_connection",
+    "args": [
+      "test",
+      "bad host",
+      "psk"
+    ],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "add_libreswan_connection",
+    "args": [
+      "test",
+      "1.2.3.4\nleftupdown=/bin/true",
+      "psk"
+    ],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "add_libreswan_connection",
+    "args": [
+      "test",
+      "host,other=x",
+      "psk"
+    ],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "connect_wifi",
+    "args": [
+      "test",
+      "public-test-psk: with spaces!"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "add"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "test add failure"
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "configure_and_connect_libreswan",
+    "args": [
+      "test",
+      "203.0.113.10",
+      "psk"
+    ],
+    "kwargs": {
+      "psk": "public-test-vpn-psk!"
+    },
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "add"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "right=host, authby=secret",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "test connection failure"
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "runtime_dir",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "_state_dir",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "_registry_path",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "menu_profile_uuids",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "already_running",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "_clear_stale_nm_tempfiles",
+    "args": [],
+    "kwargs": {},
+    "fake_runner": []
+  },
+  {
+    "fn": "connect_wifi",
+    "args": [
+      "public-test-ssid",
+      "public-test-psk: with spaces!"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "add"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "forget"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-w",
+          "25",
+          "connection",
+          "up"
+        ],
+        "error": true
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "connect_wifi",
+    "args": [
+      "test",
+      "public-test-psk: with spaces!"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "add"
+        ],
+        "error": true
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "public-test-ssid"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "public-test-ssid"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "headerless text",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "headerless text",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "headerless text",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "forget_iwd_known_network",
+    "args": [
+      "public-test-ssid"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.psk",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "Known Networks\n---\nName Security\n---\nInvalid utf-8 string!\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.open",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "Known Networks\n---\nName Security\n---\nInvalid utf-8 string!\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "forget"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "No network with specified parameters was found"
+      },
+      {
+        "argv_prefix": [
+          "systemctl",
+          "is-active",
+          "iwd"
+        ],
+        "rc": 0,
+        "stdout": "active\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "public-test-ssid.8021x",
+          "show"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "device not available"
+      },
+      {
+        "argv_prefix": [
+          "iwctl",
+          "--",
+          "known-networks",
+          "list"
+        ],
+        "rc": 0,
+        "stdout": "Known Networks\n---\nName Security\n---\nInvalid utf-8 string!\n",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "remember_menu_profile",
+    "args": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ],
+    "kwargs": {},
+    "fake_runner": [],
+    "registry_seed": []
+  },
+  {
+    "fn": "remember_menu_profile",
+    "args": [
+      "invalid"
+    ],
+    "kwargs": {},
+    "fake_runner": [],
+    "registry_seed": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ]
+  },
+  {
+    "fn": "forget_menu_profile",
+    "args": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ],
+    "kwargs": {},
+    "fake_runner": [],
+    "registry_seed": [
+      "12345678-1234-1234-1234-123456789ab0",
+      "12345678-1234-1234-1234-123456789ab1"
+    ]
+  },
+  {
+    "fn": "delete_connection",
+    "args": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete",
+          "uuid",
+          "12345678-1234-1234-1234-123456789ab0"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ],
+    "registry_seed": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ]
+  },
+  {
+    "fn": "delete_connection",
+    "args": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete",
+          "uuid",
+          "12345678-1234-1234-1234-123456789ab0"
+        ],
+        "rc": 1,
+        "stdout": "",
+        "stderr": "failure"
+      }
+    ],
+    "registry_seed": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ]
+  },
+  {
+    "fn": "delete_older_menu_profiles",
+    "args": [
+      "public-test-ssid",
+      "12345678-1234-1234-1234-123456789ab2"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-t",
+          "-f",
+          "UUID,TYPE"
+        ],
+        "rc": 0,
+        "stdout": "12345678-1234-1234-1234-123456789ab0:802-11-wireless\n12345678-1234-1234-1234-123456789ab1:802-11-wireless\n12345678-1234-1234-1234-123456789ab2:802-11-wireless\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "802-11-wireless.ssid"
+        ],
+        "rc": 0,
+        "stdout": "public-test-ssid\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "802-11-wireless.ssid"
+        ],
+        "rc": 0,
+        "stdout": "public-test-ssid\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "802-11-wireless.ssid"
+        ],
+        "rc": 0,
+        "stdout": "public-test-ssid\n",
+        "stderr": ""
+      },
+      {
+        "argv_prefix": [
+          "nmcli",
+          "connection",
+          "delete",
+          "uuid",
+          "12345678-1234-1234-1234-123456789ab0"
+        ],
+        "rc": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    ],
+    "registry_seed": [
+      "12345678-1234-1234-1234-123456789ab0",
+      "12345678-1234-1234-1234-123456789ab2"
+    ]
+  },
+  {
+    "fn": "_write_registry",
+    "args": [
+      "<STATE>/avalonos/net-menu.uuids",
+      [
+        "12345678-1234-1234-1234-123456789ab1",
+        "invalid",
+        "12345678-1234-1234-1234-123456789ab0"
+      ]
+    ],
+    "kwargs": {},
+    "fake_runner": [],
+    "registry_seed": []
+  },
+  {
+    "fn": "_write_registry",
+    "args": [
+      "<STATE>/avalonos/net-menu.uuids",
+      []
+    ],
+    "kwargs": {},
+    "fake_runner": [],
+    "registry_seed": [
+      "12345678-1234-1234-1234-123456789ab0"
+    ]
+  },
+  {
+    "fn": "_read_registry_lines",
+    "args": [
+      "<STATE>/avalonos/net-menu.uuids"
+    ],
+    "kwargs": {},
+    "fake_runner": [],
+    "registry_seed": [
+      "12345678-1234-1234-1234-123456789ab0",
+      "invalid",
+      "12345678-1234-1234-1234-123456789ab1"
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind_for_uuid",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "LEFTCERT=, leftcert=nickname",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind_for_uuid",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "leftcert=nickname, LEFTCERT=",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind_for_uuid",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "leftcert=first, LEFTCERT=, leftcert=last",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind_for_uuid",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ],
+    "kwargs": {},
+    "fake_runner": [
+      {
+        "argv_prefix": [
+          "nmcli",
+          "-e",
+          "no",
+          "-g",
+          "vpn.data"
+        ],
+        "rc": 0,
+        "stdout": "right=host, XAUTHUSER=, leftcert=nick",
+        "stderr": ""
+      }
+    ]
+  },
+  {
+    "fn": "system_runner_invalid_utf8",
+    "args": [],
+    "fake_runner": []
+  },
+  {
+    "fn": "spawn_session_probe",
+    "args": [],
+    "fake_runner": []
+  },
+  {
+    "fn": "thread_completion_probe",
+    "args": [
+      "success"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "thread_completion_probe",
+    "args": [
+      "error"
+    ],
+    "fake_runner": []
+  }
+]

@@ -94,7 +94,7 @@ binds {
     Mod+Shift+E { quit; }
     Mod+Shift+X hotkey-overlay-title="Lock" { spawn "swaylock" "-f" "-c" "0A1628"; }
     Print hotkey-overlay-title="Screenshot" { spawn-sh "grim - | tee $HOME/Pictures/screenshot-$(date +%Y%m%d-%H%M%S).png | wl-copy"; }
-    Mod+Print { spawn-sh "grim -g \"$(slurp)\" - | tee $HOME/Pictures/screenshot-$(date +%Y%m%d-%H%M%S).png | wl-copy"; }
+    Mod+Shift+P hotkey-overlay-title="Screenshot area (snip)" { spawn-sh "grim -g \"$(slurp)\" - | tee $HOME/Pictures/screenshot-$(date +%Y%m%d-%H%M%S).png | wl-copy"; }
 
     Mod+Left  { focus-column-left; }
     Mod+Down  { focus-window-down; }
@@ -171,6 +171,10 @@ binds {
     XF86AudioMute        allow-when-locked=true { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"; }
     XF86MonBrightnessUp   allow-when-locked=true { spawn "brightnessctl" "set" "5%+"; }
     XF86MonBrightnessDown allow-when-locked=true { spawn "brightnessctl" "set" "5%-"; }
+    // Keep the auto typer shortcut available to VM viewers.
+    Ctrl+1 allow-inhibiting=false hotkey-overlay-title="Auto typer: type captured copy" { spawn "/usr/bin/avalonos-autotyper" "type"; }
+    // Toggle region recording.
+    Mod+Ctrl+Shift+P hotkey-overlay-title="Record screen region (press again to stop)" { spawn "/usr/libexec/avalonos/screen-record-toggle"; }
 }
 
 layer-rule {
@@ -184,14 +188,6 @@ window-rule {
     clip-to-geometry true
     geometry-corner-radius 0
     draw-border-with-background false
-}
-
-window-rule {
-    match app-id="^AvalonOS-hw$"
-    open-floating true
-    default-column-width { fixed 420; }
-    default-window-height { fixed 320; }
-    default-floating-position x=12 y=8 relative-to="top-right"
 }
 
 window-rule {

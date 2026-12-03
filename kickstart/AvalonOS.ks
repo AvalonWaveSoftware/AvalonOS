@@ -218,8 +218,8 @@ systemctl enable avalonos-firstboot-user.service avalonos-gpu-select.service
 systemctl enable greetd.service
 ln -sfn /usr/lib/systemd/system/greetd.service /etc/systemd/system/display-manager.service
 systemctl enable NetworkManager.service NetworkManager-wait-online.service iwd.service
-# H-1: NM-libreswan does not start pluto.
-systemctl enable ipsec.service
+# 0.3.0-a2: ipsec.service is not enabled at boot. The libreswan packages
+# stay installed; NetworkManager-libreswan starts pluto on demand.
 systemctl disable bluetooth.service
 systemctl mask bluetooth.service bluetooth.target
 systemctl enable switcheroo-control.service 2>/dev/null || true

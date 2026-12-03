@@ -18,11 +18,16 @@ def child(log, kbi_first=False, read_failure=False):
     mu.valid_name = lambda n: None if n else "enter a username"
     mu.create_user = lambda n, p, h=None: open(log, "a").write(f"create {n} {p}\n")
     mu.upgrade_and_reboot = lambda: open(log, "a").write("upgrade\n")
-    # T1/T4 prompts run after the daily user; stub them so this Ctrl-C
-    # suite stays focused on the user form and does not hang in secret_ui.
-    mu.secret_ui = lambda *a, **k: "x" * 8
-    mu.set_root_password = lambda p: None
-    mu.set_grub_password = lambda p: None
+    # 0.3.0: root and GRUB are fields of the same form. Stub the system side
+    # (passwd/chpasswd/grub2-mkpasswd) so this suite stays on key handling;
+    # the root never-NP paths are covered by firstboot-root-gate.sh.
+    mu.set_root_password = lambda p: open(log, "a").write("root " + ("set" if p else "locked") + "\n")
+    mu.set_grub_password = lambda p: open(log, "a").write("grub\n")
+    mu.valid_grub_password = lambda p: None if p else "required"
+    mu.pwquality_error = lambda p, user=None: None
+    mu.ensure_root_not_empty = lambda: None
+    mu.root_status = lambda: "L"
+    mu.daily_user_ready = lambda: False
     mu.has_usable_password = lambda n: False
     mu.grub_ready = lambda: False
     if kbi_first:  # a KeyboardInterrupt escaping curses once must re-prompt
@@ -72,12 +77,13 @@ def case(label, keys, kill_sigint=False, kbi_first=False, expect_create=True, re
     os.close(fd)
     logtxt = open(log).read(); os.unlink(log)
     tb = b"Traceback" in screen
-    ok = restored and (not tb) and ((rc == 1) if read_failure else ((rc == 0 and "create alice s3cret99" in logtxt and "upgrade" in logtxt) if expect_create else rc == "hung"))
+    ok = restored and (not tb) and ((rc == 1) if read_failure else ((rc == 0 and "create alice s3cret99" in logtxt and "root locked" in logtxt and "grub" in logtxt and "upgrade" in logtxt) if expect_create else rc == "hung"))
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'} {label}: rc={rc} traceback={tb} calls={logtxt.split(chr(10))[:-1]} "
           f"ignored-msg={b'ignored: create your user' in screen}")
 
-FILL = ["a", "l", "i", "c", "e", "\t", *"s3cret99", "\t", *"s3cret99", "\t", "\r"]
+# username, password, confirm, root (empty = locked), root confirm, GRUB, GRUB confirm, Enter.
+FILL = ["a", "l", "i", "c", "e", "\t", *"s3cret99", "\t", *"s3cret99", "\t", "\t", "\t", *"grubpass", "\t", *"grubpass", "\r"]
 case("C0 baseline: fill form, create", FILL)
 case("C1 Ctrl-C (key) before typing, then create", ["\x03", "\x03", *FILL])
 case("C2 Ctrl-D (EOF key) mid-username, then create", ["a", "l", "\x04", "i", "c", "e", *FILL[5:]])

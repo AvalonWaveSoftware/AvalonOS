@@ -1,0 +1,362 @@
+[
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "public-test-psk: with spaces!"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "12345678"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "1234567"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "pass\nword!!"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "pass\rword!!"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "password\u0000xx"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "nmcli_fields",
+    "args": [
+      "*:QA\\:Colon\\:Net:WPA2:70"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "nmcli_fields",
+    "args": [
+      "x:QA\\\\Net::42"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "--"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "WPA2"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "public-test-ssid"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "QA:Colon:Net"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known networks\n----------------\nName                              Security     Hidden    Last connected\n---------------------------------------------------------------------\n  public-test-ssid                  psk          no        never\n",
+      "public-test-ssid.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "device not available",
+      "public-test-ssid.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_psk_strength_warning",
+    "args": [
+      "shortpsk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_psk_strength_warning",
+    "args": [
+      "xxxxxxxxxxxxxxxxxxxx"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "parse_vpn_data",
+    "args": [
+      "right=203.0.113.10, ikev2=insist, authby=secret"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "leftcert": "public-test-nss-nick",
+        "right": "203.0.113.10"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "leftxauthuser": "public-test-user"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {}
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "abababababababababababababababababababababababababababababababab"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      ""
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "none"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "None"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "LEFTCERT": "nick"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "leftusername": "u"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "LEFTUSERNAME": "u"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "leftxauthusername": "u"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "leftxauthuser": "u"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "xauthpassword-flags": "2"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "RightUserName": "u"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "right": "203.0.113.10",
+        "authby": "secret"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "right": "203.0.113.10",
+        "leftid": "CN=foo, bar",
+        "authby": "secret"
+      }
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "parse_vpn_data",
+    "args": [
+      "right=203.0.113.10, leftid=CN=foo, bar, authby=secret"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n  HomeNet                           psk          no         never\n",
+      "HomeNet.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n  HomeNet                           psk          no         never\n",
+      "HomeNet.open"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n    leading                         psk          no         never\n",
+      "  leading.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n    leading                         psk          no         never\n",
+      "leading.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n  two  spaces                       psk          no         never\n",
+      "two  spaces.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n  Known Networks                    psk          no         never\n",
+      "Known Networks.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n  Name  Security                    psk          no         never\n",
+      "Name  Security.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n",
+      "HomeNet.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\nInvalid utf-8 string!\n",
+      "bad.psk"
+    ],
+    "fake_runner": []
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known Networks\n--------------------------------\nName                              Security     Hidden     Last connected\n--------------------------------\n  HomeNet                           psk          no         never\nInvalid utf-8 string!\n",
+      "HomeNet.psk"
+    ],
+    "fake_runner": []
+  }
+]

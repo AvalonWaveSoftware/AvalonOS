@@ -1,0 +1,25 @@
+{
+  "DP-1": {
+    "name": "DP-1",
+    "make": "Dell Inc.",
+    "model": "DELL U2720Q",
+    "serial": "ABC123",
+    "modes": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "refresh_rate": 60000,
+        "is_preferred": true
+      }
+    ],
+    "current_mode": 0,
+    "logical": {
+      "x": 0,
+      "y": 0,
+      "width": 1920,
+      "height": 1080,
+      "scale": 1.0,
+      "transform": "Normal"
+    }
+  }
+}

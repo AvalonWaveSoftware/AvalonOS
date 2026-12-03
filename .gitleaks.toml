@@ -2,6 +2,15 @@
 [extend]
 useDefault = true
 
+# P-I47-011: gitleaks default rules do not detect a full GRUB pbkdf2 value
+# (iterations.salt.hash). The CaC OCIL sample (iterations.hash, two parts)
+# stays allowlisted below; a real three-part value anywhere is a finding.
+[[rules]]
+id = "avalonos-grub-pbkdf2"
+description = "GRUB2 PBKDF2 password hash (grub.pbkdf2.sha512.N.salt.hash)"
+regex = '''grub\.pbkdf2\.sha512\.[0-9]+\.[0-9A-Fa-f]{16,}\.[0-9A-Fa-f]{16,}'''
+keywords = ["grub.pbkdf2"]
+
 [[allowlists]]
 description = "Treesitter parser git revisions (anchored revision lines only) and the public Fedora key fingerprint"
 # AOS-SEC-13: do not path-allowlist parsers.lua; only revision = '<40 hex>' lines.
@@ -25,4 +34,22 @@ description = "P-I34-011: CaC OCIL sample GRUB2_PASSWORD in ssg-avalonos-ds.xml"
 regexTarget = "line"
 regexes = [
   '''(?m)^GRUB2_PASSWORD=grub\.pbkdf2\.sha512\.10000\.[0-9A-Fa-f]+$''',
+]
+
+# L-11-011 false positives (QA, combined-c): gitleaks generic-api-key matched
+# three test-code lines (a GRUB prefix literal and split command names in
+# testing/offline/gitleaks-allowlist-test.py and rust-parity-make-user.py).
+# Those lines are now written so the default rules do not match them; in case
+# a future rule does, only these exact full lines are allowed. No `paths`:
+# gitleaks 8.30 then allowlists the WHOLE file, even with condition = "AND"
+# (checked by the Architect), so the entry is anchored full-line regexes only,
+# like P-I34. A key on any other line, or appended to one of these lines, is
+# still reported (gitleaks-allowlist-test.py plants both).
+[[allowlists]]
+description = "L-11-011: exact generic-api-key false positive lines"
+regexTarget = "line"
+regexes = [
+  '''(?m)^    sample_lines = \[l for l in ds\.read_text\(\)\.splitlines\(\) if l\.startswith\("GRUB2_" \+ "PASSWORD=" \+ "grub\.pbkdf2\.sha512\."\)\]$''',
+  '''(?m)^if marker and n in \('useradd','chpasswd','grub2-'\+'mkpasswd-'\+'pbkdf2','grub2-mkconfig'\) and pathlib\.Path\(marker\)\.exists\(\):$''',
+  '''(?m)^            ordered=\['useradd ', 'chpasswd ', 'passwd -l root', 'grub2-' \+ 'mkpasswd-' \+ 'pbkdf2'\] if not resume and root_expected == 'L' else \[\]$''',
 ]

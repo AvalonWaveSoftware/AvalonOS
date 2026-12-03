@@ -192,6 +192,7 @@ class UpdateCenterApp(App):
         self.selected = set()
         self.flatpak_selected = set()
         self.busy = False
+        self.transaction_running = False
         self.restart_status = None
         self.rpm_updates = []
         self.flatpak_updates = []
@@ -385,6 +386,7 @@ class UpdateCenterApp(App):
             self.prepare_preview("rpm", keys)
         else:
             self.busy = True
+            self.transaction_running = True
             self.run_transaction("flatpak", keys)
 
     def action_full_update(self) -> None:
@@ -406,6 +408,7 @@ class UpdateCenterApp(App):
 
     def on_preview_answered(self, confirmed: bool) -> None:
         if confirmed and not self._uc_closing:
+            self.transaction_running = True
             self.run_transaction("commit", [])
         else:
             self.cancel_pending_preview()
@@ -461,6 +464,8 @@ class UpdateCenterApp(App):
             self.call_from_thread(self.transaction_finished, str(exc))
         except Exception as exc:  # never let a worker error kill the app
             self.call_from_thread(self.transaction_finished, "Unexpected error: %s" % exc)
+        finally:
+            self.transaction_running = False
 
     def rpm_transaction_done(self, updates) -> None:
         self.selected.clear()
@@ -478,13 +483,15 @@ class UpdateCenterApp(App):
     async def action_quit(self) -> None:
         """Close the daemon session off the event loop, then exit. Uses
         asyncio.to_thread (not a Textual worker + call_from_thread, which can
-        deadlock while the app is shutting down)."""
+        deadlock while the app is shutting down). main() closes it again
+        (idempotent) and stops the helper services after exit."""
         if self._uc_closing:
             return
         self._uc_closing = True
         self.set_status("Closing…")
-        try:
-            await asyncio.to_thread(self.services.rpm.close)
-        except BackendError:
-            pass  # exiting anyway; the daemon drops idle sessions itself
+        if not self.transaction_running:
+            try:
+                await asyncio.to_thread(self.services.rpm.close)
+            except BackendError:
+                pass  # exiting anyway; main() retries and stops the helpers
         self.exit()

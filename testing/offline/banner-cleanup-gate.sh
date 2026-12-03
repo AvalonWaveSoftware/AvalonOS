@@ -4,7 +4,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 from=; repo=
-usage() { echo "usage: $0 [--from-repo COMBINED_G_REPO] [--repo COMBINED_I_REPO]" >&2; exit 2; }
+usage() { echo "usage: $0 [--from-repo OLD_BANNER_REPO] [--repo NEW_REPO]" >&2; exit 2; }
 while (( $# )); do
     case $1 in
         --from-repo) (( $# >= 2 )) || usage; [[ -z $from && -d $2 ]] || usage; from=$2; shift 2 ;;
@@ -12,10 +12,16 @@ while (( $# )); do
         *) usage ;;
     esac
 done
-printf 'from-repo (combined-g 0.2.0-4): %s; repo (combined-i 0.2.0-4): %s\n' "${from:-(none)}" "${repo:-(none)}"
+printf 'from-repo (old banner build, e.g. combined-g 0.2.0-4): %s; repo (this build): %s\n' "${from:-(none)}" "${repo:-(none)}"
 (( EUID == 0 )) || { echo 'Run as root in a disposable Fedora 44 container.' >&2; exit 1; }
 [[ -f /etc/fedora-release && $(rpm -E %fedora) == 44 && ( -e /.dockerenv || -e /run/.containerenv ) ]] || { echo 'A disposable Fedora 44 container is required.' >&2; exit 1; }
 helper=$root/overlay/usr/libexec/avalonos/cis-remove-legacy-banner
+# QA L-2: the RPM path installs the old packages, so it only works once per
+# container. Refuse up front with a clear message instead of a dnf no-op.
+if [[ -n $from && -n $repo ]] && rpm -q avalonos-cis >/dev/null 2>&1; then
+    echo "avalonos-cis is already installed ($(rpm -q avalonos-cis)); the RPM upgrade path needs a fresh disposable container." >&2
+    exit 1
+fi
 [[ -x $helper ]] || { echo "Missing executable helper: $helper" >&2; exit 1; }
 work=$(mktemp -d /tmp/banner-cleanup-gate.XXXXXXXX)
 paths=(/usr/lib/issue /usr/lib/issue.net /etc/issue /etc/issue.net /etc/motd)
@@ -74,6 +80,17 @@ admin_test() { printf 'admin issue\n' > /usr/lib/issue; printf 'admin net\n' > /
 unchanged_test() { cp -a /usr/lib/issue "$work/before-issue"; cp -a /usr/lib/issue.net "$work/before-net"; cp -a /etc/motd "$work/before-motd"; "$helper" && cmp -s "$work/before-issue" /usr/lib/issue && cmp -s "$work/before-net" /usr/lib/issue.net && cmp -s "$work/before-motd" /etc/motd && links; }
 combined_test() { set_defaults; cat "$banner" >> /usr/lib/issue; cat "$banner" >> /usr/lib/issue.net; "$helper" && defaults; }
 missing_test() { set_defaults; rm -f /etc/motd; "$helper" && [[ ! -e /etc/motd && ! -L /etc/motd ]] && defaults; }
+# P-I53-011: /etc/issue pointing at an unexpected file that holds the exact
+# banner must be left alone (content and link), and the real referent too.
+odd_target_test() {
+    local odd=/etc/avalonos-gate-odd-target rc=0
+    set_defaults; cp -f "$banner" "$odd"
+    ln -sfn "$odd" /etc/issue
+    "$helper" || rc=1
+    cmp -s "$banner" "$odd" && [[ $(readlink /etc/issue) == "$odd" ]] || rc=1
+    ln -sfn "$issue_link" /etc/issue; rm -f -- "$odd"
+    (( rc == 0 )) && defaults
+}
 label='combined-g cleanup'; record cleanup_test
 label='admin edits preserved and helper exits zero'; record admin_test
 set_defaults
@@ -81,24 +98,31 @@ label='clean defaults unchanged'; record unchanged_test
 label='second run unchanged'; record unchanged_test
 label='default plus banner restored'; record combined_test
 label='missing motd remains absent'; record missing_test
+label='unexpected symlink target left alone (P-I53)'; record odd_target_test
+set_defaults
 if [[ -n $from && -n $repo ]]; then
     # Resolve paths before passing file URLs to dnf; never enable another repo.
     from=$(cd "$from" && pwd); repo=$(cd "$repo" && pwd)
-    label='install combined-g and verify legacy banner'
+    label='install old banner build and verify legacy banner'
     # Keep Fedora repos for Requires (audit, aide, ...). Only take AvalonOS
     # packages from the labeled freeze repo; never mix 0.2.0-4 freezes.
     rpm_old() {
         dnf -y --setopt=fedora-cisco-openh264.enabled=0 --setopt=combined-g.gpgcheck=0 \
             --repofrompath="combined-g,file://$from" --enablerepo=combined-g \
-            install avalonos-cis avalonos-greeter avalonos-branding avalonos-firstboot && check_old
+            install avalonos-cis avalonos-greeter avalonos-branding avalonos-firstboot > "$work/dnf-old.log" 2>&1 && check_old || { echo "old banner install or assertion failed; dnf output:" >&2; tail -n 40 "$work/dnf-old.log" >&2; return 1; }
     }
     record rpm_old
-    label='replace with combined-i and verify cleanup'
-    # Same NVR (0.2.0-4): dnf may no-op, so replacepkgs via rpm on the i RPMs only.
+    label='upgrade to this build and verify cleanup'
+    # Works for a higher NVR (0.3.0-1 over 0.2.0-4) and for the same NVR
+    # (dnf reinstalls if requested by the installed package state). Exactly one RPM per package.
     rpm_new() {
-        local rpms=("$repo"/avalonos-{cis,greeter,branding,firstboot}-0.2.0-4.fc44.noarch.rpm) r
-        for r in "${rpms[@]}"; do [[ -f $r ]] || { echo "missing $r" >&2; return 1; }; done
-        rpm -Uvh --replacepkgs --replacefiles "${rpms[@]}" && defaults
+        local rpms=() r p
+        for p in cis greeter branding firstboot rs autotyper; do
+            mapfile -t r < <(find "$repo" -maxdepth 1 -type f -name "avalonos-$p-[0-9]*.*.rpm")
+            (( ${#r[@]} == 1 )) || { echo "need exactly one avalonos-$p RPM in $repo" >&2; return 1; }
+            rpms+=("${r[0]}")
+        done
+        dnf -y --setopt=fedora-cisco-openh264.enabled=0 install "${rpms[@]}" && defaults
     }
     record rpm_new
     helper=/usr/libexec/avalonos/cis-remove-legacy-banner
@@ -109,8 +133,13 @@ if [[ -n $from && -n $repo ]]; then
     label='packaged helper second run unchanged'
     record unchanged_test
 else
-    echo 'SKIP: RPM upgrade requires both --from-repo (combined-g) and --repo (combined-i).'
+    echo 'SKIP: RPM upgrade requires both --from-repo (old banner build) and --repo (this build).'
 fi
 printf 'banner-cleanup-gate: %s ok, %s failed\n' "$ok" "$fail"
 (( fail == 0 )) || exit 1
-echo 'PASS: banner cleanup gate'
+if [[ -n $from && -n $repo ]]; then
+    echo 'PASS: banner cleanup gate (fixtures and packaged %posttrans upgrade path)'
+else
+    # P-I55-011: say plainly that the packaged scriptlet was not exercised.
+    echo 'PASS (FIXTURES ONLY): banner cleanup gate; packaged %posttrans not exercised (no --from-repo)'
+fi

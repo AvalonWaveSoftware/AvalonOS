@@ -1,0 +1,97 @@
+#!/usr/bin/python3 -sP
+"""Private, single-request pwquality adapter for first-boot setup."""
+import json
+import os
+import re
+import sys
+
+POLICY = '/etc/security/pwquality.conf.d/50-avalonos.conf'
+
+
+def fatal(reason):
+    print(json.dumps({'ok': False, 'fatal': reason}, separators=(',', ':')))
+    return 2
+
+
+def policy():
+    path = POLICY
+    if os.environ.get('AVALONOS_TEST_HOOKS') == '1':
+        path = os.environ.get('AVALONOS_PWQUALITY_CONF', path)
+    try:
+        with open(path, encoding='ascii') as stream:
+            lines = [line.split('#', 1)[0].strip() for line in stream]
+        minima = [line.split('=', 1)[1].strip() for line in lines
+                  if re.match(r'^minlen\s*=', line)]
+        enforce = any(re.fullmatch(r'enforce_for_root(?:\s*=\s*1)?', line) for line in lines)
+        dictionaries = [line.split('=', 1)[1].strip() for line in lines
+                        if re.match(r'^dictcheck\s*=', line)]
+        if not minima or not enforce or not dictionaries or dictionaries[-1] != '1':
+            return None
+        minimum = int(minima[-1])
+        if minimum < 1:
+            return None
+        return path, minimum
+    except (OSError, UnicodeError, ValueError, IndexError):
+        return None
+
+
+def main():
+    config = policy()
+    if config is None:
+        return fatal('missing-policy')
+    if sys.argv[1:] == ['--minlen']:
+        print(config[1])
+        return 0
+    if sys.argv[1:]:
+        return fatal('bad-request')
+    try:
+        header = sys.stdin.buffer.readline(4097)
+        if not header.endswith(b'\n') or len(header) > 4096:
+            return fatal('bad-request')
+        request = json.loads(header)
+        if (not isinstance(request, dict) or set(request) != {'user', 'check'}
+                or not isinstance(request['user'], str)
+                or request['check'] not in ('root', 'grub')
+                or (request['check'] == 'root' and request['user'] != 'root')
+                or (request['check'] == 'grub' and request['user'] != '')):
+            return fatal('bad-request')
+        raw = sys.stdin.buffer.read(1025)
+        if len(raw) > 1024 or b'\x00' in raw:
+            return fatal('bad-request')
+        password = raw.decode('utf-8')
+    except (ValueError, UnicodeError, OSError, TypeError):
+        return fatal('bad-request')
+    try:
+        import pwquality
+    except ImportError:
+        return fatal('missing-module')
+    try:
+        settings = pwquality.PWQSettings()
+        settings.read_config(config[0])
+    except Exception:
+        return fatal('missing-policy')
+    try:
+        settings.check(password, None, request['user'] or None)
+        # libpwquality credits character classes; the configured minlen is a
+        # strict lower bound here, including when credits would permit less.
+        if len(password) < config[1]:
+            error = 'password must be at least %d characters' % config[1]
+        else:
+            print('{"ok":true}')
+            return 0
+    except pwquality.PWQError as exc:
+        parts = exc.args
+        error = str(parts[1]) if len(parts) > 1 else str(exc)
+        if 'error loading dictionary' in error.lower():
+            return fatal('missing-dict')
+        if not error or (password and password in error):
+            error = 'does not meet the password quality policy'
+        error = ''.join(c if 32 <= ord(c) <= 126 else ' ' for c in error)[:512]
+    except Exception:
+        return fatal('bad-request')
+    print(json.dumps({'ok': False, 'error': error}, separators=(',', ':')))
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

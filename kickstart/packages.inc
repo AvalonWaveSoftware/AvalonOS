@@ -79,7 +79,9 @@ swayidle
 swaybg
 grim
 slurp
+wf-recorder
 wl-clipboard
+wlsunset
 brightnessctl
 network-manager-applet
 upower
@@ -122,6 +124,8 @@ xfsprogs
 neovim
 git-core
 btop
+fastfetch
+bash-completion
 ripgrep
 fzf
 fd-find

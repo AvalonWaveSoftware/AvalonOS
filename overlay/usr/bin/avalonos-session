@@ -85,7 +85,17 @@ rc=0
 if [ "$display_only" = 1 ]; then
     rc=2
 else
-    systemctl --user --wait start niri.service || rc=$?
+    teardown() {
+        trap '' TERM HUP INT
+        timeout 10 systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target >/dev/null 2>&1 || true
+        timeout 10 systemctl --user stop niri.service >/dev/null 2>&1 || true
+        timeout 10 systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET >/dev/null 2>&1 || true
+        exit 0
+    }
+    trap teardown TERM HUP INT
+    systemctl --user --wait start niri.service &
+    wait "$!" || rc=$?
+    trap - TERM HUP INT
 fi
 if [ "$rc" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 20 ]; then
     # Last resort only: niri failed even with kms_swrast, or cannot draw here.

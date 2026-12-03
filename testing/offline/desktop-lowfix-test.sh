@@ -18,7 +18,7 @@ def strings(x):
  elif isinstance(x,list):
   for v in x: yield from strings(v)
 check('waybar non-ASCII glyph range', all(ord(c)<128 or 0xf000<=ord(c)<=0xf8ff for t in strings(w) for c in t))
-check('waybar updates icon', '\uf021' in w['custom/updates']['format'])
+check('waybar has no updates icon', 'custom/updates' not in w)
 check('waybar monitors icon', '\uf390' in w['custom/monitors']['format'])
 check('btop braille', bool(re.search(r'^\s*graph_symbol\s*=\s*"braille"', (r/'overlay/usr/share/AvalonOS/btop.conf').read_text(),re.M)))
 check('kickstart braille font', bool(re.search(r'^\s*gnu-free-mono-fonts\s*$',(r/'kickstart/packages.inc').read_text(),re.M)))
@@ -36,8 +36,22 @@ def scroll_ok(mod, up_need, down_need):
     if any(k in up.lower() for k in ("reverse", "--negative")):
         return False
     return up_need in up and down_need in down and up_need not in down and down_need not in up
-check("waybar volume scroll-up increases", scroll_ok(w.get("pulseaudio"), "0.05+", "0.05-"))
-check("waybar brightness scroll-up increases", scroll_ok(w.get("custom/brightness"), "5%+", "5%-"))
+def touchpad_scroll_ok(mod, up_need, down_need):
+    # reverse-scrolling: true corrects niri touchpad natural-scroll; the
+    # mouse wheel (reverse-mouse-scrolling) stays uninverted.
+    if not isinstance(mod, dict) or mod.get("reverse-scrolling") is not True:
+        return False
+    if mod.get("reverse-mouse-scrolling") in (True, "true", "True", 1):
+        return False
+    copy = dict(mod)
+    del copy["reverse-scrolling"]
+    return scroll_ok(copy, up_need, down_need)
+volume = w.get("pulseaudio")
+check("waybar volume scroll-up increases", touchpad_scroll_ok(volume, "0.05+", "0.05-"))
+check("volume negative control", not touchpad_scroll_ok(dict(volume, **{"reverse-mouse-scrolling": True}), "0.05+", "0.05-"))
+brightness = w.get("custom/brightness")
+check("waybar brightness scroll-up increases", touchpad_scroll_ok(brightness, "5%+", "5%-"))
+check("brightness negative control", not touchpad_scroll_ok(dict(brightness, **{"reverse-mouse-scrolling": True}), "5%+", "5%-"))
 a=(r/'overlay/etc/xdg/rofi/config.rasi').read_text(); b=(r/'overlay/etc/skel/.config/rofi/config.rasi').read_text()
 check('rofi sorting configuration', all(re.search(p,a) for p in [r'\bmatching\s*:\s*"fuzzy"\s*;',r'\bsort\s*:\s*true\s*;',r'\bsorting-method\s*:\s*"fzf"\s*;']) and a==b)
 sys.exit(bool(failures))

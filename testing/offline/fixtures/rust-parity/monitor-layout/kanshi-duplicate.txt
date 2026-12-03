@@ -1,0 +1,13 @@
+profile docked {
+	output first enable
+}
+# between
+profile laptop {
+	output eDP-1 enable
+}
+profile docked {
+	output second {
+		enable
+	}
+}
+# after

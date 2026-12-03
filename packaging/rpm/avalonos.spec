@@ -21,8 +21,8 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.2.0
-Release:        4%{?dist}
+Version:        0.3.0
+Release:        1%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -47,6 +47,8 @@ Requires:       %{name}-docs = %{version}-%{release}
 Requires:       %{name}-tailwhip = %{version}-%{release}
 Requires:       %{name}-update-center = %{version}-%{release}
 Requires:       %{name}-cis = %{version}-%{release}
+Requires:       avalonos-rs = %{version}-%{release}
+Requires:       avalonos-autotyper = %{version}-%{release}
 
 %description
 AvalonOS is a minimal Fedora-based desktop built on niri, greetd/tuigreet,
@@ -106,11 +108,13 @@ The AvalonOS greeter: a greetd configuration that runs tuigreet with the
 AvalonOS console palette and font, and the console setup helper.
 
 %package firstboot
+Requires:       avalonos-rs = %{version}-%{release}
 Summary:        AvalonOS first-boot user creation
 License:        Apache-2.0
 Requires:       %{name}-greeter = %{version}-%{release}
 Requires:       python3
 Requires:       python3-pwquality
+Requires:       tzdata
 Requires:       cracklib-dicts
 Requires:       shadow-utils
 Requires:       util-linux
@@ -142,6 +146,7 @@ an offline first boot still reaches login; Obsidian is installed later when
 a network route is available. The ISO does not vendor Flathub content.
 
 %package desktop-tools
+Requires:       avalonos-rs = %{version}-%{release}
 Summary:        AvalonOS desktop helpers (rofi menus, network, monitor and hardware popups)
 License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
@@ -155,17 +160,22 @@ Requires:       rofi
 Requires:       alacritty
 Requires:       btop
 Requires:       gnu-free-mono-fonts
+Requires:       wf-recorder
+Requires:       slurp
 
 %description desktop-tools
 Grouped rofi application menus, the network menu and status, the hardware
 stats popup, the monitor menu (niri outputs and kanshi profile save), the
-niri window stack helper and launchers.
+niri window stack helper and launchers, and the region screen recorder
+(Super+Ctrl+Shift+P).
 
 %package desktop-config
 Summary:        AvalonOS defaults for waybar, dunst, GTK, Qt, rofi and alacritty
 License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       %{name}-desktop-tools = %{version}-%{release}
+Requires:       wlsunset
+Requires:       tzdata
 
 %description desktop-config
 System-wide default configuration for the AvalonOS desktop. Files that
@@ -177,6 +187,7 @@ Summary:        AvalonOS network defaults (NetworkManager with iwd)
 License:        Apache-2.0
 Requires:       NetworkManager
 Requires:       NetworkManager-wifi
+Requires:       chrony
 Requires:       NetworkManager-libreswan
 Requires:       libreswan
 Requires:       iwd
@@ -265,6 +276,7 @@ prepare seed disks; only QA test builds (avalonos-testseed) read them, a
 release system ignores them.
 
 %package update-center
+Requires:       avalonos-rs = %{version}-%{release}
 Summary:        AvalonOS Update Center: terminal UI for RPM and Flatpak updates
 License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
@@ -307,12 +319,17 @@ Requires:       sequoia-sq
 Requires:       fuse-overlayfs
 Requires:       firewalld
 Requires:       authselect
+# cis-apply and cis-remove-legacy-banner use cmp (0.3.0: was unstated).
+Requires:       diffutils
 Requires:       crypto-policies-scripts
 Requires:       pam
 Requires:       libpwquality
 Requires:       sudo
 Requires:       systemd
 Requires:       shadow-utils
+Requires:       openscap-scanner
+Requires:       avalonos-scap-l2 >= 0.1.0-3
+Requires:       util-linux
 
 %description cis
 CIS Workstation Level 2 hardening for AvalonOS: the audit daemon, kernel
@@ -354,6 +371,13 @@ done
 
 %install
 cp -a overlay/. %{buildroot}/
+# Stage the Rust shims without changing the Python reference files in the tree.
+for menu in net-menu monitor-menu; do
+    mv -f %{buildroot}%{_datadir}/AvalonOS/$menu.rs-shim %{buildroot}%{_datadir}/AvalonOS/$menu
+done
+rm -f %{buildroot}%{_datadir}/AvalonOS/monitor-layout \
+    %{buildroot}%{_bindir}/avalonos-make-user %{buildroot}%{_bindir}/avalonos-update-center
+rm -rf %{buildroot}%{_datadir}/avalonos-update-center
 # Bundled Neovim plugins: drop upstream developer files (CI scripts, git and
 # editor dotfiles); nothing in them is used at runtime.
 pack=%{buildroot}%{_datadir}/AvalonOS/nvim/pack/avalon/start
@@ -405,16 +429,41 @@ fi
 %postun session
 %systemd_postun avalonos-gpu-select.service
 
+%pre firstboot
+# 0.3.0-a2: on upgrade the old preset is still on disk. If *we* enabled
+# ipsec.service, leave a stamp so %%post can disable it once. An admin
+# disable is left alone (the unit is not enabled). No secrets in the stamp.
+if [ "$1" -ge 2 ] && grep -qx 'enable ipsec.service' %{_presetdir}/80-avalonos.preset 2>/dev/null; then
+    mkdir -p %{_localstatedir}/lib/avalonos
+    # umask 077: stamp is 0600, no chmod (rpmlint dangerous-command-in-%%pre).
+    ( umask 077; : > %{_localstatedir}/lib/avalonos/ipsec-preset-was-enabled )
+fi
+
 %post firstboot
 %systemd_post avalonos-firstboot-user.service
+%systemd_post avalonos-firstboot-timezone.service
 %systemd_post avalonos-flathub-obsidian.service
+# 0.3.0-a2 (Master Chief, 2026-12-03 11:19 PM CT): stop enabling
+# ipsec.service at boot. On upgrade from a build whose preset enabled it,
+# disable the unit once if it is still enabled. Do not start or stop pluto
+# (no --now). Later upgrades see no stamp and leave an admin enablement.
+stamp=%{_localstatedir}/lib/avalonos/ipsec-preset-was-enabled
+if [ -f "$stamp" ]; then
+    if [ -f %{_unitdir}/ipsec.service ] && \
+       [ "$(systemctl is-enabled ipsec.service 2>/dev/null || true)" = enabled ]; then
+        systemctl disable ipsec.service >/dev/null 2>&1 || :
+    fi
+    rm -f -- "$stamp"
+fi
 
 %preun firstboot
 %systemd_preun avalonos-firstboot-user.service
+%systemd_preun avalonos-firstboot-timezone.service
 %systemd_preun avalonos-flathub-obsidian.service
 
 %postun firstboot
 %systemd_postun avalonos-firstboot-user.service
+%systemd_postun avalonos-firstboot-timezone.service
 %systemd_postun avalonos-flathub-obsidian.service
 
 
@@ -459,11 +508,12 @@ fi
 %triggerin cis -- cronie, crontabs
 # Restore package-owned cron permissions after either owning package is installed.
 # M-1: cronie/crontabs reset the cron dir and /etc/crontab modes on update.
-# cis-apply (idempotent) re-applies them via ensure_cron_perms. Log failures
-# like %%post cis; do not fail the transaction.
+# cis-apply --cron-only (P-L24-011) re-applies only ensure_cron_perms, so an
+# unrelated cis-apply step cannot abort it. Log failures like %%post cis;
+# do not fail the transaction.
 if [ -x %{_libexecdir}/avalonos/cis-apply ]; then
     ( umask 077
-      if ! %{_libexecdir}/avalonos/cis-apply >>/var/log/avalonos-cis.log 2>&1; then
+      if ! %{_libexecdir}/avalonos/cis-apply --cron-only >>/var/log/avalonos-cis.log 2>&1; then
         echo "avalonos-cis: cis-apply (cron trigger) failed; see /var/log/avalonos-cis.log" >&2
         logger -t avalonos-cis "cis-apply (cron trigger) failed; see /var/log/avalonos-cis.log" || :
       fi
@@ -491,6 +541,10 @@ fi
 %license LICENSE
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/cis-apply
+%{_libexecdir}/avalonos/cis-firstscan
+%{_unitdir}/avalonos-cis-firstscan@.service
+%dir %{_unitdir}/session-.scope.d
+%{_unitdir}/session-.scope.d/50-avalonos-cis-firstscan.conf
 %{_libexecdir}/avalonos/cis-remove-legacy-banner
 %{_libexecdir}/avalonos/avalonos-audit-refresh
 %dir %{_datadir}/avalonos
@@ -537,7 +591,7 @@ fi
 %{_tmpfilesdir}/50-avalonos-cis.conf
 %{_unitdir}/avalonos-aide-init.service
 %{_unitdir}/avalonos-audit-refresh.service
-%ghost %dir %attr(0750,root,root) /run/faillock
+%ghost %dir %attr(0711,root,root) /run/faillock
 %ghost %attr(0600,root,root) %{_localstatedir}/log/sudo.log
 
 %files branding
@@ -561,7 +615,9 @@ fi
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/gpu-select
 %{_libexecdir}/avalonos/kanshi
+%{_libexecdir}/avalonos/session-guard
 %{_userunitdir}/avalonos-kanshi.service
+%{_userunitdir}/avalonos-session-guard.service
 %dir %{_userunitdir}/niri.service.wants
 %{_userunitdir}/niri.service.wants/avalonos-kanshi.service
 %dir %{_datadir}/AvalonOS
@@ -576,6 +632,7 @@ fi
 %dir %{_userunitdir}/niri.service.d
 %{_userunitdir}/niri.service.d/00-avalonos.conf
 %{_userunitdir}/niri.service.d/10-avalonos-gpu.conf
+%{_userunitdir}/niri.service.d/20-avalonos-session-guard.conf
 %{_unitdir}/avalonos-gpu-select.service
 %{_prefix}/lib/environment.d/50-avalonos-xdg.conf
 %{_prefix}/lib/environment.d/60-avalonos-qt.conf
@@ -593,24 +650,26 @@ fi
 
 %files firstboot
 %license LICENSE
-%{_bindir}/avalonos-make-user
 %dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/pwquality-check
 %{_libexecdir}/avalonos/flathub-obsidian
+%{_libexecdir}/avalonos/firstboot-timezone
 %{_unitdir}/avalonos-firstboot-user.service
+%{_unitdir}/avalonos-firstboot-timezone.service
 %{_unitdir}/avalonos-flathub-obsidian.service
 %{_presetdir}/80-avalonos.preset
 
 %files desktop-tools
 %license LICENSE
+%dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/screen-record-toggle
 %dir %{_datadir}/AvalonOS
 %{_bindir}/avalonos-launcher
 %{_bindir}/avalonos-alacritty
 %{_bindir}/avalonos-xwayland-satellite
 %{_bindir}/avalonos-btop
 %{_bindir}/avalonos-toggle
-%{_datadir}/AvalonOS/hw-stats
 %{_datadir}/AvalonOS/net-menu
-%{_datadir}/AvalonOS/monitor-layout
 %{_datadir}/AvalonOS/monitor-menu
 %{_datadir}/AvalonOS/net-status
 %{_datadir}/AvalonOS/niri-stack
@@ -620,6 +679,10 @@ fi
 
 %files desktop-config
 %license LICENSE
+%dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/nightlight
+%{_libexecdir}/avalonos/nightlight-toggle
+%{_userunitdir}/avalonos-nightlight.service
 %dir %{_sysconfdir}/xdg/avalonos
 %dir %{_datadir}/AvalonOS
 %dir %{_sysconfdir}/xdg/avalonos/autostart
@@ -647,17 +710,21 @@ fi
 %{_datadir}/AvalonOS/xdg-data/
 
 %post network
-# H-1 / P-L29: NM-libreswan does not start pluto. Enable Fedora
-# ipsec.service on a fresh install via the preset (and kickstart
-# %%post). %%systemd_post only presets on first install, so an admin
-# systemctl disable survives upgrades and reboots. Do not ship a
-# tmpfiles wants link — it would recreate the enablement every boot.
-if [ -f %{_unitdir}/ipsec.service ]; then
-    %systemd_post ipsec.service
-fi
+# 0.3.0-a2: ipsec.service is not enabled at boot. Do not %%systemd_post
+# it. The one-shot upgrade disable lives in avalonos-firstboot (the
+# package that owns 80-avalonos.preset). NetworkManager-libreswan and
+# libreswan stay required; pluto is started on demand. Do not ship a
+# tmpfiles wants link — it would re-enable the unit every boot.
 
 %files network
 %license LICENSE
+%dir %{_sysconfdir}/chrony.d
+%config(noreplace) %{_sysconfdir}/chrony.d/avalonos-nist.conf
+%dir %{_unitdir}/chronyd.service.d
+%{_unitdir}/chronyd.service.d/50-avalonos-nist.conf
+%dir %{_datadir}/avalonos
+%dir %{_datadir}/avalonos/chrony
+%{_datadir}/avalonos/chrony/chrony.conf
 %{_prefix}/lib/NetworkManager/conf.d/00-iwd.conf
 
 %files firefox
@@ -717,9 +784,7 @@ fi
 
 %files update-center
 %license LICENSE
-%{_bindir}/avalonos-update-center
 %{_bindir}/avalonos-update-center-launch
-%{_datadir}/avalonos-update-center/
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/update-center-notify
 %{_userunitdir}/avalonos-update-center-notify.service
@@ -727,6 +792,7 @@ fi
 %{_userunitdir}/niri.service.wants/avalonos-update-center-notify.service
 %{_datadir}/applications/avalonos-update-center.desktop
 %{_datadir}/polkit-1/rules.d/50-avalonos-update-center.rules
+%{_datadir}/polkit-1/rules.d/50-avalonos-update-center-stop.rules
 %{_datadir}/dnf5/libdnf.conf.d/50-avalonos-update-center.conf
 
 %if %{with testseed}
@@ -739,6 +805,83 @@ fi
 %endif
 
 %changelog
+* Thu Dec 03 2026 AvalonOS <avalonos@localhost> - 0.3.0-1
+- QA L-10/L-1: avalonos-session stops niri.service on SIGTERM/SIGHUP, and the
+  new avalonos-session-guard user unit stops niri when its logind session
+  ends (loginctl terminate-session under a lingering user manager), so the
+  auto typer daemon and its clipboard watcher stop with the session.
+- QA L-8/L-7: the CIS first scan waits for a local wayland/x11 desktop login
+  of uid 1000 (class user); the greeter session and the linger manager
+  session no longer start it at boot.
+- QA M-2 / Code Security P-M7: /run/faillock is 0711 root:root (was 0750
+  root:root). The screen locker (swaylock) runs unprivileged and could not
+  open its faillock tally file, so failed unlock attempts were never counted.
+  Everyone may now search the directory (no listing, no file creation); a
+  0710 root:wheel directory made pam_faillock treat EACCES as "no tally" for
+  users outside wheel, so their lockouts were not enforced at the screen lock.
+- QA L-7: the CIS first scan starts from the first login session (a
+  session-.scope.d drop-in), not at boot through lingering user@ services.
+- NVR: all avalonos subpackages move to 0.3.0-1 (avalonos-scap-l2 unchanged)
+- First boot: one form for the daily user, root and GRUB passwords; empty
+  root keeps root locked, a root password (pwquality policy) unlocks it;
+  root is never left with an empty password on any path (abort, crash,
+  signal, re-run); GRUB password required and taken via stdin only
+- Update Center: removed from waybar (rofi launcher only), 13pt font; stops
+  dnf5daemon-server and flatpak-system-helper on exit unless a transaction
+  is running (narrow polkit stop rule for local active wheel users)
+- waybar: hardware tab and hw-stats removed (btop kept); touchpad brightness
+  and volume scroll direction fixed (reverse-scrolling)
+- ipsec.service is not enabled at boot (preset disable, kickstart and
+  %%systemd_post removed). On upgrade from 0.2.0-4 the firstboot
+  scriptlet disables it once if our preset had enabled it. libreswan
+  and NetworkManager-libreswan stay installed for the net-menu VPN.
+- audit: b64 time rule no longer names stime (rejected on x86_64, which
+  dropped the whole rule); cis-apply disables the stock
+  rules.d/audit.rules (-a task,never) only when it is byte-identical
+- cis-apply: --cron-only for the cron trigger; AIDE marker balance check;
+  chage only for root and UID >= 1000; chown before chmod; restorecon
+- cis-remove-legacy-banner: target allowlist, chown/chmod order, restorecon
+- avalonos-cis: Requires diffutils (cmp is used by cis-apply and the
+  banner helper; a minimal container without it skipped the cleanup)
+- tmpfiles: /run/faillock adjusted with z (no duplicate d line)
+- niri: area screenshot (snip) moved from Mod+Print to Mod+Shift+P
+- packages.inc: fastfetch and bash-completion (Fedora 44) installed by
+  default; no shell hook or MOTD added by AvalonOS
+- Docs vault: Resizing-partitions note (merging a CIS volume fails the L2
+  partition and mount-option rules)
+- Docs vault: Root-account note (locked root fails CIS 5.4.2.4 in the scan);
+  First-boot note updated for the single form
+- Gates: audit-rules, scap tailoring (oscap), first-boot root never-NP with
+  negative control, gitleaks GRUB hash rule; docs-vault and update-center
+  suites added to run-gates
+- Master Chief 2026-12-03 9:50 PM CT: start AvalonOS 0.3.0 (Phase B, new features)
+- New package avalonos-autotyper (separate arch-specific spec, Rust, Fedora
+  crates libc and zeroize only): Ctrl+1 types the typer's own captured copy
+  of the last clipboard text through a uinput virtual keyboard; that copy is
+  zeroized 30 s after capture; the system clipboard is never written; the
+  text is never logged. systemd user service started/stopped from waybar;
+  udev uaccess rule on /dev/uinput (any program running as the seat user can
+  then inject keys). The meta package requires it
+- desktop-config: wlsunset night light (avalonos-nightlight user service,
+  location from the system time zone via tzdata, waybar toggle, off by default)
+- firstboot: time zone step before user setup (ipinfo.io, 4 s timeout,
+  default America/Chicago, user can change it; avalonos-firstboot-timezone.service)
+- network: chronyd also uses time.nist.gov (no iburst) through a
+  chronyd.service drop-in and /etc/chrony.d; /etc/chrony.conf is not edited
+- cis: one scan-only oscap evaluation of the tailored L2 profile after the
+  first desktop login of the first-boot admin (uid 1000), root oneshot at
+  idle priority, --without-syschar, HTML report delivered as the user to
+  ~/AvalonOS-CIS-report.html (0600); stamp /var/lib/avalonos/cis-firstscan.done;
+  requires openscap-scanner and avalonos-scap-l2
+- desktop-tools: region screen recording (screen-record-toggle, wf-recorder
+  and slurp, Super+Ctrl+Shift+P in niri, VP9 MP4 in ~/Videos, no audio)
+- Rust port (Phase C, rust-port-plan.md FINAL): monitor menu (GTK4, with the
+  monitor-layout library linked in), network menu (GTK4), first-boot
+  avalonos-make-user (Ratatui) and Update Center (Ratatui + zbus 5) now ship
+  as Rust binaries in the new avalonos-rs package. /usr/share/AvalonOS/net-menu
+  and monitor-menu are sh shims; pwquality stays Python
+  (/usr/libexec/avalonos/pwquality-check, stdin protocol).
+
 * Wed Dec 02 2026 AvalonOS <avalonos@localhost> - 0.2.0-4
 - H-1: avalonos-greeter no longer passes --greeting with --issue (tuigreet
   0.9.1-7 rejects both); the CIS /etc/issue banner is kept; add
@@ -762,7 +905,8 @@ fi
 - Master Chief 2026-12-02 8:06 PM CT: drop the CIS login banner. avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text (cis-install-banner, banner.txt and the /etc/issue file trigger removed); avalonos-greeter returns to --greeting 'AvalonOS'; the banner rules are excluded in the avalonos-scap-l2 tailoring (0.1.0-3)
 
 - Clean up exact legacy banner matches in %%posttrans; because 0.2.0-4 is
-  unchanged, use dnf install --replacepkgs or dnf reinstall to run it.
+  unchanged, use dnf reinstall (or rpm -Uvh --replacepkgs --replacefiles) to
+  run it.
 
 * Tue Dec 01 2026 AvalonOS <avalonos@localhost> - 0.2.0-3
 - Require cracklib-dicts for avalonos-firstboot; add a pwquality dictionary

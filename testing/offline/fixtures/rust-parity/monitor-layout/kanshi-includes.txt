@@ -1,0 +1,8 @@
+# retained comment
+include "other.conf"
+profile laptop {
+ output "Make } Model" enable # }
+}
+profile docked {
+ output old enable
+}

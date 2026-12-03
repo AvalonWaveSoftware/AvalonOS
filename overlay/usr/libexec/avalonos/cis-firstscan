@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# One scan for the first administrator; failures must never disrupt login.
+set -euo pipefail
+umask 077
+trap 'if [[ -n ${work:-} ]]; then rm -f "$work/results.xml" "$work/report.html" || :; fi; echo "cis-firstscan: unexpected error; will retry at next login" >&2; exit 0' ERR
+
+[[ ${1:-} == 1000 ]] || exit 0
+entry=$(getent passwd 1000) || exit 0
+IFS=: read -r name _ uid gid _ home _ <<< "$entry"
+[[ $uid == 1000 && -n $name && -n $home && -d $home ]] || exit 0
+loginctl=${AVALONOS_CIS_LOGINCTL:-/usr/bin/loginctl}
+desktop_login=0
+while read -r session _; do
+    [[ -n $session ]] || continue
+    properties=$("$loginctl" show-session "$session" -p User -p Class -p Type -p Remote -p State) || continue
+    if awk -F= -v uid="$uid" '
+        $1 == "User" { user = $2 }
+        $1 == "Class" { class = $2 }
+        $1 == "Type" { type = $2 }
+        $1 == "Remote" { remote = $2 }
+        $1 == "State" { state = $2 }
+        END { exit !(user == uid && class == "user" && (type == "wayland" || type == "x11") && remote == "no" && (state == "active" || state == "online")) }
+    ' <<< "$properties"; then
+        desktop_login=1
+        break
+    fi
+done < <("$loginctl" list-sessions --no-legend)
+if (( ! desktop_login )); then
+    echo 'cis-firstscan: no desktop login yet; waiting for first login'
+    exit 0
+fi
+exec 9>/run/avalonos-cis-firstscan.lock
+flock -x 9
+state=/var/lib/avalonos
+stamp=$state/cis-firstscan.done
+[[ ! -e $stamp ]] || exit 0
+work=$state/cis-firstscan
+install -d -m 0700 "$work"
+rm -f "$work/results.xml" "$work/report.html"
+ds=${AVALONOS_CIS_DS:-/usr/share/xml/scap/ssg/ssg-avalonos-ds.xml}
+tailoring=${AVALONOS_CIS_TAILORING:-/usr/share/xml/scap/ssg/avalonos-workstation-l2-tailoring.xml}
+echo 'cis-firstscan: scan started'
+rc=0
+oscap xccdf eval --profile xccdf_com.avalonwavesoftware_profile_avalonos_workstation_l2_tailored \
+    --tailoring-file "$tailoring" --without-syschar --results "$work/results.xml" \
+    --report "$work/report.html" "$ds" >/dev/null 2>&1 || rc=$?
+if (( rc != 0 && rc != 2 )) || [[ ! -f $work/results.xml || ! -f $work/report.html ]]; then
+    rm -f "$work/results.xml" "$work/report.html"
+    echo "cis-firstscan: scan error (exit $rc); will retry at next login" >&2
+    exit 0
+fi
+chmod 0600 "$work/results.xml" "$work/report.html"
+write_stamp() {
+    local tmp
+    tmp=$(mktemp "$state/.cis-firstscan.done.XXXXXX")
+    printf '%s %s\n' "$(date -u +%F)" "$rc" > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f -- "$tmp" "$stamp"
+}
+# Crypt-hash-looking tokens in the output that do not come from the shipped
+# SCAP content itself (the SSG rule text has a documentation example hash),
+# or any GRUB PBKDF2 hash, mean the report may carry a secret: withhold it.
+# shellcheck disable=SC2016
+hash_re='\$(y|gy|7|6|5|2[abxy]|1|md5|sha1)\$[[:alnum:]./$]+'
+leaked=$(comm -23 \
+    <(LC_ALL=C grep -Eoh "$hash_re" "$work/report.html" "$work/results.xml" | LC_ALL=C sort -u) \
+    <(LC_ALL=C grep -Eoh "$hash_re" "$ds" "$tailoring" | LC_ALL=C sort -u) | wc -l)
+if (( leaked > 0 )) || LC_ALL=C grep -q 'grub\.pbkdf2\.' "$work/report.html" "$work/results.xml"; then
+    rm -f "$work/report.html" "$work/results.xml"
+    echo 'cis-firstscan: report withheld: possible secret' >&2
+    write_stamp
+    exit 0
+fi
+pass=$(grep -Ec '<(xccdf:)?result>pass</(xccdf:)?result>' "$work/results.xml" || :)
+fail=$(grep -Ec '<(xccdf:)?result>fail</(xccdf:)?result>' "$work/results.xml" || :)
+# The root-opened descriptor avoids granting the user access to the work directory.
+exec 3<"$work/report.html"
+# shellcheck disable=SC2016
+if ! setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env -- \
+    /bin/bash -c 'set -euo pipefail
+        umask 077
+        cd -- "$1"
+        tmp=$(mktemp .avalonos-cis-report.XXXXXXXX)
+        trap '\''rm -f -- "$tmp"'\'' EXIT
+        cat <&3 > "$tmp"
+        chmod 0600 "$tmp"
+        mv -fT -- "$tmp" AvalonOS-CIS-report.html
+        if command -v restorecon >/dev/null; then restorecon -- AvalonOS-CIS-report.html 2>/dev/null || :; fi' _ "$home"; then
+    echo 'cis-firstscan: report delivery failed' >&2
+fi
+exec 3<&-
+rm -f "$work/report.html"
+write_stamp
+echo "cis-firstscan: scan finished (exit $rc; pass $pass; fail $fail)"

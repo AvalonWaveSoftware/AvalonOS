@@ -18,6 +18,6 @@ One LVM physical volume contains the `avalonos` volume group with 4 MiB extents.
 
 The reserve is the smaller of 25% of the volume group and the space left after the fixed logical volumes and 5 GiB for `/home`, rounded down to 4 MiB. It is about 5% at 32 GiB, 16% at 36 GiB, and 25% from 40 GiB up. It stays unallocated for growth and pre-upgrade snapshots; `/home` does not necessarily use all remaining space.
 
-XFS volumes cannot shrink. Grow them with `lvextend -r`; `xfsprogs` is in the package set.
+XFS volumes cannot shrink. Grow them with `lvextend -r`; `xfsprogs` is in the package set. See [[Resizing-partitions]] before resizing or merging anything.
 
 `/tmp` is a tmpfs sized at 50% with `nosuid,nodev,noexec`. `/dev/shm` has `nodev,nosuid,noexec` in `/etc/fstab`.

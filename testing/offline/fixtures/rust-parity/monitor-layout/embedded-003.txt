@@ -1,0 +1,5 @@
+profile docked {
+	output second {
+		enable
+	}
+}

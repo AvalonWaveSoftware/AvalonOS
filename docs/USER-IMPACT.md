@@ -24,6 +24,16 @@ currently 14 in `50-avalonos.conf`). The daily-user and root passwords
 stay at a minimum of 8 characters; pwquality is not enforced for them at
 first boot. Passwords are never written to the ISO, the kickstart, or logs.
 
+**0.3.0 update.** The root and GRUB passwords are now fields of the same
+first-boot window as the daily user. Leaving both root fields empty keeps
+root locked (this fails CIS 5.4.2.4, `ensure_root_password_configured`, in
+the shipped L2 scan; that is the user's choice and the rule is not
+tailored out). A root password must meet the shipped pwquality policy
+(`minlen` 14) and unlocks root. First boot never leaves root with an empty
+password (`passwd -S root` is `L` or `P`), including after an abort, a
+crash, a signal, or a re-run. The daily-user minimum stays at 8. See the
+`Root-account` note in the docs vault.
+
 # T3 kernel modules
 
 The ten extra CIS modules (atm, can, cramfs, dccp, firewire-core,
@@ -42,4 +52,4 @@ the journal; the RPM transaction itself is not aborted.
 
 # Login banner
 
-Master Chief ordered the login banner dropped on 2026-12-02. avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text and the tuigreet greeter shows 'AvalonOS' again; the 16 banner rules are excluded in the avalonos-scap-l2 0.1.0-3 tailoring. A cleanup scriptlet restores Fedora issue and motd defaults when the files contain exactly the old AvalonOS banner (also accepting the Fedora default followed by that banner), and leaves admin-edited files alone. Because the packages remain at 0.2.0-4, a normal upgrade will not run it: use `dnf install --replacepkgs` or `dnf reinstall` for the combined-i packages, without mixing 0.2.0-4 RPMs from an earlier freeze.
+Master Chief ordered the login banner dropped on 2026-12-02. avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text and the tuigreet greeter shows 'AvalonOS' again; the 16 banner rules are excluded in the avalonos-scap-l2 0.1.0-3 tailoring. A cleanup scriptlet restores Fedora issue and motd defaults when the files contain exactly the old AvalonOS banner (also accepting the Fedora default followed by that banner), and leaves admin-edited files alone. A normal `dnf upgrade` to 0.3.0-1 runs the cleanup scriptlet.

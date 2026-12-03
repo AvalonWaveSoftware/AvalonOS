@@ -1,0 +1,19 @@
+[Unit]
+Description=AvalonOS first-login CIS scan for UID %i
+After=user@%i.service
+ConditionPathExists=!/var/lib/avalonos/cis-firstscan.done
+ConditionPathExists=/var/lib/avalonos/user-ready
+
+[Service]
+Type=oneshot
+# Allow the desktop to settle before starting the low-priority scan.
+ExecStartPre=/usr/bin/sleep 90
+ExecStart=/usr/libexec/avalonos/cis-firstscan %i
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+TimeoutStartSec=2h
+PrivateTmp=yes
+NoNewPrivileges=yes
+UMask=0077
+StandardOutput=journal

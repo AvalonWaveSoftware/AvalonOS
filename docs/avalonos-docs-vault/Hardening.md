@@ -22,7 +22,9 @@ The same blocks apply to ten extra modules: atm, can, cramfs, dccp, firewire-cor
 
 ## Accounts and passwords
 
-The `custom/avalonos` authselect profile uses faillock and pwhistory. Five failed attempts cause a 900-second lock; root is included with a 60-second root unlock time. The faillock directory is `/run/faillock`.
+The `custom/avalonos` authselect profile uses faillock and pwhistory. Five failed attempts cause a 900-second lock; root is included with a 60-second root unlock time. `/run/faillock` is `0711 root:root`, so screen-lock failures count and existing lockouts apply to every account, including non-wheel users. Users cannot list or write the directory, but can stat another user's tally size if they know its name (P-I70 superseded).
+
+A user can truncate their own user-owned tally (P-L30). Malware already running as that user can therefore make unlimited sudo or su guesses, though pam_unix's failure delay throttles them and minlen-14 passwords make this impractical. Separate tally directories (option C) would require a custom `/etc/pam.d/swaylock`, prevent lockouts carrying over between greetd or sudo and the screen lock, and are not a cheap change.
 
 Passwords require at least 14 characters, with `difok = 2`, `maxrepeat = 3`, `maxsequence = 3`, dictionary checks, and enforcement for root. Password history remembers 24 passwords. The minimum category count is a [[Waivers|waiver]]. `PASS_MIN_DAYS` is 1.
 

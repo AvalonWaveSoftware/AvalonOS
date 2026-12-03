@@ -102,7 +102,7 @@ except (OSError, ValueError, UnicodeError, KeyError):
 ' "$palette" 2>/dev/null) || overrides=
 if [ -z "$overrides" ]; then
     printf '%s\n' 'avalonos-update-center-launch: unusable palette; using terminal colors' >&2
-    set -- --class avalonos-update-center -e /usr/bin/avalonos-update-center
+    set -- --class avalonos-update-center -o font.size=13.0 -e /usr/bin/avalonos-update-center
 else
     # Validated output contains no shell metacharacters requiring evaluation.
     set -f
@@ -118,7 +118,7 @@ else
         set -- "$@" -o "$value"
         args_count=$((args_count - 1))
     done
-    set -- --class avalonos-update-center "$@" -e /usr/bin/avalonos-update-center
+    set -- --class avalonos-update-center -o font.size=13.0 "$@" -e /usr/bin/avalonos-update-center
 fi
 if [ "$have_niri" = 0 ]; then
     exec "$term" "$@"

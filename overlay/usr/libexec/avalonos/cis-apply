@@ -10,7 +10,7 @@ die() { printf 'avalonos-cis-apply: ERROR: %s\n' "$*" >&2; exit 1; }
 
 
 install_cis_templates() {
-    local src=/usr/share/avalonos/cis dest
+    local src=/usr/share/avalonos/cis
     [ -d "$src" ] || return 0
     if [ -f "$src/auditd.conf" ]; then
         install -d -m 0750 /etc/audit
@@ -281,6 +281,16 @@ ensure_aide_audit_tools() {
     # Replace our block to keep it current and avoid duplicates. Build the
     # result in a temporary file and only rewrite aide.conf if it changed,
     # so repeated runs are byte-for-byte idempotent.
+    # P-I44-011: only replace a well-formed block. If exactly one marker is
+    # present (an admin removed the other), the sed range could delete to EOF;
+    # leave the file alone and log instead.
+    local begin=0 end=0
+    begin=$(grep -c '^# BEGIN AvalonOS CIS audit tools$' "$f" || :)
+    end=$(grep -c '^# END AvalonOS CIS audit tools$' "$f" || :)
+    if [ "$begin" != "$end" ] || [ "$begin" -gt 1 ]; then
+        log "WARNING: $f has an unbalanced AvalonOS audit tools block (BEGIN=$begin END=$end); left unchanged"
+        return 0
+    fi
     local tmp
     tmp=$(mktemp "$f.avalonos.XXXXXX")
     {
@@ -288,27 +298,34 @@ ensure_aide_audit_tools() {
         printf '# BEGIN AvalonOS CIS audit tools\n'
         grep -v -e '^#' -e '^[[:space:]]*$' "$src" || :
         printf '# END AvalonOS CIS audit tools\n'
-    } > "$tmp"
+    } > "$tmp" || { rm -f -- "$tmp"; return 1; }
     if cmp -s "$tmp" "$f"; then
         rm -f "$tmp"
     else
-        chmod --reference="$f" "$tmp" && chown --reference="$f" "$tmp"
-        mv -f "$tmp" "$f"
+        # P-I54-011 style: owner first, then mode (chown can clear set-id bits).
+        chown --reference="$f" "$tmp" && chmod --reference="$f" "$tmp" \
+            && mv -f "$tmp" "$f" || { rm -f -- "$tmp"; return 1; }
+        if command -v restorecon >/dev/null 2>&1; then restorecon -F -- "$f" 2>/dev/null || :; fi
         log "updated AvalonOS audit tools block in $f"
     fi
 }
 
 # M-1 accounts_password_set_min_life_existing (root min age was -1).
+# P-I45-011: only root and regular users (UID >= 1000, not nobody); service
+# accounts keep their own aging. `--` ends chage options.
 ensure_password_min_days() {
-    local name hash minimum
+    local name hash minimum uid
     while IFS=: read -r name hash _ minimum _; do
         # Root is included even if locked; other accounts require a usable hash.
         if [ "$name" != root ]; then
             # Skip accounts without a usable password (empty, locked or disabled).
             case "$hash" in ''|'!'*|'*'*) continue ;; esac
+            uid=$(getent passwd -- "$name" | cut -d: -f3) || continue
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            if [ "$uid" -lt 1000 ] || [ "$uid" -eq 65534 ]; then continue; fi
         fi
-        case "$minimum" in ''|*[!0-9]*) chage -m 1 "$name" ;;
-            *) if [ "$minimum" -lt 1 ]; then chage -m 1 "$name"; fi ;;
+        case "$minimum" in ''|*[!0-9]*) chage -m 1 -- "$name" ;;
+            *) if [ "$minimum" -lt 1 ]; then chage -m 1 -- "$name"; fi ;;
         esac
     done < /etc/shadow
 }
@@ -415,6 +432,40 @@ ensure_storage_conf() {
     log "containers storage drop-in is shipped at /etc/containers/storage.conf.d/50-avalonos-cis.conf"
 }
 
+# Fedora's audit-rules %post copies /usr/share/audit-rules/10-no-audit.rules
+# to /etc/audit/rules.d/audit.rules (a %ghost) when rules.d is empty, which
+# it is when audit-rules installs before avalonos-cis. That file adds
+# `-D` and `-a task,never`; augenrules sorts it after our rules, so syscall
+# auditing is suppressed for every new task. Move it aside only when it is
+# byte-identical to the Fedora file (or its known Fedora 44 hash); leave any
+# other content alone. Never overwrite an earlier backup. Idempotent.
+ensure_stock_audit_disabled() {
+    local f=/etc/audit/rules.d/audit.rules ref=/usr/share/audit-rules/10-no-audit.rules
+    local bak=/etc/audit/rules.d/audit.rules.avalonos-disabled hash
+    [ -f "$f" ] && [ ! -L "$f" ] || return 0
+    hash=$(sha256sum -- "$f" | awk '{print $1}') || return 0
+    if { [ -f "$ref" ] && cmp -s -- "$f" "$ref"; } || \
+       [ "$hash" = 7042b087cb2c6ffe112cfe6dec81c5476e68cb7e3bf77f75abb3330a4f91b170 ]; then
+        if [ -e "$bak" ]; then
+            log "WARNING: $bak exists; stock $f (task,never) left in place"
+            return 0
+        fi
+        mv -n -- "$f" "$bak" && log "moved Fedora stock $f (-a task,never) to $bak"
+    else
+        log "$f is not the Fedora stock no-audit file; left alone"
+    fi
+}
+
+# P-L24-011: the cronie/crontabs trigger only needs the cron modes. Run just
+# that step so an unrelated earlier failure cannot leave cron dirs at 0755.
+if [ "${1:-}" = --cron-only ]; then
+    ensure_cron_perms
+    log "done (cron only)"
+    exit 0
+elif [ $# -gt 0 ]; then
+    die "usage: cis-apply [--cron-only]"
+fi
+
 install_cis_templates
 ensure_dnf_conf
 ensure_login_defs
@@ -449,8 +500,16 @@ fi
 ensure_watch_paths
 ensure_storage_conf
 
+ensure_stock_audit_disabled
 if [ -x /usr/libexec/avalonos/avalonos-audit-refresh ]; then
     /usr/libexec/avalonos/avalonos-audit-refresh || log "audit-refresh returned $?"
+fi
+# Load the regenerated rules where a kernel audit socket exists. With -e 2
+# already active this fails until reboot (logged, not fatal); in the
+# installer chroot there is no audit socket, and audit-rules.service loads
+# them on first boot.
+if command -v augenrules >/dev/null 2>&1; then
+    augenrules --load >/dev/null 2>&1 || log "augenrules --load did not load (immutable rules or no audit socket); the rules apply after reboot"
 fi
 
 log "done"

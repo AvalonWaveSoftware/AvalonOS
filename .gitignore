@@ -17,3 +17,5 @@ avalonos-seed.conf
 /packaging/rpm/build/
 # Signed repo fetched by CI
 /build-in/
+# Rust build output (rust-port 0.3.0)
+/rust/target/

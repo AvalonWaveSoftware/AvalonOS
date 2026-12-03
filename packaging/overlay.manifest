@@ -46,7 +46,6 @@ f	0644	1788741898	./usr/share/AvalonOS/palette.css
 f	0644	1788739167	./usr/share/AvalonOS/wallpaper.svg
 f	0644	1788741898	./usr/share/AvalonOS/rofi.rasi
 f	0755	1788800376	./usr/share/AvalonOS/rofi-grouped
-f	0755	1788746361	./usr/share/AvalonOS/hw-stats
 d	0755	1789225972	./usr/share/AvalonOS/nvim
 d	0755	1789225956	./usr/share/AvalonOS/nvim/pack
 d	0755	1789225956	./usr/share/AvalonOS/nvim/pack/avalon
@@ -2913,7 +2912,6 @@ f	0644	1788744181	./usr/share/AvalonOS/nvim/pack/avalon/start/nvim-web-devicons/
 d	0755	1789225972	./usr/share/AvalonOS/nvim/colors
 f	0644	1788744368	./usr/share/AvalonOS/nvim/colors/avalonos.lua
 f	0644	1788746670	./usr/share/AvalonOS/nvim/init.lua
-f	0755	1788798988	./usr/share/AvalonOS/net-menu
 f	0644	1788744216	./usr/share/AvalonOS/btop.theme
 f	0644	1788744216	./usr/share/AvalonOS/btop.conf
 d	0755	1789225972	./usr/share/AvalonOS/btop-themes
@@ -2949,8 +2947,6 @@ f	0755	1795370906	./usr/bin/avalonos-alacritty
 f	0755	1795388457	./usr/bin/avalonos-xwayland-satellite
 d	0755	0	./usr/share/AvalonOS/kanshi
 f	0644	0	./usr/share/AvalonOS/kanshi/config
-f	0755	0	./usr/share/AvalonOS/monitor-layout
-f	0755	0	./usr/share/AvalonOS/monitor-menu
 f	0755	0	./usr/libexec/avalonos/kanshi
 f	0644	0	./usr/lib/systemd/user/avalonos-kanshi.service
 d	0755	0	./usr/lib/systemd/user/niri.service.wants
@@ -2976,6 +2972,7 @@ d	0755	1795899600	./usr/share/avalonos-update-center
 d	0755	1795899600	./usr/share/avalonos-update-center/avalonos_update_center
 f	0644	1795899600	./usr/share/avalonos-update-center/avalonos_update_center/__init__.py
 f	0644	1795899600	./usr/share/avalonos-update-center/avalonos_update_center/backend.py
+f	0644	1796257500	./usr/share/avalonos-update-center/avalonos_update_center/daemons.py
 f	0644	1795899600	./usr/share/avalonos-update-center/avalonos_update_center/dnf5daemon.py
 f	0644	1795899600	./usr/share/avalonos-update-center/avalonos_update_center/fake.py
 f	0644	1795899600	./usr/share/avalonos-update-center/avalonos_update_center/flatpak.py
@@ -2985,6 +2982,7 @@ f	0644	1795899600	./usr/share/avalonos-update-center/avalonos_update_center/rest
 f	0644	1795899600	./usr/share/avalonos-update-center/avalonos_update_center/ui.py
 d	0755	1795899600	./usr/share/polkit-1
 d	0755	1795899600	./usr/share/polkit-1/rules.d
+f	0644	1796257500	./usr/share/polkit-1/rules.d/50-avalonos-update-center-stop.rules
 f	0644	1795899600	./usr/share/polkit-1/rules.d/50-avalonos-update-center.rules
 l	0777	0	./usr/lib/systemd/user/niri.service.wants/avalonos-update-center-notify.service
 d	0755	1795902000	./usr/share/dnf5
@@ -3109,3 +3107,25 @@ f	0755	1795968270	./usr/bin/avalonos-toggle
 l	0777	1789225956	./etc/systemd/system/systemd-journal-remote.service
 l	0777	1789225956	./etc/systemd/system/systemd-journal-remote.socket
 l	0777	1789225956	./etc/systemd/system/systemd-journal-upload.service
+d	0755	1796257500	./etc/chrony.d
+f	0644	1796257500	./etc/chrony.d/avalonos-nist.conf
+f	0644	1796257500	./usr/lib/systemd/system/avalonos-cis-firstscan@.service
+f	0644	1796257500	./usr/lib/systemd/system/avalonos-firstboot-timezone.service
+d	0755	1796257500	./usr/lib/systemd/system/chronyd.service.d
+f	0644	1796257500	./usr/lib/systemd/system/chronyd.service.d/50-avalonos-nist.conf
+d	0755	1796257500	./usr/lib/systemd/system/session-.scope.d
+f	0644	1796257500	./usr/lib/systemd/system/session-.scope.d/50-avalonos-cis-firstscan.conf
+f	0644	1796257500	./usr/lib/systemd/user/avalonos-nightlight.service
+f	0755	1796257500	./usr/libexec/avalonos/cis-firstscan
+f	0755	1796257500	./usr/libexec/avalonos/firstboot-timezone
+f	0755	1796257500	./usr/libexec/avalonos/nightlight
+f	0755	1796257500	./usr/libexec/avalonos/nightlight-toggle
+d	0755	1796257500	./usr/share/avalonos/chrony
+f	0644	1796257500	./usr/share/avalonos/chrony/chrony.conf
+f	0755	1796257500	./usr/libexec/avalonos/screen-record-toggle
+f	0755	1796257500	./usr/libexec/avalonos/pwquality-check
+f	0755	1796257500	./usr/share/AvalonOS/monitor-menu.rs-shim
+f	0755	1796257500	./usr/share/AvalonOS/net-menu.rs-shim
+f	0644	1796257500	./usr/lib/systemd/user/avalonos-session-guard.service
+f	0644	1796257500	./usr/lib/systemd/user/niri.service.d/20-avalonos-session-guard.conf
+f	0755	1796257500	./usr/libexec/avalonos/session-guard

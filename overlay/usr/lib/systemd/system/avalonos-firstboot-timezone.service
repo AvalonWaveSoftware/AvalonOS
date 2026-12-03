@@ -1,0 +1,28 @@
+[Unit]
+Description=AvalonOS first-boot time zone setup
+DefaultDependencies=no
+After=local-fs.target systemd-user-sessions.service NetworkManager.service network-online.target
+Wants=network-online.target
+Before=avalonos-firstboot-user.service greetd.service display-manager.service
+Conflicts=plymouth-quit-wait.service
+ConditionPathExists=!/var/lib/avalonos/timezone-ready
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/bin/plymouth quit
+ExecStartPre=-/usr/bin/avalonos-console-setup
+ExecStart=/usr/libexec/avalonos/firstboot-timezone
+Environment=TERM=linux
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=no
+TimeoutStartSec=infinity
+SuccessExitStatus=0
+
+[Install]
+WantedBy=graphical.target

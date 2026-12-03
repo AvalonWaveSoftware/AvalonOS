@@ -2,13 +2,14 @@
 """First-boot TUI: create the daily user and set root and GRUB passwords.
 T1/T4 (Master Chief, 2026-11-29 10:19 AM CT): the user sets the root
 password (D7) and a GRUB password at first boot. This replaces the
-earlier "root stays locked" outcome when those prompts succeed. If the root prompt (T1) is skipped or fails, root stays
-locked, no GRUB user.cfg is left behind, and first boot re-runs.
-If T1 succeeded and the GRUB prompt (T4) is then skipped or fails,
-the new root password is kept (not re-locked); no FLAG is written,
-user.cfg is removed, and first boot resumes at the GRUB prompt.
-See RELOCK_ROOT_ON_GRUB_FAILURE for the one-line change if that
-decision is reversed.
+earlier "root stays locked" outcome when a root password is entered.
+0.3.0 (Master Chief, 2026-12-03): the daily user, optional root password
+and required GRUB password are one form, validated together before any
+account changes. An empty root field keeps root locked (this fails CIS
+5.4.2.4 in the L2 scan; documented, not tailored). Root is never left
+with an empty password (NP): ensure_root_not_empty() runs on every path.
+A completed daily user is shown read-only when setup resumes after a
+failed later step. See RELOCK_ROOT_ON_GRUB_FAILURE for GRUB failures.
 
 No default credential ships, and release builds have no way to pre-seed a user
 (decision 2026-11-14 11:31 CT). QA test builds (AVALONOS_TEST_BUILD=1) add
@@ -46,6 +47,40 @@ def has_usable_password(name: str) -> bool:
     return r.returncode == 0 and len(fields) > 1 and fields[1] in ("P", "PS")
 
 
+def root_status() -> str:
+    """Second field of `passwd -S root`: P/PS (password), L/LK (locked),
+    NP (empty password) or "" if it cannot be read."""
+    r = subprocess.run(["passwd", "-S", "--", "root"], capture_output=True, text=True, check=False)
+    fields = r.stdout.split()
+    return fields[1] if r.returncode == 0 and len(fields) > 1 else ""
+
+
+class RootNotSafe(Exception):
+    """Root has (or might have) an empty password and could not be locked."""
+
+
+def ensure_root_not_empty() -> str:
+    """Master Chief 2026-12-03 10:11 PM CT: first boot must never leave root
+    with an empty password (NP). Lock root whenever it is not P/PS or L/LK
+    and verify; raise RootNotSafe if it still is not. Called before the form,
+    after every attempt, before the FLAG is written and on every exit path."""
+    status = root_status()
+    if status in ("P", "PS", "L", "LK"):
+        return status
+    for cmd in (["passwd", "-l", "root"], ["usermod", "-L", "root"]):
+        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        status = root_status()
+        if status in ("L", "LK"):
+            return status
+    # Last resort: replace an empty hash with a lone "!" (locked, no password).
+    subprocess.run(["usermod", "-p", "!", "root"], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    status = root_status()
+    if status in ("L", "LK"):
+        return status
+    raise RootNotSafe("root could not be locked (passwd -S: %s)" % (status or "unreadable"))
+
+
 def already_done() -> bool:
     """Only the completion marker indicates that all first-boot steps succeeded."""
     return os.path.exists(FLAG)
@@ -73,8 +108,7 @@ def valid_name(name: str) -> str | None:
 
 
 def valid_password(name: str, password: str | None) -> str | None:
-    """Daily-user and root password check. Root stays at 8 characters
-    (P-L19-011: Master Chief deferred pwquality for root)."""
+    """Daily-user password check."""
     if not password:
         return "enter a password"
     if len(password) < 8:
@@ -376,11 +410,12 @@ def daily_ui(stdscr) -> int:
     fg = curses.color_pair(4)
     dim = curses.color_pair(5)
 
-    values = ["", "", ""]
-    idx = 0
+    resumed = daily_user_ready()
+    values = [pwd.getpwuid(1000).pw_name if resumed else "", "", "", "", "", "", ""]
+    idx = 3 if resumed else 0
     err = ""
     read_errors = 0
-    hint = "tab / arrows  ·  enter to create  ·  root and GRUB passwords next"
+    hint = "tab / arrows to move  ·  enter on last field to submit"
 
     while True:
         h, w = stdscr.getmaxyx()
@@ -393,7 +428,7 @@ def daily_ui(stdscr) -> int:
         if h > 2:
             stdscr.addstr(1, max(0, (w - len(sub)) // 2), sub[:w], neon)
 
-        card_h = 14
+        card_h = 18
         card_w = min(56, max(40, w - 4))
         y0 = max(3, (h - card_h) // 2)
         x0 = max(1, (w - card_w) // 2)
@@ -417,28 +452,22 @@ def daily_ui(stdscr) -> int:
         if y0 + card_h < h and x0 + card_w < w:
             box(y0, x0, card_h, card_w)
 
-        labels = ["username", "password", "confirm"]
+        labels = ["username", "password", "confirm", "root password (leave empty to keep root locked)", "root confirm", "GRUB password (required)", "GRUB confirm"]
         for i, lab in enumerate(labels):
-            ly = y0 + 2 + i * 3
+            ly = y0 + 1 + i * 2
             lx = x0 + 3
             inner = card_w - 6
             try:
                 stdscr.addstr(ly, lx, lab, neon if i == idx else dim)
-                shown = values[i] if i == 0 else ("•" * len(values[i]))
+                shown = (values[0] + " (already created)" if i == 0 and resumed else
+                         "already created" if resumed and i in (1, 2) else
+                         values[i] if i == 0 else "•" * len(values[i]))
                 pad = shown[-inner + 2 :] if len(shown) > inner - 2 else shown
                 pad = pad + " " * (inner - 2 - len(pad))
                 attr = focus if i == idx else fg
                 stdscr.addstr(ly + 1, lx, " " + pad + " ", attr)
             except curses.error:
                 pass
-
-        by = y0 + 11
-        btn = "  create account  "
-        bx = x0 + (card_w - len(btn)) // 2
-        try:
-            stdscr.addstr(by, bx, btn, focus if idx == 3 else neon)
-        except curses.error:
-            pass
 
         if err:
             try:
@@ -450,11 +479,11 @@ def daily_ui(stdscr) -> int:
         except curses.error:
             pass
 
-        if idx < 3:
+        if idx < 7:
             curses.curs_set(1)
             inner = min(56, max(40, w - 4)) - 6
             cx = x0 + 4 + min(len(values[idx]), inner - 2)
-            cy = y0 + 3 + idx * 3
+            cy = y0 + 2 + idx * 2
             try:
                 stdscr.move(cy, min(cx, w - 1))
             except curses.error:
@@ -472,6 +501,8 @@ def daily_ui(stdscr) -> int:
         if ch == -1:  # read error / hangup: do not spin
             read_errors += 1
             if read_errors >= MAX_READ_ERRORS:
+                for i in range(1, 7):
+                    values[i] = ""
                 return 1
             time.sleep(0.1)
             continue
@@ -481,43 +512,54 @@ def daily_ui(stdscr) -> int:
         if ch in CTRL_KEYS:
             err = f"{CTRL_KEYS[ch]} ignored: create your user to continue"
             continue
-        if ch in (9, curses.KEY_DOWN):  # tab
-            idx = (idx + 1) % 4
+        first = 3 if resumed else 0
+        if ch in (9, curses.KEY_DOWN):
+            idx = first + (idx - first + 1) % (7 - first)
             err = ""
         elif ch in (curses.KEY_BTAB, curses.KEY_UP, 353):
-            idx = (idx - 1) % 4
+            idx = first + (idx - first - 1) % (7 - first)
             err = ""
         elif ch in (10, 13, curses.KEY_ENTER):
-            if idx < 3:
+            if idx < 6:
                 idx += 1
                 continue
-            err = valid_name(values[0]) or ""
-            if not err:
-                err = valid_password(values[0], values[1]) or ""
-            if not err and values[1] != values[2]:
-                err = "passwords do not match"
-            if err:
-                if valid_name(values[0]):
-                    idx = 1 if not values[1] else 2
-                else:
-                    idx = 0
-                continue
             try:
-                err = "creating account..."
-                stdscr.refresh()
-                create_user(values[0], values[1])
+                checks = []
+                if not resumed:
+                    checks.extend([(0, "username", valid_name(values[0])),
+                                   (1, "password", valid_password(values[0], values[1])),
+                                   (2, "confirm", "passwords do not match" if values[1] != values[2] else None)])
+                checks.extend([(4, "root confirm", "passwords do not match" if values[3] != values[4] else None),
+                               (3, "root password", pwquality_error(values[3], "root") if values[3] else None),
+                               (5, "GRUB password", valid_grub_password(values[5])),
+                               (6, "GRUB confirm", "passwords do not match" if values[5] != values[6] else None)])
+                failure = next(((i, label, reason) for i, label, reason in checks if reason), None)
+                if failure:
+                    idx, label, reason = failure
+                    err = f"{label}: {reason}"
+                    continue
+                if not resumed:
+                    create_user(values[0], values[1])
+                set_root_password(values[3])
+                try:
+                    set_grub_password(values[5])
+                except BaseException:
+                    maybe_relock_root_after_grub_failure()
+                    raise
                 return 0
-            except subprocess.CalledProcessError as exc:
-                err = f"could not create user ({exc.returncode})"
-            except (OSError, RuntimeError, ValueError) as exc:
-                err = f"could not create user ({type(exc).__name__})"
-        elif ch in (curses.KEY_BACKSPACE, 127, 8) and idx < 3 and values[idx]:
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, MissingPwquality):
+                return 1
+            finally:
+                # Retain fields after validation errors, but clear them on exit.
+                if not err:
+                    for i in range(1, 7):
+                        values[i] = ""
+        elif ch in (curses.KEY_BACKSPACE, 127, 8) and values[idx]:
             values[idx] = values[idx][:-1]
             err = ""
-        elif idx < 3 and 32 <= ch <= 126:
-            if len(values[idx]) < 64:
-                values[idx] += chr(ch)
-                err = ""
+        elif 32 <= ch <= 126 and len(values[idx]) < 64:
+            values[idx] += chr(ch)
+            err = ""
     return 1
 
 
@@ -591,7 +633,15 @@ def clear_grub():
 
 def set_root_password(password):
     try:
-        if valid_password("root", password):
+        if not password:
+            subprocess.run(["passwd", "-l", "root"], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            status = subprocess.run(["passwd", "-S", "--", "root"],
+                                    capture_output=True, text=True, check=True).stdout.split()
+            if len(status) < 2 or status[1] not in ("L", "LK"):
+                raise RuntimeError("root was not locked")
+            return
+        if pwquality_error(password, "root"):
             raise ValueError("invalid password")
         subprocess.run(["chpasswd", "-c", "YESCRYPT"], input="root:" + password + "\n",
                        text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -654,82 +704,17 @@ def set_grub_password(password):
         raise
 
 
-def secret_ui(stdscr, label):
-    """Read two masked fields. Empty submission skips this step."""
-    values = ["", ""]
-    idx, error, read_errors = 0, "", 0
-    while True:
-        stdscr.erase()
-        h, w = stdscr.getmaxyx()
-        lines = ["Set " + label + " password", "Enter password (empty to skip):",
-                 "•" * len(values[0]), "Confirm password:", "•" * len(values[1]),
-                 "Tab to switch; Enter to continue", error]
-        for i, line in enumerate(lines):
-            try:
-                stdscr.addstr(i, 0, line[:max(0, w - 1)])
-            except curses.error:
-                pass
-        try:
-            stdscr.move(2 + idx * 2, min(len(values[idx]), max(0, w - 1)))
-        except curses.error:
-            pass
-        stdscr.refresh()
-        ch = stdscr.getch()
-        if ch == -1:
-            read_errors += 1
-            if read_errors >= MAX_READ_ERRORS:
-                return None
-            time.sleep(0.1)
-            continue
-        read_errors = 0
-        if ch in (9, curses.KEY_DOWN, curses.KEY_UP, curses.KEY_BTAB, 353):
-            idx = 1 - idx
-        elif ch in (10, 13, curses.KEY_ENTER):
-            if not values[0]:
-                return None
-            if idx == 0:
-                idx = 1
-                continue
-            if label.lower() == "grub":
-                error = valid_grub_password(values[0]) or ""
-            else:
-                error = valid_password(label.lower(), values[0]) or ""
-            if not error and values[0] != values[1]:
-                error = "passwords do not match"
-            if not error:
-                return values[0]
-        elif ch in (curses.KEY_BACKSPACE, 127, 8):
-            values[idx] = values[idx][:-1]
-        elif 32 <= ch <= 126 and len(values[idx]) < 64:
-            values[idx] += chr(ch)
-
-
 def run_ui(stdscr):
-    # daily_ui initializes curses; initialize it here as well for resumed flows.
-    curses.noecho()
-    curses.raw()
-    stdscr.keypad(True)
-    if not daily_user_ready() and daily_ui(stdscr) != 0:
-        return 1
     if not grub_ready():
         clear_grub()
-    if not has_usable_password("root"):
-        password = secret_ui(stdscr, "Root")
-        try:
-            set_root_password(password)
-        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+    try:
+        if daily_ui(stdscr) != 0:
             return 1
-        finally:
-            password = None
-    if not grub_ready():
-        password = secret_ui(stdscr, "GRUB")
-        try:
-            set_grub_password(password)
-        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
-            maybe_relock_root_after_grub_failure()
-            return 1
-        finally:
-            password = None
+    finally:
+        # Any failed, aborted or partial attempt: root is P or locked, never NP.
+        ensure_root_not_empty()
+    if root_status() not in ("P", "PS", "L", "LK"):
+        raise RootNotSafe("root state is not P or L; refusing to finish first boot")
     os.makedirs(os.path.dirname(FLAG), exist_ok=True)
     # Exclusive creation prevents a partially written marker from signaling success.
     with open(FLAG, "x"):
@@ -761,6 +746,30 @@ def main() -> int:
     # A crash or exit still fails the unit, which restarts (Restart=on-failure).
     for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
         signal.signal(sig, signal.SIG_IGN)
+    # SIGTERM/SIGHUP (unit stop, tty hangup) unwind through the finally
+    # below so root is re-checked before the process exits.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _exit_on_signal)
+    try:
+        return _main()
+    except RootNotSafe as exc:
+        print("avalonos-make-user: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        try:
+            ensure_root_not_empty()
+        except RootNotSafe as exc:
+            print("avalonos-make-user: %s" % exc, file=sys.stderr)
+
+
+def _exit_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def _main() -> int:
+    # A crash or SIGKILL in an earlier run is covered here: lock an empty root
+    # before anything else happens (re-run of first boot).
+    ensure_root_not_empty()
     if already_done():
         return 0
     os.environ.setdefault("TERM", "linux")

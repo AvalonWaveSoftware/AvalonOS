@@ -48,7 +48,7 @@ names='black red green yellow blue magenta cyan white'.split()
 slots=[('primary.background','BG'),('primary.foreground','FG'),('cursor.text','BG'),('cursor.cursor','NEON'),('selection.text','BG'),('selection.background','NEON')]
 slots += [('normal.'+n,t) for n,t in zip(names,'BG ACCENT NEON FG BORDER_IDLE ACCENT_DIM BG_ALT FG'.split())]
 slots += [('bright.'+n,t) for n,t in zip(names,'BORDER_IDLE ACCENT NEON FG BG_ALT ACCENT NEON FG'.split())]
-expected=['--class','avalonos-update-center']
+expected=['--class','avalonos-update-center','-o','font.size=13.0']
 for s,t in slots: expected += ['-o','colors.%s="%s"'%(s,v['AVALONOS_'+t])]
 expected += ['-e','/usr/bin/avalonos-update-center']
 assert [x.decode() for x in args] == expected
@@ -60,7 +60,7 @@ printf 'AVALONOS_BG=garbage\n' > "$T/garbage"
 for bad in link huge garbage; do
     rm -f "$T/term-args"
     AVALONOS_PALETTE_ENV="$T/$bad" "$L" 2>"$T/err"
-    if [ "$(tr '\0' '\n' < "$T/term-args" | wc -l | tr -d ' ')" = 4 ] && [ "$(wc -l < "$T/err" | tr -d ' ')" = 1 ]; then pass "palette $bad fallback"; else fail "palette $bad fallback"; fi
+    if [ "$(tr '\0' '\n' < "$T/term-args" | wc -l | tr -d ' ')" = 6 ] && [ "$(wc -l < "$T/err" | tr -d ' ')" = 1 ]; then pass "palette $bad fallback"; else fail "palette $bad fallback"; fi
 done
 if ! grep -Eiq '#[0-9a-f]{6}' "$L"; then pass 'no literal colors in launcher'; else fail 'no literal colors in launcher'; fi
 rm -f "$T/term-args" "$T/niri-args"
@@ -78,8 +78,8 @@ r=[x for x in blocks if 'match app-id="^avalonos-update-center$"' in x]
 assert len(r)==1 and re.search(r'open-floating\s+true',r[0]) and re.search(r'default-column-width\s*\{\s*fixed\s+1100\s*;',r[0]) and re.search(r'default-window-height\s*\{\s*fixed\s+700\s*;',r[0])
 # Strip line comments only outside strings.
 s=open(sys.argv[2]).read(); s=re.sub(r'("(?:\\.|[^"\\])*"|//[^\n]*)',lambda m: '' if m[0].startswith('//') else m[0],s)
-w=json.loads(s); assert w['modules-right'].count('custom/updates')==1 and w['modules-right'].index('custom/updates')+1==w['modules-right'].index('custom/hw')
-assert w['custom/updates']['on-click']=='/usr/bin/avalonos-update-center-launch'
+w=json.loads(s); assert 'custom/updates' not in w and 'custom/hw' not in w
+assert 'custom/btop' in w['modules-right']
 c=configparser.ConfigParser(interpolation=None); c.read(sys.argv[3]); d=c['Desktop Entry']; assert d['Exec']=='/usr/bin/avalonos-update-center-launch' and d['Terminal']=='false'
 assert {'System','Settings'} <= set(d['Categories'].split(';'))
 PY

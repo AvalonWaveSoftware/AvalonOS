@@ -1,0 +1,134 @@
+[
+  {
+    "name": "initial",
+    "keys": "",
+    "expect": [
+      "AvalonOS Update Center",
+      "kernel-core",
+      "openssl-libs",
+      "waybar",
+      "5 updates",
+      "2 security",
+      "Restart required",
+      "Updates loaded."
+    ]
+  },
+  {
+    "name": "package information",
+    "keys": "i",
+    "expect": [
+      "Package information",
+      "Fix the thing",
+      "Advisories",
+      "Changelog"
+    ]
+  },
+  {
+    "name": "close information",
+    "keys": "\u001b",
+    "expect": [
+      "5 updates"
+    ],
+    "absent": [
+      "Package information"
+    ]
+  },
+  {
+    "name": "no selection",
+    "keys": "u",
+    "expect": [
+      "Select updates first."
+    ]
+  },
+  {
+    "name": "select all",
+    "keys": "a",
+    "expect": [
+      "5 selected"
+    ]
+  },
+  {
+    "name": "deselect all",
+    "keys": "a",
+    "expect": [
+      "0 selected"
+    ]
+  },
+  {
+    "name": "select security",
+    "keys": "s",
+    "expect": [
+      "2 selected"
+    ]
+  },
+  {
+    "name": "preview",
+    "keys": "u",
+    "expect": [
+      "Transaction preview",
+      "Upgrade",
+      "kernel-core",
+      "openssl-libs"
+    ]
+  },
+  {
+    "name": "cancel preview",
+    "keys": "\u001b",
+    "expect": [
+      "Transaction cancelled."
+    ],
+    "absent": [
+      "Transaction preview"
+    ]
+  },
+  {
+    "name": "preview again",
+    "keys": "u",
+    "expect": [
+      "Transaction preview",
+      "Upgrade"
+    ]
+  },
+  {
+    "name": "commit selected",
+    "keys": "",
+    "expect": [
+      "Upgraded 2 package(s).",
+      "3 updates",
+      "0 selected"
+    ],
+    "click": "Continue",
+    "absent": [
+      "Transaction preview"
+    ]
+  },
+  {
+    "name": "full confirmation",
+    "keys": "f",
+    "expect": [
+      "Full system update",
+      "3 pending updates",
+      "admin password"
+    ]
+  },
+  {
+    "name": "cancel full",
+    "keys": "\u001b",
+    "expect": [
+      "3 updates"
+    ],
+    "absent": [
+      "Full system update"
+    ]
+  },
+  {
+    "name": "flatpak",
+    "keys": "",
+    "expect": [
+      "Obsidian",
+      "flathub",
+      "stable"
+    ],
+    "click": "Flatpak"
+  }
+]

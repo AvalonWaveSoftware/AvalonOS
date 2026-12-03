@@ -1,0 +1,693 @@
+mod ui;
+
+use std::{io::{self, stdout, Write}, panic::{self, AssertUnwindSafe}, sync::mpsc, thread, time::Duration};
+use crossterm::{cursor::{Hide, Show}, event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
+use nix::sys::signal::{SigSet, Signal};
+use ratatui::{backend::CrosstermBackend, Terminal};
+use ui::{App, Effect, Event, Screen, worker::{Command, Reply, Worker}};
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
+    let _ = stdout().flush();
+}
+struct TerminalGuard;
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        if let Err(e) = execute!(stdout(), EnterAlternateScreen, Hide, EnableMouseCapture) { restore_terminal(); return Err(e); }
+        Ok(Self)
+    }
+}
+impl Drop for TerminalGuard { fn drop(&mut self) { restore_terminal(); } }
+fn signals() -> Result<mpsc::Receiver<Signal>, String> {
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGTERM); set.add(Signal::SIGINT); set.add(Signal::SIGHUP);
+    set.thread_block().map_err(|e| e.to_string())?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || { if let Ok(signal) = set.wait() { let _ = tx.send(signal); } });
+    Ok(rx)
+}
+fn map_key(key: event::KeyEvent, modal: bool) -> Option<Event> {
+    if key.kind == KeyEventKind::Release { return None; }
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) { return Some(Event::Quit); }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => Some(Event::Up), KeyCode::Down | KeyCode::Char('j') => Some(Event::Down),
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => Some(Event::Tab),
+        KeyCode::Char(' ') => Some(Event::Space), KeyCode::Char('a') => Some(Event::All), KeyCode::Char('s') => Some(Event::Security),
+        KeyCode::Char('i') => Some(Event::Info), KeyCode::Enter if modal => Some(Event::Accept), KeyCode::Enter => Some(Event::Info),
+        KeyCode::Char('u') => Some(Event::Update), KeyCode::Char('f') => Some(Event::Full), KeyCode::Char('r') => Some(Event::Refresh),
+        KeyCode::Esc => Some(Event::Cancel), KeyCode::Char('q') => Some(Event::Quit), _ => None,
+    }
+}
+/// Translate terminal mouse coordinates to the same actions as keyboard input.
+fn mouse_action(app: &mut App, mouse: MouseEvent, width: u16, height: u16) -> Option<Event> {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => return Some(Event::Up),
+        MouseEventKind::ScrollDown => return Some(Event::Down),
+        MouseEventKind::Down(MouseButton::Left) => {},
+        _ => return None,
+    }
+    if !matches!(app.screen, Screen::Main) {
+        let x = width / 10;
+        let y = height / 10;
+        let w = width.saturating_mul(8) / 10;
+        let h = height.saturating_mul(8) / 10;
+        if mouse.row == y.saturating_add(h).saturating_sub(2)
+            && mouse.column > x && mouse.column < x.saturating_add(w).saturating_sub(1)
+            && !matches!(app.screen, Screen::Info(_))
+        {
+            let cancel_offset = if matches!(app.screen, Screen::ConfirmFull) { 27 } else { 18 };
+            if mouse.column < x.saturating_add(cancel_offset) {
+                app.confirm_cancel = false;
+                return Some(Event::Accept);
+            }
+            return Some(Event::Cancel);
+        }
+        return None;
+    }
+    let tabs_y = 1 + if app.restart.is_empty() { 0 } else { 1 };
+    if mouse.row == tabs_y {
+        let desired = if mouse.column < 10 { ui::Tab::System } else { ui::Tab::Flatpak };
+        return (desired != app.tab).then_some(Event::Tab);
+    }
+    let table_y = tabs_y + 2;
+    let visible = height.saturating_sub(table_y + 4) as usize;
+    if mouse.row >= table_y && (mouse.row - table_y) < visible as u16 {
+        let offset = app.cursor.saturating_sub(visible.saturating_sub(1));
+        let row = offset + usize::from(mouse.row - table_y);
+        let count = if app.tab == ui::Tab::System { app.rpm.len() } else { app.flatpak.len() };
+        if row < count { app.cursor = row; }
+    }
+    None
+}
+
+fn dispatch(effect: Effect, app: &mut App, worker: &Worker) -> bool {
+    let command = match effect {
+        Effect::None => return false,
+        Effect::Refresh => Command::Load,
+        Effect::PackageInfo(key) => { app.screen = Screen::Info("Loading package information…".into()); app.scroll = 0; Command::Info(key) },
+        Effect::PreviewSelected(keys) => Command::Preview(keys), Effect::PreviewFull => Command::FullPreview,
+        Effect::CommitPreview => Command::Commit, Effect::CancelPreview => Command::Cancel,
+        Effect::UpdateFlatpak(keys) => Command::Flatpak(keys), Effect::Quit => return true,
+    };
+    if worker.sender.send(command).is_err() { app.busy = false; app.loading = false; app.set_status("Backend worker stopped."); }
+    false
+}
+fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
+    match reply {
+        Reply::Progress(message, progress) => { app.set_status(&message); app.progress = progress; },
+        Reply::Rpm(rows, advisory) => { app.advisory_error = advisory; app.replace_rpm(rows); },
+        Reply::Flatpak(rows) => app.replace_flatpak(rows),
+        Reply::Restart(status) => {
+            app.restart = if status.reboot_required { format!("Restart required: {}. AvalonOS never restarts automatically.", if status.reasons.is_empty() { "system updates".into() } else { status.reasons.join(", ") }) } else { String::new() };
+            if !status.error.is_empty() { app.set_status(&status.error); }
+        },
+        Reply::Loaded(message) => { app.loading = false; app.progress = Some(0.0); app.set_status(if message == "Updates loaded." { theme_warning.as_deref().unwrap_or(&message) } else { &message }); },
+        Reply::Info(body) => if matches!(app.screen, Screen::Info(_)) { app.screen = Screen::Info(body); },
+        Reply::Preview(preview) => {
+            if !preview.ok { app.busy = false; let details = preview.problems.iter().take(3).cloned().collect::<Vec<_>>(); app.set_status(&format!("Dependency resolution failed.{}", if details.is_empty() { String::new() } else { format!(" — {}", details.join("; ")) })); }
+            else { app.scroll = 0; app.confirm_cancel = false; app.screen = Screen::Preview(ui::worker::display_preview(preview)); }
+        },
+        Reply::Finished(message) => { app.busy = false; app.progress = Some(0.0); app.set_status(&message); },
+        Reply::RpmDone(rows, advisory) => { app.selected.clear(); app.advisory_error = advisory; app.replace_rpm(rows); },
+        Reply::FlatpakDone(rows) => { app.flatpak_selected.clear(); app.replace_flatpak(rows); },
+    }
+}
+fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>) -> Result<(), String> {
+    let _guard = TerminalGuard::enter().map_err(|e| e.to_string())?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).map_err(|e| e.to_string())?;
+    let theme = ui::theme::load();
+    let mut app = App::default();
+    app.loading = true;
+    app.set_status(theme.warning.as_deref().unwrap_or("Ready"));
+    worker.sender.send(Command::Load).map_err(|e| e.to_string())?;
+    loop {
+        while let Ok(reply) = worker.receiver.try_recv() { apply_reply(&mut app, reply, &theme.warning); }
+        terminal.draw(|frame| ui::draw(frame, &app, theme.fg, theme.bg, theme.accent, theme.primary)).map_err(|e| e.to_string())?;
+        if signal_rx.try_recv().is_ok() { break; }
+        if event::poll(Duration::from_millis(100)).map_err(|e| e.to_string())? {
+            let action = match event::read().map_err(|e| e.to_string())? {
+                TermEvent::Key(key) => {
+                    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) { break; }
+                    map_key(key, !matches!(app.screen, Screen::Main))
+                },
+                TermEvent::Mouse(mouse) => {
+                    let (width, height) = crossterm::terminal::size().map_err(|e| e.to_string())?;
+                    mouse_action(&mut app, mouse, width, height)
+                },
+                _ => None,
+            };
+            if let Some(action) = action {
+                let effect = app.event(action);
+                if dispatch(effect, &mut app, worker) { break; }
+            }
+        }
+    }
+    Ok(())
+}
+fn run() -> i32 {
+    let mut demo = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--demo" => demo = true,
+            "--version" => { println!("0.1.0"); update_center::backend::stop_helper_daemons(); return 0; },
+            "-h" | "--help" => { println!("usage: avalonos-update-center [-h] [--demo] [--version]\n\nAvalonOS Update Center (dnf5daemon + Flatpak)\n\noptions:\n  -h, --help  show this help message and exit\n  --demo      run against built-in sample data\n  --version   show program's version number and exit"); update_center::backend::stop_helper_daemons(); return 0; },
+            _ => { eprintln!("usage: avalonos-update-center [-h] [--demo] [--version]\navalonos-update-center: error: unrecognized arguments: {}", arg); update_center::backend::stop_helper_daemons(); return 2; }
+        }
+    }
+    let signals = match signals() { Ok(s) => s, Err(e) => { eprintln!("avalonos-update-center: {}", e); update_center::backend::stop_helper_daemons(); return 1; } };
+    let mut worker = match Worker::start(demo) { Ok(w) => w, Err(e) => { eprintln!("avalonos-update-center: {}", e); update_center::backend::stop_helper_daemons(); return 1; } };
+    let result = panic::catch_unwind(AssertUnwindSafe(|| session(&worker, &signals)));
+    // session's terminal guard has dropped before the daemon session is closed.
+    worker.close();
+    match result { Ok(Ok(())) => 0, Ok(Err(e)) => { eprintln!("avalonos-update-center: {}", e); 1 }, Err(_) => 1 }
+}
+fn main() {
+    let main_thread = thread::current().id();
+    let previous = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == main_thread {
+            restore_terminal();
+        }
+        previous(info);
+    }));
+    let code = match panic::catch_unwind(AssertUnwindSafe(run)) {
+        Ok(code) => code,
+        Err(_) => {
+            // A Worker unwound from run has already joined and closed its session.
+            update_center::backend::stop_helper_daemons();
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+    #[test]
+    fn enter_routes_to_information_and_preview_confirmation() {
+        let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(map_key(key, false), Some(Event::Info)));
+        assert!(matches!(map_key(key, true), Some(Event::Accept)));
+    }
+    #[test]
+    fn mouse_switches_tabs_and_cancels_preview() {
+        let mut app = App::default();
+        let click = |column, row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(mouse_action(&mut app, click(12, 1), 100, 30), Some(Event::Tab)));
+        app.event(Event::Tab);
+        assert_eq!(app.tab, ui::Tab::Flatpak);
+        app.screen = Screen::Preview(ui::Preview::default());
+        assert!(matches!(mouse_action(&mut app, click(75, 25), 100, 30), Some(Event::Cancel)));
+    }
+
+    #[test]
+    fn failure_and_loading_restore_idle_state() {
+        let mut app = App::default();
+        app.loading = true;
+        apply_reply(&mut app, Reply::Loaded("Flatpak: flatpak exploded".into()), &None);
+        assert!(!app.loading);
+        assert!(app.status.contains("flatpak exploded"));
+        app.busy = true;
+        apply_reply(&mut app, Reply::Finished("Not authorized: the administrator password was not accepted.".into()), &None);
+        assert!(!app.busy);
+        assert!(app.status.contains("Not authorized"));
+        apply_reply(&mut app, Reply::Finished("Dependency resolution failed. — fake resolver problem".into()), &None);
+        assert!(app.status.contains("fake resolver problem"));
+    }
+    #[test]
+    fn completed_transactions_clear_only_the_affected_selection() {
+        let mut app = App::default();
+        app.selected.insert("rpm".into());
+        app.flatpak_selected.insert("flatpak".into());
+        apply_reply(&mut app, Reply::RpmDone(vec![], String::new()), &None);
+        assert!(app.selected.is_empty());
+        assert!(app.flatpak_selected.contains("flatpak"));
+        apply_reply(&mut app, Reply::FlatpakDone(vec![]), &None);
+        assert!(app.flatpak_selected.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pilot_parity {
+    use super::*;
+    use ratatui::{backend::TestBackend, style::Color};
+    use update_center::{backend::{RestartStatus, TransactionItem}, fake::{FakeBackend, FakeFlatpakBackend}};
+
+    struct Harness {
+        app: App,
+        worker: Worker,
+        terminal: Terminal<TestBackend>,
+    }
+
+    impl Harness {
+        fn new(rpm: FakeBackend) -> Self {
+            let mut h = Self {
+                app: App::default(),
+                worker: Worker::with_fake(rpm, FakeFlatpakBackend::new()),
+                terminal: Terminal::new(TestBackend::new(137, 43)).unwrap(),
+            };
+            h.app.loading = true;
+            h.worker.sender.send(Command::Load).unwrap();
+            h.until(|r| matches!(r, Reply::Loaded(_)));
+            h
+        }
+        fn until(&mut self, done: impl Fn(&Reply) -> bool) {
+            loop {
+                let reply = self.worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+                let finished = done(&reply);
+                apply_reply(&mut self.app, reply, &None);
+                if finished { break; }
+            }
+        }
+        fn press(&mut self, event: Event) {
+            let effect = self.app.event(event);
+            assert!(!dispatch(effect, &mut self.app, &self.worker));
+        }
+        fn screen(&mut self) -> String {
+            self.terminal.draw(|f| ui::draw(f, &self.app, Color::White, Color::Black, Color::Cyan, Color::Green)).unwrap();
+            let b = self.terminal.backend().buffer();
+            (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        }
+        fn preview(&mut self) {
+            self.press(Event::Update);
+            self.until(|r| matches!(r, Reply::Preview(_) | Reply::Finished(_)));
+        }
+        fn finish(&mut self) {
+            self.until(|r| matches!(r, Reply::Finished(_)));
+        }
+    }
+
+    #[test]
+    fn pilot_initial_selection_security_and_selected_transaction() {
+        let mut h = Harness::new(FakeBackend::new());
+        let screen = h.screen();
+        assert_eq!(h.app.rpm.len(), 5);
+        assert!(screen.contains("5 updates, 2 security, 0 selected"));
+        assert!(screen.contains("SECURITY Important"));
+        assert!(screen.contains("SECURITY Critical"));
+        h.press(Event::Update);
+        assert!(h.screen().contains("Select updates first."));
+        h.press(Event::Space);
+        assert_eq!(h.app.selected.len(), 1);
+        h.press(Event::Space);
+        assert!(h.app.selected.is_empty());
+        h.press(Event::All);
+        assert_eq!(h.app.selected.len(), 5);
+        assert!(h.screen().contains("5 selected"));
+        h.press(Event::All);
+        assert!(h.app.selected.is_empty());
+        assert!(h.screen().contains("0 selected"));
+        h.press(Event::Security);
+        assert_eq!(h.app.selected.len(), 2);
+        assert!(h.screen().contains("2 selected"));
+        h.preview();
+        assert!(h.screen().contains("Transaction preview"));
+        h.press(Event::Accept);
+        h.finish();
+        assert_eq!(h.app.rpm.len(), 3);
+        assert!(h.app.selected.is_empty());
+        let screen = h.screen();
+        assert!(screen.contains("Upgraded 2 package(s)."));
+        assert!(screen.contains("3 updates"));
+        assert!(screen.contains("0 selected"));
+    }
+
+    #[test]
+    fn pilot_full_confirmation_cancel_preview_and_commit() {
+        let mut h = Harness::new(FakeBackend::new());
+        h.press(Event::Full);
+        let screen = h.screen();
+        assert!(screen.contains("Full system update"));
+        assert!(screen.contains("admin password"));
+        h.press(Event::Cancel);
+        assert!(matches!(h.app.screen, Screen::Main));
+        h.press(Event::Full);
+        h.press(Event::Accept);
+        h.until(|r| matches!(r, Reply::Preview(_)));
+        assert!(h.screen().contains("Transaction preview"));
+        h.press(Event::Cancel);
+        h.finish();
+        assert!(h.screen().contains("Transaction cancelled."));
+        assert_eq!(h.app.rpm.len(), 5);
+        h.press(Event::Full);
+        h.press(Event::Accept);
+        h.until(|r| matches!(r, Reply::Preview(_)));
+        h.press(Event::Accept);
+        h.finish();
+        assert_eq!(h.app.rpm.len(), 0);
+        assert!(h.screen().contains("Upgraded 5 package(s)."));
+    }
+
+    #[test]
+    fn refresh_keeps_existing_selection_and_drops_stale_keys() {
+        let mut h = Harness::new(FakeBackend::new());
+        let existing = h.app.rpm[0].key.clone();
+        h.app.selected.insert(existing.clone());
+        h.app.selected.insert("removed.noarch".into());
+        h.press(Event::Refresh);
+        h.until(|r| matches!(r, Reply::Loaded(_)));
+        assert_eq!(h.app.selected.len(), 1);
+        assert!(h.app.selected.contains(&existing));
+        assert!(h.screen().contains("1 selected"));
+    }
+
+    #[test]
+    fn pilot_polkit_failure_and_flatpak() {
+        let mut fake = FakeBackend::new();
+        fake.deny_auth = true;
+        let mut h = Harness::new(fake);
+        h.press(Event::Space);
+        h.preview();
+        h.press(Event::Accept);
+        h.finish();
+        assert!(h.screen().contains("Not authorized"));
+        assert!(!h.app.busy);
+        h.press(Event::Tab);
+        assert!(h.screen().contains("Obsidian"));
+        h.press(Event::Space);
+        h.press(Event::Update);
+        h.finish();
+        assert!(h.app.flatpak.is_empty());
+        assert!(h.screen().contains("Updated 1 Flatpak(s)."));
+    }
+
+    #[test]
+    fn pilot_advisory_error_restart_and_literal_status() {
+        let mut fake = FakeBackend::new();
+        fake.fail_advisories = true;
+        let mut h = Harness::new(fake);
+        let screen = h.screen();
+        assert!(screen.contains("advisory data unavailable"));
+        assert!(!h.app.summary().contains("0 security"));
+        assert_eq!(h.app.rpm.len(), 5);
+        h.press(Event::Security);
+        assert!(h.app.selected.is_empty());
+        assert!(h.screen().contains("Cannot filter to security updates"));
+        apply_reply(&mut h.app, Reply::Restart(RestartStatus { reboot_required: true, reasons: vec!["kernel".into(), "glibc".into()], error: String::new() }), &None);
+        let screen = h.screen();
+        assert!(screen.contains("Restart required: kernel, glibc"));
+        assert!(screen.contains("never restarts automatically"));
+        h.app.set_status("one\u{1b}]0;title\u{7}\ntwo\tthree");
+        assert!(h.screen().contains("one]0;title two three"));
+    }
+
+    #[test]
+    fn failed_result_details_remain_visible() {
+        let mut fake = FakeBackend::new();
+        fake.fail_with = Some("Dependency resolution failed.".into());
+        let mut h = Harness::new(fake);
+        h.press(Event::All);
+        h.preview();
+        h.press(Event::Accept);
+        h.finish();
+        let text = h.screen();
+        assert!(text.contains("Dependency resolution failed."));
+        assert!(text.contains("fake resolver problem"));
+        assert!(!h.app.busy);
+    }
+
+    #[test]
+    fn pilot_info_and_obsolete_preview() {
+        let mut fake = FakeBackend::new();
+        fake.preview_items = Some(vec![
+            TransactionItem { object_type: "Package".into(), action: "Upgrade".into(), name: "avalonos-desktop-tools".into(), evr: "2".into(), arch: "noarch".into() },
+            TransactionItem { object_type: "Package".into(), action: "Replaced".into(), name: "old".into(), evr: "1".into(), arch: "i686".into() },
+        ]);
+        let mut h = Harness::new(fake);
+        h.press(Event::Info);
+        h.until(|r| matches!(r, Reply::Info(_)));
+        assert!(h.screen().contains("Fix the thing"));
+        h.press(Event::Cancel);
+        h.press(Event::Space);
+        h.preview();
+        let screen = h.screen();
+        assert!(screen.contains("Obsoleted (will be removed)"));
+        assert!(screen.contains("obsoleted old-1.i686"));
+        assert!(screen.contains("Confirm to continue"));
+    }
+}
+
+#[cfg(test)]
+mod extra_parity {
+    use super::*;
+    use ratatui::{backend::TestBackend, style::Color};
+    use update_center::{backend::{BackendError, FlatpakBackend, FlatpakUpdate, PackageInfo, Progress, TransactionResult}, fake::FakeBackend};
+
+    fn render(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(137, 43)).unwrap();
+        terminal.draw(|f| ui::draw(f, app, Color::White, Color::Black, Color::Magenta, Color::Green)).unwrap();
+        let b = terminal.backend().buffer();
+        (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    struct BrokenFlatpak;
+    impl FlatpakBackend for BrokenFlatpak {
+        fn list_updates(&mut self) -> update_center::backend::Result<Vec<FlatpakUpdate>> {
+            Err(BackendError::Error("flatpak exploded".into()))
+        }
+        fn update(&mut self, _: &[String], _: Option<&mut Progress<'_>>) -> update_center::backend::Result<TransactionResult> {
+            Err(BackendError::Error("flatpak exploded".into()))
+        }
+    }
+
+    struct PanicFlatpak;
+    impl FlatpakBackend for PanicFlatpak {
+        fn list_updates(&mut self) -> update_center::backend::Result<Vec<FlatpakUpdate>> {
+            panic!("boom");
+        }
+        fn update(&mut self, _: &[String], _: Option<&mut Progress<'_>>) -> update_center::backend::Result<TransactionResult> {
+            Err(BackendError::Error("boom".into()))
+        }
+    }
+
+    #[test]
+    fn unexpected_failure_is_visible_and_worker_stays_alive() {
+        let mut worker = Worker::with_flatpak(FakeBackend::new(), Box::new(PanicFlatpak));
+        let mut app = App { loading: true, ..App::default() };
+        worker.sender.send(Command::Load).unwrap();
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Loaded(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        assert!(render(&app).contains("Unexpected error: boom"));
+        worker.sender.send(Command::Info(app.rpm[0].key.clone())).unwrap();
+        let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(reply, Reply::Info(_)));
+        app.screen = Screen::Info(String::new());
+        apply_reply(&mut app, reply, &None);
+        assert!(render(&app).contains("Fix the thing"));
+        worker.close();
+    }
+
+    #[test]
+    fn installed_changelog_is_labelled_and_rendered() {
+        let info = PackageInfo { installed_evr: "1-1".into(), changelog_source: "installed".into(), ..PackageInfo::default() };
+        let app = App { screen: Screen::Info(ui::worker::info_body(info)), ..App::default() };
+        assert!(render(&app).contains("INSTALLED version 1-1"));
+    }
+
+    #[test]
+    fn flatpak_failure_keeps_system_rows_and_restart_banner() {
+        let mut worker = Worker::with_flatpak(FakeBackend::new(), Box::new(BrokenFlatpak));
+        let mut app = App { loading: true, ..App::default() };
+        worker.sender.send(Command::Load).unwrap();
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Loaded(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        let text = render(&app);
+        assert_eq!(app.rpm.len(), 5);
+        assert!(text.contains("Restart required"));
+        assert!(text.contains("flatpak exploded"));
+        worker.close();
+    }
+
+    #[test]
+    fn shipped_palette_colors_reach_test_frame() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../overlay/usr/share/AvalonOS/palette.env");
+        let tokens = update_center::palette::load_palette(&path).unwrap();
+        let mapped = update_center::palette::make_theme(&tokens);
+        let parse = |value: &str| {
+            let rgb = u32::from_str_radix(&value[1..], 16).unwrap();
+            Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+        };
+        let bg = parse(&mapped["background"]);
+        let fg = parse(&mapped["foreground"]);
+        let primary = parse(&mapped["primary"]);
+        let accent = parse(&mapped["accent"]);
+        let mut terminal = Terminal::new(TestBackend::new(137, 43)).unwrap();
+        terminal.draw(|f| ui::draw(f, &App::default(), fg, bg, accent, primary)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].bg, bg);
+        assert_eq!(buffer[(0, 0)].fg, primary);
+        assert_eq!(mapped["background"], tokens["AVALONOS_BG"]);
+        assert_eq!(mapped["primary"], tokens["AVALONOS_NEON"]);
+    }
+
+    #[test]
+    fn palette_colors_reach_frame() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let bg = Color::Rgb(10, 22, 40);
+        let neon = Color::Rgb(57, 255, 20);
+        terminal.draw(|f| ui::draw(f, &App::default(), Color::White, bg, Color::Magenta, neon)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].bg, bg);
+        assert_eq!(buffer[(0, 0)].fg, neon);
+    }
+}
+
+#[cfg(test)]
+mod worker_call_parity {
+    use super::*;
+    use ratatui::{backend::TestBackend, style::Color};
+    use update_center::fake::FakeBackend;
+
+    fn wait(worker: &Worker, app: &mut App, done: impl Fn(&Reply) -> bool) {
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let finished = done(&reply);
+            apply_reply(app, reply, &None);
+            if finished { break; }
+        }
+    }
+    fn paint(app: &App) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| ui::draw(f, app, Color::White, Color::Black, Color::Magenta, Color::Green)).unwrap();
+    }
+    #[test]
+    fn preview_calls_cancel_commit_thread_and_close_match_pilot() {
+        let main_thread = thread::current().id();
+        let (mut worker, trace) = ui::worker::test_support::start(FakeBackend::new());
+        let mut app = App { loading: true, ..App::default() };
+        worker.sender.send(Command::Load).unwrap();
+        wait(&worker, &mut app, |r| matches!(r, Reply::Loaded(_)));
+        paint(&app);
+        let info_key = app.rpm[0].key.clone();
+        let effect = app.event(Event::Info);
+        dispatch(effect, &mut app, &worker);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Info(_)));
+        paint(&app);
+        app.event(Event::Cancel);
+        let effect = app.event(Event::Security);
+        assert_eq!(effect, Effect::None);
+        let keys: Vec<_> = app.selected.iter().cloned().collect();
+        let effect = app.event(Event::Update);
+        dispatch(effect, &mut app, &worker);
+        assert_eq!(app.event(Event::Update), Effect::None);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Preview(_)));
+        paint(&app);
+        let effect = app.event(Event::Cancel);
+        dispatch(effect, &mut app, &worker);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Finished(_)));
+        assert_eq!(app.rpm.len(), 5);
+        let effect = app.event(Event::Update);
+        dispatch(effect, &mut app, &worker);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Preview(_)));
+        let effect = app.event(Event::Accept);
+        dispatch(effect, &mut app, &worker);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Finished(_)));
+        paint(&app);
+        let effect = app.event(Event::Full);
+        dispatch(effect, &mut app, &worker);
+        paint(&app);
+        app.event(Event::Cancel);
+        let effect = app.event(Event::Full);
+        dispatch(effect, &mut app, &worker);
+        let effect = app.event(Event::Accept);
+        dispatch(effect, &mut app, &worker);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Preview(_)));
+        let effect = app.event(Event::Cancel);
+        dispatch(effect, &mut app, &worker);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Finished(_)));
+        app.event(Event::Tab);
+        let flatpak_key = app.flatpak[0].key.clone();
+        app.event(Event::Space);
+        let effect = app.event(Event::Update);
+        dispatch(effect, &mut app, &worker);
+        wait(&worker, &mut app, |r| matches!(r, Reply::Finished(_)));
+        paint(&app);
+        worker.close();
+        let trace = trace.lock().unwrap();
+        assert!(trace.closed);
+        assert!(trace.calls.iter().all(|(_, _, id)| id != &main_thread));
+        let calls: Vec<_> = trace.calls.iter().map(|(name, args, _)| (name.as_str(), args.clone())).collect();
+        assert_eq!(calls.iter().filter(|(name, _)| *name == "preview_update").count(), 2);
+        assert!(calls.contains(&("preview_update", keys)));
+        assert!(calls.contains(&("package_info", vec![info_key])));
+        assert!(calls.contains(&("flatpak_update", vec![flatpak_key])));
+        assert_eq!(calls.iter().filter(|(name, _)| *name == "preview_full_update").count(), 1);
+        assert_eq!(calls.iter().filter(|(name, _)| *name == "cancel_preview").count(), 2);
+        assert_eq!(calls.iter().filter(|(name, _)| *name == "commit_preview").count(), 1);
+        assert!(!calls.iter().any(|(name, _)| *name == "update_packages" || *name == "full_system_update"));
+    }
+}
+
+#[cfg(test)]
+mod restart_notification_parity {
+    use super::*;
+    use ratatui::{backend::TestBackend, style::Color};
+    use std::sync::{Arc, Mutex};
+    use update_center::{backend::RestartStatus, fake::FakeBackend};
+
+    #[test]
+    fn successful_rpm_transaction_notifies_and_renders_restart_banner() {
+        let notices = Arc::new(Mutex::new(Vec::<RestartStatus>::new()));
+        let sink = Arc::clone(&notices);
+        let (mut worker, _) = ui::worker::test_support::start_with_notifier(
+            FakeBackend::new(),
+            Box::new(move |status| sink.lock().unwrap().push(status.clone())),
+        );
+        let mut app = App { loading: true, ..App::default() };
+        worker.sender.send(Command::Load).unwrap();
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Loaded(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        assert!(notices.lock().unwrap().is_empty());
+        let effect = app.event(Event::Space);
+        dispatch(effect, &mut app, &worker);
+        let effect = app.event(Event::Update);
+        dispatch(effect, &mut app, &worker);
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Preview(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        let effect = app.event(Event::Accept);
+        dispatch(effect, &mut app, &worker);
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Finished(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| ui::draw(f, &app, Color::White, Color::Black, Color::Magenta, Color::Green)).unwrap();
+        let b = terminal.backend().buffer();
+        let text = (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Restart required: kernel-core"));
+        assert!(text.contains("never restarts automatically"));
+        let recorded = notices.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].reasons, vec!["kernel-core"]);
+        drop(recorded);
+        worker.close();
+    }
+}

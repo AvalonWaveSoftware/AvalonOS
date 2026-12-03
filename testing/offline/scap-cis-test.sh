@@ -272,8 +272,8 @@ if grep -q '%config(noreplace) %{_sysconfdir}/modprobe.d/avalonos-cis-extra.conf
 else
     nok "spec packages T3 extra modules"
 fi
-grep -q '%package cis' "$ROOT/packaging/rpm/avalonos.spec" && grep -q '^Version:[[:space:]]*0.2.0' "$ROOT/packaging/rpm/avalonos.spec" \
-    && ok "avalonos-cis subpackage and product 0.2.0" || nok "avalonos-cis subpackage and product 0.2.0"
+grep -q '%package cis' "$ROOT/packaging/rpm/avalonos.spec" && grep -q '^Version:[[:space:]]*0.3.0' "$ROOT/packaging/rpm/avalonos.spec" \
+    && ok "avalonos-cis subpackage and product 0.3.0" || nok "avalonos-cis subpackage and product 0.3.0"
 
 # preset cannot mask; aliases are in the overlay. Do not enable bluetooth.
 if grep -E '^[[:space:]]*(enable|disable)[[:space:]].*bluetooth' "$ROOT/packaging/rpm/80-avalonos.preset"; then

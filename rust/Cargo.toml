@@ -1,0 +1,36 @@
+# AvalonOS 0.3.0 Rust port (rust-port-plan.md, FINAL c3d39899). Fedora 44
+# packaged crates only (/usr/share/cargo/registry), built offline; no vendoring.
+# Toolchain: rust/cargo 1.100.0-1.fc44. zbus line: 5.19 (rust-zbus5-devel), blocking API.
+[workspace]
+resolver = "3"
+members = ["monitor-layout", "monitor-menu", "net-menu", "make-user", "update-center"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.94"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+gtk4 = "0.11"
+glib = "0.22"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+zvariant = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+tempfile = "3"
+nix = { version = "0.31", features = ["fs", "signal", "process", "user", "term"] }
+libc = "0.2"
+
+[profile.release]
+# Fedora %cargo_* writes opt-level=3, codegen-units=1, debug=2 itself; this
+# profile only mirrors it for local/offline gate builds.
+opt-level = 3
+codegen-units = 1

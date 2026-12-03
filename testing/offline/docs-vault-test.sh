@@ -13,7 +13,7 @@ nok() { echo "FAIL  $*"; fails=$((fails+1)); }
 for f in app.json appearance.json core-plugins.json; do
     [ -f "$VAULT/.obsidian/$f" ] && ok "obsidian $f" || nok "missing .obsidian/$f"
 done
-for f in Welcome.md Install.md Network.md Monitors.md Updates.md GPU.md Hardening.md Partitions.md First-boot.md Bluetooth.md Waivers.md Scan.md; do
+for f in Welcome.md Install.md Network.md Monitors.md Updates.md GPU.md Hardening.md Partitions.md First-boot.md Root-account.md Resizing-partitions.md Bluetooth.md Waivers.md Scan.md; do
     [ -s "$VAULT/$f" ] && ok "note $f" || nok "missing note $f"
 done
 
@@ -122,5 +122,44 @@ else
     nok "Scan.md missing 0700 report directory / review-before-sharing wording"
 fi
 
+# Every [[wikilink]] in the vault must resolve to a note.
+broken=$(grep -oh '\[\[[^]|#]*' "$VAULT"/*.md | sed 's/^\[\[//' | sort -u | while IFS= read -r n; do [ -f "$VAULT/$n.md" ] || echo "$n"; done)
+[ -z "$broken" ] && ok "all vault wikilinks resolve" || nok "broken vault wikilinks: $broken"
+# Root account page (Master Chief 2026-12-03 10:23 PM CT): locked root fails
+# CIS 5.4.2.4 in the scan; a password passes it; never an empty password.
+R="$VAULT/Root-account.md"
+if grep -Fq 'xccdf_org.ssgproject.content_rule_ensure_root_password_configured' "$R" \
+        && grep -Fq 'CIS 5.4.2.4' "$R" && grep -Fq 'Ensure Authentication Required for Single User Mode' "$R" \
+        && grep -Fq '**fails**' "$R" && grep -Fq '**passes**' "$R" \
+        && grep -Fq 'no_empty_passwords_etc_shadow' "$R" && grep -Fq '7.2.2' "$R" \
+        && grep -Fq 'accounts_passwords_pam_faillock_even_deny_root_or_root_unlock_time' "$R" \
+        && grep -Fq '5.3.2.1.3' "$R" && grep -Fq 'never have an empty password' "$R" \
+        && grep -Fq '[[Root-account]]' "$VAULT/Welcome.md" && grep -Fq '[[Root-account]]' "$VAULT/First-boot.md"; then
+    ok "Root-account.md states the 5.4.2.4 fail/pass, 7.2.2, faillock root rule, and is linked"
+else
+    nok "Root-account.md missing required root-account facts or links"
+fi
+# 0.3.0 (Master Chief 2026-12-03 10:43 PM CT): area snip is Super+Shift+P (Mod+Shift+P).
+NIRI="$ROOT/overlay/etc/niri/config.kdl"
+if grep -Eq '^ *Mod\+Shift\+P .*grim -g' "$NIRI" && ! grep -Eq '^ *(Mod\+Print|Ctrl\+Shift\+P) ' "$NIRI" \
+        && [ "$(grep -Ec '^ *Mod\+Shift\+P ' "$NIRI")" = 1 ] \
+        && grep -Fq '**Super+Shift+P** — snip' "$VAULT/Welcome.md"; then
+    ok "snip bind is Mod+Shift+P (once, old Mod+Print gone, no Ctrl+Shift+P) and documented"
+else
+    nok "snip bind / docs mismatch"
+fi
+# Resizing-partitions (Master Chief 2026-12-03 10:48 PM CT): rule IDs must
+# exist in the shipped datastream; safe-copy, fstab and relabel steps present.
+RP="$VAULT/Resizing-partitions.md"
+DS="$ROOT/packaging/rpm/scap-l2/ssg-avalonos-ds.xml"
+missing=$(grep -oE '`(partition_for|mount_option)_[a-z0-9_]+`' "$RP" | tr -d '`' | sort -u \
+    | while IFS= read -r r; do grep -q "xccdf_org.ssgproject.content_rule_$r\"" "$DS" || echo "$r"; done)
+if [ -z "$missing" ] && grep -Fq 'rsync -aAXH --numeric-ids' "$RP" && grep -Fq '.autorelabel' "$RP" \
+        && grep -Fq 'emergency mode' "$RP" && grep -Fq 'lvextend -r' "$RP" && grep -Fq 'AvalonOS-CIS-report.html' "$RP" \
+        && grep -Fq '[[Resizing-partitions]]' "$VAULT/Welcome.md"; then
+    ok "Resizing-partitions.md: rule IDs exist in the datastream, safe steps present, linked"
+else
+    nok "Resizing-partitions.md: missing steps/link or unknown rule IDs: $missing"
+fi
 echo "docs-vault-test: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]
