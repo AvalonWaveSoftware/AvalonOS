@@ -38,24 +38,25 @@ move, and numbered workspaces, plus i3-style tabbed stacking.
 > [!IMPORTANT]
 > **You need an internet connection to install AvalonOS.** The ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs. Plug in wired Ethernet before you start, since it's the most reliable option.
 
-<p align="center">
-  <img src="docs/screenshots/0.3.1/keybind-overlay.png" alt="The niri Important Hotkeys overlay over the AvalonOS wallpaper, listing the AvalonOS shortcuts, including Super+Shift+P for a snip, Ctrl+1 for the auto typer and Super+Ctrl+Shift+P for screen recording." width="820">
-  <br>
-  <sub>Super+Shift+/ shows every shortcut. This is the 0.3.1 list.</sub>
-</p>
-
 ## What you get
 
 - **A desktop that is already set up.** niri, Waybar, a Rofi launcher
   (Super+D) with category tabs, dunst notifications, PipeWire audio, and
-  a swayidle and swaylock screen lock. Firefox, Alacritty, Neovim and the
-  Dolphin file manager are installed.
+  a swayidle and swaylock screen lock. Zen Browser is installed from
+  Flathub at first boot and uses its own defaults and theme. Alacritty,
+  Neovim and the Dolphin file manager are installed.
 - **Menus that do one job.** The network menu handles Wi-Fi, IPsec VPN
   and saved connections. The monitor menu (Super+P) sets a display's
   mode, scale, rotation and position and saves the layout as a kanshi
   profile. The Update Center is a terminal interface for system and
   Flatpak updates, opened from the launcher. All three, and the
   first-boot setup form, are written in Rust.
+- **Email Alerts.** An admin-only page in the Waybar network menu
+  sends alerts to one address. You can set a mail relay, with an
+  optional login, and send a test email. Relays use TLS with a
+  verified certificate: a public CA by default, or a fingerprint
+  pin or a custom CA for a self-signed relay. Alerts never go out
+  in plaintext, even if you don't set a relay.
 - **Night light.** Click the moon in the top bar to turn it on or off.
   When it is on, the screen stays at a fixed warm temperature of
   4000 K. It is off by default.
@@ -98,71 +99,72 @@ full list.
 
 > [!NOTE]
 > Ctrl+1 belongs to AvalonOS system-wide. Applications no longer receive
-> it, so Firefox's "first tab" shortcut is gone. Details are in
+> it. Details are in
 > [Auto-typer.md](docs/avalonos-docs-vault/Auto-typer.md).
 
 ## See it
 
 <p align="center">
-  <img src="docs/screenshots/0.3.1/waybar.png" alt="The AvalonOS top bar: workspaces and window title on the left, the clock in the center, and btop, brightness, volume, network, monitors, night light and auto typer buttons on the right." width="820">
+  <img src="docs/screenshots/0.3.2/keybind-overlay.png" alt="The niri Important Hotkeys overlay over the AvalonOS wallpaper, listing the AvalonOS shortcuts, including Super+Shift+P for a snip, Ctrl+1 for the auto typer and Super+Ctrl+Shift+P for screen recording." width="820">
+  <br>
+  <sub>Super+Shift+/ shows every shortcut.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/0.3.2/waybar.png" alt="The AvalonOS top bar: workspaces on the left, the clock in the center, and btop, brightness, volume, network, monitors, night light and auto typer buttons on the right. The moon button is pale." width="820">
   <br>
   <sub>The top bar. btop, brightness, volume, network, monitors, night light and the auto typer each have an icon.</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/0.3.1/launcher.png" alt="The AvalonOS application launcher, sitting top-center just under the top bar, with category tabs on the left and a list of programs on the right. Alacritty is selected." width="820">
+  <img src="docs/screenshots/0.3.2/launcher.png" alt="The AvalonOS application launcher, sitting top-center just under the top bar, with category tabs on the left and a list of programs on the right. Alacritty is selected. Zen Browser is in the list." width="820">
   <br>
   <sub>The launcher (Super+D). Categories on the left, programs on the right.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/0.3.2/zen.png" alt="Zen Browser's first-run page, with the title Welcome! — Zen Browser in the top bar and the words Welcome to a calmer internet above a green arrow button." width="820">
+  <br>
+  <sub>Zen Browser, on its first-run welcome page.</sub>
 </p>
 
 <table>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/0.3.1/net-menu.png" alt="The AvalonOS network menu with buttons for Edit connections, Bluetooth, Wifi, VPN, Copy IPv4, nmtui and Disconnect." width="380"><br>
+      <img src="docs/screenshots/0.3.2/net-menu.png" alt="The AvalonOS network menu with buttons for Edit connections, Bluetooth, Wifi, VPN, Email Alerts, Copy IPv4, nmtui and Disconnect." width="380"><br>
       <sub>The network menu</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/0.3.1/monitor-menu.png" alt="The AvalonOS monitor menu for one display, with mode, scale, rotation and position controls and a Save as kanshi profile button." width="380"><br>
+      <img src="docs/screenshots/0.3.2/monitor-menu.png" alt="The AvalonOS monitor menu, with mode, scale, rotation and position controls and a Save as kanshi profile button." width="380"><br>
       <sub>The monitor menu (Super+P)</sub>
     </td>
   </tr>
 </table>
 
-<p align="center">
-  <img src="docs/screenshots/0.3.1/update-center.png" alt="The AvalonOS Update Center in a terminal window, with System and Flatpak tabs, an empty package list and key hints along the bottom." width="820">
-  <br>
-  <sub>The Update Center. Space selects, u updates, q quits.</sub>
-</p>
-
 <table>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/0.3.1/nightlight-off.png" alt="The AvalonOS desktop with night light off. The moon button in the top bar is pale." width="380"><br>
-      <sub>Night light off</sub>
+      <img src="docs/screenshots/0.3.2/email-alerts-top.png" alt="The AvalonOS Email Alerts page, with fields for an alert address, relay host, port 587, Public CA (default) and empty optional username and password." width="380"><br>
+      <sub>Email Alerts: address, relay, port and Public CA (default)</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/0.3.1/nightlight-on.png" alt="The AvalonOS desktop with night light on. The moon button in the top bar is green." width="380"><br>
-      <sub>Night light on</sub>
+      <img src="docs/screenshots/0.3.2/email-alerts-bottom.png" alt="The lower part of the AvalonOS Email Alerts page, with empty optional username and password fields and buttons for Save, Send test email and Clear." width="380"><br>
+      <sub>Save, Send test email and Clear</sub>
     </td>
   </tr>
 </table>
 
 <p align="center">
-  <img src="docs/screenshots/0.3.0/firstboot-create-user.png" alt="The AvalonOS first-boot screen, Create your user, with fields for username, password, root password (leave empty to keep root locked) and GRUB password." width="820">
+  <img src="docs/screenshots/0.3.2/update-center.png" alt="The AvalonOS Update Center in a terminal window titled Alacritty, with System and Flatpak tabs, an empty package list, 0 updates and key hints along the bottom." width="820">
   <br>
-  <sub>First boot: one form for your user, an optional root password and the GRUB password.</sub>
+  <sub>The Update Center. Space selects, u updates, q quits.</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/installer-disk-picker.png" alt="Installer disk picker listing /dev/vda, a 25 GiB virtio disk." width="820">
+  <img src="docs/screenshots/0.3.2/nightlight-on.png" alt="The AvalonOS desktop with night light on. The moon button in the top bar is green." width="820">
   <br>
-  <sub>The installer disk picker. The chosen disk is erased completely; other disks are not touched.</sub>
+  <sub>Night light on. The moon button in the top bar is green.</sub>
 </p>
-
-<sub>These screenshots come from a virtual machine, which is why the monitor menu lists a QEMU display.</sub>
-
-<!-- PLACEHOLDER: first-login CIS report screenshot (~/AvalonOS-CIS-report.html opened in a browser). -->
-<!-- PLACEHOLDER: screen-recording capture. None exists as an image yet. -->
 
 ## Get it
 
@@ -199,8 +201,10 @@ The image is a remaster of the Fedora 44 Everything netinst ISO. How to
 write it to a USB stick (BIOS and UEFI), first login, and
 troubleshooting are in [How-to-Install.md](How-to-Install.md).
 
-Already running AvalonOS? Updates come from AvalonOS's own signed DNF
-repository; see [Updates.md](docs/avalonos-docs-vault/Updates.md).
+Updates are installed through the Update Center (or `sudo dnf upgrade`);
+see [Updates.md](docs/avalonos-docs-vault/Updates.md). At the end of
+first boot, AvalonOS runs one package upgrade and reboots. There is no
+recurring automatic update service.
 
 ### Before you install
 
@@ -279,14 +283,16 @@ repository; see [Updates.md](docs/avalonos-docs-vault/Updates.md).
 
 **Layout and base**
 
-- GPT disk, LVM, XFS on every volume, no LUKS, swap on zram only.
-  XFS volumes can grow but cannot shrink. See
+- GPT disk, LVM, EXT4 on every volume, no LUKS, swap on zram only.
+  The EFI partition stays FAT. EXT4 volumes can grow online; shrink
+  them only offline. See
   [Partitions.md](docs/avalonos-docs-vault/Partitions.md).
 - Official Fedora packages, with RPM Fusion used only for the NVIDIA
   driver (`akmod-nvidia`).
 - When a network route is up on first boot, Flathub is added and
-  Obsidian is installed. An offline install still reaches login and
-  gets Obsidian later.
+  Obsidian (`md.obsidian.Obsidian`) and Zen Browser
+  (`app.zen_browser.zen`) are installed. An offline install still
+  reaches login; both installs retry later.
 
 </details>
 
@@ -316,7 +322,7 @@ AvalonOS is licensed under the [Apache License 2.0](LICENSE).
   [Root-account.md](docs/avalonos-docs-vault/Root-account.md) and
   [Resizing-partitions.md](docs/avalonos-docs-vault/Resizing-partitions.md)
 - [docs/iso.md](docs/iso.md) — installer ISO, signature checks, and rebuilds
-- [docs/decisions/](docs/decisions/) — design decisions (including niri and the first-boot Obsidian exception)
+- [docs/decisions/](docs/decisions/) — design decisions (including niri and the first-boot Flathub exception for Obsidian and Zen)
 - [docs/hardware.md](docs/hardware.md) — reference laptop used in development, not a minimum-spec list
 
 This repository is the source for the netinst installer ISO. Rebuild
