@@ -186,4 +186,18 @@ Changes are temporary until saved. Do not also enable Fedora's
 
 New ext4 filesystems use `noatime,commit=30`, alongside the CIS mount options. After a crash or power loss, up to about 30 seconds of recent writes, including audit and log records, may be lost. Applications can use `fsync` for durability. Administrators who need stronger audit durability can set `flush = sync` or `flush = data` in `/etc/audit/auditd.conf`.
 
-After manually running `dracut`, `grub2-mkconfig`, `grubby`, or `akmods-run`, review the changes and run `sudo /usr/libexec/avalonos/boot-baseline rebaseline` before rebooting.
+After manually running `dracut`, `grub2-mkconfig`, `grubby`, or `akmods-run`,
+run the following before rebooting:
+
+```sh
+sudo /usr/libexec/avalonos/hardening-recovery rebaseline
+```
+
+The command requires effective root privileges, verifies the RPM packages and
+requires an existing baseline. Review the displayed differences and type
+`REBASELINE` only if you trust the current files. This command-line path does
+not invoke PAM; sudo may require authentication. Rebaselining re-trusts current
+boot files; it does not restore a known-good image. The interactive recovery
+unit instead asks for a root or wheel account and password through PAM after
+review. For offline rescue, see the boot integrity recovery guide; its ISO
+rescue chroot route is untested end to end and QA must test it once.
