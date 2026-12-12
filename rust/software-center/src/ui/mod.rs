@@ -104,7 +104,7 @@ impl App {
                 if keys.is_empty() { self.set_status("Select updates first."); }
                 else { self.busy = true; return if self.tab == Tab::System { Effect::PreviewSelected(keys) } else { Effect::UpdateFlatpak(keys) }; }
             },
-            Event::Full if !self.busy && !self.loading && !self.closing => { self.confirm_cancel = false; self.screen = Screen::ConfirmFull; },
+            Event::Full if !self.busy && !self.loading && !self.closing => { self.confirm_cancel = true; self.screen = Screen::ConfirmFull; },
             Event::Refresh if !self.busy && !self.loading && !self.closing => { self.loading = true; return Effect::Refresh; },
             Event::Quit if !self.closing => { self.closing = true; return Effect::Quit; },
             _ => {}
@@ -127,7 +127,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, foreground: Color, background: Col
     let base = Style::default().fg(foreground).bg(background);
     frame.render_widget(Block::default().style(base), area);
     let chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(1), Constraint::Length(if app.restart.is_empty() { 0 } else { 1 }), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).split(area);
-    frame.render_widget(Paragraph::new("AvalonOS Update Center").style(base.fg(primary).add_modifier(Modifier::BOLD)), chunks[0]);
+    frame.render_widget(Paragraph::new("AvalonOS Software Center").style(base.fg(primary).add_modifier(Modifier::BOLD)), chunks[0]);
     frame.render_widget(Paragraph::new(single_line(&app.restart)).style(base.fg(accent)), chunks[1]);
     frame.render_widget(Paragraph::new(if app.tab == Tab::System { "[System]  Flatpak" } else { "System  [Flatpak]" }).style(base), chunks[2]);
     let selected = if app.tab == Tab::System { &app.selected } else { &app.flatpak_selected };
@@ -233,6 +233,8 @@ mod tests {
         assert_eq!(app.event(Event::Update), Effect::PreviewSelected(vec!["a".into(), "z".into()]));
         assert_eq!(app.event(Event::Refresh), Effect::None);
         app.screen = Screen::Preview(Preview::default());
+        app.confirm_cancel = true;
+        app.event(Event::Tab);
         assert_eq!(app.event(Event::Accept), Effect::CommitPreview);
         app.busy = false;
         app.event(Event::Full);
@@ -240,7 +242,24 @@ mod tests {
         app.event(Event::Cancel);
         assert!(matches!(app.screen, Screen::Main));
         app.event(Event::Full);
+        app.event(Event::Tab);
         assert_eq!(app.event(Event::Accept), Effect::PreviewFull);
+    }
+    #[test]
+    fn review_defaults_to_cancel_and_requires_explicit_selection() {
+        let mut app = App::default();
+        app.event(Event::Full);
+        assert!(app.confirm_cancel);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| draw(f, &app, Color::White, Color::Black, Color::Cyan, Color::Green)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("Cancel selected"));
+        assert_eq!(app.event(Event::Accept), Effect::None);
+        assert!(matches!(app.screen, Screen::Main));
+        app.screen = Screen::Preview(Preview::default());
+        app.confirm_cancel = true;
+        assert_eq!(app.event(Event::Accept), Effect::CancelPreview);
     }
     #[test]
     fn flatpak_selection_and_update_are_independent() {

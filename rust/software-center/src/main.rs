@@ -107,7 +107,7 @@ fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
         Reply::Info(body) => if matches!(app.screen, Screen::Info(_)) { app.screen = Screen::Info(body); },
         Reply::Preview(preview) => {
             if !preview.ok { app.busy = false; let details = preview.problems.iter().take(3).cloned().collect::<Vec<_>>(); app.set_status(&format!("Dependency resolution failed.{}", if details.is_empty() { String::new() } else { format!(" — {}", details.join("; ")) })); }
-            else { app.scroll = 0; app.confirm_cancel = false; app.screen = Screen::Preview(ui::worker::display_preview(preview)); }
+            else { app.scroll = 0; app.confirm_cancel = true; app.screen = Screen::Preview(ui::worker::display_preview(preview)); }
         },
         Reply::Finished(message) => { app.busy = false; app.progress = Some(0.0); app.set_status(&message); },
         Reply::RpmDone(rows, advisory) => { app.selected.clear(); app.advisory_error = advisory; app.replace_rpm(rows); },
@@ -311,6 +311,7 @@ mod pilot_parity {
         assert!(h.screen().contains("2 selected"));
         h.preview();
         assert!(h.screen().contains("Transaction preview"));
+        h.press(Event::Tab);
         h.press(Event::Accept);
         h.finish();
         assert_eq!(h.app.rpm.len(), 3);
@@ -331,6 +332,7 @@ mod pilot_parity {
         h.press(Event::Cancel);
         assert!(matches!(h.app.screen, Screen::Main));
         h.press(Event::Full);
+        h.press(Event::Tab);
         h.press(Event::Accept);
         h.until(|r| matches!(r, Reply::Preview(_)));
         assert!(h.screen().contains("Transaction preview"));
@@ -339,8 +341,10 @@ mod pilot_parity {
         assert!(h.screen().contains("Transaction cancelled."));
         assert_eq!(h.app.rpm.len(), 5);
         h.press(Event::Full);
+        h.press(Event::Tab);
         h.press(Event::Accept);
         h.until(|r| matches!(r, Reply::Preview(_)));
+        h.press(Event::Tab);
         h.press(Event::Accept);
         h.finish();
         assert_eq!(h.app.rpm.len(), 0);
@@ -367,6 +371,7 @@ mod pilot_parity {
         let mut h = Harness::new(fake);
         h.press(Event::Space);
         h.preview();
+        h.press(Event::Tab);
         h.press(Event::Accept);
         h.finish();
         assert!(h.screen().contains("Not authorized"));
@@ -407,6 +412,7 @@ mod pilot_parity {
         let mut h = Harness::new(fake);
         h.press(Event::All);
         h.preview();
+        h.press(Event::Tab);
         h.press(Event::Accept);
         h.finish();
         let text = h.screen();
@@ -597,6 +603,7 @@ mod worker_call_parity {
         let effect = app.event(Event::Update);
         dispatch(effect, &mut app, &worker);
         wait(&worker, &mut app, |r| matches!(r, Reply::Preview(_)));
+        app.event(Event::Tab);
         let effect = app.event(Event::Accept);
         dispatch(effect, &mut app, &worker);
         wait(&worker, &mut app, |r| matches!(r, Reply::Finished(_)));
@@ -607,6 +614,7 @@ mod worker_call_parity {
         app.event(Event::Cancel);
         let effect = app.event(Event::Full);
         dispatch(effect, &mut app, &worker);
+        app.event(Event::Tab);
         let effect = app.event(Event::Accept);
         dispatch(effect, &mut app, &worker);
         wait(&worker, &mut app, |r| matches!(r, Reply::Preview(_)));
@@ -670,6 +678,7 @@ mod restart_notification_parity {
             apply_reply(&mut app, reply, &None);
             if done { break; }
         }
+        app.event(Event::Tab);
         let effect = app.event(Event::Accept);
         dispatch(effect, &mut app, &worker);
         loop {

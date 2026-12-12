@@ -28,5 +28,5 @@ pub fn check_restart() -> RestartStatus {
     }
 }
 pub fn notify_reboot(_status: &RestartStatus) {
-    let _ = Command::new(hook("AVALONOS_NOTIFY_HELPER", "/usr/libexec/avalonos/update-center-notify")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = Command::new(hook("AVALONOS_NOTIFY_HELPER", "/usr/libexec/avalonos/update-center-notify")).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }

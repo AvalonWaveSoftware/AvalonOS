@@ -46,7 +46,7 @@ pub(crate) fn info_body(info: PackageInfo) -> String {
 }
 // GNU date uses the same local timezone convention as datetime.fromtimestamp.
 fn date(timestamp: i64) -> String {
-    if let Ok(out) = std::process::Command::new("/usr/bin/date").args(["-d", &format!("@{}", timestamp), "+%Y-%m-%d"]).output() {
+    if let Ok(out) = std::process::Command::new("/usr/bin/date").args(["-d", &format!("@{}", timestamp), "+%Y-%m-%d"]).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8").output() {
         if out.status.success() { return String::from_utf8_lossy(&out.stdout).trim().to_owned(); }
     }
     let days = timestamp.div_euclid(86400) + 719468;
