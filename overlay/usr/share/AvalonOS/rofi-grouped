@@ -288,13 +288,14 @@ def request_pane(pane: str, mode: str) -> bool:
     if not path:
         return False
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         return False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             return False
+        os.ftruncate(fd, 0)
         os.write(fd, f"{pane}\t{LABELS.get(mode, 'All')}\n".encode())
         return True
     finally:

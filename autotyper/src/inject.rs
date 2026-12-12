@@ -227,6 +227,18 @@ fn delays() -> (Duration, Duration) {
 static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
 
 struct SharedUinput(std::sync::MutexGuard<'static, Option<Device>>);
+impl Drop for SharedUinput {
+    fn drop(&mut self) {
+        if let Some(dev) = self.0.as_mut() {
+            for key in crate::keymap::keys() {
+                if dev.event(key, false).is_err() {
+                    *self.0 = None;
+                    break;
+                }
+            }
+        }
+    }
+}
 impl KeySink for SharedUinput {
     fn event(&mut self, key: u16, pressed: bool) -> io::Result<()> {
         let dev = self.0.as_mut().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
@@ -244,7 +256,15 @@ fn make_sink() -> io::Result<Box<dyn KeySink>> {
     if let Some(path) = session::test_sink() {
         return Ok(Box::new(FileSink::new(&path)?));
     }
-    let mut guard = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = match DEVICE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            *guard = None;
+            DEVICE.clear_poison();
+            guard
+        }
+    };
     if guard.is_none() {
         *guard = Some(Device::new()?);
     }
@@ -275,6 +295,9 @@ impl Drop for TypingGuard {
 fn type_run(bytes: &[u8], ctx: &Ctx, checker: &mut Checker, peer: &Peer, start: &SessionState) -> io::Result<&'static [u8]> {
     // 0.3.1: CRLF, trailing newline (never Enter), browser punctuation.
     let (text, _skipped) = normalize::normalize(bytes);
+    if text.is_empty() {
+        return Ok(b"OK\n");
+    }
     // 0.3.1: never type while Ctrl/Shift/Alt/Super is physically held (the
     // user is often still holding Ctrl from Ctrl+1). Wait for the release, up
     // to MOD_WAIT; still held -> HELD and nothing is typed. Keyboard state that
@@ -306,9 +329,6 @@ fn type_run(bytes: &[u8], ctx: &Ctx, checker: &mut Checker, peer: &Peer, start: 
         eprintln!("keyboard state unavailable");
         return Ok(b"REFUSED\n");
     };
-    if text.is_empty() {
-        return Ok(b"OK\n");
-    }
     let mut sink = make_sink()?;
     let (initial, per_key) = delays();
     let mut aborted = false;

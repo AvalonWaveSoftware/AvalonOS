@@ -15,6 +15,15 @@ def check(name, ok):
     print(('PASS' if ok else 'FAIL') + ': ' + name)
     if not ok: failures.append(name)
 failures = []
+modifiers = (root / 'autotyper/src/modifiers.rs').read_text()
+def no_event_reads(source):
+    # Modifier monitoring may query state with ioctl, but must never consume events.
+    code = re.sub(r'//[^\n]*', '', source)
+    code = re.sub(r'\.read\s*\(\s*(?:true|false)\s*\)', '', code)
+    return not re.search(r'\.\s*(?:read(?:_exact|_to_end|_to_string)?|recv(?:_from)?)\s*\(', code) and not re.search(r'\b(?:read|recv|recvfrom)\s*\(', code)
+check('modifier code never reads input events', no_event_reads(modifiers))
+check('modifier read gate negative control', not no_event_reads(modifiers + '\nfd.read(&mut buf);'))
+check('evdev capability documented', 'DeviceAllow=char-input r' in (data / 'avalonos-autotyper-inject.service').read_text())
 check('unit hardening', unit_ok(unit))
 check('unit binding negative control', not unit_ok(unit.replace('BindsTo=niri.service', '')))
 check('unit negative control', not unit_ok(unit + '\n[Install]\nWantedBy=default.target\n'))
