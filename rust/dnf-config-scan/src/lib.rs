@@ -9,6 +9,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod inventory;
+
 pub type Config = BTreeMap<String, String>;
 pub type Repos = BTreeMap<String, Config>;
 const MAX_LINES: usize = 100_000;
@@ -222,10 +224,21 @@ pub fn scan_with(runner: &dyn Runner, root: &Path) -> Report {
             let main = runner.run(&["--dump-main-config"])?;
             let repos = runner.run(&["--dump-repo-config=*"])?;
             let ids = runner.run(&["repo", "list", "--all", "--json"])?;
+            let provenance = inventory::inventory(root).map_err(|e| e.to_string())?;
             let main_after = runner.run(&["--dump-main-config"])?;
             let repos_after = runner.run(&["--dump-repo-config=*"])?;
             if main == main_after && repos == repos_after {
-                return Ok(check(&parse_main(&main).map_err(str::to_owned)?, &parse_repos(&repos).map_err(str::to_owned)?, &parse_inventory(&ids).map_err(str::to_owned)?, &policy));
+                let mut findings = check(&parse_main(&main).map_err(str::to_owned)?, &parse_repos(&repos).map_err(str::to_owned)?, &parse_inventory(&ids).map_err(str::to_owned)?, &policy);
+                findings.extend(provenance.into_iter().map(|f| Finding {
+                    id: f.id,
+                    severity: match f.severity {
+                        inventory::Severity::Ok => "OK",
+                        inventory::Severity::Warn => "WARN",
+                        inventory::Severity::Fail => "FAIL",
+                    },
+                    file: f.file, key: f.key, expected: f.expected, actual: f.actual,
+                }));
+                return Ok(findings);
             }
         }
         Err("unstable configuration".into())
@@ -308,6 +321,36 @@ mod tests {
         std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
         let fake = Changing { calls: std::cell::Cell::new(0), always: false }; assert_eq!(scan_with(&fake, &dir).result, "OK"); assert_eq!(fake.calls.get(), 10);
         let fake = Changing { calls: std::cell::Cell::new(0), always: true }; assert_eq!(scan_with(&fake, &dir).result, "FAIL"); assert_eq!(fake.calls.get(), 10);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test] fn inventory_findings_and_errors_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dnf-scan-inventory-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
+        std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        let repos = dir.join("etc/yum.repos.d");
+        let overrides = dir.join("etc/dnf/repos.override.d");
+        std::fs::create_dir_all(&repos).expect("repos directory");
+        std::fs::create_dir_all(&overrides).expect("override directory");
+        std::fs::write(repos.join("a.repo"), "[fedora]\n").expect("repo");
+        std::fs::write(repos.join("b.repo"), "[fedora]\n").expect("duplicate");
+        std::fs::write(overrides.join("other.repo"), "[missing]\ngpgcheck=0\n").expect("override");
+        let fake = Fake { calls: std::cell::Cell::new(0), fail: false };
+        let report = scan_with(&fake, &dir);
+        assert_eq!(report.exit_code(), 2);
+        assert!(report.findings.iter().any(|f| f.id == "fedora" && f.key == "id" && f.severity == "FAIL" && f.file.ends_with("b.repo")));
+        assert!(report.findings.iter().any(|f| f.id == "missing" && f.key == "gpgcheck" && f.severity == "WARN"));
+        std::fs::remove_file(repos.join("b.repo")).expect("remove duplicate");
+        std::fs::set_permissions(repos.join("a.repo"), std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        let report = scan_with(&fake, &dir);
+        assert!(report.findings.iter().any(|f| f.key == "mode" && f.severity == "FAIL"));
+        std::fs::write(repos.join("a.repo"), "[invalid id]\n").expect("invalid repo");
+        let failed = Fake { calls: std::cell::Cell::new(0), fail: false };
+        let report = scan_with(&failed, &dir);
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(failed.calls.get(), 3); // inventory failed before either after-dump
+        assert!(report.findings.iter().any(|f| f.id == "scan" && f.severity == "FAIL"));
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

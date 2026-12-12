@@ -1,11 +1,9 @@
-//! Static provenance and repository inventory. Integration supplies nix and tempfile.
+//! Static provenance and repository inventory.
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use nix::fcntl::{open, OFlag};
-use nix::sys::stat::{fstat, Mode, SFlag};
 
 const DIRS: [(&str, Kind); 7] = [
     ("etc/yum.repos.d", Kind::Repo), ("etc/distro.repos.d", Kind::Repo),
@@ -84,14 +82,14 @@ fn inventory_uid(root: &Path, uid: u32) -> Result<Vec<Finding>, InvError> {
             }
             target
         } else { path.clone() };
-        let fd = open(target.as_path(), OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK, Mode::empty()).map_err(|e| error("open inventory file", e))?;
-        let st = fstat(&fd).map_err(|e| error("fstat inventory file", e))?;
-        if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG { return Err(InvError("inventory entry is not a regular file".into())); }
-        if st.st_uid != uid { finding(&mut out, "provenance", Severity::Fail, &path, "owner", "root", "wrong owner"); }
-        if st.st_mode & 0o022 != 0 { finding(&mut out, "provenance", Severity::Fail, &path, "mode", "not group/world writable", "writable"); }
-        if st.st_size < 0 || st.st_size as u64 > MAX_BYTES { return Err(InvError("file size limit".into())); }
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(&target).map_err(|e| error("open inventory file", e))?;
+        let st = file.metadata().map_err(|e| error("fstat inventory file", e))?;
+        if !st.is_file() { return Err(InvError("inventory entry is not a regular file".into())); }
+        if st.uid() != uid { finding(&mut out, "provenance", Severity::Fail, &path, "owner", "root", "wrong owner"); }
+        if st.mode() & 0o022 != 0 { finding(&mut out, "provenance", Severity::Fail, &path, "mode", "not group/world writable", "writable"); }
+        if st.len() > MAX_BYTES { return Err(InvError("file size limit".into())); }
         let mut bytes = Vec::new();
-        File::from(fd).take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| error("read inventory file", e))?;
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| error("read inventory file", e))?;
         if bytes.len() as u64 > MAX_BYTES { return Err(InvError("file size limit".into())); }
         let text = std::str::from_utf8(&bytes).map_err(|e| error("invalid UTF-8", e))?;
         if kind == Kind::Main { continue; }
@@ -133,13 +131,32 @@ fn inventory_uid(root: &Path, uid: u32) -> Result<Vec<Finding>, InvError> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
-    use tempfile::TempDir;
+    // This crate has no tempfile dev-dependency; create isolated, exclusively
+    // named directories and remove them when each test finishes.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> io::Result<Self> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            for _ in 0..1000 {
+                let path = std::env::temp_dir().join(format!("dnf-inventory-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "temporary directory limit"))
+        }
+        fn path(&self) -> &Path { &self.0 }
+    }
+    impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
     fn put(root: &Path, name: &str, data: &str) {
         let path = root.join(name);
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(path, data).expect("write");
     }
-    fn scan(root: &Path) -> Vec<Finding> { inventory_uid(root, nix::unistd::Uid::current().as_raw()).expect("scan") }
+    fn scan(root: &Path) -> Vec<Finding> { inventory_uid(root, fs::metadata(root).expect("root metadata").uid()).expect("scan") }
     #[test]
     fn duplicate_overrides_and_hidden_files() {
         let t = TempDir::new().expect("temp"); let r = t.path();
@@ -166,19 +183,19 @@ mod tests {
         assert!(f.iter().any(|x| x.key == "mode" && x.severity == Severity::Fail));
         assert!(f.iter().any(|x| x.key == "symlink" && x.severity == Severity::Warn));
         assert!(f.iter().any(|x| x.key == "symlink" && x.severity == Severity::Fail));
-        let wrong = nix::unistd::Uid::current().as_raw().wrapping_add(1);
+        let wrong = fs::metadata(r).expect("root metadata").uid().wrapping_add(1);
         assert!(inventory_uid(r, wrong).expect("scan").iter().any(|x| x.key == "owner" && x.severity == Severity::Fail));
     }
     #[test]
     fn bounds_and_invalid_data_fail_closed() {
         let t = TempDir::new().expect("temp"); let r = t.path();
         put(r, "etc/dnf/dnf.conf", &"x".repeat(MAX_BYTES as usize + 1));
-        assert!(inventory_uid(r, nix::unistd::Uid::current().as_raw()).is_err());
+        assert!(inventory_uid(r, fs::metadata(r).expect("root metadata").uid()).is_err());
         fs::remove_file(r.join("etc/dnf/dnf.conf")).expect("remove");
         put(r, "etc/yum.repos.d/bad", "[invalid id]\n");
-        assert!(inventory_uid(r, nix::unistd::Uid::current().as_raw()).is_err());
+        assert!(inventory_uid(r, fs::metadata(r).expect("root metadata").uid()).is_err());
         fs::remove_file(r.join("etc/yum.repos.d/bad")).expect("remove");
         for n in 0..=MAX_FILES { put(r, &format!("etc/yum.repos.d/{n}"), ""); }
-        assert!(inventory_uid(r, nix::unistd::Uid::current().as_raw()).is_err());
+        assert!(inventory_uid(r, fs::metadata(r).expect("root metadata").uid()).is_err());
     }
 }
