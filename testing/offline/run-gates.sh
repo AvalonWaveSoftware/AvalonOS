@@ -71,6 +71,7 @@ run_gate firstboot-root-gate.sh "$root/testing/offline/firstboot-root-gate.sh"
 run_gate firstboot-root-gate-negative "$root/testing/offline/firstboot-root-gate.sh" --negative
 run_gate ipsec-default-gate.sh "$root/testing/offline/ipsec-default-gate.sh"
 run_gate ipsec-default-gate-negative "$root/testing/offline/ipsec-default-gate.sh" --negative
+run_gate integrity-migrate-test.sh bash "$root/testing/offline/integrity-migrate-test.sh" "$root"
 run_gate docs-vault-test.sh bash "$root/testing/offline/docs-vault-test.sh"
 # 0.3.2: first-boot Flathub installs (Obsidian, ADR 0021; Zen, ADR 0022) and the Firefox retirement.
 run_gate flathub-obsidian-test.sh bash "$root/testing/offline/flathub-obsidian-test.sh"

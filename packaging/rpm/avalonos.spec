@@ -492,7 +492,22 @@ systemctl --global preset avalonos-polkit-agent.service >/dev/null 2>&1 || :
 
 %post integrity
 # Apply the preset on both fresh installs and upgrades from before this package.
-systemctl preset avalonos-hardening-verify.service avalonos-boot-baseline-init.service >/dev/null 2>&1 || :
+systemctl preset avalonos-hardening-verify.service avalonos-boot-baseline-init.service avalonos-integrity-migrate.service >/dev/null 2>&1 || :
+
+%posttrans integrity
+# Schedule migration only; the boot service establishes trust after the scan.
+if [ -e /var/lib/avalonos/user-ready ] && [ ! -e /var/lib/avalonos/hardening.ok ] && \
+   [ ! -e /var/lib/avalonos/boot-baseline.v1 ]; then
+    if [ -d /var/lib/avalonos ] && [ ! -L /var/lib/avalonos ] && \
+       [ ! -L /var/lib/avalonos/integrity-migrate ]; then
+        ( umask 077 && : > /var/lib/avalonos/integrity-migrate ) || \
+            echo "avalonos-integrity: failed to create migration stamp" >&2
+    else
+        echo "avalonos-integrity: unsafe migration stamp or state directory" >&2
+    fi
+fi
+echo "avalonos-integrity: upgrade migration evaluated" || :
+:
 
 %post greeter
 if getent passwd greetd >/dev/null; then
@@ -632,6 +647,7 @@ fi
 %files integrity
 %license LICENSE
 %{_unitdir}/avalonos-hardening-verify.service
+%{_unitdir}/avalonos-integrity-migrate.service
 %{_unitdir}/avalonos-hardening-recovery.service
 %{_unitdir}/avalonos-boot-baseline-init.service
 %dir %attr(0755,root,root) %{_unitdir}/akmods.service.d

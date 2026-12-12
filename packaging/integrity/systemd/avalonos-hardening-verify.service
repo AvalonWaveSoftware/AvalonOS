@@ -1,7 +1,7 @@
 [Unit]
 Description=AvalonOS pre-login hardening verification
 DefaultDependencies=no
-After=local-fs.target avalonos-audit-refresh.service systemd-tmpfiles-setup.service
+After=local-fs.target avalonos-audit-refresh.service systemd-tmpfiles-setup.service avalonos-integrity-migrate.service
 Before=systemd-user-sessions.service getty.target greetd.service display-manager.service
 OnFailure=avalonos-hardening-recovery.service
 

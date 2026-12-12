@@ -5,6 +5,16 @@ the integrity and hardening packages with RPM. If a recovery file has changed,
 reinstall the integrity packages from trusted media before proceeding.
 Configuration failures can be repaired once and checked again.
 
+## Upgrading from 0.3.x
+
+An upgrade with a ready user but no hardening marker or boot baseline schedules
+an integrity migration for the next boot, before login. It scans repository
+configuration, initializes the boot baseline, and writes the hardening marker
+only after both steps succeed. Under SP 800-193, this protects against blindly
+trusting a tampered repository configuration; verification continues on every
+boot to detect changes. If migration fails, hardening recovery takes over: repair
+the reported problem and use its rebaseline path to recover.
+
 ## Recovery paths
 
 There is no GRUB rescue entry. On a running system, run
