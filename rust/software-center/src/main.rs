@@ -1,7 +1,4 @@
-mod ui;
-// The UI is also compiled by the library, so give it the same crate-root
-// backend modules when it is compiled as part of this binary.
-use software_center::{backend, catalog, dnf5daemon, fake, flatpak, helper_client, inventory, palette, restart, sanitize};
+use software_center::ui;
 
 use std::{io::{self, stdout, Write}, panic::{self, AssertUnwindSafe}, sync::mpsc, thread, time::Duration};
 use crossterm::{cursor::{Hide, Show}, event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
@@ -199,6 +196,20 @@ mod tests {
     fn demo_tabs() -> TabApp {
         use ratatui::style::Color;
         TabApp::new(&ui::theme::Theme { fg: Color::White, bg: Color::Black, accent: Color::Cyan, primary: Color::Green, warning: None }, true)
+    }
+
+    #[test]
+    fn library_catalog_and_inventory_models_fit_tab_views() {
+        let mut tabs = demo_tabs();
+        let catalog = software_center::catalog::load_catalog(true);
+        tabs.categories.categories = software_center::catalog::categories_from(&catalog.apps);
+        tabs.browse.entries = catalog.apps.into_iter().map(|app| app.entry).collect();
+        tabs.installed.items = software_center::inventory::load_installed(true).items;
+        tabs.sources.sources = software_center::inventory::load_sources(true).sources;
+        assert!(!tabs.browse.entries.is_empty());
+        assert!(!tabs.categories.categories.is_empty());
+        assert!(!tabs.installed.items.is_empty());
+        assert!(!tabs.sources.sources.is_empty());
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn failure_message(message: &str, details: &[String]) -> String {
 pub fn display_preview(p: TransactionPreview) -> Preview {
     Preview { items: p.items.into_iter().map(|i| PreviewItem { object_type: i.object_type, action: i.action, name: i.name, evr: i.evr, arch: i.arch }).collect(), needs_confirm: p.needs_confirm, beyond_selection: p.beyond_selection }
 }
-pub(crate) fn info_body(info: PackageInfo) -> String {
+pub fn info_body(info: PackageInfo) -> String {
     let advisories = info.advisories.iter().map(|a| format!("• {}{} {} {}", if a.r#type == "security" { "SECURITY " } else { "" }, a.advisory_id, a.severity, a.title)).collect::<Vec<_>>();
     let mut changes = info.changelog.clone();
     changes.sort_by(|a,b| b.timestamp.cmp(&a.timestamp));
@@ -75,11 +75,11 @@ impl Worker {
         let handle = thread::spawn(move || run(rpm, flatpak, demo, commands, replies));
         Ok(Self { sender: tx, receiver: rx, thread: Some(handle) })
     }
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn with_fake(rpm: FakeBackend, flatpak: FakeFlatpakBackend) -> Self {
         Self::with_flatpak(rpm, Box::new(flatpak))
     }
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn with_flatpak(rpm: FakeBackend, flatpak: Box<dyn FlatpakBackend + Send>) -> Self {
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
@@ -258,8 +258,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[doc(hidden)]
+pub mod test_support {
     //! Recording adapter for asserting worker calls and thread ownership.
     use super::*;
     use std::sync::{Arc, Mutex};
@@ -276,7 +276,7 @@ pub(crate) mod test_support {
     }
     impl RecordingBackend {
         fn record(&self, name: &str, keys: &[String]) {
-            self.trace.lock().unwrap().calls.push((name.into(), keys.to_vec(), thread::current().id()));
+            self.trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).calls.push((name.into(), keys.to_vec(), thread::current().id()));
         }
     }
     impl Backend for RecordingBackend {
@@ -290,7 +290,7 @@ pub(crate) mod test_support {
         fn preview_full_update(&mut self) -> Result<TransactionPreview> { self.record("preview_full_update", &[]); self.inner.preview_full_update() }
         fn commit_preview(&mut self, p: Option<&mut Progress<'_>>) -> Result<TransactionResult> { self.record("commit_preview", &[]); self.inner.commit_preview(p) }
         fn cancel_preview(&mut self) { self.record("cancel_preview", &[]); self.inner.cancel_preview(); }
-        fn close(&mut self) { self.record("close", &[]); self.inner.close(); self.trace.lock().unwrap().closed = true; }
+        fn close(&mut self) { self.record("close", &[]); self.inner.close(); self.trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).closed = true; }
     }
     struct RecordingFlatpak {
         inner: FakeFlatpakBackend,
@@ -298,11 +298,11 @@ pub(crate) mod test_support {
     }
     impl FlatpakBackend for RecordingFlatpak {
         fn list_updates(&mut self) -> Result<Vec<FlatpakUpdate>> {
-            self.trace.lock().unwrap().calls.push(("flatpak_list_updates".into(), vec![], thread::current().id()));
+            self.trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).calls.push(("flatpak_list_updates".into(), vec![], thread::current().id()));
             self.inner.list_updates()
         }
         fn update(&mut self, keys: &[String], progress: Option<&mut Progress<'_>>) -> Result<TransactionResult> {
-            self.trace.lock().unwrap().calls.push(("flatpak_update".into(), keys.to_vec(), thread::current().id()));
+            self.trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).calls.push(("flatpak_update".into(), keys.to_vec(), thread::current().id()));
             self.inner.update(keys, progress)
         }
     }
