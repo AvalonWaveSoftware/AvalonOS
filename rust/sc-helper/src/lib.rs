@@ -2,7 +2,7 @@
 //! until their required trust checks are implemented.
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
-use unicode_normalization::UnicodeNormalization;
+mod confusables;
 mod readonly;
 
 const MAX_REQUEST: u64 = 4 * 1024 * 1024;
@@ -53,17 +53,28 @@ pub fn valid_names(names: &[String]) -> bool {
     true
 }
 
-/// Conservative display-name check; not a complete Unicode confusable implementation.
+/// Refuse display names confusable with built-in sources.
 pub fn valid_source_name(name: &str) -> bool {
     let count = name.chars().count();
     if count == 0 || count > 80 || name.chars().any(|c| c.is_control() || c == '$' || matches!(c as u32, 0x00ad | 0x0600..=0x0605 | 0x061c | 0x06dd | 0x070f | 0x0890..=0x0891 | 0x08e2 | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f)) { return false; }
-    let folded: String = name.nfkc().flat_map(char::to_lowercase).map(|c| match c {
-        'а' | 'α' => 'a', 'е' | 'ε' => 'e', 'о' | 'ο' => 'o', 'р' | 'ρ' => 'p',
-        'с' => 'c', 'х' | 'χ' => 'x', 'у' | 'υ' => 'y', 'і' | 'ι' => 'i',
-        'к' | 'κ' => 'k', 'м' | 'μ' => 'm', 'т' | 'τ' => 't', 'в' | 'β' => 'b',
-        'н' | 'η' => 'h', _ => c,
-    }).collect();
-    !["fedora", "avalonos", "flathub", "rpm fusion"].contains(&folded.as_str())
+    let folded = confusables::skeleton(&confusables::casefold(name));
+    // Some uppercase prototypes (such as Greek digamma) lose their ASCII
+    // mapping when case-folded first. Check their original skeleton as well.
+    let original = confusables::skeleton(&confusables::casefold(&confusables::skeleton(name)));
+    // U+1959 resembles ASCII u but is not in Unicode 17's confusables data.
+    let tai_le: String = name.chars().map(|c| if c == '\u{1959}' { 'u' } else { c }).collect();
+    let tai_le = confusables::skeleton(&confusables::casefold(&tai_le));
+    let compact = |s: &str| s.chars().filter(|&c| c != ' ').collect::<String>();
+    let folded_compact = compact(&folded);
+    let original_compact = compact(&original);
+    let tai_le_compact = compact(&tai_le);
+    !["Fedora", "AvalonOS", "Flathub", "RPM Fusion"].iter().any(|builtin| {
+        let protected = confusables::skeleton(&confusables::casefold(builtin));
+        let protected_compact = compact(&protected);
+        folded == protected || folded_compact == protected_compact ||
+            original == protected || original_compact == protected_compact ||
+            tai_le == protected || tai_le_compact == protected_compact
+    })
 }
 
 fn result<T: serde::Serialize>(ok: bool, code: &str, detail: T) -> bool {
@@ -133,8 +144,12 @@ mod tests {
         assert!(!valid_names(&vec!["x".into(); 201]));
     }
     #[test] fn protected_names() {
-        for s in ["Fedora", "Ｆｅｄｏｒａ", "Fedоra", "bad\u{202e}name", "bad$name"] { assert!(!valid_source_name(s)); }
-        assert!(valid_source_name("Example source"));
+        for s in ["Fedora", "Ｆｅｄｏｒａ", "Fedоra", "FEDORA", "F℮dora", "𝐅𝐞𝐝𝐨𝐫𝐚", "Ϝedora", "R P M Fusion", "RPMFusion", "Flathᥙb", "AvaIonOS", "bad\u{202e}name", "bad$name", "bad\nname"] {
+            assert!(!valid_source_name(s), "accepted {s:?}");
+        }
+        for s in ["Example source", "Fedora Tools Mirror"] {
+            assert!(valid_source_name(s), "rejected {s:?}");
+        }
     }
     #[test] fn strict_empty_schema() {
         assert!(serde_json::from_str::<EmptyRequest>("{}").is_ok());
