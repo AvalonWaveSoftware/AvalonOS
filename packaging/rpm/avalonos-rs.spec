@@ -53,7 +53,9 @@ cd rust
 
 %build
 cd rust
-%cargo_build --workspace --bins
+# Use Cargo directly: the parameterized %%cargo_build macro does not accept
+# Cargo long options. Keep its common options and rpm profile for target/rpm.
+%{__cargo} build %{__cargo_common_opts} --profile rpm --workspace --bins
 %{cargo_license_summary}
 # The macro prints the absolute build directory of each workspace crate as
 # "( OR tmp OR dir OR crate)" (it turns the slashes into " OR "), so the file
