@@ -13,8 +13,9 @@ WORK=$(mktemp -d /tmp/avalonos-e2e.XXXXXXXX) || exit 1
 trap 'rm -rf -- "$WORK"' EXIT
 pass=0; fail=0
 wait_until() {
-    local n
-    for ((n=0; n<15; n++)); do
+    local n limit=15
+    if [ "$1" = --timeout ]; then limit=$2; shift 2; fi
+    for ((n=0; n<limit; n++)); do
         "$@" && return 0
         sleep 1
     done
@@ -31,9 +32,15 @@ rpm -q postfix cyrus-sasl-plain avalonos-cis polkit openssl
 NVR=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' avalonos-cis) || exit 1
 ck "helper, polkit action and rule installed by avalonos-cis" 'owners=$(rpm -qf --qf "%{NAME}-%{VERSION}-%{RELEASE}\n" "$H" /usr/share/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy /usr/share/polkit-1/rules.d/50-avalonos-email-alerts.rules) && [ "$owners" = "$(printf "%s\n%s\n%s" "$NVR" "$NVR" "$NVR")" ]' 
 ck "helper mode 0755 root" 'test "$(stat -c %a:%U $H)" = 755:root'
-mkdir -p /run/dbus || exit 1; dbus-daemon --system --fork >/dev/null 2>&1 || exit 1; /usr/lib/polkit-1/polkitd --no-debug >/dev/null 2>&1 &
-polkit_ready() { pkaction --action-id com.avalonwave.avalonos.email-alerts >/dev/null 2>&1; }
-wait_until polkit_ready || { echo "polkit did not start" >&2; exit 1; }
+mkdir -p /run/dbus || exit 1; dbus-daemon --system --fork >/dev/null 2>&1 || exit 1; /usr/lib/polkit-1/polkitd --no-debug >"$WORK/polkitd.log" 2>&1 &
+polkit_has_owner() {
+    dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.PolicyKit1 2>/dev/null | grep -q "boolean true"
+}
+if ! wait_until --timeout 20 polkit_has_owner || ! pkaction --action-id com.avalonwave.avalonos.email-alerts >/dev/null 2>&1; then
+    echo "polkit did not start" >&2
+    cat "$WORK/polkitd.log" >&2
+    exit 1
+fi
 ck "pkexec maps the helper to the action (pkaction)" 'pkaction --action-id com.avalonwave.avalonos.email-alerts --verbose | grep -q "org.freedesktop.policykit.exec.path -> /usr/libexec/avalonos/email-alerts-helper" && pkaction --action-id com.avalonwave.avalonos.email-alerts --verbose | grep -q "implicit active: *auth_admin$"'
 # ---- test CA and relay certificate (container only) ----
 C=$WORK/ca; mkdir -p "$C" && cd "$C" || exit 1
