@@ -13,6 +13,7 @@ mod inventory;
 
 pub type Config = BTreeMap<String, String>;
 pub type Repos = BTreeMap<String, Config>;
+const FEDORA_RELEASE: u32 = 44;
 const MAX_LINES: usize = 100_000;
 const MAX_LINE: usize = 65_536;
 const MANAGED_EXCLUDES: &str = "avalonos-*,kernel,kernel-*,glibc,glibc-*,systemd,systemd-*,sudo,openssl,openssl-*,polkit,polkit-*,pam,rpm,rpm-*,dnf,dnf5,dnf5-*,libdnf5,libdnf5-*,shim-*,grub2-*,selinux-policy,selinux-policy-*,flatpak,flatpak-*,greetd,bash,coreutils,filesystem,setup";
@@ -120,11 +121,25 @@ pub fn check(main: &Config, repos: &Repos, inventory: &BTreeMap<String, bool>, p
         if enabled != Some(true) { continue; }
         for key in ["gpgcheck", "sslverify"] { if flag(repo.get(key)) != Some(true) { finding(&mut out, id, "FAIL", key, "1", "invalid or missing"); } }
         for key in ["baseurl", "metalink", "mirrorlist"] {
-            match repo.get(key) { Some(v) if v.split_ascii_whitespace().all(https) => (), _ => finding(&mut out, id, "FAIL", key, "empty or HTTPS without credentials", "invalid or missing") }
+            match repo.get(key) { None if id == "fedora-cisco-openh264" && key == "mirrorlist" => (), Some(v) if v.split_ascii_whitespace().all(https) => (), _ => finding(&mut out, id, "FAIL", key, "empty or HTTPS without credentials", "invalid or missing") }
         }
         match repo.get("gpgkey") { Some(v) if !v.trim().is_empty() && v.split_ascii_whitespace().all(key_path) => (), _ => finding(&mut out, id, "FAIL", "gpgkey", "local RPM key path", "invalid or missing") }
         match flag(repo.get("repo_gpgcheck")) { Some(true) => finding(&mut out, id, "OK", "repo_gpgcheck", "1", "1"), Some(false) => finding(&mut out, id, "WARN", "repo_gpgcheck", "1", "0"), None => finding(&mut out, id, "FAIL", "repo_gpgcheck", "boolean", "invalid or missing") }
-        let builtin = matches!(id.as_str(), "fedora" | "updates" | "avalonos") || id.starts_with("rpmfusion-");
+        if id == "fedora-cisco-openh264" {
+            for key in ["baseurl", "mirrorlist"] {
+                if repo.get(key).map_or(key == "baseurl", |v| !v.is_empty()) {
+                    finding(&mut out, id, "FAIL", key, "empty", "invalid or missing");
+                }
+            }
+            let metalink = format!("https://mirrors.fedoraproject.org/metalink?repo=fedora-cisco-openh264-{FEDORA_RELEASE}&arch=x86_64");
+            let gpgkey = format!("file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-{FEDORA_RELEASE}-x86_64");
+            for (key, expected) in [("metalink", &metalink), ("gpgkey", &gpgkey)] {
+                if repo.get(key) != Some(expected) {
+                    finding(&mut out, id, "FAIL", key, "Fedora release value", "invalid or missing");
+                }
+            }
+        }
+        let builtin = matches!(id.as_str(), "fedora" | "updates" | "avalonos" | "fedora-cisco-openh264") || id.starts_with("rpmfusion-");
         if builtin {
             for key in ["excludepkgs", "includepkgs"] { if repo.get(key).is_none_or(|v| !v.is_empty()) { finding(&mut out, id, "FAIL", key, "empty", "invalid or missing"); } }
             for key in ["priority", "cost", "skip_if_unavailable"] { if repo.get(key).is_none() || repo.get(key) != policy.get(id).and_then(|p| p.get(key)) { finding(&mut out, id, "FAIL", key, "release policy", "invalid or missing"); } }
@@ -333,9 +348,61 @@ mod tests {
         let main = parse_main(include_str!("../tests/fixtures/f44-main.txt")).expect("F44 main");
         let repos = parse_repos(include_str!("../tests/fixtures/f44-repos.txt")).expect("F44 repos");
         let ids = parse_inventory(include_str!("../tests/fixtures/f44-ids.json")).expect("F44 inventory");
-        assert!(!main.is_empty());
-        assert!(!repos.is_empty());
-        assert!(!ids.is_empty());
+        let policy = shipped_policy();
+        let findings = check(&main, &repos, &ids, &policy);
+        assert!(findings.iter().all(|f| f.severity != "FAIL"), "{findings:?}");
+    }
+    // Read the literal entries written by the spec, rather than maintaining a second copy.
+    fn shipped_policy() -> Repos {
+        let spec = include_str!("../../../packaging/rpm/avalonos.spec");
+        let mut policy = Repos::new();
+        // Fedora's defaults from the policy generator; AvalonOS overrides skip in its template.
+        for (id, skip) in [("fedora", "0"), ("updates", "0"), ("avalonos", "1")] {
+            policy.insert(id.into(), Config::from([
+                ("priority".into(), "99".into()), ("cost".into(), "1000".into()),
+                ("skip_if_unavailable".into(), skip.into()),
+            ]));
+        }
+        for line in spec.lines().filter_map(|line| line.trim().strip_prefix("'fedora-cisco-openh264.")) {
+            let line = line.split_once('\'').expect("quoted policy line").0;
+            let line = format!("fedora-cisco-openh264.{line}");
+            let (name, value) = line.split_once('=').expect("policy assignment");
+            let (id, key) = name.rsplit_once('.').expect("policy key");
+            policy.entry(id.into()).or_default().insert(key.into(), value.into());
+        }
+        policy
+    }
+    #[test] fn cisco_repo_is_narrowly_allowed() {
+        let main = parse_main(include_str!("../tests/fixtures/f44-main.txt")).expect("main");
+        let repos = parse_repos(include_str!("../tests/fixtures/f44-repos.txt")).expect("repos");
+        let ids = parse_inventory(include_str!("../tests/fixtures/f44-ids.json")).expect("ids");
+        let policy = shipped_policy();
+        let id = "fedora-cisco-openh264";
+        assert!(check(&main, &repos, &ids, &policy).iter().all(|f| f.severity != "FAIL"));
+        assert!(check(&main, &repos, &ids, &policy).iter().any(|f| f.id == id && f.key == "repo_gpgcheck" && f.severity == "WARN"));
+        for (key, value) in [
+            ("gpgcheck", "0"), ("sslverify", "0"),
+            ("metalink", "https://example.invalid/metalink?repo=fedora-cisco-openh264-44&arch=x86_64"),
+            ("metalink", "https://mirrors.fedoraproject.org/metalink?repo=fedora-cisco-openh264-44&arch=x86_64&extra=secret"),
+            ("baseurl", "https://example.invalid/secret"),
+            ("mirrorlist", "https://example.invalid/secret"),
+            ("gpgkey", "file:///etc/pki/rpm-gpg/other"), ("priority", "50"),
+            ("cost", "1"), ("skip_if_unavailable", "0"),
+            ("excludepkgs", "secret"), ("includepkgs", "secret"),
+        ] {
+            let mut changed = repos.clone();
+            changed.get_mut(id).expect("repo").insert(key.into(), value.into());
+            let findings = check(&main, &changed, &ids, &policy);
+            assert!(findings.iter().any(|f| f.id == id && f.key == key && f.severity == "FAIL"), "{key}: {findings:?}");
+            assert!(!format!("{findings:?}").contains("secret"));
+        }
+        for unknown in ["fedora-cisco-openh264-x", "fedora-cisco-openh264-source", "fedora-cisco-openh264-debuginfo"] {
+            let mut changed = repos.clone();
+            let mut inventory = ids.clone();
+            changed.insert(unknown.into(), repos[id].clone());
+            inventory.insert(unknown.into(), true);
+            assert!(check(&main, &changed, &inventory, &policy).iter().any(|f| f.id == unknown && f.key == "id" && f.actual == "unrecognized" && f.severity == "FAIL"));
+        }
     }
     #[test] fn bare_keys_and_main_header_are_validated() {
         let main = parse_main("# comment\n======== Main configuration: ========\ngpgcheck\nproxy\n").expect("main");

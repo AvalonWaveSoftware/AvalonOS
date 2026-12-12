@@ -454,6 +454,11 @@ install -d %{buildroot}%{_datadir}/avalonos
 bash packaging/dnf-config-scan/gen-dnf-policy.sh \
     --default-ids rpmfusion-free,rpmfusion-free-updates,rpmfusion-nonfree,rpmfusion-nonfree-updates \
     "${repos[@]}" packaging/rpm/avalonos.repo.in > %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
+# Fedora's Cisco repository is an exact, separately constrained allowlist entry.
+printf '%s\n' \
+    'fedora-cisco-openh264.priority=99' \
+    'fedora-cisco-openh264.cost=1000' \
+    'fedora-cisco-openh264.skip_if_unavailable=1' >> %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
 chmod 0644 %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
 # Obsidian vault: read-only at /usr/share/avalonos/docs (dot files under
 # .obsidian must be listed explicitly in %%files; rpm globs skip them).
@@ -469,7 +474,7 @@ done
 test "$(grep -cvE '^(#|$)' "$conf")" -eq 7
 # Confirm the generated policy includes every installed built-in repository.
 policy=%{buildroot}%{_datadir}/avalonos/dnf-policy.v1
-for id in fedora updates avalonos rpmfusion-free rpmfusion-free-updates rpmfusion-nonfree rpmfusion-nonfree-updates; do
+for id in fedora updates avalonos fedora-cisco-openh264 rpmfusion-free rpmfusion-free-updates rpmfusion-nonfree rpmfusion-nonfree-updates; do
     for key in priority cost skip_if_unavailable; do
         grep -Eq "^${id}\.${key}=[0-9]+$" "$policy" || exit 1
     done
@@ -478,6 +483,10 @@ mapfile -t repos < repo-policy-inputs.list
 bash packaging/dnf-config-scan/gen-dnf-policy.sh \
     --default-ids rpmfusion-free,rpmfusion-free-updates,rpmfusion-nonfree,rpmfusion-nonfree-updates \
     "${repos[@]}" packaging/rpm/avalonos.repo.in > policy-check
+printf '%s\n' \
+    'fedora-cisco-openh264.priority=99' \
+    'fedora-cisco-openh264.cost=1000' \
+    'fedora-cisco-openh264.skip_if_unavailable=1' >> policy-check
 cmp "$policy" policy-check
 # Session files (wayland-sessions) use DesktopNames, which
 # desktop-file-validate does not know; only application entries are checked.

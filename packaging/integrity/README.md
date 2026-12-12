@@ -71,3 +71,12 @@ failed stage and `diagnose.reason` is a fixed error class; neither contains
 configuration values, paths, or command error output. Normal findings, result,
 and exit codes are unchanged. A completed scan with policy findings does not
 produce a diagnostic line.
+
+### Trust widening
+
+The DNF configuration scan accepts the enabled Fedora Cisco OpenH264 repository
+for Fedora 44 when its effective settings match the release policy and the exact
+Fedora metalink and local Fedora signing key. This widens the trusted repository
+set to include Cisco-provided packages delivered through that Fedora endpoint.
+The source and debuginfo repositories remain unrecognized when enabled; altered
+settings fail the scan. Fedora's unsigned repository metadata produces a warning.
