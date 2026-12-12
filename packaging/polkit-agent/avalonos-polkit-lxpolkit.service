@@ -5,6 +5,6 @@ PartOf=graphical-session.target
 
 [Service]
 Type=exec
-# OnFailure starts this only after the registrar has reached failed state.
-ExecCondition=/usr/bin/systemctl --user is-failed --quiet avalonos-polkit-agent.service
-ExecStart=/usr/bin/flock --nonblock %t/avalonos-polkit-agent.lock /usr/bin/lxpolkit
+# Registrar must implement --can-fallback: exit 0 if its lock is free, 1 otherwise.
+ExecCondition=/usr/libexec/avalonos/avalonos-polkit-agent --can-fallback
+ExecStart=/usr/bin/lxpolkit
