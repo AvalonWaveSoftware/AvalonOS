@@ -26,6 +26,11 @@ login; use the offline rescue fallback below.
   boot files. It does not restore a known-good image. Restore trusted files
   separately if the current files are not trustworthy.
 
+There is no GRUB rescue entry; the recovery path uses the interactive tty1
+recovery unit, or `hardening-recovery rebaseline` with sudo or from the install
+ISO rescue chroot, as described in the Boot integrity recovery document at
+`/usr/share/avalonos/docs/Boot-integrity-recovery.md`.
+
 After manually running `akmods-run`, `dracut`, `grub2-mkconfig`, or `grubby`,
 rebaseline before rebooting. Run the following as an administrator with sudo:
 

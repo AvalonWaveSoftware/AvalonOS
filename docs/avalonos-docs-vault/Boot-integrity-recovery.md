@@ -5,6 +5,15 @@ the integrity and hardening packages with RPM. If a recovery file has changed,
 reinstall the integrity packages from trusted media before proceeding.
 Configuration failures can be repaired once and checked again.
 
+## Recovery paths
+
+There is no GRUB rescue entry. On a running system, run
+`sudo /usr/libexec/avalonos/hardening-recovery rebaseline`; the tty1 recovery
+unit instead provides an interactive acceptance and PAM authentication prompt.
+For offline recovery, boot the AvalonOS install ISO rescue shell, mount and
+chroot into the installed system, and run
+`/usr/libexec/avalonos/hardening-recovery rebaseline` as described below.
+
 For boot changes, an existing baseline is required. Review the displayed
 changed paths, old and new digest prefixes and sizes, RPM owners, changes to the
 default or saved entry, and the last baseline event when available. Accept only
@@ -27,7 +36,7 @@ only if you trust the current files. This command-line path does not invoke PAM;
 sudo may independently require authentication. Rebaselining re-trusts the
 current boot files after review; it does not restore a known-good image.
 
-There is no GRUB rescue entry. For offline recovery, boot the AvalonOS install
+For offline recovery, boot the AvalonOS install
 ISO and choose its troubleshooting/rescue shell. Mount the installed system,
 including separate boot and EFI filesystems if present, and chroot into the
 installed system using the rescue environment's guidance. From the root shell
