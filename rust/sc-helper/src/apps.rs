@@ -18,7 +18,8 @@ pub struct Request {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry { id: String, verb: String, names: Vec<String>, kind: String, time: u64, before: Vec<String>, #[serde(default)] uid: u32, #[serde(default)] result: String }
+struct Entry { id: String, verb: String, names: Vec<String>, kind: String, time: u64, before: Vec<String>, #[serde(default)] uid: u32, #[serde(default = "default_result")] result: String }
+fn default_result() -> String { "ok".into() }
 #[derive(Debug)]
 pub struct Error { pub code: &'static str, pub detail: String }
 fn err(code: &'static str, detail: &str) -> Error { Error { code, detail: detail.into() } }
@@ -126,7 +127,15 @@ fn load_history(root: &Path, id: &str) -> Result<Entry, Error> {
     if data.len() as u64 > LIMIT { return Err(err("history-failed", "History too large")); }
     let mut found = None;
     for line in data.lines() { if let Ok(entry) = serde_json::from_str::<Entry>(line) { if entry.id == id { if found.is_some() { return Err(err("history-failed", "Duplicate history id")); } found = Some(entry); } } }
-    found.ok_or_else(|| err("invalid-input", "History entry not found"))
+    let entry = found.ok_or_else(|| err("invalid-input", "History entry not found"))?;
+    if entry.result != "ok" { return Err(err("invalid-input", "History entry cannot be undone")); }
+    Ok(entry)
+}
+fn save_history(root: &Path, verb: &str, names: &[String], kind: &str, before: &[String], uid: u32, result: &str) -> Result<Entry, Error> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| err("history-failed", "System clock invalid"))?;
+    let entry = Entry { id: now.as_nanos().to_string(), verb: verb.into(), names: names.to_vec(), kind: kind.into(), time: now.as_secs(), before: before.to_vec(), uid, result: result.into() };
+    core::history_append(root, &serde_json::to_value(&entry).map_err(|_| err("history-failed", "Cannot encode history"))?).map_err(|_| err("history-failed", "Transaction succeeded but history could not be saved"))?;
+    Ok(entry)
 }
 pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u32) -> Result<serde_json::Value, Error> {
     let undo = verb == "undo";
@@ -148,14 +157,21 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u
     let out = if kind == "rpm" {
         let mut a = Vec::new(); if action == "install" { a.push(if request.with_docs.unwrap_or(false) { "--setopt=tsflags=" } else { "--setopt=tsflags=nodocs" }.into()); }
         a.push(if action == "update" { "upgrade".into() } else { action.clone() }); a.push("--".into());
-        a.extend_from_slice(if action == "downgrade" { &old_before } else { &names }); dnf(r, &a)?
+        a.extend_from_slice(if action == "downgrade" { &old_before } else { &names }); dnf(r, &a)
     } else {
-        let mut a = strings(&[if action == "remove" { "uninstall" } else { &action }, "--system", "--noninteractive", "--"]); a.extend_from_slice(&names); call(r, core::FLATPAK, a)?
+        let mut a = strings(&[if action == "remove" { "uninstall" } else { &action }, "--system", "--noninteractive", "--"]); a.extend_from_slice(&names); call(r, core::FLATPAK, a)
     };
-    if !out.status.success() { return Err(err("transaction-failed", "Package transaction failed")); }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| err("history-failed", "System clock invalid"))?;
-    let entry = Entry { id: now.as_nanos().to_string(), verb: if undo { "undo".into() } else { verb.into() }, names, kind, time: now.as_secs(), before, uid, result: "ok".into() };
-    core::history_append(root, &serde_json::to_value(&entry).map_err(|_| err("history-failed", "Cannot encode history"))?).map_err(|_| err("history-failed", "Transaction succeeded but history could not be saved"))?;
+    let history_verb = if undo { "undo" } else { verb };
+    let failure = match out {
+        Ok(out) if out.status.success() => None,
+        Ok(_) => Some(("failed", err("transaction-failed", "Package transaction failed"))),
+        Err(error) => Some(("unknown", error)),
+    };
+    if let Some((result, error)) = failure {
+        let _ = save_history(root, history_verb, &names, &kind, &before, uid, result);
+        return Err(error);
+    }
+    let entry = save_history(root, history_verb, &names, &kind, &before, uid, "ok")?;
     Ok(serde_json::json!({"history_id":entry.id, "message":if undo { WARNING } else { "Transaction completed" }}))
 }
 
@@ -164,10 +180,12 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::process::ExitStatusExt;
-    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, replace: bool, ambiguous: bool }
+    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, replace: bool, ambiguous: bool, transaction_failure: Option<bool> }
     impl Runner for Fake {
         fn run(&self, prog: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
             self.calls.borrow_mut().push((prog.into(), args.to_vec()));
+            let transaction = (prog == core::DNF5 && args.iter().any(|a| ["install", "remove", "upgrade", "downgrade"].contains(&a.as_str())) && !args.iter().any(|a| a == "--assumeno")) || prog == core::FLATPAK;
+            if transaction && self.transaction_failure == Some(true) { return Err(core::CoreError::Timeout); }
             let output = if prog == core::RPM && args.iter().any(|a| a == "%{NAME}\\n") { "demo\n".to_string() }
             else if prog == core::RPM { "demo-0:1-1.x86_64\n".to_string() }
             else if args.iter().any(|a| a == "repoquery") {
@@ -176,12 +194,59 @@ mod tests {
             } else if args.iter().any(|a| a == "--assumeno") {
                 if self.replace { "Installing:\n demo x86_64 1-1 avalonos-sc-test 10k\n\nTransaction Summary\nOperation aborted\n".into() } else { "Nothing to do\n".into() }
             } else { String::new() };
-            Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: output.into_bytes(), stderr: vec![] })
+            Ok(std::process::Output { status: std::process::ExitStatus::from_raw(if transaction && self.transaction_failure == Some(false) { 1 << 8 } else { 0 }), stdout: output.into_bytes(), stderr: vec![] })
         }
     }
-    fn fake() -> Fake { Fake { calls: RefCell::new(Vec::new()), replace: false, ambiguous: false } }
+    fn fake() -> Fake { Fake { calls: RefCell::new(Vec::new()), replace: false, ambiguous: false, transaction_failure: None } }
     fn root() -> tempfile::TempDir { let d = tempfile::tempdir().unwrap(); fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap(); d }
     fn request(names: &[&str], kind: &str) -> Request { Request { names: strings(names), kind: Some(kind.into()), with_docs: None, history_id: None } }
+    fn history(d: &tempfile::TempDir) -> Vec<serde_json::Value> {
+        let data = fs::read_to_string(d.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        data.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+    fn undo_request(id: &str) -> Request {
+        Request { names: vec![], kind: None, with_docs: None, history_id: Some(id.into()) }
+    }
+    #[test] fn transaction_failures_are_recorded_and_cannot_be_undone() {
+        for kind in ["rpm", "flatpak"] {
+            for (runner_error, expected_result, expected_error) in [(false, "failed", "transaction-failed"), (true, "unknown", "command-failed")] {
+                let d = root(); let mut r = fake(); r.transaction_failure = Some(runner_error);
+                let error = execute(d.path(), &r, "install", request(&["demo"], kind), 42).unwrap_err();
+                assert_eq!(error.code, expected_error);
+                let entries = history(&d); assert_eq!(entries.len(), 1);
+                let entry = &entries[0];
+                assert_eq!(entry["result"], expected_result); assert_eq!(entry["verb"], "install");
+                assert_eq!(entry["names"], serde_json::json!(["demo"])); assert_eq!(entry["kind"], kind);
+                assert_eq!(entry["uid"], 42); assert_eq!(entry["before"], serde_json::json!([]));
+                assert!(entry["time"].as_u64().is_some());
+                let calls = r.calls.borrow().len();
+                let error = execute(d.path(), &r, "undo", undo_request(entry["id"].as_str().unwrap()), 42).unwrap_err();
+                assert_eq!(error.code, "invalid-input"); assert_eq!(error.detail, "History entry cannot be undone");
+                assert_eq!(r.calls.borrow().len(), calls);
+            }
+        }
+    }
+    #[test] fn legacy_history_can_be_undone_but_explicit_empty_result_cannot() {
+        let d = root(); let r = fake();
+        let base = d.path().join("var/lib/avalonos/software-center"); fs::create_dir_all(&base).unwrap();
+        let path = base.join("history.jsonl");
+        use std::io::Write;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        writeln!(file, r#"{{"id":"1","verb":"install","names":["demo"],"kind":"flatpak","time":0,"before":[]}}"#).unwrap();
+        writeln!(file, r#"{{"id":"2","verb":"install","names":["demo"],"kind":"flatpak","time":0,"before":[],"result":""}}"#).unwrap();
+        drop(file);
+        assert_eq!(execute(d.path(), &r, "undo", undo_request("2"), 42).unwrap_err().detail, "History entry cannot be undone");
+        assert_eq!(execute(d.path(), &r, "undo", undo_request("1"), 42).unwrap()["message"], WARNING);
+    }
+    #[test] fn failure_history_append_cannot_mask_transaction_error() {
+        for runner_error in [false, true] {
+            let d = root(); fs::write(d.path().join("var/lib/avalonos/software-center"), "block").unwrap();
+            let mut r = fake(); r.transaction_failure = Some(runner_error);
+            let error = execute(d.path(), &r, "install", request(&["demo"], "rpm"), 42).unwrap_err();
+            assert_eq!(error.code, if runner_error { "command-failed" } else { "transaction-failed" });
+            assert_eq!(error.detail, if runner_error { "Unable to run package manager" } else { "Package transaction failed" });
+        }
+    }
     #[test] fn verbs_and_undo() {
         let d = root(); let r = fake();
         let mut req = request(&["demo"], "rpm"); req.with_docs = Some(true);
@@ -231,6 +296,7 @@ mod tests {
         r.ambiguous = false; r.replace = true;
         assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm"), 1000).unwrap_err().code, "replaces-system-package");
         assert_eq!(execute(d.path(), &r, "update", request(&["demo"], "rpm"), 1000).unwrap_err().code, "replaces-system-package");
+        assert!(!d.path().join("var/lib/avalonos/software-center/history.jsonl").exists());
         assert!(serde_json::from_str::<Request>(r#"{"names":[],"extra":1}"#).is_err());
         assert_eq!(execute(d.path(), &r, "undo", Request { names: vec![], kind: None, with_docs: None, history_id: Some("../x".into()) }, 1000).unwrap_err().code, "invalid-input");
     }
