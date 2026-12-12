@@ -1,7 +1,7 @@
 //! Read-only catalog acquisition. Call `load_catalog` on a worker thread, not the UI thread.
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path, process::Command, time::Duration};
 use regex::Regex;
-use crate::{process, sanitize::sanitize_text, ui::{tab_browse::{AppEntry, Kind}, tab_categories::Category}};
+use crate::{process, sanitize::sanitize_text, ui::tabs::{tab_browse::{AppEntry, Kind}, tab_categories::Category}};
 
 const MAX_APPS: usize = 10_000;
 const MAX_FILES: usize = 128;
@@ -49,7 +49,7 @@ fn collect_sources(rpm: &mut dyn CatalogSource, flatpak: &mut dyn CatalogSource)
                     e.name = clean(&e.name); e.id = clean(&e.id); e.summary = clean(&e.summary);
                     e.source = clean(&e.source); e.status = clean(&e.status); e.version = clean(&e.version);
                     e.download = clean(&e.download); e.disk = clean(&e.disk); e.requirements = clean(&e.requirements);
-                    e.components = e.components.into_iter().take(MAX_CATEGORIES).map(|s| clean(&s)).collect();
+                    e.components = std::mem::take(&mut e.components).into_iter().take(MAX_CATEGORIES).map(|s| clean(&s)).collect();
                     app.categories = app.categories.into_iter().take(MAX_CATEGORIES).map(|s| clean(&s)).collect();
                     result.apps.push(app);
                 }
@@ -193,11 +193,14 @@ mod tests {
     #[test]
     fn mapping_sanitizes_and_preserves_other_source_on_failure() {
         let mut rpm = Fake(Err("broken\u{1b}".into()));
-        let mut flatpak = Fake(Ok((vec![app("A\u{1b}", &["Utility\u{202e}"])], vec![])));
+        let mut item = app("A\u{1b}", &["Utility\u{202e}"]);
+        item.entry.components = vec!["runtime\u{1b}".into(); MAX_CATEGORIES + 1];
+        let mut flatpak = Fake(Ok((vec![item], vec![])));
         let result = collect_sources(&mut rpm, &mut flatpak);
         assert_eq!(result.apps[0].entry.name, "A");
         assert_eq!(result.apps[0].entry.summary, "summary");
         assert_eq!(result.apps[0].categories, ["Utility"]);
+        assert_eq!(result.apps[0].entry.components, vec!["runtime"; MAX_CATEGORIES]);
         assert_eq!(result.failed_sources, ["RPM: broken"]);
     }
     #[test]
