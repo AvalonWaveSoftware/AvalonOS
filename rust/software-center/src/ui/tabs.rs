@@ -1,4 +1,5 @@
 //! Primary tab navigation and the interface implemented by each view.
+#[path = "tab_sources.rs"] pub mod tab_sources;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, style::Color};
 use super::{hints, App, Effect, Event};

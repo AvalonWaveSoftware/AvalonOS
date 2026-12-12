@@ -1,0 +1,11 @@
+# w5-tab-sources
+
+Added a self-contained Sources TabView and source form validation, exposed through one line in tabs.rs. It renders source identity, status, trust, provenance, metadata and fingerprint information, per-source failures, empty/error states and disabled-core-source warnings. It provides list/detail navigation and the initial add choice and form. Added TestBackend tests for these views and validation.
+
+## CERT self-check
+
+No subprocesses, persistent writes, credentials or privileged mutations were added. Display strings are escaped for terminal controls and bidi/format characters; form input is bounded and rejects basic unsafe names and non-HTTPS URLs. Validation is only preliminary and is not a security boundary: Unicode confusables, robust URL parsing, HTTPS certificate verification and existing-source identity checks require the helper. Source data and its trust values must be supplied by a reliable backend. Counts from an eventual backend should be bounded.
+
+## Gaps
+
+This task is incomplete. The checked-in tabs.rs contains no tab constructor list, and the existing main event loop does not use TabView at all; the one-line module declaration makes the view available but does not make it reachable in the application. Backend has no source inventory API. The checked-in sc-helper dispatch supports read-only requests and rejects all source mutations (see sc-helper/src/lib.rs); helper_client accepts core-source-enable/core-source-disable, not the brief's core-off. There is no defined usable request schema for the source mutations in this checkout. The required allowed-file restriction prevents repairing the shell, backend trait and helper here. Consequently add review/key fetching, fingerprint and SHA-256 preview, actual add/edit/remove/on/off operations, typed TURN OFF confirmation, affected-app review and application-wide warnings are not implemented. The view explicitly reports changes unavailable and never claims success. Form collision and URL validation are incomplete and must not be relied on for authorization. Tests do not cover the absent workflows. Rust toolchain is unavailable, so neither compilation nor tests were run; changes need compilation and integration testing on the target toolchain.
