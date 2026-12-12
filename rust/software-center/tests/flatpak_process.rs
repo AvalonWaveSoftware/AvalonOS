@@ -21,8 +21,14 @@ fn flatpak_listing_and_update_argv() {
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("flatpak");
     let log = dir.join("argv");
+    assert!(script.is_absolute());
     fs::write(&script, r##"#!/bin/sh
-printf '%s\n' "$*" >> "$UC_TEST_ARGV"
+# The runner clears the environment; derive the log path from the explicitly
+# passed absolute executable path instead of relying on an inherited variable.
+[ "${UC_TEST_ARGV+x}" != x ] || exit 1
+[ "$PATH" = /usr/sbin:/usr/bin ] || exit 1
+[ "$LC_ALL" = C.UTF-8 ] || exit 1
+printf '%s\n' "$*" >> "${0%/*}/argv" || exit 1
 if [ "$1" = remote-ls ] && [ "$3" = --system ]; then
     printf 'app/md.obsidian.Obsidian/x86_64/stable\tmd.obsidian.Obsidian\tObsidian\tstable\tflathub\t1.10.2\n'
     printf 'runtime/org.freedesktop.Platform/x86_64/25.08\torg.freedesktop.Platform\tFreedesktop Platform\t25.08\tflathub\t\n'
@@ -32,13 +38,14 @@ fi
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "flatpak_listing_and_update_argv"])
         .env("UC_FLATPAK_TEST_CHILD", "1")
-        .env("UC_TEST_ARGV", &log)
+        .env("UC_TEST_ARGV", "must-not-be-inherited")
         .env("AVALONOS_TEST_HOOKS", "1")
         .env("AVALONOS_FLATPAK", &script)
         .status().unwrap();
     assert!(status.success());
     let calls = fs::read_to_string(&log).unwrap();
     let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 5);
     assert_eq!(lines[0], "remote-ls --updates --system --columns=ref,application,name,branch,origin,version");
     assert_eq!(lines[1], "remote-ls --updates --user --columns=ref,application,name,branch,origin,version");
     assert_eq!(lines[2], "update --system --noninteractive -y app/md.obsidian.Obsidian/x86_64/stable");
