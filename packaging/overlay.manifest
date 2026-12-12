@@ -3131,9 +3131,10 @@ f	0755	1796257500	./usr/libexec/avalonos/email-alerts-helper
 d	0755	1796257500	./usr/share/polkit-1/actions
 f	0644	1796257500	./usr/share/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy
 f	0644	1796257500	./usr/share/polkit-1/rules.d/50-avalonos-email-alerts.rules
-d	0755	0	./usr/share/AvalonOS/chrony
-f	0644	0	./usr/share/AvalonOS/chrony/chrony.conf
-d	0755	0	./usr/share/AvalonOS/cis
-f	0644	0	./usr/share/AvalonOS/cis/auditd.conf
-f	0644	0	./usr/share/AvalonOS/cis/faillock.conf
-f	0644	0	./usr/share/AvalonOS/cis/pwhistory.conf
+d	0755	0	./usr/share/avalonos
+d	0755	0	./usr/share/avalonos/chrony
+f	0644	0	./usr/share/avalonos/chrony/chrony.conf
+d	0755	0	./usr/share/avalonos/cis
+f	0644	0	./usr/share/avalonos/cis/auditd.conf
+f	0644	0	./usr/share/avalonos/cis/faillock.conf
+f	0644	0	./usr/share/avalonos/cis/pwhistory.conf
