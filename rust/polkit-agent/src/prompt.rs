@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 use crossterm::{event::{self, Event, KeyCode, KeyEventKind, KeyModifiers}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use ratatui::{backend::CrosstermBackend, layout::{Constraint, Layout}, style::{Color, Modifier, Style}, widgets::{Block, Borders, Paragraph, Wrap}, Frame, Terminal};
@@ -47,7 +47,7 @@ impl Theme {
     fn load() -> Self {
         let mut theme = Self { bg: Color::Rgb(10, 22, 40), surface: Color::Rgb(16, 36, 69), border: Color::Rgb(26, 58, 92), fg: Color::Rgb(212, 255, 212), neon: Color::Rgb(57, 255, 20), accent: Color::Rgb(194, 24, 91) };
         let mut data = String::new();
-        if File::open(PALETTE).and_then(|file| file.take(65537).read_to_string(&mut data)).is_err() || data.len() > 65536 { return theme; }
+        if File::open(PALETTE).and_then(|file| std::io::Read::read_to_string(&mut std::io::Read::take(file, 65537), &mut data)).is_err() || data.len() > 65536 { return theme; }
         for line in data.lines() {
             let Some((key, value)) = line.trim().split_once('=') else { continue };
             let Some(hex) = value.trim().strip_prefix('#') else { continue };
@@ -107,7 +107,7 @@ impl Screen {
         if let Err(e) = execute!(tty, EnterAlternateScreen) { let _ = disable_raw_mode(); return Err(e); }
         match Terminal::new(CrosstermBackend::new(tty)) {
             Ok(terminal) => Ok(Self { terminal }),
-            Err(e) => { if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") { let _ = execute!(tty, LeaveAlternateScreen); } let _ = disable_raw_mode(); Err(e) }
+            Err(e) => { if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") { let _ = execute!(tty, LeaveAlternateScreen); } let _ = disable_raw_mode(); Err(io::Error::other(e)) }
         }
     }
 }
@@ -125,7 +125,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let theme = Theme::load();
     let mut screen = Screen::open()?;
     let submit = loop {
-        screen.terminal.draw(|frame| draw(frame, &prompt, theme))?;
+        screen.terminal.draw(|frame| draw(frame, &prompt, theme)).map_err(io::Error::other)?;
         if let Event::Key(key) = event::read()? {
             if key.kind == KeyEventKind::Release { continue; }
             match key.code {
@@ -162,8 +162,8 @@ mod tests {
     fn render_masks_secret_and_shows_hints() -> io::Result<()> {
         let mut prompt = sample();
         prompt.password.push_str("test-secret");
-        let mut terminal = Terminal::new(TestBackend::new(100, 20))?;
-        terminal.draw(|f| draw(f, &prompt, Theme::load()))?;
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).map_err(io::Error::other)?;
+        terminal.draw(|f| draw(f, &prompt, Theme::load())).map_err(io::Error::other)?;
         let buffer = terminal.backend().buffer();
         let display: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
         assert!(display.contains("Enter authenticate  Up/Down choose user  Esc cancel"));
