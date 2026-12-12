@@ -1,0 +1,5 @@
+gpgcheck = 1
+install_weak_deps = 0
+tsflags = nodocs
+proxy =
+localpkg_gpgcheck = 1

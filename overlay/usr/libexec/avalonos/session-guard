@@ -38,5 +38,5 @@ while :; do
         timeout 10 systemctl --user stop niri.service || true
         exit 0
     fi
-    sleep "$interval"
+    timeout 61 sleep -- "$interval"
 done

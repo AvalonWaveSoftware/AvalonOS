@@ -51,7 +51,7 @@ while :; do
             -kb-custom-1 "Left,ISO_Left_Tab,Shift+Tab" \
             -kb-custom-2 ""
     fi
-    if [ -n "${AVALONOS_LAUNCHER_TRACE:-}" ]; then
+    if [ "${AVALONOS_TEST_HOOKS:-}" = 1 ] && [ -n "${AVALONOS_LAUNCHER_TRACE:-}" ]; then
         printf 'open pane=%s mode=%s\n' "$pane" "$mode" >> "$AVALONOS_LAUNCHER_TRACE"
     fi
     rofi -show "$mode" \
