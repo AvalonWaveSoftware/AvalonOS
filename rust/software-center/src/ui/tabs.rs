@@ -2,6 +2,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, style::Color};
 use super::{hints, App, Effect, Event};
+#[path = "tab_browse.rs"] pub mod tab_browse; #[path = "tab_search.rs"] pub mod tab_search; #[path = "details.rs"] pub mod details; #[path = "review.rs"] pub mod review;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab { #[default] Browse, Search, Installed, Categories, Updates, Sources }
