@@ -10,16 +10,20 @@ pub struct Settings { enabled: Option<bool>, message: String }
 impl Settings {
     pub fn load(&mut self) { self.load_with(helper_client::call); }
     fn load_with(&mut self, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
-        self.enabled = match call(Wrapper::Docs, "docs-state", &json!({})) {
-            Ok(out) if out.success => out.result["detail"]["enabled"].as_bool(), _ => None,
-        };
-        if self.enabled.is_none() { self.message = "Could not check documentation settings.".into(); } else { self.message.clear(); }
+        match call(Wrapper::Docs, "docs-state", &json!({})) {
+            Ok(out) => {
+                self.enabled = if out.success { out.result["detail"]["enabled"].as_bool() } else { None };
+                if self.enabled.is_none() { self.message = "Could not check documentation settings.".into(); } else { self.message.clear(); }
+            }
+            Err(error) => { self.enabled = None; self.message = helper_client::describe("Settings change", &error); }
+        }
     }
     fn set(&mut self, enabled: bool) { self.set_with(enabled, helper_client::call); }
     fn set_with(&mut self, enabled: bool, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
         match call(Wrapper::Docs, "docs-default", &json!({"always": enabled})) {
             Ok(out) if out.success && out.result["detail"]["always"].as_bool() == Some(enabled) => { self.enabled = Some(enabled); self.message = "Setting updated.".into(); }
-            _ => { self.enabled = None; self.message = "Could not change documentation settings. Reload to check the current setting.".into(); }
+            Ok(_) => { self.enabled = None; self.message = "Could not change documentation settings. Reload to check the current setting.".into(); }
+            Err(error) => { self.enabled = None; self.message = helper_client::describe("Settings change", &error); }
         }
     }
 }
@@ -39,6 +43,18 @@ impl TabView for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn timeout(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::Timeout) }
+    fn cancelled(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::AuthCancelled) }
+    fn invalid(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::InvalidInput) }
+    #[test] fn both_helper_calls_describe_errors() {
+        let mut v = Settings::default();
+        for (call, expected) in [(timeout as fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>, "may still be running"), (cancelled, "authentication was cancelled"), (invalid, "Settings change failed: Invalid helper request.")] {
+            v.load_with(call); assert!(v.message.contains(expected)); assert!(v.enabled.is_none());
+            if expected == "may still be running" { assert!(!v.message.contains("failed")); }
+            v.set_with(true, call); assert!(v.message.contains(expected)); assert!(v.enabled.is_none());
+            if expected == "may still be running" { assert!(!v.message.contains("failed")); }
+        }
+    }
     use ratatui::{backend::TestBackend, Terminal};
     #[test]
     fn fake_helper_reads_and_changes_default() {

@@ -26,7 +26,7 @@ impl Review {
         self.message = Some(match call(Wrapper::Apps, "install", &self.request()) {
             Ok(outcome) if outcome.success => "Installation completed.".into(),
             Ok(outcome) => format!("Installation failed: {}", super::docs_dialog::refusal(&outcome.result)),
-            Err(error) => format!("Installation failed: {}", super::docs_dialog::bounded_text(&error.to_string())),
+            Err(error) => super::docs_dialog::bounded_text(&helper_client::describe("Installation", &error)),
         });
     }
     pub fn render(&self, f: &mut Frame<'_>, area: Rect) {
@@ -71,6 +71,16 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn timeout(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::Timeout) }
+    fn cancelled(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::AuthCancelled) }
+    fn invalid(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::InvalidInput) }
+    #[test] fn helper_errors_are_described() {
+        let mut v = Review::new(entry(Kind::Rpm), false);
+        for (call, expected) in [(timeout as fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>, "may still be running"), (cancelled, "authentication was cancelled"), (invalid, "Installation failed: Invalid helper request.")] {
+            v.install_with(call); let message = v.message.as_deref().unwrap();
+            assert!(message.contains(expected)); if expected == "may still be running" { assert!(!message.contains("failed")); }
+        }
+    }
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
     fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }

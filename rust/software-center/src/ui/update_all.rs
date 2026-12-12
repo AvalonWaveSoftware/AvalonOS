@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use crate::helper_client::{self, ClientError, Wrapper};
+use crate::helper_client::{self, ClientError, HelperOutcome, Wrapper};
 use super::{Action, TabView};
 
 #[derive(Default)]
@@ -31,21 +31,30 @@ fn parse_source_names(output: &str) -> BTreeMap<String, String> {
 }
 impl UpdateAll {
     pub fn load(&mut self) {
+        self.load_with(helper_client::call);
+    }
+    fn load_with(&mut self, call: fn(Wrapper, &str, &Value) -> Result<HelperOutcome, ClientError>) {
         self.plan = None; self.selected = 0; self.scroll = 0; self.message.clear(); self.source_names.clear();
-        match helper_client::call(Wrapper::UpdateAll, "update-all-plan", &json!({})) {
+        match call(Wrapper::UpdateAll, "update-all-plan", &json!({})) {
             Ok(out) if out.success && valid_plan(&out.result["detail"]) => { self.plan = Some(out.result["detail"].clone()); self.screen = Screen::Review;
                 if self.plan.as_ref().is_some_and(|p| p["third_party"].as_array().is_some_and(|a| !a.is_empty())) {
-                if let Ok(sources) = helper_client::call(Wrapper::Source, "repo-list", &json!({})) {
-                    if sources.success {
+                match call(Wrapper::Source, "repo-list", &json!({})) {
+                    Ok(sources) if sources.success => {
                         if let Some(output) = sources.result["detail"]["output"].as_str() { self.source_names = parse_source_names(output); }
                     }
+                    Ok(_) => {},
+                    Err(error) => { self.message = helper_client::describe("Update all", &error); self.screen = Screen::Result; }
                 } } }
+            Err(error) => { self.message = helper_client::describe("Update all", &error); self.screen = Screen::Error; }
             _ => { self.message = "Could not check updates.".into(); self.screen = Screen::Error; }
         }
     }
     fn apply(&mut self) {
+        self.apply_with(helper_client::call);
+    }
+    fn apply_with(&mut self, call: fn(Wrapper, &str, &Value) -> Result<HelperOutcome, ClientError>) {
         let Some(plan) = self.plan.as_ref() else { return };
-        match helper_client::call(Wrapper::UpdateAll, "update-all", plan) {
+        match call(Wrapper::UpdateAll, "update-all", plan) {
             Err(ClientError::PlanDrift) => { self.screen = Screen::Drift; self.selected = 0; }
             Ok(out) => {
                 let detail = &out.result["detail"];
@@ -55,7 +64,7 @@ impl UpdateAll {
                 self.message = if valid { format!("{}\n{}\n{}", if complete { "Update complete" } else { "Partly updated or failed" }, counts("RPM"), counts("Flatpak")) } else { "Update failed; result details unavailable.".into() };
                 self.screen = Screen::Result;
             }
-            Err(_) => { self.message = "Update failed.".into(); self.screen = Screen::Error; }
+            Err(error) => { self.message = helper_client::describe("Update all", &error); self.screen = Screen::Result; self.scroll = 0; }
         }
     }
     fn body(&self) -> String {
@@ -106,6 +115,36 @@ impl TabView for UpdateAll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn timeout(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::Timeout) }
+    fn cancelled(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::AuthCancelled) }
+    fn invalid(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::InvalidInput) }
+    #[test] fn plan_and_apply_describe_helper_errors() {
+        let mut v = UpdateAll::default();
+        for (call, expected) in [(timeout as fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>, "may still be running"), (cancelled, "authentication was cancelled"), (invalid, "Update all failed: Invalid helper request.")] {
+            v.load_with(call); assert!(v.body().contains(expected));
+            if expected == "may still be running" { assert!(!v.body().contains("failed")); }
+            v.plan = Some(json!({})); v.apply_with(call);
+            assert!(v.screen == Screen::Result); assert!(v.body().contains(expected));
+            if expected == "may still be running" { assert!(!v.body().contains("failed")); assert!(!v.body().contains("Retry")); }
+            assert_eq!(v.handle_key(KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE)), Action::Close);
+        }
+    }
+    #[test] fn source_lookup_timeout_is_visible_and_closes() {
+        fn source_timeout(_: Wrapper, verb: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
+            if verb == "repo-list" { Err(ClientError::Timeout) } else {
+                Ok(HelperOutcome { progress: vec![], success: true, result: json!({"detail":{"rpm":[],"flatpak":[],"sources":{},"third_party":["example"],"components":0}}) })
+            }
+        }
+        let mut v = UpdateAll::default(); v.load_with(source_timeout);
+        assert!(v.screen == Screen::Result); assert!(v.body().contains("may still be running"));
+        assert!(!v.body().contains("failed")); assert!(!v.body().contains("Retry"));
+        assert_eq!(v.handle_key(KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE)), Action::Close);
+    }
+    #[test] fn plan_drift_still_requests_review() {
+        fn drift(_: Wrapper, _: &str, _: &Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::PlanDrift) }
+        let mut v = UpdateAll::default(); v.plan = Some(json!({})); v.apply_with(drift);
+        assert!(v.screen == Screen::Drift); assert!(v.body().contains("Review again"));
+    }
     use ratatui::{backend::TestBackend, Terminal};
     #[test]
     fn review_renders_permissions_and_defaults_to_cancel() {

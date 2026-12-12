@@ -64,7 +64,7 @@ impl DocsDialog {
         match call(Wrapper::Docs, "docs-restore", &serde_json::json!({"nevras": nevras})) {
             Ok(out) if out.success => { self.status = "Documentation added.".into(); self.closed = true; },
             Ok(out) => self.status = format!("Could not add documentation: {}", refusal(&out.result)),
-            Err(e) => self.status = format!("Could not add documentation: {}", bounded_text(&e.to_string())),
+            Err(e) => self.status = bounded_text(&helper_client::describe("Documentation change", &e)),
         }
     }
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -83,6 +83,16 @@ impl DocsDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn timeout(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::Timeout) }
+    fn cancelled(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::AuthCancelled) }
+    fn invalid(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::InvalidInput) }
+    #[test] fn helper_errors_are_described() {
+        let mut v = DocsDialog::new(vec![], 0);
+        for (call, expected) in [(timeout as fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>, "may still be running"), (cancelled, "authentication was cancelled"), (invalid, "Documentation change failed: Invalid helper request.")] {
+            v.restore_with(call); assert!(v.status.contains(expected));
+            if expected == "may still be running" { assert!(!v.status.contains("failed")); }
+        }
+    }
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
     fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }

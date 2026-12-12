@@ -4,7 +4,7 @@ use source_forms::{Form, Kind};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use super::{Action, TabView};
-use crate::helper_client::{self, Wrapper};
+use crate::helper_client::{self, Wrapper, HelperOutcome, ClientError};
 use serde_json::json;
 use std::{io::Read, process::{Command, Stdio}};
 
@@ -62,10 +62,13 @@ impl SourcesView {
         }
     }
     fn submit(&mut self, wrapper: Wrapper, verb: &str, request: serde_json::Value) {
-        let message = match helper_client::call(wrapper, verb, &request) {
+        self.submit_with(wrapper, verb, request, helper_client::call);
+    }
+    fn submit_with(&mut self, wrapper: Wrapper, verb: &str, request: serde_json::Value, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
+        let message = match call(wrapper, verb, &request) {
             Ok(out) if out.success => "Source change completed. Refresh the source list to see the result.".into(),
             Ok(out) => format!("Source change failed: {}", safe(&out.result.to_string())),
-            Err(e) => format!("Source change failed: {}", safe(&e.to_string())),
+            Err(e) => safe(&helper_client::describe("Source change", &e)),
         };
         self.screen = Screen::Message(message);
     }
@@ -208,6 +211,19 @@ fn preview(form: &Form) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn timeout(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::Timeout) }
+    fn cancelled(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::AuthCancelled) }
+    fn invalid(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::InvalidInput) }
+    #[test] fn helper_errors_are_described_for_source_wrappers() {
+        let mut v = SourcesView::default();
+        for wrapper in [Wrapper::Source, Wrapper::CoreSource] {
+            for (call, expected) in [(timeout as fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>, "may still be running"), (cancelled, "authentication was cancelled"), (invalid, "Source change failed: Invalid helper request.")] {
+                v.submit_with(wrapper, "test", json!({}), call);
+                let message = match &v.screen { Screen::Message(message) => message, _ => panic!("expected message") };
+                assert!(message.contains(expected)); if expected == "may still be running" { assert!(!message.contains("failed")); }
+            }
+        }
+    }
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
     fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }

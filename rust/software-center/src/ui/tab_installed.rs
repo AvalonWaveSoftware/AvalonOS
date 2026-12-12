@@ -1,7 +1,7 @@
 //! Installed-app view. The caller supplies installed records and resolved plans.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
-use crate::{helper_client::{self, Wrapper}, sanitize};
+use crate::{helper_client::{self, Wrapper, HelperOutcome, ClientError}, sanitize};
 use super::{Action, TabView};
 use super::docs_dialog::{DocPackage, DocsDialog};
 
@@ -16,6 +16,18 @@ pub struct RemovalPlan { pub key: String, pub effects: Vec<String>, pub exceptio
 pub struct InstalledView { pub demo: bool, pub items: Vec<InstalledItem>, pub failed_sources: Vec<String>, pub error: Option<String>, pub plan: Option<RemovalPlan>, pub cursor: usize, pub status: String, review: bool, confirm: bool, pub docs: Option<DocsDialog> }
 impl InstalledView {
     pub fn is_list(&self) -> bool { !self.review && self.docs.is_none() }
+    fn remove_with(&mut self, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
+        if let (Some(item), Some(plan)) = (self.items.get(self.cursor), self.plan.as_ref()) {
+            if item.protected_reason.is_none() && plan.key == item.key && ["rpm", "flatpak"].contains(&item.kind.as_str()) {
+                self.status = match call(Wrapper::Apps, "remove", &serde_json::json!({"names": [item.key], "kind": item.kind})) {
+                    Ok(out) if out.success => "Removal completed. Refresh installed apps.".into(),
+                    Ok(out) => format!("Removal failed: {}", out.result),
+                    Err(error) => clean(&helper_client::describe("Removal", &error)),
+                };
+            }
+        }
+        self.review = false;
+    }
     fn review_with(&mut self, resolve: &dyn Fn(bool, &str, &str) -> Result<RemovalPlan, String>) {
         if let Some(item) = self.items.get(self.cursor) {
             if let Some(reason) = &item.protected_reason { self.status = format!("Cannot remove: {}", clean(reason)); return; }
@@ -62,7 +74,7 @@ impl TabView for InstalledView {
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         if let Some(dialog) = &mut self.docs { dialog.handle_key(key); if dialog.closed { self.status = dialog.status.clone(); self.docs = None; } return Action::None; }
         if self.review { match key.code { KeyCode::Esc => self.review = false, KeyCode::Tab | KeyCode::BackTab => self.confirm = !self.confirm, KeyCode::Enter if !self.confirm => self.review = false, KeyCode::Char('?') => return Action::OpenHelp, KeyCode::Char('q') => return Action::Quit, KeyCode::Enter => {
-            if let (Some(item), Some(plan)) = (self.items.get(self.cursor), self.plan.as_ref()) { if item.protected_reason.is_none() && plan.key == item.key && ["rpm", "flatpak"].contains(&item.kind.as_str()) { match helper_client::call(Wrapper::Apps, "remove", &serde_json::json!({"names": [item.key], "kind": item.kind})) { Ok(out) if out.success => self.status = "Removal completed. Refresh installed apps.".into(), Ok(out) => self.status = format!("Removal failed: {}", out.result), Err(e) => self.status = format!("Removal failed: {e}") } } } self.review = false;
+            self.remove_with(helper_client::call);
         }, _ => {} } return Action::None; }
         match key.code {
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1), KeyCode::Down => self.cursor = self.cursor.saturating_add(1).min(self.items.len().saturating_sub(1)),
@@ -76,6 +88,17 @@ impl TabView for InstalledView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn timeout(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::Timeout) }
+    fn cancelled(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::AuthCancelled) }
+    fn invalid(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> { Err(ClientError::InvalidInput) }
+    #[test] fn removal_helper_errors_are_described() {
+        let mut v = InstalledView::default(); v.items.push(item());
+        v.plan = Some(RemovalPlan { key: "notes".into(), effects: vec![], exceptions: vec![], download: None, freed: None });
+        for (call, expected) in [(timeout as fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>, "may still be running"), (cancelled, "authentication was cancelled"), (invalid, "Removal failed: Invalid helper request.")] {
+            v.review = true; v.remove_with(call); assert!(!v.review); assert!(v.status.contains(expected));
+            if expected == "may still be running" { assert!(!v.status.contains("failed")); }
+        }
+    }
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
     fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }
