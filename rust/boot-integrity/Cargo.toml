@@ -10,6 +10,10 @@ publish.workspace = true
 libc.workspace = true
 sha2 = "0.11"
 hex = "0.4"
+nix.workspace = true
+crossterm.workspace = true
+pam = "0.7"
+zeroize = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
