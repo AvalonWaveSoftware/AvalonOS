@@ -630,6 +630,7 @@ fi
 
 
 %files dnf-config
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d
 %attr(0644,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
 
 %files integrity
@@ -637,6 +638,14 @@ fi
 %{_unitdir}/avalonos-hardening-verify.service
 %{_unitdir}/avalonos-hardening-recovery.service
 %{_unitdir}/avalonos-boot-baseline-init.service
+%dir %attr(0755,root,root) %{_unitdir}/akmods.service.d
+%dir %attr(0755,root,root) %{_unitdir}/akmods-shutdown.service.d
+%dir %attr(0755,root,root) %{_unitdir}/akmods@.service.d
+%dir %attr(0755,root,root) %{_unitdir}/serial-getty@.service.d
+%dir %attr(0755,root,root) %{_unitdir}/avalonos-firstboot-user.service.d
+%dir %attr(0755,root,root) %{_unitdir}/greetd.service.d
+%dir %attr(0755,root,root) %{_unitdir}/getty@.service.d
+%dir %attr(0755,root,root) %{_unitdir}/systemd-user-sessions.service.d
 %{_unitdir}/akmods.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/akmods-shutdown.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/akmods@.service.d/50-avalonos-boot-baseline.conf
@@ -645,8 +654,11 @@ fi
 %{_unitdir}/greetd.service.d/20-avalonos-gate.conf
 %{_unitdir}/getty@.service.d/20-avalonos-gate.conf
 %{_unitdir}/systemd-user-sessions.service.d/20-avalonos-gate.conf
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins/actions.d
 %{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
 %{_sysconfdir}/pam.d/avalonos-rebaseline
+%dir %attr(0755,root,root) %{_datadir}/avalonos
 %{_datadir}/avalonos/dnf-policy.v1
 
 %files cis
@@ -908,6 +920,7 @@ fi
 %files software-center
 %{_userunitdir}/avalonos-polkit-agent.service
 %{_userunitdir}/avalonos-polkit-lxpolkit.service
+%dir %attr(0755,root,root) %{_userpresetdir}
 %{_userpresetdir}/80-avalonos.preset
 %{_datadir}/polkit-1/actions/org.avalonos.softwarecenter.policy
 %{_datadir}/polkit-1/rules.d/50-avalonos-softwarecenter.rules
