@@ -55,8 +55,75 @@ fn valid_env(name: &str, value: &OsString) -> bool {
         "DISPLAY" => s.bytes().all(|b| b.is_ascii_alphanumeric() || b".:_-[]".contains(&b)),
         "WAYLAND_DISPLAY" => !s.contains('/') && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
         "XDG_RUNTIME_DIR" => s.starts_with('/') && !s.split('/').any(|p| p == ".." || p == "."),
-        "DBUS_SESSION_BUS_ADDRESS" | "XDG_SESSION_ID" => true,
+        "DBUS_SESSION_BUS_ADDRESS" => {
+            let runtime = env::var_os("XDG_RUNTIME_DIR")
+                .filter(|dir| valid_env("XDG_RUNTIME_DIR", dir))
+                .and_then(|dir| dir.into_string().ok())
+                .unwrap_or_else(|| format!("/run/user/{}", nix::unistd::getuid()));
+            let Some(path) = s.strip_prefix("unix:path=")
+                .or_else(|| s.strip_prefix("unix:abstract=")) else { return false };
+            let Some(rest) = path.strip_prefix(runtime.as_str())
+                .and_then(|suffix| suffix.strip_prefix('/')) else { return false };
+            !rest.is_empty()
+                && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+                && !path.split('/').any(|component| component == "." || component == "..")
+        },
+        "XDG_SESSION_ID" => s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()),
         _ => false,
+    }
+}
+#[cfg(test)]
+mod env_validation_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn dbus_addresses() {
+        // Run the assertions in a child so no test mutates the shared process environment.
+        const MARKER: &str = "AVALON_TEST_ENV_VALIDATION_CHILD";
+        if env::var_os(MARKER).is_none() {
+            let exe = env::current_exe().unwrap();
+            for (marker, runtime) in [("configured", "/run/user/1234"), ("fallback", "relative")] {
+                let status = Command::new(&exe)
+                    .arg("env_validation_tests::dbus_addresses")
+                    .env(MARKER, marker).env("XDG_RUNTIME_DIR", runtime)
+                    .status().unwrap();
+                assert!(status.success(), "child test failed for {marker}");
+            }
+            return;
+        }
+        let runtime = if env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new("configured")) {
+            "/run/user/1234".to_owned()
+        } else {
+            format!("/run/user/{}", nix::unistd::getuid())
+        };
+        let check = |value: String| valid_env("DBUS_SESSION_BUS_ADDRESS", &OsString::from(value));
+        for prefix in ["unix:path=", "unix:abstract="] {
+            assert!(check(format!("{prefix}{runtime}/bus")));
+            assert!(check(format!("{prefix}{runtime}/nested/a_B-9.sock")));
+            for suffix in ["", "/", "/../bus", "/./bus", "/bus,other", "/bus;other",
+                "/bus%20name", "/bus\nname", "/bus\0name", "/bus name", "/bus=other"] {
+                assert!(!check(format!("{prefix}{runtime}{suffix}")), "accepted {suffix:?}");
+            }
+            assert!(!check(format!("{prefix}{runtime}extra/bus")));
+            assert!(!check(format!("{prefix}/outside/bus")));
+            assert!(!check(format!("{prefix}{runtime}/{}", "x".repeat(257))));
+        }
+        for value in ["", "tcp:host=localhost", "unixexec:path=/bin/true"] {
+            assert!(!check(value.to_owned()));
+        }
+        assert!(!valid_env("DBUS_SESSION_BUS_ADDRESS", &OsString::from_vec(vec![0xff])));
+    }
+
+    #[test]
+    fn session_ids() {
+        for value in ["1", "abcXYZ09", "abcdefghijklmnop"] {
+            assert!(valid_env("XDG_SESSION_ID", &OsString::from(value)));
+        }
+        for value in ["", "a/b", "a-b", "a b", "a\nb", "abcdefghijklmnopq"] {
+            assert!(!valid_env("XDG_SESSION_ID", &OsString::from(value)), "accepted {value:?}");
+        }
+        assert!(!valid_env("XDG_SESSION_ID", &OsString::from_vec(vec![0xff])));
     }
 }
 fn parse_output<R: BufRead>(mut input: R) -> Result<(Vec<Value>, Value), ClientError> {
