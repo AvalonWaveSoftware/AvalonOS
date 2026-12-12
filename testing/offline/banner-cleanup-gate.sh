@@ -40,6 +40,15 @@ restore() {
 trap restore EXIT
 trap 'exit 1' HUP INT TERM
 if [[ -n $from ]]; then from=$(cd "$from" && pwd); fi
+# The upgrade precondition requires the actual old-banner release, not merely
+# the previous release. Resolve it before running any fixtures or installing.
+if [[ -n $from && -n $repo ]]; then
+    mapfile -t oldrpms < <(find "$from" -type f -name 'avalonos-cis-0.2.0-4*.rpm')
+    (( ${#oldrpms[@]} == 1 )) || {
+        echo "Need exactly one avalonos-cis 0.2.0-4 old-banner RPM in $from; a 0.3.2 previous-release repo is not sufficient." >&2
+        exit 1
+    }
+fi
 banner=${AVALONOS_LEGACY_BANNER_FILE:-}
 if [[ -z $banner && -n $from ]]; then
     mapfile -t oldrpms < <(find "$from" -type f -name 'avalonos-cis-0.2.0-4*.rpm')
@@ -109,7 +118,7 @@ if [[ -n $from && -n $repo ]]; then
     rpm_old() {
         dnf -y --setopt=fedora-cisco-openh264.enabled=0 --setopt=combined-g.gpgcheck=0 \
             --repofrompath="combined-g,file://$from" --enablerepo=combined-g \
-            install avalonos-cis avalonos-greeter avalonos-branding avalonos-firstboot > "$work/dnf-old.log" 2>&1 && check_old || { echo "old banner install or assertion failed; dnf output:" >&2; tail -n 40 "$work/dnf-old.log" >&2; return 1; }
+            install "${oldrpms[0]}" avalonos-greeter avalonos-branding avalonos-firstboot > "$work/dnf-old.log" 2>&1 && check_old || { echo "old banner install or assertion failed; dnf output:" >&2; tail -n 40 "$work/dnf-old.log" >&2; return 1; }
     }
     record rpm_old
     label='upgrade to this build and verify cleanup'

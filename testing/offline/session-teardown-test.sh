@@ -55,15 +55,18 @@ shift
 exec "$@"
 SH
 chmod +x "$tmp/bin/"*
+export XDG_CONFIG_HOME="$tmp/config"
+export AVALONOS_ROFI_MIGRATE="$root/overlay/usr/libexec/avalonos/rofi-config-migrate"
 export tmp PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" COUNT="$tmp/count" tmp_env="$tmp/env" XDG_VTNR=1 XDG_RUNTIME_DIR="$tmp" XDG_SESSION_ID=test
 session="$root/overlay/usr/bin/avalonos-session"
 guard="$root/overlay/usr/libexec/avalonos/session-guard"
 # Avoid depending on the host's GPU environment.
-sed -e 's#gpu_env=/run/avalonos/gpu.env#gpu_env=/nonexistent/avalonos-test-gpu.env#' -e "s#/usr/bin/timeout#$tmp/bin/timeout#g" "$session" > "$tmp/session"
+sed -e 's#gpu_env=/run/avalonos/gpu.env#gpu_env=/nonexistent/avalonos-test-gpu.env#' -e "s#/usr/bin/timeout#$tmp/bin/timeout#g" -e 's#/usr/libexec/avalonos/rofi-config-migrate#"${AVALONOS_ROFI_MIGRATE}"#g' "$session" > "$tmp/session"
 sed "s#/usr/bin/timeout#$tmp/bin/timeout#g" "$guard" > "$tmp/guard"
 guard="$tmp/guard"
 : > "$CALLS"
 sh "$tmp/session"
+grep -Fx "timeout 10 $AVALONOS_ROFI_MIGRATE" "$CALLS" >/dev/null
 [[ $(grep -c 'start --job-mode=replace-irreversibly -- niri-shutdown.target' "$CALLS") == 1 ]]
 ! grep -q 'stop -- niri.service' "$CALLS"
 echo 'PASS normal logout'
