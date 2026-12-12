@@ -188,6 +188,8 @@ run_path() {
     if ! start_container; then record "$path container start" false; return; fi
     id=${containers[${#containers[@]}-1]}
     record "$path container start" true
+    if ! fixture "$id"; then record "$path boot fixture" false; return; fi
+    record "$path boot fixture" true
     if [[ $path == fresh ]]; then
         if ! install_with_log "$id" /gate-new; then record "$path RPM install" false; return; fi
         record "$path RPM install" true
@@ -204,8 +206,6 @@ run_path() {
         record "$path migration stamp" true
     fi
     record "$path openh264 repo stays enabled" repo_enabled "$id"
-    if ! fixture "$id"; then record "$path boot fixture" false; return; fi
-    record "$path boot fixture" true
     if [[ $path == upgrade ]]; then
         while IFS= read -r line; do
             ((n+=1))
