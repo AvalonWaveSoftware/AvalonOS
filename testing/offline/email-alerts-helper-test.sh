@@ -38,6 +38,7 @@ cf=$dir/main.cf; touch "$cf"
 case $mode in
   h) case ${args[0]} in
        default_database_type) echo hash ;;
+       smtp_tls_security_level) if [ -f "${0%/bin/*}/weak-level" ]; then echo encrypt; else sed -n "s/^smtp_tls_security_level *= *//p" "$cf" | tail -1; fi ;;
        mydestination) cat "${0%/bin/*}/mydestination" 2>/dev/null || echo "avalonos.example.test, localhost.example.test, localhost" ;;
        *) sed -n "s/^${args[0]} *= *//p" "$cf" | tail -1 ;;
      esac ;;
@@ -269,6 +270,15 @@ id2=$(sed -n 's/^Message-ID: <\(.*\)>$/\1/p' "$T/logs/sent.mail")
 chk "test Message-ID is a random UUID, different every run (P-I93)" sh -c 'echo "$1" | grep -Eq "^avalonos-email-alerts-test\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@localhost$" && [ "$1" != "$2" ]' sh "$id1" "$id2"
 chk "test email went to root with a test subject" sh -c 'grep -qx "To: root" "$1" && grep -q "^Subject: AvalonOS Email Alerts test" "$1"' sh "$T/logs/sent.mail"
 chk "sendmail got only -i root" grep -qx "$T/bin/sendmail -i root" "$T/logs/argv.log"
+# A hand-edited weaker level must be repaired before the test message is sent.
+sed -i 's/^smtp_tls_security_level = .*/smtp_tls_security_level = encrypt/' "$T/etc/postfix/main.cf"
+: > "$T/logs/journal"; : > "$T/logs/argv.log"; run test
+chk "test repairs hand-edited encrypt before sending" sh -c '[ "$1" = ok ] && grep -Fxq "smtp_tls_security_level = verify" "$2" && grep -q "/sendmail" "$3"' sh "$out" "$T/etc/postfix/main.cf" "$T/logs/argv.log"
+: > "$T/weak-level"; : > "$T/logs/argv.log"; run test
+chk "test refuses to send if postconf still reports encrypt" sh -c '[ "$1" = 1 ] && [ "$2" = "failed: policy" ] && ! grep -q "/sendmail" "$3"' sh "$rc" "$out" "$T/logs/argv.log"
+rm -f "$T/weak-level"
+
+
 
 # ---- relay without login, then no relay -------------------------------------
 input $'address=alerts@example.test\nrelay=smtp.example.test\nport=25\nuser=\n'

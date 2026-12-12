@@ -580,6 +580,9 @@ cmd_test() {
         esac
     done
     reload_postfix || fail
+    local level
+    level=$("$POSTCONF" -c "$POSTFIX_DIR" -h smtp_tls_security_level 2>/dev/null) || fail_why policy
+    case "$level" in verify|secure|fingerprint) ;; *) fail_why policy ;; esac
     local since host id qid cur fwd status="" kind=other n u
     since=$(date +%s)
     host=$(hostname 2>/dev/null || echo localhost)

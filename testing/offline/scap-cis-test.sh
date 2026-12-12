@@ -74,7 +74,7 @@ grep -q 'Storage=persistent' "$ROOT/overlay/etc/systemd/journald.conf.d/50-avalo
 sud="$ROOT/overlay/etc/sudoers.d/50-avalonos-cis"
 grep -q 'use_pty' "$sud" && grep -q 'logfile="/var/log/sudo.log"' "$sud" \
     && grep -q 'timestamp_timeout=15' "$sud" && ok "sudoers CIS" || nok "sudoers CIS"
-grep -Fq '%attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/50-avalonos-cis' "$ROOT/packaging/rpm/avalonos.spec" && ok "sudoers package mode 0440" || nok "sudoers package mode 0440"
+grep -Fxq -- '%attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/50-avalonos-cis' "$ROOT/packaging/rpm/avalonos.spec" && ok "sudoers package mode 0440" || nok "sudoers package mode 0440"
 
 grep -q 'minlen = 14' "$ROOT/overlay/etc/security/pwquality.conf.d/50-avalonos.conf" \
     && grep -q 'difok = 2' "$ROOT/overlay/etc/security/pwquality.conf.d/50-avalonos.conf" \
@@ -174,7 +174,7 @@ grep -q -- '-F path=/usr/bin/chacl' "$rd/30-privileged-fixed.rules" \
     && ok "fixed privileged paths" || nok "fixed privileged paths"
 for f in "$rd"/*.rules; do
     entry="%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/$(basename "$f")"
-    grep -Fxq "$entry" "$ROOT/packaging/rpm/avalonos.spec" && ok "package mode 0600 $(basename "$f")" || nok "package mode 0600 $(basename "$f")"
+    grep -Fxq -- "$entry" "$ROOT/packaging/rpm/avalonos.spec" && ok "package mode 0600 $(basename "$f")" || nok "package mode 0600 $(basename "$f")"
 done
 
 # packages / kickstart: add CIS pkgs, do not add ssh server, do not change bluetooth

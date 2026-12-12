@@ -32,13 +32,21 @@ class PaneTest(unittest.TestCase):
     def test_trace_requires_test_hook(self):
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "trace"
-            env = {"AVALONOS_LAUNCHER_TRACE": str(trace), "ROFI_RETV": "2"}
+            env = {"AVALONOS_LAUNCHER_TRACE": str(trace), "ROFI_RETV": "2", "XDG_RUNTIME_DIR": directory}
             with patch.dict(os.environ, env, clear=True), patch.object(module, "mode_from_argv", return_value=("all", "")), patch.object(module, "load_apps", return_value=[]), patch.object(module, "apps_for_mode", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
                 module.main()
                 self.assertFalse(trace.exists())
                 os.environ["AVALONOS_TEST_HOOKS"] = "1"
                 module.main()
                 self.assertTrue(trace.exists())
+                trace.unlink()
+                os.environ["XDG_RUNTIME_DIR"] = str(Path(directory) / "other")
+                module.main()
+                self.assertFalse(trace.exists())
+                os.environ["XDG_RUNTIME_DIR"] = directory
+                os.environ["AVALONOS_TEST_HOOKS"] = "true"
+                module.main()
+                self.assertFalse(trace.exists())
     def test_unowned_file_is_not_truncated(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "state"

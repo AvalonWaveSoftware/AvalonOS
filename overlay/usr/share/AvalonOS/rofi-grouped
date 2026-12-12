@@ -314,7 +314,15 @@ def main() -> None:
     retv = os.environ.get("ROFI_RETV", "0")
     info = os.environ.get("ROFI_INFO", "")
     trace = os.environ.get("AVALONOS_LAUNCHER_TRACE", "") if os.environ.get("AVALONOS_TEST_HOOKS") == "1" else ""
-    if trace and retv != "0":
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    try:
+        trace_allowed = bool(trace and runtime and os.path.isabs(trace) and os.path.isabs(runtime)
+                             and os.path.commonpath((os.path.realpath(trace), os.path.realpath(runtime)))
+                             == os.path.realpath(runtime)
+                             and os.path.realpath(trace) != os.path.realpath(runtime))
+    except ValueError:
+        trace_allowed = False
+    if trace_allowed and retv != "0":
         # Test aid (launcher gate): the event and category only, never the
         # typed text or the selected row.
         try:

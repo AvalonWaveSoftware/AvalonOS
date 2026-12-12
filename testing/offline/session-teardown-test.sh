@@ -8,13 +8,13 @@ cat > "$tmp/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "$CALLS"
 case "$*" in
-    *'unset-environment XDG_SESSION_ID'*) rm -f "$tmp_env" ;;
-    *'import-environment XDG_SESSION_ID'*)
+    *'unset-environment -- XDG_SESSION_ID'*) rm -f "$tmp_env" ;;
+    *'import-environment -- XDG_SESSION_ID'*)
         [[ ${IMPORT_FAIL:-0} == 0 ]] || exit 1
         printf 'XDG_SESSION_ID=%s\n' "$XDG_SESSION_ID" > "$tmp_env" ;;
     *show-environment*) [[ ! -f $tmp_env ]] || cat "$tmp_env" ;;
-    *is-active*) exit 1 ;;
-    *'--wait start niri.service'*) sleep "${WAIT_TIME:-0.3}" ;;
+    *is-active*) [[ -f $tmp/started && ${WAIT_TIME:-0} == 30 ]] ;;
+    *'start -- niri.service'*) touch "$tmp/started" ;;
 esac
 SH
 cat > "$tmp/bin/loginctl" <<'SH'
@@ -55,27 +55,29 @@ shift
 exec "$@"
 SH
 chmod +x "$tmp/bin/"*
-export PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" COUNT="$tmp/count" tmp_env="$tmp/env" XDG_VTNR=1 XDG_RUNTIME_DIR="$tmp" XDG_SESSION_ID=test
+export tmp PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" COUNT="$tmp/count" tmp_env="$tmp/env" XDG_VTNR=1 XDG_RUNTIME_DIR="$tmp" XDG_SESSION_ID=test
 session="$root/overlay/usr/bin/avalonos-session"
 guard="$root/overlay/usr/libexec/avalonos/session-guard"
 # Avoid depending on the host's GPU environment.
-sed 's#gpu_env=/run/avalonos/gpu.env#gpu_env=/nonexistent/avalonos-test-gpu.env#' "$session" > "$tmp/session"
+sed -e 's#gpu_env=/run/avalonos/gpu.env#gpu_env=/nonexistent/avalonos-test-gpu.env#' -e "s#/usr/bin/timeout#$tmp/bin/timeout#g" "$session" > "$tmp/session"
+sed "s#/usr/bin/timeout#$tmp/bin/timeout#g" "$guard" > "$tmp/guard"
+guard="$tmp/guard"
 : > "$CALLS"
 sh "$tmp/session"
-[[ $(grep -c 'start --job-mode=replace-irreversibly niri-shutdown.target' "$CALLS") == 1 ]]
-! grep -q 'stop niri.service' "$CALLS"
+[[ $(grep -c 'start --job-mode=replace-irreversibly -- niri-shutdown.target' "$CALLS") == 1 ]]
+! grep -q 'stop -- niri.service' "$CALLS"
 echo 'PASS normal logout'
 term_case() {
     local script=$1 pid i
-    : > "$CALLS"
+    : > "$CALLS"; rm -f "$tmp/started"
     WAIT_TIME=30 sh "$script" & pid=$!
     for ((i=0; i<100; i++)); do
-        grep -q -- '--wait start niri.service' "$CALLS" && break
+        grep -q -- 'start -- niri.service' "$CALLS" && break
         sleep 0.02
     done
     kill -TERM "$pid"
     for ((i=0; i<30; i++)); do
-        if grep -q 'stop niri.service' "$CALLS" && grep -q 'start --job-mode=replace-irreversibly niri-shutdown.target' "$CALLS"; then
+        if grep -q 'stop -- niri.service' "$CALLS" && grep -q 'start --job-mode=replace-irreversibly -- niri-shutdown.target' "$CALLS"; then
             wait "$pid" || true
             return 0
         fi
@@ -104,8 +106,8 @@ for mode in gone closing; do
     done
     if (( ! finished )); then kill -KILL "$pid"; wait "$pid" || true; echo "FAIL guard timeout"; exit 1; fi
     wait "$pid"
-    grep -q 'start --job-mode=replace-irreversibly niri-shutdown.target' "$CALLS"
-    grep -q 'stop niri.service' "$CALLS"
+    grep -q 'start --job-mode=replace-irreversibly -- niri-shutdown.target' "$CALLS"
+    grep -q 'stop -- niri.service' "$CALLS"
     echo "PASS guard $mode"
 done
 : > "$CALLS"
@@ -113,12 +115,12 @@ done
 : > "$CALLS"; rm -f "$COUNT"
 STATE_MODE=blip AVALONOS_SESSION_GUARD_INTERVAL=1 bash "$guard" & pid=$!
 sleep 2.5
-if ! kill -0 "$pid" 2>/dev/null || grep -q 'stop niri.service' "$CALLS"; then echo 'FAIL guard stopped niri on one transient failure'; exit 1; fi
+if ! kill -0 "$pid" 2>/dev/null || grep -q 'stop -- niri.service' "$CALLS"; then echo 'FAIL guard stopped niri on one transient failure'; exit 1; fi
 kill "$pid"; wait "$pid" 2>/dev/null || true
 echo 'PASS guard tolerates one transient failure'
 : > "$CALLS"
 XDG_SESSION_ID= bash "$guard"
-! grep -q 'stop niri.service' "$CALLS"
+! grep -q 'stop -- niri.service' "$CALLS"
 echo 'PASS guard missing session'
 
 # The stale manager value must be cleared even if the new import fails.
@@ -127,8 +129,8 @@ printf 'XDG_SESSION_ID=old\n' > "$tmp_env"
 IMPORT_FAIL=1 sh "$tmp/session" 2> "$tmp/session.err"
 [[ ! -e $tmp_env ]]
 grep -q 'could not import session ID' "$tmp/session.err"
-unset_line=$(grep -n 'unset-environment XDG_SESSION_ID' "$CALLS" | head -n 1 | cut -d: -f1)
-import_line=$(grep -n 'import-environment XDG_SESSION_ID' "$CALLS" | head -n 1 | cut -d: -f1)
+unset_line=$(grep -n 'unset-environment -- XDG_SESSION_ID' "$CALLS" | head -n 1 | cut -d: -f1)
+import_line=$(grep -n 'import-environment -- XDG_SESSION_ID' "$CALLS" | head -n 1 | cut -d: -f1)
 (( unset_line < import_line ))
 echo 'PASS stale ID cleared on import failure'
 : > "$CALLS"
@@ -138,7 +140,7 @@ grep -Fx 'XDG_SESSION_ID=test' "$tmp_env" >/dev/null
 : > "$CALLS"
 XDG_SESSION_ID=-invalid sh "$tmp/session" 2> "$tmp/session.err"
 [[ ! -e $tmp_env ]]
-! grep -q 'import-environment XDG_SESSION_ID' "$CALLS"
+! grep -q 'import-environment -- XDG_SESSION_ID' "$CALLS"
 grep -q 'invalid session ID' "$tmp/session.err"
 echo 'PASS session ID verification and validation'
 
@@ -162,10 +164,10 @@ robust_case() {
     if (( ! finished )); then kill -KILL "$pid" 2>/dev/null || true; fi
     wait "$pid" 2>/dev/null || true
     case $case_name in
-        state|opening) (( finished )) && grep -q 'stop niri.service' "$CALLS" ;;
-        interval) (( finished )) && grep -q 'invalid interval' "$tmp/guard.err" && grep -q 'stop niri.service' "$CALLS" ;;
-        id) (( finished )) && ! grep -q 'loginctl\|stop niri.service' "$CALLS" ;;
-        bounds) (( finished )) && grep -q 'timeout 5 loginctl show-session -p State --value -- test' "$CALLS" &&
+        state|opening) (( finished )) && grep -q 'stop -- niri.service' "$CALLS" ;;
+        interval) (( finished )) && grep -q 'invalid interval' "$tmp/guard.err" && grep -q 'stop -- niri.service' "$CALLS" ;;
+        id) (( finished )) && ! grep -q 'loginctl\|stop -- niri.service' "$CALLS" ;;
+        bounds) (( finished )) && grep -q 'timeout 10 loginctl show-session -p State --value -- test' "$CALLS" &&
             grep -q 'timeout 10 systemctl --user start' "$CALLS" && grep -q 'timeout 10 systemctl --user stop' "$CALLS" ;;
     esac
 }
@@ -176,3 +178,14 @@ for case_name in state opening interval id bounds; do
     fi
     echo "PASS robustness $case_name and 0.3.0 negative control"
 done
+
+# The interval accepts decimal values through 3600 and rejects out-of-range input.
+for value in 1 60 3600 0 3601 99999 abc; do
+    : > "$CALLS"
+    STATE_MODE=closing AVALONOS_SESSION_GUARD_INTERVAL="$value" bash "$guard" 2> "$tmp/guard.err"
+    case "$value" in
+        1|60|3600) ! grep -q 'invalid interval' "$tmp/guard.err" ;;
+        *) grep -q 'invalid interval' "$tmp/guard.err" ;;
+    esac
+done
+echo 'PASS interval limits'
