@@ -37,7 +37,7 @@ for build in 0 1; do
         ! grep -Eq '^[[:space:]]*aide --init' "$main" "$hw" || fail 'early AIDE'
         grep -Fxq 'dracut -f --regenerate-all' "$hw" || fail 'dracut'
         grep -Fxq 'aide --init' "$final" || fail 'final AIDE'
-        grep -Fq 'hardening.ok' "$final" || fail 'hardening marker'
+        grep -Fxq '/usr/libexec/avalonos/hardening-verify --write-marker' "$final" || fail 'hardening marker'
         awk '
           /# 3\.1:/ {pre=NR} /gpg --batch --show-keys/ {key=NR}
           /dnf-config-scan \|\| preflight=1/ {scan=NR} /rpm --verifydb \|\| preflight=1/ {db=NR}
@@ -49,7 +49,7 @@ for build in 0 1; do
           END {exit !(pre && pre<key && key<scan && scan<db && db<upgrade && upgrade<verify && verify<check && check<grub && grub<rescan && rescan<audit && audit<cis)}
         ' "$main" || fail 'preflight, upgrade, and audit order'
         [ "$(grep -Ev '^[[:space:]]*(#|$)' "$main" | tail -n 1)" = 'rm -f /root/avalonos-sigcheck.py' ] || fail 'verifier removal is not last'
-        awk '/^aide --init$/ {a=NR} /aide.db.new.gz/ {m=NR} /os.replace\(tmp, path \+ '\''\/hardening.ok'\''\)/ {h=NR} END {exit !(a && a<m && m<h)}' "$final" || fail 'finalization order'
+        awk '/^aide --init$/ {a=NR} /aide.db.new.gz/ {m=NR} /^\/usr\/libexec\/avalonos\/hardening-verify --write-marker$/ {h=NR} END {exit !(a && a<m && m<h)}' "$final" || fail 'finalization order'
         # Run the generator actually inlined into each rendered kickstart.
         awk '/^AV_MIN_DISK_GIB=/ {p=1} /^# Write a storage plan atomically/ {exit} p {print}' "$ks" > "$tmp/layout.sh"
         printf '\navalonos_layout vda 68719476736 "%s"\n' uefi >> "$tmp/layout.sh"
