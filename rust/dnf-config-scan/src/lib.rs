@@ -386,16 +386,18 @@ mod tests {
         let line = serde_json::json!({"diagnose": {"step": diag.step, "reason": diag.reason}}).to_string();
         assert!(!line.contains("secret"));
 
-        struct BadMain;
+        struct BadMain(&'static str);
         impl Runner for BadMain {
             fn run(&self, args: &[&str]) -> Result<String, String> {
-                Ok(if args[0] == "--dump-main-config" { "secret without assignment" } else if args[0] == "--dump-repo-config=*" { REPOS } else { IDS }.into())
+                Ok(if args[0] == "--dump-main-config" { self.0 } else if args[0] == "--dump-repo-config=*" { REPOS } else { IDS }.into())
             }
         }
-        let diag = diagnose(&BadMain, &dir).expect("parse diagnostic");
-        assert_eq!(diag, Diag { step: "parse_main", reason: "invalid_assignment" });
+        let diag = diagnose(&BadMain("secret without assignment"), &dir).expect("parse diagnostic");
+        assert_eq!(diag, Diag { step: "parse_main", reason: "invalid_key" });
         let line = serde_json::json!({"diagnose": {"step": diag.step, "reason": diag.reason}}).to_string();
         assert!(!line.contains("secret"));
+        let second_header = BadMain("======== Main configuration: ========\n======== Main configuration: ========\n");
+        assert_eq!(diagnose(&second_header, &dir), Some(Diag { step: "parse_main", reason: "invalid_key" }));
         let changing = Changing { calls: std::cell::Cell::new(0), always: true };
         assert_eq!(diagnose(&changing, &dir), Some(Diag { step: "unstable", reason: "changed_twice" }));
         std::fs::remove_dir_all(dir).expect("cleanup");
