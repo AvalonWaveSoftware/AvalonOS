@@ -42,7 +42,6 @@ pub struct SourcesView {
     cursor: usize, screen: Screen, choice: usize, focus: usize, form: Form, editing: bool, confirmation: String, preview: String,
 }
 impl SourcesView {
-    pub fn is_list(&self) -> bool { matches!(self.screen, Screen::List) }
     pub fn new(sources: Vec<Source>) -> Self { Self { sources, ..Self::default() } }
     pub fn warnings(&self) -> Vec<String> { self.sources.iter().filter(|s| s.core() && !s.enabled).map(|s| format!("{} updates are turned off.  Turn on again: Sources > select {} > o", safe(&s.name), safe(&s.name))).collect() }
     fn selected(&self) -> Option<&Source> { self.sources.get(self.cursor) }
