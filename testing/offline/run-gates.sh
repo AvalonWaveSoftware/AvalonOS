@@ -45,6 +45,7 @@ run_gate() {
     if (( rc == 77 )); then skips+=("$name"); ((skip_count+=1))
     elif (( rc != 0 )); then failures+=("$name (rc=$rc)"); fi
 }
+run_gate test-key-input-test.sh bash "$root/testing/offline/test-key-input-test.sh"
 run_gate rpmlint-all-test.sh "$root/testing/offline/rpmlint-all-test.sh" "$repo"
 run_gate check-packaged-dirs "$root/scripts/check-packaged-dirs.sh" --tree
 run_gate rpm-install-gate.sh "$root/testing/offline/rpm-install-gate.sh" --repo "$repo"

@@ -364,6 +364,14 @@ release ISO with any seed artifact (the RPM, seed strings in the kickstarts,
 GRUB configs or `updates.img`, or seed code in any RPM payload; only docs and
 `tailwhip` may mention it).
 
+For a VM proof only, generate a throwaway key outside the repo with a UID
+containing `TEST-ONLY`. Set `AVALONOS_TEST_BUILD=1` and
+`AVALONOS_TEST_KEY_FILE` to its armored public key path for every build and
+verification command. For signing, also set `AVALONOS_TEST_GNUPGHOME` to the
+external mode 0700 key home and `AVALONOS_TEST_PASSFILE` to its external mode
+0600 passphrase file. Never commit the key; never use it for anything shipped.
+The resulting installed public key retains the name `RPM-GPG-KEY-avalonos-test`.
+
 Build a QA test ISO:
 
 1. Build and sign a test repo on the build machine:

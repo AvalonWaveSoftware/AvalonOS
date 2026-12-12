@@ -18,10 +18,31 @@ case "${AVALONOS_TEST_BUILD:-0}" in
     1) DEF_FPR=F2BC6934FB6501B6114177A7E221DD18AE8EAAE9; DEF_HOME="$HOME/avalonos-test-signing" ;;
     *) echo "sign-rpms: AVALONOS_TEST_BUILD must be 0 or 1" >&2; exit 2 ;;
 esac
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/avalonos-keys.sh
+. "$ROOT/scripts/avalonos-keys.sh"
+if [[ ${AVALONOS_TEST_GNUPGHOME+x} || ${AVALONOS_TEST_PASSFILE+x} ]]; then
+    [[ ${AVALONOS_TEST_BUILD:-0} == 1 && ${AVALONOS_TEST_KEY_FILE+x} ]] || { echo "sign-rpms: test signing overrides require a test key and test build" >&2; exit 2; }
+fi
+if [[ ${AVALONOS_TEST_KEY_FILE+x} ]]; then
+    DEF_FPR=${AV_KEY_PIN^^}
+fi
 FPR="${AVALONOS_GPG_FPR:-$DEF_FPR}"
 S="${AVALONOS_SIGNING_HOME:-$DEF_HOME}"
 export GNUPGHOME="${AVALONOS_GNUPGHOME:-$S/gnupg}"
 PASSFILE="${AVALONOS_PASSFILE:-$S/passphrase}"
+if [[ ${AVALONOS_TEST_KEY_FILE+x} ]]; then
+    GNUPGHOME=${AVALONOS_TEST_GNUPGHOME:-$GNUPGHOME}
+    PASSFILE=${AVALONOS_TEST_PASSFILE:-$PASSFILE}
+    av_root=$(realpath -e -- "$ROOT") || exit 2
+    GNUPGHOME=$(realpath -e -- "$GNUPGHOME") || { echo "sign-rpms: invalid test key home" >&2; exit 2; }
+    PASSFILE=$(realpath -e -- "$PASSFILE") || { echo "sign-rpms: invalid test passfile" >&2; exit 2; }
+    for av_path in "$GNUPGHOME" "$PASSFILE"; do
+        case "$av_path" in "$av_root"|"$av_root"/*) echo "sign-rpms: test signing paths must be outside the repo" >&2; exit 2;; esac
+    done
+    [[ -d $GNUPGHOME && $(stat -c %a "$GNUPGHOME") == 700 ]] || { echo "sign-rpms: test key home must be mode 0700" >&2; exit 2; }
+    export GNUPGHOME
+fi
 RPMSIGN="${AVALONOS_RPMSIGN:-$(command -v rpmsign || echo "$HOME/avalonos-signing/tools/usr/bin/rpmsign")}"
 [ "${FPR^^}" = "$DEF_FPR" ] \
     || { echo "sign-rpms: $FPR is not the key for AVALONOS_TEST_BUILD=${AVALONOS_TEST_BUILD:-0}" >&2; exit 1; }
@@ -34,6 +55,11 @@ DIR="$1"
     || { echo "sign-rpms: $PASSFILE missing or not mode 0600" >&2; exit 1; }
 gpg --batch --list-secret-keys "$FPR" >/dev/null 2>&1 \
     || { echo "sign-rpms: secret key $FPR not in $GNUPGHOME" >&2; exit 1; }
+
+if [[ ${AVALONOS_TEST_KEY_FILE+x} ]]; then
+    secret_fpr=$(gpg --batch --with-colons --list-secret-keys "$FPR" 2>/dev/null | awk -F: '$1=="sec" {primary=1; next} $1=="ssb" {primary=0} $1=="fpr" && primary {print toupper($10); primary=0}') || { echo "sign-rpms: cannot inspect secret key" >&2; exit 1; }
+    [[ $secret_fpr == "$DEF_FPR" ]] || { echo "sign-rpms: secret primary key does not match test key" >&2; exit 1; }
+fi
 
 sign_rpms() {
     shopt -s nullglob; local rpms=("$DIR"/*.rpm); shopt -u nullglob

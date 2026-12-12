@@ -41,8 +41,10 @@ stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/avalonos-$VER"
 (cd "$ROOT" && cp -a --parents LICENSE README.md INDEX.md How-to-Install.md docs overlay autotyper \
     kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/50-avalonos-optimize.conf packaging/sc-helper packaging/integrity packaging/polkit-agent packaging/dnf-config-scan packaging/rpm/80-avalonos.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
-    "keys/$AV_KEY_NAME" ${TESTSRC[@]+"${TESTSRC[@]}"} \
+    ${TESTSRC[@]+"${TESTSRC[@]}"} \
     "$stage/avalonos-$VER/")
+mkdir -p "$stage/avalonos-$VER/keys"
+install -m 0644 "$AV_KEY_FILE" "$stage/avalonos-$VER/keys/$AV_KEY_NAME"
 find "$stage" -name __pycache__ -prune -exec rm -rf {} +
 tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner \
     --no-selinux --no-xattrs --no-acls --format=gnu -cf - "avalonos-$VER" \
