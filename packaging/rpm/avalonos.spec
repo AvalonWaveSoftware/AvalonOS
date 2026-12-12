@@ -307,8 +307,9 @@ Requires:       /usr/bin/notify-send
 Requires:       lxpolkit
 
 %description software-center
-A terminal interface for the Software Center in a floating Alacritty window, with
-Browse, Search, Installed, Categories, Updates and Sources tabs. Install,
+A terminal interface for the Software Center in a floating Alacritty
+window, with Browse, Search, Installed, Categories, Updates and Sources
+tabs. Install,
 remove and update RPM and Flatpak apps. System changes use five privileged
 helper programs run through polkit that ask for the administrator password.
 Signature checking is never turned off. A banner shows when a restart
