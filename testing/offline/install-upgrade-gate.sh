@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Exercise packaged fresh-install and upgrade login gates in Fedora 44.
 # Run on the host with podman; this gate creates Fedora containers.
-# Dummy BLS, kernel, initramfs and grubenv files stand in for /boot in a
-# container; real boot integrity and login still require the VM boot tests.
+# A packaged kernel and fixture BLS, initramfs and grubenv stand in for /boot
+# in a container; real boot integrity and login still require VM boot tests.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
@@ -136,11 +136,23 @@ repo_enabled() {
 fixture() {
     inside "$1" /usr/bin/bash -c '
         set -euo pipefail
-        /usr/bin/install -d /boot/loader/entries /boot/grub2
-        printf "container kernel\n" > /boot/vmlinuz-gate
-        printf "container initramfs\n" > /boot/initramfs-gate.img
-        printf "title AvalonOS gate\nversion gate\nlinux /vmlinuz-gate\ninitrd /initramfs-gate.img\noptions ro\n" > /boot/loader/entries/gate.conf
-        printf "saved_entry=gate\n" > /boot/grub2/grubenv
+        if ! /usr/bin/rpm -q kernel-core grubby >/dev/null 2>&1; then
+            /usr/bin/dnf -y --disablerepo=fedora-cisco-openh264 install kernel-core grubby || exit 1
+        fi
+        shopt -s nullglob
+        modules=(/lib/modules/*/)
+        ((${#modules[@]} == 1)) || exit 1
+        kver=${modules[0]%/}
+        kver=${kver##*/}
+        [[ $kver =~ ^[A-Za-z0-9._+-]+$ ]] || exit 1
+        /usr/bin/install -d /boot/loader/entries /boot/grub2 || exit 1
+        /usr/bin/cp -- "/lib/modules/$kver/vmlinuz" "/boot/vmlinuz-$kver" || exit 1
+        printf "container initramfs\n" > "/boot/initramfs-$kver.img" || exit 1
+        printf "title AvalonOS gate\nversion %s\nlinux /boot/vmlinuz-%s\ninitrd /boot/initramfs-%s.img\noptions ro\n" "$kver" "$kver" "$kver" > /boot/loader/entries/gate.conf || exit 1
+        printf "saved_entry=gate\n" > /boot/grub2/grubenv || exit 1
+        /usr/sbin/grubby --set-default "/boot/vmlinuz-$kver" || exit 1
+        default=$(/usr/sbin/grubby --default-kernel) || exit 1
+        [[ $default == "/boot/vmlinuz-$kver" ]] || exit 1
     '
 }
 scan() {
@@ -207,6 +219,8 @@ run_path() {
         record "$path stamp removed" inside "$id" /usr/bin/test ! -e /var/lib/avalonos/integrity-migrate
     else
         record "$path dnf scan" scan "$id"
+        if ! inside "$id" /usr/bin/bash -c '/usr/bin/install -d -m 0700 /var/lib/avalonos && /usr/bin/touch /var/lib/avalonos/user-ready'; then record "$path user-ready (first-boot setup)" false; return; fi
+        record "$path user-ready (first-boot setup)" true
         if ! inside "$id" /usr/libexec/avalonos/boot-baseline init; then record "$path boot baseline init" false; return; fi
         record "$path boot baseline init" true
     fi
