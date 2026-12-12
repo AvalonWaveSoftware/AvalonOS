@@ -321,3 +321,5 @@ AvalonOS is licensed under the [Apache License 2.0](LICENSE).
 
 This repository is the source for the netinst installer ISO. Rebuild
 steps are in `docs/iso.md`.
+
+Email Alerts E2E (fresh Fedora 44 container; supply the directory of built RPMs and an existing writable evidence directory): `podman run --rm -v /absolute/path/to/rpms:/out/repo:ro,Z -v "$PWD/testing/e2e/email-alerts:/e2e:ro,Z" -v /absolute/path/to/evidence:/ev:Z fedora:44 bash /e2e/e2e-run.sh`.
