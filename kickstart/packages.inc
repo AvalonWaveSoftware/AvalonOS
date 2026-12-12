@@ -175,3 +175,11 @@ avalonos-scap-l2
 -meson
 -ninja-build
 -gcc-c++
+
+# Explicit runtime dependencies with weak dependencies disabled.
+fwupd-efi
+fwupd-plugin-uefi-capsule-data
+libdnf5-plugin-systemd-inhibit
+libdnf5-plugin-expired-pgp-keys
+dosfstools
+libdnf5-plugin-actions

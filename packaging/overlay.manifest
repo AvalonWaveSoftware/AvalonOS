@@ -3091,11 +3091,6 @@ d	0755	1789225956	./usr/share/AvalonOS/xdg-data/applications
 f	0644	1789225956	./usr/share/AvalonOS/xdg-data/applications/blueman-adapters.desktop
 f	0644	1789225956	./usr/share/AvalonOS/xdg-data/applications/blueman-manager.desktop
 f	0644	1789225956	./usr/share/AvalonOS/xdg-data/applications/qt6ct.desktop
-d	0755	1789225956	./usr/share/avalonos
-d	0755	1789225956	./usr/share/avalonos/cis
-f	0644	1789225956	./usr/share/avalonos/cis/auditd.conf
-f	0644	1789225956	./usr/share/avalonos/cis/faillock.conf
-f	0644	1789225956	./usr/share/avalonos/cis/pwhistory.conf
 f	0644	1789225956	./etc/modprobe.d/avalonos-cis-extra.conf
 d	0755	1789225956	./etc/systemd/system
 l	0777	1789225956	./etc/systemd/system/bluetooth.service
@@ -3117,8 +3112,6 @@ f	0755	1796257500	./usr/libexec/avalonos/cis-firstscan
 f	0755	1796257500	./usr/libexec/avalonos/firstboot-timezone
 f	0755	1796257500	./usr/libexec/avalonos/nightlight
 f	0755	1796257500	./usr/libexec/avalonos/nightlight-toggle
-d	0755	1796257500	./usr/share/avalonos/chrony
-f	0644	1796257500	./usr/share/avalonos/chrony/chrony.conf
 f	0755	1796257500	./usr/libexec/avalonos/screen-record-toggle
 f	0755	1796257500	./usr/libexec/avalonos/pwquality-check
 f	0755	1796257500	./usr/share/AvalonOS/monitor-menu.rs-shim
@@ -3138,3 +3131,9 @@ f	0755	1796257500	./usr/libexec/avalonos/email-alerts-helper
 d	0755	1796257500	./usr/share/polkit-1/actions
 f	0644	1796257500	./usr/share/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy
 f	0644	1796257500	./usr/share/polkit-1/rules.d/50-avalonos-email-alerts.rules
+d	0755	0	./usr/share/AvalonOS/chrony
+f	0644	0	./usr/share/AvalonOS/chrony/chrony.conf
+d	0755	0	./usr/share/AvalonOS/cis
+f	0644	0	./usr/share/AvalonOS/cis/auditd.conf
+f	0644	0	./usr/share/AvalonOS/cis/faillock.conf
+f	0644	0	./usr/share/AvalonOS/cis/pwhistory.conf

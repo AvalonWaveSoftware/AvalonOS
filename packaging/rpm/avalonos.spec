@@ -383,6 +383,8 @@ done
 # Nothing to build: scripts and data only.
 
 %install
+install -Dpm 0644 packaging/sc-helper/org.avalonos.softwarecenter.policy %{buildroot}%{_datadir}/polkit-1/actions/org.avalonos.softwarecenter.policy
+install -Dpm 0644 packaging/sc-helper/50-avalonos-softwarecenter.rules %{buildroot}%{_datadir}/polkit-1/rules.d/50-avalonos-softwarecenter.rules
 install -Dpm 0644 packaging/rpm/50-avalonos-optimize.conf %{buildroot}%{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
 cp -a overlay/. %{buildroot}/
 # Stage the Rust shims without changing the Python reference files in the tree.
@@ -826,6 +828,8 @@ fi
 %{_bindir}/tailwhip
 
 %files update-center
+%{_datadir}/polkit-1/actions/org.avalonos.softwarecenter.policy
+%{_datadir}/polkit-1/rules.d/50-avalonos-softwarecenter.rules
 %license LICENSE
 %{_bindir}/avalonos-update-center-launch
 %dir %{_libexecdir}/avalonos

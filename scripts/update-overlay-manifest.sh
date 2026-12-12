@@ -14,12 +14,12 @@ grep '^#' "$MANIFEST" > "$tmp"
 declare -A seen
 while IFS=$'\t' read -r type mode mtime path; do
     case "$type" in '#'*|'') continue;; esac
-    if [ -e "$SRC/$path" ]; then printf '%s\t%s\t%s\t%s\n' "$type" "$mode" "$mtime" "$path" >> "$tmp"; seen["$path"]=1
+    if [ -e "$SRC/$path" ] || [ -L "$SRC/$path" ]; then printf '%s\t%s\t%s\t%s\n' "$type" "$mode" "$mtime" "$path" >> "$tmp"; seen["$path"]=1
     else echo "removed: $path"; fi
 done < "$MANIFEST"
 while IFS= read -r path; do
     [ -n "${seen[$path]:-}" ] && continue
-    if [ -d "$SRC/$path" ]; then t=d; m=0755; elif [ -x "$SRC/$path" ]; then t=f; m=0755; else t=f; m=0644; fi
+    if [ -L "$SRC/$path" ]; then t=l; m=0777; elif [ -d "$SRC/$path" ]; then t=d; m=0755; elif [ -x "$SRC/$path" ]; then t=f; m=0755; else t=f; m=0644; fi
     printf '%s\t%s\t%s\t%s\n' "$t" "$m" "$now" "$path" >> "$tmp"; echo "added: $path ($m)"
-done < <(cd "$SRC" && find . \( -type f -o -type d \) | LC_ALL=C sort)
+done < <(cd "$SRC" && find . \( -type f -o -type d -o -type l \) | LC_ALL=C sort)
 cp "$tmp" "$MANIFEST"

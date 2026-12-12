@@ -17,6 +17,13 @@ ExclusiveArch:  x86_64
 BuildRequires:  cargo-rpm-macros >= 28.5
 BuildRequires:  rust
 BuildRequires:  cargo
+BuildRequires:  rust-sha2-devel
+BuildRequires:  rust-hex-devel
+BuildRequires:  rust-unicode-normalization-devel
+BuildRequires:  rust-zbus_polkit-devel
+BuildRequires:  rust-pam-devel
+BuildRequires:  rust-ipnet-devel
+BuildRequires:  pam-devel
 BuildRequires:  gtk4-devel
 # %%check only: update-center tests run a fake dnf5daemon on a private session bus.
 BuildRequires:  dbus-daemon

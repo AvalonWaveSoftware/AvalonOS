@@ -16,6 +16,7 @@
 set -uo pipefail
 
 AV_MIN_DISK_GIB=32           # installer floor (diskpick MIN_GIB must equal it)
+AV_EXT4_OPTS="noatime,commit=30"
 AV_BOOT_MIB=2048
 AV_ESP_MIB=600
 AV_HOME_MIN=5120
@@ -75,7 +76,7 @@ avalonos_layout() {  # DISK(name without /dev) SIZE_BYTES FIRMWARE(uefi|bios)
         # ESP mount options: Anaconda's own default (unchanged from the former automatic partitioning).
         echo "part /boot/efi --fstype=efi --size=$AV_ESP_MIB --ondisk=$d"
     fi
-    echo "part /boot --fstype=ext4 --size=$AV_BOOT_MIB --ondisk=$d"
+    echo "part /boot --fstype=ext4 --size=$AV_BOOT_MIB --ondisk=$d --fsoptions=\"$AV_EXT4_OPTS\""
     echo "part pv.01 --fstype=lvmpv --size=1 --grow --ondisk=$d"
     echo "volgroup avalonos --pesize=4096 pv.01"
     read -r _ r <<<"$(av_vg "$2" "$3")"
@@ -83,7 +84,8 @@ avalonos_layout() {  # DISK(name without /dev) SIZE_BYTES FIRMWARE(uefi|bios)
         printf 'logvol %s --vgname=avalonos --name=%s --fstype=ext4 --size=%s --grow' "$mnt" "$name" "$min"
         # /home is capped whenever a VG reserve is kept free (it is 0 only on a disk too small to hold one).
         if [ "$name" != home ] || [ "$r" -gt 0 ]; then printf ' --maxsize=%s' "$s"; fi
-        [ "$fso" = - ] || printf ' --fsoptions="%s"' "$fso"
+        if [ "$fso" = - ]; then fso=$AV_EXT4_OPTS; else fso="$fso,$AV_EXT4_OPTS"; fi
+        printf ' --fsoptions="%s"' "$fso"
         # No ext4 root reserve on the audit LV: auditd measures free space with
         # f_bavail, so a 5% reserve would eat the space_left -> admin_space_left window.
         [ "$name" = var_log_audit ] && printf ' --mkfsoptions="-m 0"'
