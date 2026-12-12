@@ -23,12 +23,51 @@ impl More {
         match key.code {
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = self.selected.saturating_add(1).min(2),
-            KeyCode::Enter => return [Action::OpenSettings, Action::OpenHistory, Action::OpenHelp][self.selected],
+            KeyCode::Enter => return match self.selected {
+                0 => Action::OpenSettings,
+                1 => Action::OpenHistory,
+                2 => Action::OpenHelp,
+                _ => Action::None,
+            },
             KeyCode::Esc => return Action::Close,
             KeyCode::Char('?') => return Action::OpenHelp,
             KeyCode::Char('q') => return Action::Quit,
             _ => {}
         }
         Action::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }
+
+    #[test]
+    fn more_selects_each_item_and_stops_at_the_ends() {
+        let mut more = More::default();
+        assert_eq!(more.handle_key(key(KeyCode::Up)), Action::None);
+        assert_eq!(more.handle_key(key(KeyCode::Enter)), Action::OpenSettings);
+        assert_eq!(more.handle_key(key(KeyCode::Down)), Action::None);
+        assert_eq!(more.handle_key(key(KeyCode::Enter)), Action::OpenHistory);
+        assert_eq!(more.handle_key(key(KeyCode::Down)), Action::None);
+        assert_eq!(more.handle_key(key(KeyCode::Down)), Action::None);
+        assert_eq!(more.handle_key(key(KeyCode::Enter)), Action::OpenHelp);
+        assert_eq!(more.handle_key(key(KeyCode::Up)), Action::None);
+        assert_eq!(more.handle_key(key(KeyCode::Enter)), Action::OpenHistory);
+    }
+
+    #[test]
+    fn help_and_more_handle_shortcuts() {
+        assert_eq!(help_key(key(KeyCode::Esc)), Action::Close);
+        assert_eq!(help_key(key(KeyCode::Char('?'))), Action::Close);
+        assert_eq!(help_key(key(KeyCode::Char('q'))), Action::Quit);
+        assert_eq!(help_key(key(KeyCode::Enter)), Action::None);
+        let mut more = More::default();
+        assert_eq!(more.handle_key(key(KeyCode::Esc)), Action::Close);
+        assert_eq!(more.handle_key(key(KeyCode::Char('?'))), Action::OpenHelp);
+        assert_eq!(more.handle_key(key(KeyCode::Char('q'))), Action::Quit);
     }
 }
