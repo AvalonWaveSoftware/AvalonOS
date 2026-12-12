@@ -1,6 +1,5 @@
 //! User-visible history, separate from the privileged audit log.
 use std::{fs::OpenOptions, io::{self, Read}, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
-use nix::libc;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use serde::{Deserialize, Serialize};

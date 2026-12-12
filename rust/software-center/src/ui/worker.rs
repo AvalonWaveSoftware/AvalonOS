@@ -207,11 +207,11 @@ mod tests {
         fake.fail_advisories = true;
         let mut worker = configured(fake);
         worker.sender.send(Command::Load).unwrap();
-        let (mut count, mut advisory, mut status) = (0, String::new(), String::new());
-        loop { match next(&worker) {
+        let (mut count, mut advisory) = (0, String::new());
+        let status = loop { match next(&worker) {
             Reply::Rpm(rows, error) => { count = rows.len(); advisory = error; },
-            Reply::Loaded(message) => { status = message; break; }, _ => {}
-        } }
+            Reply::Loaded(message) => break message, _ => {}
+        } };
         assert_eq!(count, 5);
         assert!(advisory.contains("advisory data unavailable"));
         assert!(status.contains("advisory data unavailable"));

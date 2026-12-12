@@ -23,6 +23,9 @@ serde_json.workspace = true
 nix.workspace = true
 regex.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lib]
 name = "software_center"
 path = "src/lib.rs"
