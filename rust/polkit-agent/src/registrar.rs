@@ -28,7 +28,7 @@ pub fn identity_names(identities: &[Identity]) -> Vec<String> {
 
 fn valid_user(user: &str) -> bool {
     !user.is_empty() && user.len() <= 256 && !user.starts_with('-')
-        && !user.chars().any(|c| c.is_control() || c == ':' || c == '/')
+        && !user.chars().any(|c| c.is_control() || c == ':' || c == '/' || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
 fn valid_line(value: &str) -> bool {
@@ -55,23 +55,26 @@ pub fn request<R: HelperRunner>(runner: &mut R, names: &[String], user: &str,
     result
 }
 
-pub struct SystemHelper;
+pub struct SystemHelper { job: Arc<Job> }
 
 impl HelperRunner for SystemHelper {
     fn authenticate(&mut self, user: &str, cookie: &str, password: &str) -> Result<(), ()> {
         if !valid_user(user) || !valid_line(cookie) || !valid_line(password) { return Err(()); }
-        let mut child = Command::new("/usr/lib/polkit-1/polkit-agent-helper-1")
-            .arg(user).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().map_err(|_| ())?;
+        let mut command = Command::new("/usr/lib/polkit-1/polkit-agent-helper-1");
+        command.arg(user).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        self.job.start(&mut command)?;
         let result = (|| {
-            let mut input = child.stdin.take().ok_or(())?;
-            let mut output = child.stdout.take().ok_or(())?;
+            let (mut input, mut output) = {
+                let mut slot = self.job.child.lock().map_err(|_| ())?;
+                let child = slot.as_mut().ok_or(())?;
+                (child.stdin.take().ok_or(())?, child.stdout.take().ok_or(())?)
+            };
             helper_exchange(&mut input, &mut output, cookie, password)
         })();
-        if result.is_err() { let _ = child.kill(); }
-        let status = child.wait().map_err(|_| ())?;
-        if result.is_ok() && status.success() { Ok(()) } else { Err(()) }
+        if result.is_err() { self.job.cancel(); }
+        let status = self.job.finish();
+        if result.is_ok() && status.is_ok() { Ok(()) } else { Err(()) }
     }
 }
 
@@ -139,5 +142,308 @@ mod tests {
         assert_eq!(input, b"c\np\n");
         assert!(helper_exchange(&mut Vec::new(), &mut &b"SUCCESS\n"[..], "c", "p").is_err());
         assert!(helper_exchange(&mut Vec::new(), &mut &b"PAM_PROMPT_ECHO_ON User: \n"[..], "c", "p").is_err());
+    }
+}
+
+// The prompt needs a controlling terminal, but Alacritty attaches its child's
+// standard streams to the PTY. A small in-terminal bridge preserves those
+// streams for the framed protocol while /dev/tty remains available to the UI.
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+use serde::Deserialize;
+
+const AGENT_PATH: &str = "/usr/libexec/avalonos/avalonos-polkit-agent";
+const PROMPT_PATH: &str = "/usr/libexec/avalonos/avalonos-polkit-prompt";
+const OBJECT: &str = "/org/avalonos/PolkitAgent";
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+type Lock = nix::fcntl::Flock<File>;
+
+fn runtime_dir() -> Result<PathBuf, ()> {
+    let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or(())?);
+    if !path.is_absolute() { return Err(()); }
+    let dir = OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC).open(&path).map_err(|_| ())?;
+    let meta = dir.metadata().map_err(|_| ())?;
+    if meta.uid() != nix::unistd::Uid::current().as_raw() || meta.mode() & 0o7777 != 0o700 { return Err(()); }
+    Ok(path)
+}
+
+fn acquire_lock() -> Result<Lock, ()> {
+    acquire_lock_at(&runtime_dir()?)
+}
+
+fn acquire_lock_at(path: &Path) -> Result<Lock, ()> {
+    let dir = OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC).open(path).map_err(|_| ())?;
+    let meta = dir.metadata().map_err(|_| ())?;
+    if meta.uid() != nix::unistd::Uid::current().as_raw() || meta.mode() & 0o7777 != 0o700 { return Err(()); }
+    let flags = nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_CREAT | nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_CLOEXEC;
+    let fd = nix::fcntl::openat(&dir, "avalonos-polkit-agent.lock", flags, nix::sys::stat::Mode::from_bits_truncate(0o600)).map_err(|_| ())?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|_| ())?;
+    if !meta.is_file() || meta.uid() != nix::unistd::Uid::current().as_raw() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 { return Err(()); }
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(|_| ())
+}
+
+fn session_id() -> Result<String, ()> {
+    if let Ok(id) = std::env::var("XDG_SESSION_ID") {
+        if valid_session_id(&id) { return Ok(id); }
+    }
+    let value = fs::read_to_string("/proc/self/sessionid").map_err(|_| ())?;
+    let id = value.trim();
+    if !valid_session_id(id) || id == "4294967295" { return Err(()); }
+    Ok(id.to_owned())
+}
+
+fn stop_lxpolkit() -> Result<(), ()> {
+    let uid = nix::unistd::Uid::current().as_raw();
+    let mut found = false;
+    for entry in fs::read_dir("/proc").map_err(|_| ())? {
+        let entry = entry.map_err(|_| ())?;
+        if !entry.file_name().to_string_lossy().bytes().all(|c| c.is_ascii_digit()) { continue; }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        if meta.uid() == uid && fs::read_to_string(path.join("comm")).ok().is_some_and(|s| s.trim_end() == "lxpolkit") { found = true; break; }
+    }
+    if found {
+        let status = Command::new("/usr/bin/systemctl").args(["--user", "stop", "avalonos-polkit-lxpolkit.service"])
+            .env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+            .env("XDG_RUNTIME_DIR", runtime_dir()?).status().map_err(|_| ())?;
+        if !status.success() { return Err(()); }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Job { cancelled: AtomicBool, child: Mutex<Option<std::process::Child>>, stream: Mutex<Option<UnixStream>> }
+impl Job {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(stream) = self.stream.lock() {
+            if let Some(stream) = stream.as_ref() { let _ = stream.shutdown(std::net::Shutdown::Both); }
+        }
+        if let Ok(mut child) = self.child.lock() {
+            if let Some(child) = child.as_mut() { let _ = child.kill(); }
+        }
+    }
+    fn start(&self, command: &mut Command) -> Result<(), ()> {
+        let mut slot = self.child.lock().map_err(|_| ())?;
+        if self.cancelled.load(Ordering::SeqCst) { return Err(()); }
+        *slot = Some(command.spawn().map_err(|_| ())?);
+        Ok(())
+    }
+    fn finish(&self) -> Result<(), ()> {
+        loop {
+            {
+                let mut slot = self.child.lock().map_err(|_| ())?;
+                let child = slot.as_mut().ok_or(())?;
+                if let Some(status) = child.try_wait().map_err(|_| ())? {
+                    *slot = None;
+                    return if status.success() && !self.cancelled.load(Ordering::SeqCst) { Ok(()) } else { Err(()) };
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(untagged)]
+enum Response { Submit { user: String, password: String }, Cancel { cancel: bool } }
+
+struct SocketDir(PathBuf);
+impl Drop for SocketDir { fn drop(&mut self) { let _ = fs::remove_file(self.0.join("socket")); let _ = fs::remove_dir(&self.0); } }
+
+fn prompt(job: &Job, message: &str, action_id: &str, names: &[String]) -> Result<(String, Zeroizing<String>), ()> {
+    let root = runtime_dir()?;
+    let dir = root.join(format!("avalonos-polkit-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut builder = fs::DirBuilder::new();
+    use std::os::unix::fs::DirBuilderExt;
+    builder.mode(0o700).create(&dir).map_err(|_| ())?;
+    let guard = SocketDir(dir);
+    let socket = guard.0.join("socket");
+    let listener = UnixListener::bind(&socket).map_err(|_| ())?;
+    listener.set_nonblocking(true).map_err(|_| ())?;
+    let mut command = Command::new("/usr/bin/alacritty");
+    command.args(["--class", "org.avalonos.polkit", "-e", AGENT_PATH, "--prompt-bridge"]).arg(&socket)
+        .env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8");
+    for key in ["XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "HOME", "XDG_CONFIG_HOME"] {
+        if let Some(value) = std::env::var_os(key) { command.env(key, value); }
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    job.start(&mut command)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut stream = loop {
+        if job.cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline { job.cancel(); let _ = job.finish(); return Err(()); }
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => { job.cancel(); let _ = job.finish(); return Err(()); }
+        }
+    };
+    *job.stream.lock().map_err(|_| ())? = Some(stream.try_clone().map_err(|_| ())?);
+    let result = (|| {
+        stream.set_read_timeout(Some(Duration::from_secs(300))).map_err(|_| ())?;
+        let payload = serde_json::to_vec(&serde_json::json!({"message":message,"action_id":action_id,"identities":names})).map_err(|_| ())?;
+        polkit_agent::write_frame(&mut stream, &payload).map_err(|_| ())?;
+        let bytes = read_secret_frame(&mut stream)?;
+        let response: Response = serde_json::from_slice(&bytes).map_err(|_| ())?;
+        match response { Response::Submit { user, password } => Ok((user, Zeroizing::new(password))), Response::Cancel { cancel } => { let _ = cancel; Err(()) } }
+    })();
+    if let Ok(mut slot) = job.stream.lock() { *slot = None; }
+    if result.is_err() { job.cancel(); }
+    if job.finish().is_err() { return Err(()); }
+    result
+}
+
+fn read_secret_frame(mut input: impl Read) -> Result<Zeroizing<Vec<u8>>, ()> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header).map_err(|_| ())?;
+    let len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| ())?;
+    if len > MAX_FRAME { return Err(()); }
+    let mut bytes = Zeroizing::new(vec![0; len]);
+    input.read_exact(&mut bytes).map_err(|_| ())?;
+    Ok(bytes)
+}
+
+fn bridge(path: &Path) -> Result<(), ()> {
+    let root = runtime_dir()?;
+    let parent = path.parent().ok_or(())?;
+    if parent.parent() != Some(root.as_path()) || path.file_name().and_then(|s| s.to_str()) != Some("socket") { return Err(()); }
+    let meta = fs::symlink_metadata(parent).map_err(|_| ())?;
+    if !meta.is_dir() || meta.uid() != nix::unistd::Uid::current().as_raw() || meta.permissions().mode() & 0o7777 != 0o700 { return Err(()); }
+    let mut stream = UnixStream::connect(path).map_err(|_| ())?;
+    let request = polkit_agent::read_frame(&mut stream).map_err(|_| ())?;
+    let mut child = Command::new(PROMPT_PATH).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| ())?;
+    let result = (|| {
+        let mut stdin = child.stdin.take().ok_or(())?;
+        polkit_agent::write_frame(&mut stdin, &request).map_err(|_| ())?;
+        drop(stdin);
+        let response = read_secret_frame(child.stdout.take().ok_or(())?)?;
+        polkit_agent::write_frame(&mut stream, &response).map_err(|_| ())
+    })();
+    if result.is_err() { let _ = child.kill(); }
+    let status = child.wait().map_err(|_| ())?;
+    if result.is_ok() && status.success() { Ok(()) } else { Err(()) }
+}
+
+struct Completion { result: Option<Result<(), ()>>, waker: Option<Waker> }
+struct Work(Arc<Mutex<Completion>>);
+impl Future for Work {
+    type Output = Result<(), ()>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Ok(mut state) = self.0.lock() else { return Poll::Ready(Err(())) };
+        if let Some(result) = state.result.take() { Poll::Ready(result) }
+        else { state.waker = Some(cx.waker().clone()); Poll::Pending }
+    }
+}
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+enum AgentError { Failed(String) }
+fn failed() -> AgentError { AgentError::Failed("Authentication failed".into()) }
+
+struct Agent { owner: String, jobs: Arc<Mutex<HashMap<String, Arc<Job>>>> }
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
+impl Agent {
+    async fn begin_authentication(&self, action_id: String, message: String, icon_name: String,
+        details: HashMap<String, String>, cookie: String, identities: Vec<Identity>,
+        #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+        if header.sender().map(|s| s.as_str()) != Some(self.owner.as_str()) ||
+            action_id.len() > MAX_FRAME || message.len() > MAX_FRAME || icon_name.len() > MAX_FRAME ||
+            details.len() > 256 || details.iter().any(|(k, v)| k.len() > MAX_FRAME || v.len() > MAX_FRAME) || identities.len() > 256 || cookie.is_empty() || !valid_line(&cookie) {
+            return Err(failed());
+        }
+        let names = identity_names(&identities);
+        if names.is_empty() { return Err(failed()); }
+        let job = Arc::new(Job::default());
+        {
+            let mut jobs = self.jobs.lock().map_err(|_| failed())?;
+            if jobs.len() >= 32 || jobs.contains_key(&cookie) { return Err(failed()); }
+            jobs.insert(cookie.clone(), job.clone());
+        }
+        let completion = Arc::new(Mutex::new(Completion { result: None, waker: None }));
+        let result_slot = completion.clone();
+        let jobs = self.jobs.clone();
+        std::thread::spawn(move || {
+            let result = prompt(&job, &message, &action_id, &names).and_then(|(user, password)| {
+                request(&mut SystemHelper { job: job.clone() }, &names, &user, &cookie, password)
+            });
+            if let Ok(mut jobs) = jobs.lock() { jobs.remove(&cookie); }
+            if let Ok(mut state) = result_slot.lock() {
+                state.result = Some(result);
+                if let Some(waker) = state.waker.take() { waker.wake(); }
+            }
+        });
+        Work(completion).await.map_err(|_| failed())
+    }
+
+    fn cancel_authentication(&self, cookie: String, #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+        if header.sender().map(|s| s.as_str()) != Some(self.owner.as_str()) || !valid_line(&cookie) { return Err(failed()); }
+        let jobs = self.jobs.lock().map_err(|_| failed())?;
+        if let Some(job) = jobs.get(&cookie) { job.cancel(); }
+        Ok(())
+    }
+}
+
+pub fn run() -> Result<(), ()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--can-fallback" { return acquire_lock().map(|_| ()); }
+    if args.len() == 2 && args[0] == "--prompt-bridge" { return bridge(Path::new(&args[1])); }
+    if !args.is_empty() { return Err(()); }
+    let _lock = acquire_lock()?;
+    stop_lxpolkit()?;
+    let session = session_id()?;
+    let connection = zbus::blocking::Connection::system().map_err(|_| ())?;
+    let dbus = zbus::blocking::Proxy::new(&connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").map_err(|_| ())?;
+    let owner: String = dbus.call("GetNameOwner", &("org.freedesktop.PolicyKit1",)).map_err(|_| ())?;
+    let agent = Agent { owner: owner.clone(), jobs: Arc::new(Mutex::new(HashMap::new())) };
+    connection.object_server().at(OBJECT, agent).map_err(|_| ())?;
+    let authority = zbus::blocking::Proxy::new(&connection, "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority").map_err(|_| ())?;
+    let mut fields = HashMap::new();
+    fields.insert("session-id", zbus::zvariant::Value::from(session.as_str()));
+    let subject = ("unix-session", fields);
+    let path = zbus::zvariant::ObjectPath::try_from(OBJECT).map_err(|_| ())?;
+    let _: () = authority.call("RegisterAuthenticationAgent", &(subject, "C.UTF-8", path)).map_err(|_| ())?;
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let current: String = dbus.call("GetNameOwner", &("org.freedesktop.PolicyKit1",)).map_err(|_| ())?;
+        if current != owner { return Err(()); }
+    }
+}
+
+#[cfg(test)]
+mod registrar_integration_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn lock_is_exclusive_and_rejects_symlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let first = acquire_lock_at(dir.path()).map_err(|_| "lock failed")?;
+        assert!(acquire_lock_at(dir.path()).is_err());
+        drop(first);
+        assert!(acquire_lock_at(dir.path()).is_ok());
+        fs::remove_file(dir.path().join("avalonos-polkit-agent.lock"))?;
+        symlink("elsewhere", dir.path().join("avalonos-polkit-agent.lock"))?;
+        assert!(acquire_lock_at(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn secret_frames_are_bounded_and_truncation_fails() {
+        assert!(read_secret_frame(&u32::MAX.to_be_bytes()[..]).is_err());
+        assert!(read_secret_frame(&[0, 0, 0, 2, 1][..]).is_err());
+        assert_eq!(read_secret_frame(&[0, 0, 0, 1, 42][..]).ok().as_deref().map(|v| v.as_slice()), Some(&[42][..]));
     }
 }

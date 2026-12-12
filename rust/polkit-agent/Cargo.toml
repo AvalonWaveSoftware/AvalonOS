@@ -18,3 +18,6 @@ nix.workspace = true
 zeroize = "1"
 ratatui.workspace = true
 crossterm.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
