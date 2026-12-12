@@ -1,4 +1,4 @@
-use update_center::{backend::*, fake::FakeBackend, restart, sanitize};
+use software_center::{backend::*, fake::FakeBackend, restart, sanitize};
 
 fn item(action: &str, name: &str, arch: &str) -> TransactionItem {
     TransactionItem { object_type: "Package".into(), action: action.into(), name: name.into(), evr: "1-1".into(), arch: arch.into() }

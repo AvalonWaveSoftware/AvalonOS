@@ -1,5 +1,5 @@
 use std::process::Command;
-use update_center::palette::{install_theme, palette_path, PALETTE_ENV};
+use software_center::palette::{install_theme, palette_path, PALETTE_ENV};
 
 #[test]
 fn palette_hook_requires_test_mode_and_missing_file_has_visible_error() {
@@ -30,7 +30,7 @@ fn palette_hook_requires_test_mode_and_missing_file_has_visible_error() {
 #[test]
 fn changed_palette_drives_theme_and_terminal_arguments() {
     use std::{fs, os::unix::fs::PermissionsExt};
-    use update_center::palette::{load_palette, make_theme};
+    use software_center::palette::{load_palette, make_theme};
     let dir = std::env::temp_dir().join(format!("uc-palette-launch-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let palette = dir.join("palette.env");

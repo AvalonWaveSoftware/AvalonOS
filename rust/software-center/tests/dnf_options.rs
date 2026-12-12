@@ -1,4 +1,4 @@
-use update_center::{backend::BackendError, dnf5daemon::*};
+use software_center::{backend::BackendError, dnf5daemon::*};
 use zvariant::Type;
 #[test]
 fn options_are_allowlisted_and_correctly_typed() {

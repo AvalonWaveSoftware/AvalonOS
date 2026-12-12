@@ -1,5 +1,5 @@
 use std::{sync::Mutex, time::{Duration, Instant}};
-use update_center::helper_shutdown::{stop_with_bus, SystemdBus};
+use software_center::helper_shutdown::{stop_with_bus, SystemdBus};
 #[derive(Default)]
 struct Bus { calls: Vec<String>, active: bool, fail: bool }
 impl SystemdBus for Bus {

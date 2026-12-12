@@ -1,5 +1,5 @@
 [package]
-name = "update-center"
+name = "software-center"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "avalonos-update-center"
+name = "avalonos-software-center"
 path = "src/main.rs"
 
 [dependencies]
@@ -24,5 +24,5 @@ nix.workspace = true
 regex.workspace = true
 
 [lib]
-name = "update_center"
+name = "software_center"
 path = "src/lib.rs"

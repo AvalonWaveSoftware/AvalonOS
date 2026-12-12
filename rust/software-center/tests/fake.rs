@@ -1,4 +1,4 @@
-use update_center::{backend::*, fake::*};
+use software_center::{backend::*, fake::*};
 #[test]
 fn rpm_fake_transactions_and_info() {
     let mut b = FakeBackend::default();

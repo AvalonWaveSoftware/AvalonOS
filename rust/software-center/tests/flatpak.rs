@@ -1,4 +1,4 @@
-use update_center::{backend::FlatpakBackend, flatpak::FlatpakCliBackend};
+use software_center::{backend::FlatpakBackend, flatpak::FlatpakCliBackend};
 
 #[test]
 fn invalid_flatpak_keys_are_rejected_before_execution() {

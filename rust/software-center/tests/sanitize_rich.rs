@@ -1,6 +1,6 @@
 //! Exercise Rust's escaping through the Rich renderer used by the reference UI.
 use std::{io::Write, process::{Command, Stdio}};
-use update_center::sanitize;
+use software_center::sanitize;
 
 #[test]
 fn reference_markup_round_trips_and_is_literal() {

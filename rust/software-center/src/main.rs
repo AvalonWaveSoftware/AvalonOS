@@ -151,17 +151,17 @@ fn run() -> i32 {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--demo" => demo = true,
-            "--version" => { println!("0.1.0"); update_center::backend::stop_helper_daemons(); return 0; },
-            "-h" | "--help" => { println!("usage: avalonos-update-center [-h] [--demo] [--version]\n\nAvalonOS Update Center (dnf5daemon + Flatpak)\n\noptions:\n  -h, --help  show this help message and exit\n  --demo      run against built-in sample data\n  --version   show program's version number and exit"); update_center::backend::stop_helper_daemons(); return 0; },
-            _ => { eprintln!("usage: avalonos-update-center [-h] [--demo] [--version]\navalonos-update-center: error: unrecognized arguments: {}", arg); update_center::backend::stop_helper_daemons(); return 2; }
+            "--version" => { println!("0.1.0"); software_center::backend::stop_helper_daemons(); return 0; },
+            "-h" | "--help" => { println!("usage: avalonos-software-center [-h] [--demo] [--version]\n\nAvalonOS Software Center (dnf5daemon + Flatpak)\n\noptions:\n  -h, --help  show this help message and exit\n  --demo      run against built-in sample data\n  --version   show program's version number and exit"); software_center::backend::stop_helper_daemons(); return 0; },
+            _ => { eprintln!("usage: avalonos-software-center [-h] [--demo] [--version]\navalonos-software-center: error: unrecognized arguments: {}", arg); software_center::backend::stop_helper_daemons(); return 2; }
         }
     }
-    let signals = match signals() { Ok(s) => s, Err(e) => { eprintln!("avalonos-update-center: {}", e); update_center::backend::stop_helper_daemons(); return 1; } };
-    let mut worker = match Worker::start(demo) { Ok(w) => w, Err(e) => { eprintln!("avalonos-update-center: {}", e); update_center::backend::stop_helper_daemons(); return 1; } };
+    let signals = match signals() { Ok(s) => s, Err(e) => { eprintln!("avalonos-software-center: {}", e); software_center::backend::stop_helper_daemons(); return 1; } };
+    let mut worker = match Worker::start(demo) { Ok(w) => w, Err(e) => { eprintln!("avalonos-software-center: {}", e); software_center::backend::stop_helper_daemons(); return 1; } };
     let result = panic::catch_unwind(AssertUnwindSafe(|| session(&worker, &signals)));
     // session's terminal guard has dropped before the daemon session is closed.
     worker.close();
-    match result { Ok(Ok(())) => 0, Ok(Err(e)) => { eprintln!("avalonos-update-center: {}", e); 1 }, Err(_) => 1 }
+    match result { Ok(Ok(())) => 0, Ok(Err(e)) => { eprintln!("avalonos-software-center: {}", e); 1 }, Err(_) => 1 }
 }
 fn main() {
     let main_thread = thread::current().id();
@@ -176,7 +176,7 @@ fn main() {
         Ok(code) => code,
         Err(_) => {
             // A Worker unwound from run has already joined and closed its session.
-            update_center::backend::stop_helper_daemons();
+            software_center::backend::stop_helper_daemons();
             1
         }
     };
@@ -240,7 +240,7 @@ mod tests {
 mod pilot_parity {
     use super::*;
     use ratatui::{backend::TestBackend, style::Color};
-    use update_center::{backend::{RestartStatus, TransactionItem}, fake::{FakeBackend, FakeFlatpakBackend}};
+    use software_center::{backend::{RestartStatus, TransactionItem}, fake::{FakeBackend, FakeFlatpakBackend}};
 
     struct Harness {
         app: App,
@@ -440,7 +440,7 @@ mod pilot_parity {
 mod extra_parity {
     use super::*;
     use ratatui::{backend::TestBackend, style::Color};
-    use update_center::{backend::{BackendError, FlatpakBackend, FlatpakUpdate, PackageInfo, Progress, TransactionResult}, fake::FakeBackend};
+    use software_center::{backend::{BackendError, FlatpakBackend, FlatpakUpdate, PackageInfo, Progress, TransactionResult}, fake::FakeBackend};
 
     fn render(app: &App) -> String {
         let mut terminal = Terminal::new(TestBackend::new(137, 43)).unwrap();
@@ -451,20 +451,20 @@ mod extra_parity {
 
     struct BrokenFlatpak;
     impl FlatpakBackend for BrokenFlatpak {
-        fn list_updates(&mut self) -> update_center::backend::Result<Vec<FlatpakUpdate>> {
+        fn list_updates(&mut self) -> software_center::backend::Result<Vec<FlatpakUpdate>> {
             Err(BackendError::Error("flatpak exploded".into()))
         }
-        fn update(&mut self, _: &[String], _: Option<&mut Progress<'_>>) -> update_center::backend::Result<TransactionResult> {
+        fn update(&mut self, _: &[String], _: Option<&mut Progress<'_>>) -> software_center::backend::Result<TransactionResult> {
             Err(BackendError::Error("flatpak exploded".into()))
         }
     }
 
     struct PanicFlatpak;
     impl FlatpakBackend for PanicFlatpak {
-        fn list_updates(&mut self) -> update_center::backend::Result<Vec<FlatpakUpdate>> {
+        fn list_updates(&mut self) -> software_center::backend::Result<Vec<FlatpakUpdate>> {
             panic!("boom");
         }
-        fn update(&mut self, _: &[String], _: Option<&mut Progress<'_>>) -> update_center::backend::Result<TransactionResult> {
+        fn update(&mut self, _: &[String], _: Option<&mut Progress<'_>>) -> software_center::backend::Result<TransactionResult> {
             Err(BackendError::Error("boom".into()))
         }
     }
@@ -519,8 +519,8 @@ mod extra_parity {
     fn shipped_palette_colors_reach_test_frame() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../overlay/usr/share/AvalonOS/palette.env");
-        let tokens = update_center::palette::load_palette(&path).unwrap();
-        let mapped = update_center::palette::make_theme(&tokens);
+        let tokens = software_center::palette::load_palette(&path).unwrap();
+        let mapped = software_center::palette::make_theme(&tokens);
         let parse = |value: &str| {
             let rgb = u32::from_str_radix(&value[1..], 16).unwrap();
             Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -554,7 +554,7 @@ mod extra_parity {
 mod worker_call_parity {
     use super::*;
     use ratatui::{backend::TestBackend, style::Color};
-    use update_center::fake::FakeBackend;
+    use software_center::fake::FakeBackend;
 
     fn wait(worker: &Worker, app: &mut App, done: impl Fn(&Reply) -> bool) {
         loop {
@@ -641,7 +641,7 @@ mod restart_notification_parity {
     use super::*;
     use ratatui::{backend::TestBackend, style::Color};
     use std::sync::{Arc, Mutex};
-    use update_center::{backend::RestartStatus, fake::FakeBackend};
+    use software_center::{backend::RestartStatus, fake::FakeBackend};
 
     #[test]
     fn successful_rpm_transaction_notifies_and_renders_restart_banner() {

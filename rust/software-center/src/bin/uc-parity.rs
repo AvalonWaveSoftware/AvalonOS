@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 use serde_json::{json, Value};
-use update_center::{palette, restart, sanitize};
+use software_center::{palette, restart, sanitize};
 fn python_value(value: &Value) -> String {
     match value {
         Value::Null => String::new(),

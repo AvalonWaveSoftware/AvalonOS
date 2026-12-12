@@ -33,7 +33,7 @@ fn every_dnf_and_systemd_method_body_signature() {
 
 #[test]
 fn option_values_keep_the_reference_variant_types() {
-    use update_center::dnf5daemon::{opts, OptionValue};
+    use software_center::dnf5daemon::{opts, OptionValue};
     let values = opts(vec![
         ("interactive".into(), OptionValue::Bool(true)),
         ("latest_limit".into(), OptionValue::Int(1)),

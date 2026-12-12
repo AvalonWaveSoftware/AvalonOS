@@ -1,4 +1,4 @@
-use update_center::{backend::{Backend, FlatpakBackend}, fake::{FakeBackend, FakeFlatpakBackend}};
+use software_center::{backend::{Backend, FlatpakBackend}, fake::{FakeBackend, FakeFlatpakBackend}};
 
 #[test]
 fn backend_trait_includes_ui_operations_and_advisory_error() {

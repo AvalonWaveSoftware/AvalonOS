@@ -1,6 +1,6 @@
 //! Scripted conversations against a private bus, never the host system bus.
 use std::{fs, io::{BufRead, BufReader}, process::{Child, Command, Stdio}, thread, time::{Duration, Instant}};
-use update_center::{backend::{Backend, BackendError}, dnf5daemon::{Dnf5DaemonBackend, ALLOWED_OPTION_KEYS}};
+use software_center::{backend::{Backend, BackendError}, dnf5daemon::{Dnf5DaemonBackend, ALLOWED_OPTION_KEYS}};
 use zbus::blocking::connection::Builder;
 
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -83,7 +83,7 @@ fn discovery_preview_commit_and_exact_wire_signatures() {
     assert_eq!(scopes, ["upgrades", "upgradable"]);
     let sequence: Vec<_> = calls.iter().filter_map(|c| c["method"].as_str()).filter(|m| ["upgrade", "resolve", "do_transaction"].contains(m)).collect();
     assert_eq!(sequence, ["upgrade", "resolve", "do_transaction"]);
-    assert!(update_center::dnf5daemon::TIMEOUT_MS >= 60 * 60 * 1000);
+    assert!(software_center::dnf5daemon::TIMEOUT_MS >= 60 * 60 * 1000);
     let upgrade = calls.iter().find(|c| c["method"] == "upgrade").unwrap();
     assert_eq!(upgrade["args"][0], serde_json::json!(["openssl-libs.x86_64", "vim-data.noarch"]));
     let transaction = calls.iter().find(|c| c["method"] == "do_transaction").unwrap();
@@ -212,7 +212,7 @@ fn missing_service_maps_to_unavailable() {
 
 #[test]
 fn progress_panic_waits_for_transaction_and_session_close_before_helper_stop() {
-    use update_center::helper_shutdown::{stop_with_bus, SystemdBus};
+    use software_center::helper_shutdown::{stop_with_bus, SystemdBus};
 
     struct Stops { units: Vec<String> }
     impl SystemdBus for Stops {
@@ -236,7 +236,7 @@ fn progress_panic_waits_for_transaction_and_session_close_before_helper_stop() {
     assert!(method("do_transaction") < method("transaction_finished"));
     assert!(method("transaction_finished") < method("close_session"));
     let mut systemd = Stops { units: Vec::new() };
-    let state = update_center::helper_shutdown::transaction_state();
+    let state = software_center::helper_shutdown::transaction_state();
     let errors = stop_with_bus(&mut systemd, &state, Instant::now() + Duration::from_secs(3));
     assert!(errors.is_empty());
     assert_eq!(systemd.units, ["dnf5daemon-server.service", "flatpak-system-helper.service"]);

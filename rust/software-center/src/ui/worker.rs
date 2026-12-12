@@ -1,7 +1,7 @@
 //! The worker owns the services, serializes daemon calls, and closes the
 //! session only after any in-flight call has returned.
 use std::{sync::mpsc::{self, Receiver, Sender}, thread::{self, JoinHandle}};
-use update_center::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, dnf5daemon::Dnf5DaemonBackend, flatpak::FlatpakCliBackend, restart};
+use software_center::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, dnf5daemon::Dnf5DaemonBackend, flatpak::FlatpakCliBackend, restart};
 use super::{Preview, PreviewItem, Row};
 
 pub enum Command { Load, Info(String), Preview(Vec<String>), FullPreview, Commit, Cancel, Flatpak(Vec<String>), Close }
@@ -150,7 +150,7 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
     // Drop the backend before stopping helpers; its Drop may also close a session.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rpm)));
     #[cfg(not(test))]
-    update_center::backend::stop_helper_daemons();
+    software_center::backend::stop_helper_daemons();
 }
 
 #[cfg(test)]
@@ -263,7 +263,7 @@ pub(crate) mod test_support {
     //! Recording adapter for asserting worker calls and thread ownership.
     use super::*;
     use std::sync::{Arc, Mutex};
-    use update_center::backend::{Progress, Result};
+    use software_center::backend::{Progress, Result};
 
     #[derive(Default)]
     pub struct Trace {

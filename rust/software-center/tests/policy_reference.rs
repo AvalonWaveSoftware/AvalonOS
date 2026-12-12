@@ -1,6 +1,6 @@
 //! Assertions carried from test_polkit_and_dropin.py and test_no_gpgcheck_disable.py.
 use std::{fs, path::PathBuf};
-use update_center::dnf5daemon::ALLOWED_OPTION_KEYS;
+use software_center::dnf5daemon::ALLOWED_OPTION_KEYS;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")

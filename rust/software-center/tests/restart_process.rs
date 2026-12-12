@@ -1,5 +1,5 @@
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
-use update_center::restart;
+use software_center::restart;
 
 #[test]
 fn restart_hook_runs_exact_argv_and_parses_rc_one() {

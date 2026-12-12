@@ -1,5 +1,5 @@
 use std::{fs, os::unix::fs::symlink};
-use update_center::palette::*;
+use software_center::palette::*;
 #[test]
 fn palette_file_validation_and_theme() {
     let dir = tempfile_dir();

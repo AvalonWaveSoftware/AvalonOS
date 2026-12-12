@@ -1,4 +1,4 @@
-use update_center::{backend::*, palette, restart, sanitize};
+use software_center::{backend::*, palette, restart, sanitize};
 
 #[test]
 fn control_and_summary_handling() {

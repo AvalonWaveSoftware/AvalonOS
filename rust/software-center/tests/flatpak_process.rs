@@ -1,6 +1,6 @@
 //! Run the Flatpak hook in a child process so environment changes cannot race tests.
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
-use update_center::{backend::FlatpakBackend, flatpak::FlatpakCliBackend};
+use software_center::{backend::FlatpakBackend, flatpak::FlatpakCliBackend};
 
 #[test]
 fn flatpak_listing_and_update_argv() {
