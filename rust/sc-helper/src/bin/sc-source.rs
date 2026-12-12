@@ -26,7 +26,7 @@ fn main() {
         core::result(exit == core::EXIT_OK, code, serde_json::json!({}));
         std::process::exit(exit);
     }
-    if args.len() != 2 || !["remote-remove", "repo-add"].contains(&args[1].as_str()) {
+    if args.len() != 2 || !["remote-remove", "repo-add", "remote-add", "flathub-readd"].contains(&args[1].as_str()) {
         std::process::exit(sc_helper::run(&["repo-list", "repo-add", "repo-edit", "repo-remove", "repo-enable", "repo-disable", "repo-undo", "remote-list", "remote-add", "remote-remove", "flathub-readd"]));
     }
     if core::privileged_entry().is_err() {
@@ -46,6 +46,29 @@ fn main() {
             Ok(()) => { core::result(true, "ok", serde_json::json!({})); std::process::exit(core::EXIT_OK); }
             Err(code) => { core::result(false, code, serde_json::json!({})); std::process::exit(if code == "invalid-input" { core::EXIT_INVALID } else { core::EXIT_FAIL }); }
         }
+    }
+    if args[1] == "remote-add" || args[1] == "flathub-readd" {
+        let root = std::path::Path::new("/");
+        let outcome = if args[1] == "remote-add" {
+            match core::read_request::<source::AddRequest>(65536) {
+                Ok(request) => match core::HelperLock::acquire(root) {
+                    Ok(_lock) => source::add_remote(root, &core::SystemRunner, request),
+                    Err(_) => Err("lock-failed"),
+                },
+                Err(_) => Err("invalid-input"),
+            }
+        } else {
+            match core::read_request::<source::FlathubRequest>(65536) {
+                Ok(request) => match core::HelperLock::acquire(root) {
+                    Ok(_lock) => source::flathub_readd(root, &core::SystemRunner, request),
+                    Err(_) => Err("lock-failed"),
+                },
+                Err(_) => Err("invalid-input"),
+            }
+        };
+        let (exit, code) = match outcome { Ok(()) => (core::EXIT_OK, "ok"), Err("invalid-input") => (core::EXIT_INVALID, "invalid-input"), Err(code) => (core::EXIT_FAIL, code) };
+        core::result(exit == core::EXIT_OK, code, serde_json::json!({}));
+        std::process::exit(exit);
     }
     let request = match core::read_request::<source::RemoveRequest>(65536) {
         Ok(r) => r,

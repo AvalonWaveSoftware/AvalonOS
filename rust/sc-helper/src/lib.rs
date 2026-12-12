@@ -107,12 +107,12 @@ fn lock() -> io::Result<std::fs::File> {
 
 /// Entry point used by each separately compiled wrapper.
 pub fn run(verbs: &[&str]) -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 || !verbs.contains(&args[1].as_str()) || !["repo-list", "remote-list", "docs-state"].contains(&args[1].as_str()) {
+        result(false, "invalid-input", "Unknown verb or arguments"); return 2;
+    }
     if std::env::set_current_dir("/").is_err() || !authorized() {
         result(false, "unauthorized", "Caller authorization failed"); return 1;
-    }
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() != 2 || !verbs.contains(&args[1].as_str()) {
-        result(false, "invalid-input", "Unknown verb or arguments"); return 2;
     }
     let mut input = Vec::new();
     if io::stdin().lock().take(MAX_REQUEST + 1).read_to_end(&mut input).is_err() || input.len() as u64 > MAX_REQUEST {
@@ -129,10 +129,7 @@ pub fn run(verbs: &[&str]) -> i32 {
             Err(code) => { result(false, code, "Unable to read system state"); 1 },
         };
     }
-    if serde_json::from_slice::<EmptyRequest>(&input).is_err() {
-        result(false, "invalid-input", "Invalid request schema"); return 2;
-    }
-    result(false, "not-implemented", "This operation is unavailable"); 1
+    result(false, "invalid-input", "Unknown verb or arguments"); 2
 }
 
 #[cfg(test)]
