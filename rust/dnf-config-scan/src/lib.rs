@@ -221,38 +221,85 @@ impl Report {
     pub fn exit_code(&self) -> i32 { match self.result { "OK" => 0, "WARN" => 1, _ => 2 } }
 }
 
+/// A diagnostic contains only fixed labels, never external error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Diag { pub step: &'static str, pub reason: &'static str }
+
+fn error_class(error: &str) -> &'static str {
+    match error {
+        "dnf spawn failed" => "spawn",
+        "dnf failed" => "nonzero_exit",
+        "dnf timeout or stream failure" => "timeout",
+        "stream limit" => "stream_limit",
+        "invalid stdout encoding" | "invalid policy encoding" => "utf8",
+        "invalid assignment" | "assignment before repo" | "invalid repository assignment" => "invalid_assignment",
+        "invalid key" => "invalid_key",
+        "duplicate key" | "duplicate inventory id" | "duplicate policy" => "duplicate_key",
+        "bad repo header" | "duplicate or invalid repo" | "invalid repository section" | "missing section" => "bad_header",
+        "empty dump" => "empty_dump",
+        "dump limit" | "inventory limit" | "policy limit" | "file count limit" | "file size limit" => "limit",
+        "invalid policy file" | "inventory entry is not a regular file" => "not_regular_file",
+        "policy unavailable" => "open_failed",
+        "invalid policy" => "invalid_policy",
+        _ if error.starts_with("invalid UTF-8:") => "utf8",
+        _ if error.starts_with("open inventory file:") => "open_failed",
+        _ => "other",
+    }
+}
+fn diagnostic(step: &'static str, error: &str) -> Diag {
+    Diag { step, reason: error_class(error) }
+}
+
+fn scan_detailed(runner: &dyn Runner, root: &Path) -> Result<Vec<Finding>, Diag> {
+    let policy = read_policy(root).map_err(|e| diagnostic("policy", e))?;
+    for _ in 0..2 {
+        let main = runner.run(&["--dump-main-config"]).map_err(|e| diagnostic("runner_main_dump", &e))?;
+        let repos = runner.run(&["--dump-repo-config=*"]).map_err(|e| diagnostic("runner_repo_dump", &e))?;
+        let ids = runner.run(&["repo", "list", "--all", "--json"]).map_err(|e| diagnostic("runner_repo_list", &e))?;
+        let provenance = inventory::inventory(root).map_err(|e| diagnostic("inventory", &e.0))?;
+        let main_after = runner.run(&["--dump-main-config"]).map_err(|e| diagnostic("runner_main_dump", &e))?;
+        let repos_after = runner.run(&["--dump-repo-config=*"]).map_err(|e| diagnostic("runner_repo_dump", &e))?;
+        if main == main_after && repos == repos_after {
+            let main = parse_main(&main).map_err(|e| diagnostic("parse_main", e))?;
+            let repos = parse_repos(&repos).map_err(|e| diagnostic("parse_repos", e))?;
+            let ids = parse_inventory(&ids).map_err(|e| diagnostic("parse_inventory", e))?;
+            let mut findings = check(&main, &repos, &ids, &policy);
+            findings.extend(provenance.into_iter().map(|f| Finding {
+                id: f.id,
+                severity: match f.severity {
+                    inventory::Severity::Ok => "OK",
+                    inventory::Severity::Warn => "WARN",
+                    inventory::Severity::Fail => "FAIL",
+                },
+                file: f.file, key: f.key, expected: f.expected, actual: f.actual,
+            }));
+            return Ok(findings);
+        }
+    }
+    Err(Diag { step: "unstable", reason: "changed_twice" })
+}
+
+/// Run one scan and return its normal report and, on generic failure, its diagnostic.
+pub fn scan_with_diagnosis(runner: &dyn Runner, root: &Path) -> (Report, Option<Diag>) {
+    match scan_detailed(runner, root) {
+        Ok(findings) => (Report::from_findings(findings), None),
+        Err(diag) => {
+            let mut findings = Vec::new();
+            finding(&mut findings, "scan", "FAIL", "scan", "successful stable scan and release policy", "unavailable or invalid");
+            (Report::from_findings(findings), Some(diag))
+        }
+    }
+}
+
 /// Read the effective configuration twice, retrying one changed snapshot.
 /// The root parameter is for filesystem fixtures; production uses `/`.
 pub fn scan_with(runner: &dyn Runner, root: &Path) -> Report {
-    let scan = || -> Result<Vec<Finding>, String> {
-        let policy = read_policy(root).map_err(str::to_owned)?;
-        for _ in 0..2 {
-            let main = runner.run(&["--dump-main-config"])?;
-            let repos = runner.run(&["--dump-repo-config=*"])?;
-            let ids = runner.run(&["repo", "list", "--all", "--json"])?;
-            let provenance = inventory::inventory(root).map_err(|e| e.to_string())?;
-            let main_after = runner.run(&["--dump-main-config"])?;
-            let repos_after = runner.run(&["--dump-repo-config=*"])?;
-            if main == main_after && repos == repos_after {
-                let mut findings = check(&parse_main(&main).map_err(str::to_owned)?, &parse_repos(&repos).map_err(str::to_owned)?, &parse_inventory(&ids).map_err(str::to_owned)?, &policy);
-                findings.extend(provenance.into_iter().map(|f| Finding {
-                    id: f.id,
-                    severity: match f.severity {
-                        inventory::Severity::Ok => "OK",
-                        inventory::Severity::Warn => "WARN",
-                        inventory::Severity::Fail => "FAIL",
-                    },
-                    file: f.file, key: f.key, expected: f.expected, actual: f.actual,
-                }));
-                return Ok(findings);
-            }
-        }
-        Err("unstable configuration".into())
-    };
-    match scan() {
-        Ok(findings) => Report::from_findings(findings),
-        Err(_) => { let mut findings = Vec::new(); finding(&mut findings, "scan", "FAIL", "scan", "successful stable scan and release policy", "unavailable or invalid"); Report::from_findings(findings) }
-    }
+    scan_with_diagnosis(runner, root).0
+}
+
+/// Diagnose a generic scan failure without exposing external error text.
+pub fn diagnose(runner: &dyn Runner, root: &Path) -> Option<Diag> {
+    scan_detailed(runner, root).err()
 }
 #[cfg(test)]
 mod tests {
@@ -325,6 +372,32 @@ mod tests {
         assert_eq!(scan_with(&fake, &dir).result, "OK"); assert_eq!(fake.calls.get(), 5);
         let failed = Fake { calls: std::cell::Cell::new(0), fail: true };
         let report = scan_with(&failed, &dir); assert_eq!(report.exit_code(), 2); assert!(!format!("{report:?}").contains("secret"));
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+    #[test] fn diagnostics_are_fixed_and_do_not_leak_runner_data() {
+        let dir = std::env::temp_dir().join(format!("dnf-scan-diagnose-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
+        std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        let failed = Fake { calls: std::cell::Cell::new(0), fail: true };
+        let (report, diag) = scan_with_diagnosis(&failed, &dir);
+        let diag = diag.expect("diagnostic");
+        assert_eq!(diag, Diag { step: "runner_main_dump", reason: "other" });
+        assert_eq!(report.exit_code(), 2);
+        let line = serde_json::json!({"diagnose": {"step": diag.step, "reason": diag.reason}}).to_string();
+        assert!(!line.contains("secret"));
+
+        struct BadMain;
+        impl Runner for BadMain {
+            fn run(&self, args: &[&str]) -> Result<String, String> {
+                Ok(if args[0] == "--dump-main-config" { "secret without assignment" } else if args[0] == "--dump-repo-config=*" { REPOS } else { IDS }.into())
+            }
+        }
+        let diag = diagnose(&BadMain, &dir).expect("parse diagnostic");
+        assert_eq!(diag, Diag { step: "parse_main", reason: "invalid_assignment" });
+        let line = serde_json::json!({"diagnose": {"step": diag.step, "reason": diag.reason}}).to_string();
+        assert!(!line.contains("secret"));
+        let changing = Changing { calls: std::cell::Cell::new(0), always: true };
+        assert_eq!(diagnose(&changing, &dir), Some(Diag { step: "unstable", reason: "changed_twice" }));
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
     #[test] fn effective_value_fixtures_fail_closed() {

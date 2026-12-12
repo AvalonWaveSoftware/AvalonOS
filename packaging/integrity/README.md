@@ -62,3 +62,12 @@ From the root shell inside that chroot, run:
 The same RPM, existing-baseline, review and `REBASELINE` requirements apply.
 This ISO-rescue chroot route is untested end to end; QA must test it once on
 the target ISO and an installed system.
+
+### DNF configuration scan diagnostics
+
+Run `dnf-config-scan --diagnose` to add a single JSON diagnostic line before the
+normal report when the scan cannot complete. Its `diagnose.step` identifies the
+failed stage and `diagnose.reason` is a fixed error class; neither contains
+configuration values, paths, or command error output. Normal findings, result,
+and exit codes are unchanged. A completed scan with policy findings does not
+produce a diagnostic line.
