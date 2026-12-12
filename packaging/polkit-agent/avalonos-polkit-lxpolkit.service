@@ -1,0 +1,10 @@
+[Unit]
+Description=AvalonOS last-resort PolicyKit agent
+After=avalonos-polkit-agent.service
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+# OnFailure starts this only after the registrar has reached failed state.
+ExecCondition=/usr/bin/systemctl --user is-failed --quiet avalonos-polkit-agent.service
+ExecStart=/usr/bin/flock --nonblock %t/avalonos-polkit-agent.lock /usr/bin/lxpolkit
