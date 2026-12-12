@@ -1,10 +1,14 @@
 //! Bounded client for the privileged Software Center wrappers.
-use std::{env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write}, process::{Command, Stdio}, thread};
+use std::{env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt, process::{Child, Command, Stdio},
+    sync::mpsc, thread, time::{Duration, Instant}};
+use nix::{sys::signal::{killpg, Signal}, unistd::Pid};
 use crossterm::{execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use serde_json::Value;
 
 const LIMIT: usize = 1024 * 1024;
 const LINES: usize = 10_000;
+const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Copy, Debug)]
 pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource }
 impl Wrapper {
@@ -24,20 +28,34 @@ impl Wrapper {
 #[derive(Debug)]
 pub struct HelperOutcome { pub progress: Vec<Value>, pub result: Value, pub success: bool }
 #[derive(Debug)]
-pub enum ClientError { InvalidInput, Io(io::Error), InvalidResponse, NoResponse, ResponseTooLarge, PlanDrift, AuthCancelled, AuthFailed, Terminal(io::Error) }
+pub enum ClientError { InvalidInput, Io(io::Error), InvalidResponse, NoResponse, ResponseTooLarge, PlanDrift, AuthCancelled, AuthFailed, Timeout, Terminal(io::Error) }
 impl From<io::Error> for ClientError { fn from(e: io::Error) -> Self { Self::Io(e) } }
 impl std::fmt::Display for ClientError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidInput => "Invalid helper request.",
+            Self::Io(_) => "Could not communicate with the helper.",
+            Self::InvalidResponse => "The helper returned an invalid response.",
+            Self::NoResponse => "The helper returned no response.",
+            Self::ResponseTooLarge => "The helper response exceeded the size limit.",
+            Self::PlanDrift => "The plan changed; review it again.",
+            Self::AuthCancelled => "Authentication was cancelled.",
+            Self::AuthFailed => "Authentication failed.",
+            Self::Timeout => "The helper operation timed out.",
+            Self::Terminal(_) => "Could not restore the terminal.",
+        })
+    }
 }
 impl std::error::Error for ClientError {}
 
 fn valid_env(name: &str, value: &OsString) -> bool {
     let Some(s) = value.to_str() else { return false };
-    if s.is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_control()) { return false; }
+    if s.is_empty() || s.len() > 256 || s.chars().any(|c| c.is_control()) { return false; }
     match name {
         "DISPLAY" => s.bytes().all(|b| b.is_ascii_alphanumeric() || b".:_-[]".contains(&b)),
         "WAYLAND_DISPLAY" => !s.contains('/') && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
         "XDG_RUNTIME_DIR" => s.starts_with('/') && !s.split('/').any(|p| p == ".." || p == "."),
+        "DBUS_SESSION_BUS_ADDRESS" | "XDG_SESSION_ID" => true,
         _ => false,
     }
 }
@@ -63,39 +81,106 @@ fn parse_output<R: BufRead>(mut input: R) -> Result<(Vec<Value>, Value), ClientE
 fn exit_error(code: Option<i32>) -> Option<ClientError> {
     match code { Some(75) => Some(ClientError::PlanDrift), Some(126) => Some(ClientError::AuthCancelled), Some(127) => Some(ClientError::AuthFailed), _ => None }
 }
-fn run(program: &str, wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
+// A private process group also covers descendants that keep a pipe open after pkexec exits.
+fn stop_child(child: &mut Child) {
+    if let Ok(id) = i32::try_from(child.id()) {
+        let _ = killpg(Pid::from_raw(id), Signal::SIGKILL);
+    }
+    // Also try the direct child in case it left the group. Reap it in either case.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run(program: &str, wrapper_path: &str, wrapper: Wrapper, verb: &str, request: &Value,
+       timeout: Duration) -> Result<HelperOutcome, ClientError> {
+    run_args(program, &[wrapper_path, verb], wrapper, verb, request, timeout)
+}
+
+fn run_args(program: &str, args: &[&str], wrapper: Wrapper, verb: &str, request: &Value,
+            timeout: Duration) -> Result<HelperOutcome, ClientError> {
     if !wrapper.accepts(verb) { return Err(ClientError::InvalidInput); }
     let data = serde_json::to_vec(request).map_err(|_| ClientError::InvalidInput)?;
     if data.len() > LIMIT { return Err(ClientError::InvalidInput); }
+    let started = Instant::now();
     let mut command = Command::new(program);
-    command.arg(wrapper.path()).arg(verb).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] {
+    command.args(args).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+    // pkexec needs these to locate the user's authentication agent. This is the
+    // documented POS/ENV03-C deviation from the otherwise minimal environment.
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_ID"] {
         if let Some(value) = env::var_os(name).filter(|v| valid_env(name, v)) { command.env(name, value); }
     }
     let mut child = command.spawn()?;
-    let Some(mut stdin) = child.stdin.take() else { let _ = child.kill(); let _ = child.wait(); return Err(ClientError::InvalidResponse); };
-    let Some(stdout) = child.stdout.take() else { let _ = child.kill(); let _ = child.wait(); return Err(ClientError::InvalidResponse); };
-    let writer = thread::spawn(move || stdin.write_all(&data));
-    let parsed = parse_output(BufReader::new(stdout));
-    if parsed.is_err() && !matches!(parsed, Err(ClientError::NoResponse)) && matches!(child.try_wait(), Ok(None)) { let _ = child.kill(); }
-    let status = child.wait();
-    let written = writer.join().map_err(|_| ClientError::InvalidResponse)?;
-    let status = status?;
+    let Some(mut stdin) = child.stdin.take() else { stop_child(&mut child); return Err(ClientError::InvalidResponse); };
+    let Some(stdout) = child.stdout.take() else { stop_child(&mut child); return Err(ClientError::InvalidResponse); };
+    let (write_tx, write_rx) = mpsc::channel();
+    let writer = match thread::Builder::new().spawn(move || { let _ = write_tx.send(stdin.write_all(&data)); }) {
+        Ok(handle) => handle,
+        Err(error) => { stop_child(&mut child); return Err(ClientError::Io(error)); }
+    };
+    let (read_tx, read_rx) = mpsc::channel();
+    let reader = match thread::Builder::new().spawn(move || { let _ = read_tx.send(parse_output(BufReader::new(stdout))); }) {
+        Ok(handle) => handle,
+        Err(error) => { stop_child(&mut child); return Err(ClientError::Io(error)); }
+    };
+    let mut written = None;
+    let mut parsed = None;
+    let mut status = None;
+    loop {
+        if started.elapsed() >= timeout {
+            stop_child(&mut child);
+            // A descendant outside the group could still hold a pipe; dropping a
+            // JoinHandle detaches it so terminal restoration is never held hostage.
+            return Err(ClientError::Timeout);
+        }
+        if written.is_none() {
+            match write_rx.try_recv() {
+                Ok(value) => written = Some(value),
+                Err(mpsc::TryRecvError::Empty) => {},
+                Err(mpsc::TryRecvError::Disconnected) => { stop_child(&mut child); return Err(ClientError::InvalidResponse); }
+            }
+        }
+        if parsed.is_none() {
+            match read_rx.try_recv() {
+                Ok(value) => {
+                    match value {
+                        Err(ClientError::NoResponse) => parsed = Some(Err(ClientError::NoResponse)),
+                        Err(error) => { stop_child(&mut child); return Err(error); },
+                        Ok(output) => parsed = Some(Ok(output)),
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => {},
+                Err(mpsc::TryRecvError::Disconnected) => { stop_child(&mut child); return Err(ClientError::InvalidResponse); }
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(error) => { stop_child(&mut child); return Err(ClientError::Io(error)); }
+            }
+        }
+        if status.is_some() && parsed.is_some() && written.is_some() { break; }
+        thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())));
+    }
+    // Both threads have sent their results and cannot block on their pipes now.
+    if writer.join().is_err() || reader.join().is_err() { return Err(ClientError::InvalidResponse); }
+    let status = status.ok_or(ClientError::InvalidResponse)?;
     if let Some(error) = exit_error(status.code()) { return Err(error); }
-    let (progress, result) = parsed.map_err(|e| if matches!(e, ClientError::NoResponse) { ClientError::InvalidResponse } else { e })?;
-    written?;
+    let (progress, result) = parsed.ok_or(ClientError::InvalidResponse)?
+        .map_err(|e| if matches!(e, ClientError::NoResponse) { ClientError::InvalidResponse } else { e })?;
+    written.ok_or(ClientError::InvalidResponse)??;
     let success = status.success() && result.get("ok").and_then(Value::as_bool) == Some(true);
     Ok(HelperOutcome { progress, result, success })
 }
 /// Temporarily return the terminal to its normal screen for system authorization.
+/// Callers must invoke this on the UI thread, never a worker thread: it owns the terminal.
 pub fn call(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
     if !wrapper.accepts(verb) { return Err(ClientError::InvalidInput); }
     disable_raw_mode().map_err(ClientError::Terminal)?;
     if let Err(e) = execute!(io::stdout(), LeaveAlternateScreen) {
         let _ = enable_raw_mode(); return Err(ClientError::Terminal(e));
     }
-    let outcome = run("/usr/bin/pkexec", wrapper, verb, request);
+    let outcome = run("/usr/bin/pkexec", wrapper.path(), wrapper, verb, request, CALL_TIMEOUT);
     let screen = execute!(io::stdout(), EnterAlternateScreen);
     let raw = enable_raw_mode();
     screen.map_err(ClientError::Terminal)?;
@@ -120,7 +205,44 @@ mod tests {
     }
     #[test] fn injected_executable_is_used_only_by_test() {
         // /usr/bin/false is a fixed, harmless executable; it ignores the wrapper arguments.
-        let result = run("/usr/bin/false", Wrapper::Apps, "install", &serde_json::json!({}));
+        let result = run("/usr/bin/false", Wrapper::Apps.path(), Wrapper::Apps, "install", &serde_json::json!({}), Duration::from_secs(2));
         assert!(matches!(result, Err(ClientError::InvalidResponse)));
     }
+    #[test] fn validates_agent_environment() {
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_ID"] {
+            let value = if name == "XDG_RUNTIME_DIR" { "/run/user/1000" } else { "session-1" };
+            assert!(valid_env(name, &OsString::from(value)));
+            assert!(!valid_env(name, &OsString::from("x".repeat(257))));
+            assert!(!valid_env(name, &OsString::from("x\ny")));
+        }
+        assert!(!valid_env("XDG_RUNTIME_DIR", &OsString::from("relative")));
+        assert!(!valid_env("XDG_RUNTIME_DIR", &OsString::from("/run/../tmp")));
+        assert!(!valid_env("WAYLAND_DISPLAY", &OsString::from("../socket")));
+        assert!(!valid_env("OTHER", &OsString::from("value")));
+    }
+    #[test] fn deadline_covers_open_pipes_and_reaps_process_group() {
+        // The shell exits but its child holds stdout open; waiting only for the
+        // direct process would leave the reader blocked. Shell use is test-only.
+        let start = Instant::now();
+        let result = run_args("/bin/sh", &["-c", "/bin/sleep 5 & exit 0"], Wrapper::Apps, "install",
+            &serde_json::json!({}), Duration::from_millis(200));
+        assert!(matches!(result, Err(ClientError::Timeout)));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    #[test] fn deadline_covers_blocked_request_writer() {
+        let request = serde_json::json!({"data": "x".repeat(LIMIT / 2)});
+        let start = Instant::now();
+        let result = run_args("/bin/sh", &["-c", "exec /bin/sleep 5"], Wrapper::Apps, "install",
+            &request, Duration::from_millis(200));
+        assert!(matches!(result, Err(ClientError::Timeout)));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    #[test] fn auth_errors_are_short_fixed_text() {
+        assert_eq!(ClientError::AuthCancelled.to_string(), "Authentication was cancelled.");
+        assert_eq!(ClientError::AuthFailed.to_string(), "Authentication failed.");
+        assert_eq!(ClientError::Timeout.to_string(), "The helper operation timed out.");
+        assert_eq!(ClientError::Io(io::Error::other("secret\x1b[31m")).to_string(),
+            "Could not communicate with the helper.");
+    }
+
 }
