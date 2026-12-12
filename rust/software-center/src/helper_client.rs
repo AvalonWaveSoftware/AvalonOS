@@ -126,6 +126,16 @@ pub fn describe(action: &str, error: &ClientError) -> String {
     format!("{clean_action}{suffix}").chars().take(240).collect()
 }
 
+fn valid_dbus_address(value: &str, runtime_dir: &str) -> bool {
+    let Some(path) = value.strip_prefix("unix:path=")
+        .or_else(|| value.strip_prefix("unix:abstract=")) else { return false };
+    let Some(rest) = path.strip_prefix(runtime_dir)
+        .and_then(|suffix| suffix.strip_prefix('/')) else { return false };
+    !rest.is_empty()
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        && !path.split('/').any(|component| component == "." || component == "..")
+}
+
 fn valid_env(name: &str, value: &OsString) -> bool {
     let Some(s) = value.to_str() else { return false };
     if s.is_empty() || s.len() > 256 || s.chars().any(|c| c.is_control()) { return false; }
@@ -138,13 +148,7 @@ fn valid_env(name: &str, value: &OsString) -> bool {
                 .filter(|dir| valid_env("XDG_RUNTIME_DIR", dir))
                 .and_then(|dir| dir.into_string().ok())
                 .unwrap_or_else(|| format!("/run/user/{}", nix::unistd::getuid()));
-            let Some(path) = s.strip_prefix("unix:path=")
-                .or_else(|| s.strip_prefix("unix:abstract=")) else { return false };
-            let Some(rest) = path.strip_prefix(runtime.as_str())
-                .and_then(|suffix| suffix.strip_prefix('/')) else { return false };
-            !rest.is_empty()
-                && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-                && !path.split('/').any(|component| component == "." || component == "..")
+            valid_dbus_address(s, &runtime)
         },
         "XDG_SESSION_ID" => s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()),
         _ => false,
@@ -351,8 +355,12 @@ mod tests {
     }
     #[test] fn validates_agent_environment() {
         for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_ID"] {
-            let value = if name == "XDG_RUNTIME_DIR" { "/run/user/1000" } else { "session-1" };
-            assert!(valid_env(name, &OsString::from(value)));
+            match name {
+                "DBUS_SESSION_BUS_ADDRESS" => assert!(valid_dbus_address("unix:path=/run/user/1000/bus", "/run/user/1000")),
+                "XDG_SESSION_ID" => assert!(valid_env(name, &OsString::from("2"))),
+                "XDG_RUNTIME_DIR" => assert!(valid_env(name, &OsString::from("/run/user/1000"))),
+                _ => assert!(valid_env(name, &OsString::from("session-1"))),
+            }
             assert!(!valid_env(name, &OsString::from("x".repeat(257))));
             assert!(!valid_env(name, &OsString::from("x\ny")));
         }

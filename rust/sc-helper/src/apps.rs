@@ -210,7 +210,10 @@ mod tests {
     #[test] fn transaction_failures_are_recorded_and_cannot_be_undone() {
         for kind in ["rpm", "flatpak"] {
             for (runner_error, expected_result, expected_error) in [(false, "failed", "transaction-failed"), (true, "unknown", "command-failed")] {
-                let d = root(); let mut r = fake(); r.transaction_failure = Some(runner_error);
+                let d = root();
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(d.path().join("var/lib/avalonos"), fs::Permissions::from_mode(0o755)).unwrap();
+                let mut r = fake(); r.transaction_failure = Some(runner_error);
                 let error = execute(d.path(), &r, "install", request(&["demo"], kind), 42).unwrap_err();
                 assert_eq!(error.code, expected_error);
                 let entries = history(&d); assert_eq!(entries.len(), 1);
@@ -228,7 +231,11 @@ mod tests {
     }
     #[test] fn legacy_history_can_be_undone_but_explicit_empty_result_cannot() {
         let d = root(); let r = fake();
-        let base = d.path().join("var/lib/avalonos/software-center"); fs::create_dir_all(&base).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let parent = d.path().join("var/lib/avalonos");
+        let base = parent.join("software-center"); fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         let path = base.join("history.jsonl");
         use std::io::Write;
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
@@ -240,7 +247,10 @@ mod tests {
     }
     #[test] fn failure_history_append_cannot_mask_transaction_error() {
         for runner_error in [false, true] {
-            let d = root(); fs::write(d.path().join("var/lib/avalonos/software-center"), "block").unwrap();
+            let d = root();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(d.path().join("var/lib/avalonos"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(d.path().join("var/lib/avalonos/software-center"), "block").unwrap();
             let mut r = fake(); r.transaction_failure = Some(runner_error);
             let error = execute(d.path(), &r, "install", request(&["demo"], "rpm"), 42).unwrap_err();
             assert_eq!(error.code, if runner_error { "command-failed" } else { "transaction-failed" });
