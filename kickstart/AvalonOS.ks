@@ -324,25 +324,5 @@ set -euo pipefail
 aide --init
 mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
 install -d -m 0700 /var/lib/avalonos
-python3 - <<'PYMARKER'
-import os, tempfile
-path = '/var/lib/avalonos'
-fd, tmp = tempfile.mkstemp(prefix='.hardening.', dir=path)
-try:
-    os.fchmod(fd, 0o600)
-    os.fsync(fd)
-    os.close(fd)
-    fd = -1
-    os.replace(tmp, path + '/hardening.ok')
-    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
-finally:
-    if fd >= 0:
-        os.close(fd)
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-PYMARKER
+/usr/libexec/avalonos/hardening-verify --write-marker
 %end

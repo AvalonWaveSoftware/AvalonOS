@@ -2,6 +2,8 @@
 //!
 //! This library is not a complete boot integrity service. In particular, callers
 //! must establish a trusted inventory and serialize state changes under the lock.
+pub mod marker;
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};

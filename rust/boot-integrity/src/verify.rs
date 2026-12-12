@@ -117,9 +117,15 @@ fn root_password(bytes: &[u8]) -> bool {
     }
 }
 fn marker(root: &Path) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(path(root, "/var/lib/avalonos/hardening.ok")) else { return false };
-    matches!(file.metadata(), Ok(m) if m.is_file() && m.uid() == 0 && m.mode() & 0o7777 == 0o600 && m.len() > 0)
+    marker_with_uid(root, 0)
 }
+fn marker_with_uid(root: &Path, uid: u32) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(path(root, "/var/lib/avalonos/hardening.ok")) else { return false };
+    if !matches!(file.metadata(), Ok(m) if m.is_file() && m.uid() == uid && m.mode() & 0o7777 == 0o600 && m.len() > 0 && m.len() <= 256) { return false; }
+    let mut bytes = Vec::new();
+    file.take(257).read_to_end(&mut bytes).is_ok() && boot_integrity::marker::valid(&bytes)
+}
+
 fn baseline(root: &Path, runner: &impl Runner) -> Result<&'static str, &'static str> {
     let out = runner.run("/usr/libexec/avalonos/boot-baseline", &["verify"]).map_err(|_| "boot baseline verification could not run")?;
     for name in ["/var/lib/avalonos/boot-baseline.alarm", "/var/lib/avalonos/boot-baseline.unreconciled"] {
@@ -239,13 +245,31 @@ mod tests {
         put(d.path(), "/etc/dnf/dnf.conf", b"[main]\ngpgcheck=1\ninstall_weak_deps=0\n");
         put(d.path(), "/etc/shadow", b"root:!:1:2\n");
         put(d.path(), "/proc/sys/kernel/random/boot_id", b"01234567-89ab-cdef-0123-456789abcdef\n");
-        put(d.path(), "/var/lib/avalonos/hardening.ok", b"ok");
+        put(d.path(), "/var/lib/avalonos/hardening.ok", boot_integrity::marker::render(1).as_bytes());
         fs::set_permissions(path(d.path(), "/var/lib/avalonos/hardening.ok"), fs::Permissions::from_mode(0o600)).expect("mode");
         fs::create_dir_all(path(d.path(), "/run/avalonos")).expect("mkdir");
         let runner = fake(vec![output(Some(0), ""), output(Some(0), ""), output(Some(0), "")]);
         run(d.path(), &runner).expect("verify");
         let token = fs::read_to_string(path(d.path(), "/run/avalonos/hardening.verified")).expect("token");
         assert!(token.contains("\"boot_baseline\":\"pending\""));
+    }
+    #[test]
+    fn written_marker_passes_checks_and_rejects_tampering() {
+        let d = tempfile::tempdir().expect("temp");
+        let dir = path(d.path(), "/var/lib/avalonos");
+        fs::create_dir_all(&dir).expect("mkdir");
+        boot_integrity::marker::write(d.path()).expect("write marker");
+        let uid = fs::metadata(&dir).expect("metadata").uid();
+        assert!(marker_with_uid(d.path(), uid));
+        let p = dir.join("hardening.ok");
+        fs::write(&p, b"invalid").expect("tamper");
+        assert!(!marker_with_uid(d.path(), uid));
+        fs::write(&p, boot_integrity::marker::render(1)).expect("restore");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).expect("mode");
+        assert!(!marker_with_uid(d.path(), uid));
+        fs::remove_file(&p).expect("remove");
+        symlink("elsewhere", &p).expect("symlink");
+        assert!(!marker_with_uid(d.path(), uid));
     }
     #[test]
     fn file_reads_reject_symlinks_and_oversize() {
