@@ -3,7 +3,7 @@
 # Toolchain: rust/cargo 1.100.0-1.fc44. zbus line: 5.19 (rust-zbus5-devel), blocking API.
 [workspace]
 resolver = "3"
-members = ["monitor-layout", "monitor-menu", "net-menu", "make-user", "software-center", "sc-helper", "polkit-agent"]
+members = ["monitor-layout", "monitor-menu", "net-menu", "make-user", "software-center", "sc-helper", "polkit-agent", "boot-integrity"]
 
 [workspace.package]
 version = "0.4.0"
