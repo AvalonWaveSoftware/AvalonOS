@@ -1,7 +1,7 @@
 //! Documentation scope selection and confirmation.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
-use crate::{helper_client::{self, Wrapper}, sanitize};
+use crate::{helper_client::{self, Wrapper, HelperOutcome, ClientError}, sanitize};
 
 const HINT: &str = "Up/Down move  Space choose  Tab buttons  Enter activate  Esc cancel";
 #[derive(Clone, Debug)]
@@ -10,6 +10,16 @@ pub struct DocPackage { pub name: String, pub source: String, pub nevras: Vec<St
 enum Page { Scope, Choose, Review }
 pub struct DocsDialog { pub packages: Vec<DocPackage>, pub selected_app: usize, page: Page, cursor: usize, scope: usize, checked: Vec<bool>, buttons: bool, confirm: bool, pub closed: bool, pub status: String }
 fn clean(s: &str) -> String { sanitize::sanitize_text(s, false) }
+pub(crate) fn bounded_text(s: &str) -> String {
+    let end = s.char_indices().map(|(i, _)| i).take_while(|&i| i < 512).last().unwrap_or(0);
+    let end = if s.len() <= 512 { s.len() } else { end };
+    let mut text = clean(&s[..end]);
+    if end < s.len() { text.push_str(" [truncated]"); }
+    text
+}
+pub(crate) fn refusal(result: &serde_json::Value) -> String {
+    bounded_text(result.get("detail").and_then(|v| v.get("message")).and_then(|v| v.as_str()).unwrap_or("The helper refused the request."))
+}
 fn size(n: Option<u64>) -> String { n.map(|v| format!("{v} bytes")).unwrap_or_else(|| "Unknown".into()) }
 impl DocsDialog {
     pub fn new(packages: Vec<DocPackage>, selected_app: usize) -> Self {
@@ -35,6 +45,23 @@ impl DocsDialog {
         lines.push(format!("{}[{}]  {}[{}]", marker(self.buttons && !self.confirm), labels[0], marker(self.buttons && self.confirm), labels[1])); lines.push(HINT.into());
         f.render_widget(Paragraph::new(lines.join("\n")).block(Block::default().title(title).borders(Borders::ALL)).wrap(Wrap { trim: false }), area);
     }
+    fn restore_with(&mut self, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
+        let mut nevras = Vec::new();
+        for package in self.chosen() {
+            for name in &package.nevras {
+                if nevras.len() >= 200 || name.len() > 255 {
+                    self.status = "Too many packages or an invalid package version; narrow the selection.".into();
+                    return;
+                }
+                nevras.push(name.clone());
+            }
+        }
+        match call(Wrapper::Docs, "docs-restore", &serde_json::json!({"nevras": nevras})) {
+            Ok(out) if out.success => { self.status = "Documentation added.".into(); self.closed = true; },
+            Ok(out) => self.status = format!("Could not add documentation: {}", refusal(&out.result)),
+            Err(e) => self.status = format!("Could not add documentation: {}", bounded_text(&e.to_string())),
+        }
+    }
     pub fn handle_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => self.closed = true,
@@ -42,7 +69,7 @@ impl DocsDialog {
             KeyCode::Up if !self.buttons => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down if !self.buttons => { let count = if self.page == Page::Scope { 3 } else if self.page == Page::Choose { self.packages.len() } else { 0 }; self.cursor = self.cursor.saturating_add(1).min(count.saturating_sub(1)); },
             KeyCode::Char(' ') if !self.buttons => match self.page { Page::Scope => self.scope = self.cursor, Page::Choose => if let Some(p) = self.packages.get(self.cursor) { if p.eligible { self.checked[self.cursor] = !self.checked[self.cursor]; } }, Page::Review => {} },
-            KeyCode::Enter if self.buttons => { if !self.confirm { if self.page == Page::Choose { self.page = Page::Scope; self.buttons = false; self.cursor = 1; } else { self.closed = true; } } else if self.page == Page::Scope && self.scope == 1 { self.page = Page::Choose; self.cursor = 0; self.buttons = self.packages.is_empty(); self.confirm = false; } else if self.page != Page::Review { if self.chosen().is_empty() || self.chosen().iter().any(|p| p.nevras.is_empty() || p.nevras.iter().any(|n| n.is_empty())) { self.status = "Choose eligible packages with known installed versions.".into(); } else { self.page = Page::Review; self.buttons = true; self.confirm = false; self.status.clear(); } } else { let nevras: Vec<String> = self.chosen().iter().flat_map(|p| p.nevras.iter().cloned()).collect(); match helper_client::call(Wrapper::Docs, "docs-restore", &serde_json::json!({"nevras": nevras})) { Ok(out) if out.success => { self.status = "Documentation added.".into(); self.closed = true; }, Ok(out) => self.status = format!("Could not add documentation: {}", out.result), Err(e) => self.status = format!("Could not add documentation: {e}") } } },
+            KeyCode::Enter if self.buttons => { if !self.confirm { if self.page == Page::Choose { self.page = Page::Scope; self.buttons = false; self.cursor = 1; } else { self.closed = true; } } else if self.page == Page::Scope && self.scope == 1 { self.page = Page::Choose; self.cursor = 0; self.buttons = self.packages.is_empty(); self.confirm = false; } else if self.page != Page::Review { if self.chosen().is_empty() || self.chosen().iter().any(|p| p.nevras.is_empty() || p.nevras.iter().any(|n| n.is_empty())) { self.status = "Choose eligible packages with known installed versions.".into(); } else { self.page = Page::Review; self.buttons = true; self.confirm = false; self.status.clear(); } } else { self.restore_with(helper_client::call); } },
             _ => {}
         }
     }
@@ -68,6 +95,24 @@ mod tests {
         assert_eq!(d.chosen().len(), 2);
         d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter));
         let screen = render(&d); assert_eq!(screen.matches('>').count(), 1); assert!(screen.contains("notes-1-1.x86_64") || screen.contains("Notes-1-1.x86_64")); assert!(!screen.contains("Image-1-1.x86_64"));
+    }
+    #[test] fn restore_uses_exact_versions_and_sanitizes_refusal() {
+        fn fake(wrapper: Wrapper, verb: &str, request: &serde_json::Value) -> Result<HelperOutcome, ClientError> {
+            assert!(matches!(wrapper, Wrapper::Docs));
+            assert_eq!(verb, "docs-restore");
+            assert_eq!(request, &serde_json::json!({"nevras":["notes-2-1.x86_64"]}));
+            Ok(HelperOutcome { progress: vec![], success: false, result: serde_json::json!({"detail":{"message":"Denied\u{1b}\u{202e}"}}) })
+        }
+        let p = DocPackage { name: "Notes".into(), source: "Fedora".into(), nevras: vec!["notes-2-1.x86_64".into()], eligible: true, space: None, download: None };
+        let mut d = DocsDialog::new(vec![p], 0);
+        d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter));
+        assert!(matches!(d.page, Page::Review));
+        d.restore_with(fake);
+        assert!(!d.closed);
+        assert!(d.status.contains("Denied"));
+        assert!(!d.status.contains('\u{1b}') && !d.status.contains('\u{202e}'));
+        let long = "a".repeat(1000);
+        assert!(bounded_text(&long).ends_with("[truncated]"));
     }
     #[test] fn empty_choose_keeps_focus_on_buttons() {
         let mut d = DocsDialog::new(vec![], 0);

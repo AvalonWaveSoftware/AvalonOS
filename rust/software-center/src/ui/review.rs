@@ -1,7 +1,7 @@
 //! Review before invoking the privileged install wrapper.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
-use crate::helper_client::{self, Wrapper};
+use crate::helper_client::{self, Wrapper, HelperOutcome, ClientError};
 use super::{Action, tab_browse::{AppEntry, Kind, clean}};
 
 pub struct Review {
@@ -22,10 +22,20 @@ impl Review {
     fn request(&self) -> serde_json::Value {
         serde_json::json!({"names": [self.entry.id], "kind": self.entry.kind.request(), "with_docs": self.with_docs})
     }
+    fn install_with(&mut self, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
+        self.message = Some(match call(Wrapper::Apps, "install", &self.request()) {
+            Ok(outcome) if outcome.success => "Installation completed.".into(),
+            Ok(outcome) => format!("Installation failed: {}", super::docs_dialog::refusal(&outcome.result)),
+            Err(error) => format!("Installation failed: {}", super::docs_dialog::bounded_text(&error.to_string())),
+        });
+    }
     pub fn render(&self, f: &mut Frame<'_>, area: Rect) {
         let e = &self.entry;
         // The catalog identifies only the selected app's source, not those of its dependencies.
         let mut text = format!("Install: {} {} from {}\nAlso install: {} required components{}\nDownload: {}        Additional space: {}        Free: Unknown\nYour files will be kept.\nRequires an administrator\nSelected apps: RPM: {}    Flatpak: {}\nSource: {}: 1; component sources unknown\n{}[Show all changes]\n", clean(&e.name), clean(&e.version), clean(&e.source), e.components.len(), if self.with_docs { "; documentation" } else { "" }, clean(&e.download), clean(&e.disk), usize::from(e.kind == Kind::Rpm), usize::from(e.kind == Kind::Flatpak), clean(&e.source), if self.show_focused { ">" } else { " " });
+        if e.kind == Kind::Rpm && e.docs_available {
+            text.push_str(&format!("[{}] Also install documentation (d to toggle)\n", if self.with_docs { "x" } else { " " }));
+        }
         if self.expanded {
             text.push_str(&format!("  {} ({})\n", clean(&e.name), clean(&e.version)));
             for component in &e.components { text.push_str(&format!("  {}\n", clean(component))); }
@@ -42,6 +52,7 @@ impl Review {
             KeyCode::Esc => return Action::Close,
             KeyCode::Char('?') => return Action::OpenHelp,
             KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('d') | KeyCode::Char(' ') if self.entry.kind == Kind::Rpm && self.entry.docs_available && self.message.is_none() => self.with_docs = !self.with_docs,
             KeyCode::Tab | KeyCode::Right => self.focus(true),
             KeyCode::BackTab | KeyCode::Left => self.focus(false),
             KeyCode::Down if self.expanded => self.scroll = self.scroll.saturating_add(1).min(u16::try_from(self.entry.components.len().saturating_add(10)).unwrap_or(u16::MAX)),
@@ -49,11 +60,7 @@ impl Review {
             KeyCode::Enter if self.show_focused => { self.expanded = !self.expanded; self.scroll = 0; },
             KeyCode::Enter if !self.install_focused => return Action::Close,
             KeyCode::Enter if self.message.is_none() => {
-                self.message = Some(match helper_client::call(Wrapper::Apps, "install", &self.request()) {
-                    Ok(outcome) if outcome.success => "Installation completed.".into(),
-                    Ok(_) => "Installation failed. No successful result was returned.".into(),
-                    Err(error) => format!("Installation failed: {error}"),
-                });
+                self.install_with(helper_client::call);
             },
             _ => {}
         }
@@ -90,6 +97,24 @@ mod tests {
         assert_eq!(review.scroll, 0);
         review.handle_key(key(KeyCode::Tab));
         assert_eq!(review.handle_key(key(KeyCode::Enter)), Action::Close);
+    }
+    #[test]
+    fn review_toggle_and_fake_install_refusal() {
+        fn fake(wrapper: Wrapper, verb: &str, request: &serde_json::Value) -> Result<HelperOutcome, ClientError> {
+            assert!(matches!(wrapper, Wrapper::Apps));
+            assert_eq!(verb, "install");
+            assert_eq!(request, &serde_json::json!({"names":["notes"],"kind":"rpm","with_docs":true}));
+            Ok(HelperOutcome { progress: vec![], success: false, result: serde_json::json!({"detail":{"message":"Denied\u{1b}\u{202e} by policy"}}) })
+        }
+        let mut review = Review::new(entry(Kind::Rpm), false);
+        assert!(!review.with_docs);
+        assert!(render(&review).contains("[ ] Also install documentation"));
+        review.handle_key(key(KeyCode::Char('d')));
+        assert!(review.with_docs);
+        review.install_with(fake);
+        let message = review.message.as_deref().unwrap();
+        assert!(message.contains("Denied by policy"));
+        assert!(!message.contains('\u{1b}') && !message.contains('\u{202e}'));
     }
     #[test]
     fn flatpak_never_requests_separate_docs() {

@@ -2,20 +2,22 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use serde_json::json;
-use crate::helper_client::{self, Wrapper};
+use crate::helper_client::{self, Wrapper, HelperOutcome, ClientError};
 use super::{Action, TabView};
 
 #[derive(Default)]
 pub struct Settings { enabled: Option<bool>, message: String }
 impl Settings {
-    pub fn load(&mut self) {
-        self.enabled = match helper_client::call(Wrapper::Docs, "docs-state", &json!({})) {
+    pub fn load(&mut self) { self.load_with(helper_client::call); }
+    fn load_with(&mut self, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
+        self.enabled = match call(Wrapper::Docs, "docs-state", &json!({})) {
             Ok(out) if out.success => out.result["detail"]["enabled"].as_bool(), _ => None,
         };
         if self.enabled.is_none() { self.message = "Could not check documentation settings.".into(); } else { self.message.clear(); }
     }
-    fn set(&mut self, enabled: bool) {
-        match helper_client::call(Wrapper::Docs, "docs-default", &json!({"always": enabled})) {
+    fn set(&mut self, enabled: bool) { self.set_with(enabled, helper_client::call); }
+    fn set_with(&mut self, enabled: bool, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
+        match call(Wrapper::Docs, "docs-default", &json!({"always": enabled})) {
             Ok(out) if out.success && out.result["detail"]["always"].as_bool() == Some(enabled) => { self.enabled = Some(enabled); self.message = "Setting updated.".into(); }
             _ => { self.enabled = None; self.message = "Could not change documentation settings. Reload to check the current setting.".into(); }
         }
@@ -38,6 +40,23 @@ impl TabView for Settings {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+    #[test]
+    fn fake_helper_reads_and_changes_default() {
+        fn fake(wrapper: Wrapper, verb: &str, request: &serde_json::Value) -> Result<HelperOutcome, ClientError> {
+            assert!(matches!(wrapper, Wrapper::Docs));
+            let detail = match verb {
+                "docs-state" => { assert_eq!(request, &json!({})); json!({"enabled":false}) },
+                "docs-default" => { assert_eq!(request, &json!({"always":true})); json!({"always":true}) },
+                _ => panic!("unexpected verb"),
+            };
+            Ok(HelperOutcome { progress: vec![], result: json!({"detail":detail}), success: true })
+        }
+        let mut view = Settings::default();
+        view.load_with(fake);
+        assert_eq!(view.enabled, Some(false));
+        view.set_with(true, fake);
+        assert_eq!(view.enabled, Some(true));
+    }
     #[test]
     fn displays_unknown_and_enabled_state() {
         let mut view = Settings::default();
