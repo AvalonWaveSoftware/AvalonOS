@@ -1,0 +1,248 @@
+use boot_integrity::{atomic_write, hash_file, valid_boot_path, Record};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const BASE: &str = "boot-baseline.v1";
+fn bad(s: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, s) }
+fn at(root: &Path, p: &str) -> PathBuf { root.join(p.trim_start_matches('/')) }
+fn open_read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
+    if !f.metadata()?.is_file() { return Err(bad("not a regular file")); }
+    let mut data = Vec::new(); f.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit { return Err(bad("file too large")); } Ok(data)
+}
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) { Ok(_) => Ok(true), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false), Err(e) => Err(e) }
+}
+fn private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new(); builder.recursive(true).mode(0o700); builder.create(path)?;
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_dir() || m.file_type().is_symlink() || m.permissions().mode() & 0o077 != 0 { return Err(bad("insecure state directory")); }
+    Ok(())
+}
+fn lock(run: &Path) -> io::Result<File> {
+    let f = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(run.join("boot-baseline.lock"))?;
+    if !f.metadata()?.is_file() { return Err(bad("invalid lock")); }
+    f.lock()?; Ok(f)
+}
+fn list(dir: &Path, required: bool) -> io::Result<Vec<PathBuf>> {
+    let meta = match fs::symlink_metadata(dir) { Ok(m) => m, Err(e) if !required && e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(e) };
+    if !meta.is_dir() || meta.file_type().is_symlink() { return Err(bad("invalid boot directory")); }
+    let mut out = Vec::new();
+    for item in fs::read_dir(dir)? { out.push(item?.path()); if out.len() > 8192 { return Err(bad("too many boot files")); } }
+    out.sort(); Ok(out)
+}
+fn name(p: &Path) -> io::Result<&str> { p.file_name().and_then(|s| s.to_str()).ok_or_else(|| bad("invalid filename")) }
+fn check_parents(base: &Path, rel: &str) -> io::Result<()> {
+    let mut p = base.to_path_buf();
+    for part in rel.split('/') {
+        p.push(part);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(bad("invalid boot directory")),
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+fn select(root: &Path) -> io::Result<BTreeMap<String, boot_integrity::Entry>> {
+    let boot = at(root, "/boot");
+    let canonical_boot = fs::canonicalize(&boot)?;
+    if fs::symlink_metadata(&boot)?.file_type().is_symlink() { return Err(bad("boot is a symlink")); }
+    for rel in ["loader/entries", "grub2", "efi/EFI"] { check_parents(&boot, rel)?; }
+    let mut selected = Vec::new();
+    for p in list(&boot, true)? { let n = name(&p)?; if n.starts_with("vmlinuz-") || (n.starts_with("initramfs-") && n.ends_with(".img")) { selected.push(p); } }
+    for p in list(&boot.join("loader/entries"), false)? { if name(&p)?.ends_with(".conf") { selected.push(p); } }
+    for p in [boot.join("grub2/grub.cfg"), boot.join("grub2/user.cfg")] { if exists(&p)? { selected.push(p); } }
+    let efi = boot.join("efi/EFI");
+    for vendor in list(&efi, false)? {
+        for p in list(&vendor, true)? { let n = name(&p)?; if n == "grub.cfg" || (n.ends_with(".efi") && (n.starts_with("shim") || n.starts_with("grub") || n.starts_with("mm"))) { selected.push(p); } }
+    }
+    let mut files = BTreeMap::new();
+    for p in selected {
+        // Reject symlinks in every component, not just at the leaf.
+        let rel = p.strip_prefix(&boot).map_err(|_| bad("outside boot"))?;
+        let mut walk = boot.clone();
+        for c in rel.components() { walk.push(c); if fs::symlink_metadata(&walk)?.file_type().is_symlink() { return Err(bad("symlink in boot path")); } }
+        let canonical = fs::canonicalize(&p)?;
+        if !canonical.starts_with(&canonical_boot) { return Err(bad("path outside boot")); }
+        let path = format!("/boot/{}", rel.to_str().ok_or_else(|| bad("invalid path"))?);
+        if !valid_boot_path(&path) { return Err(bad("invalid boot path")); }
+        files.insert(path, hash_file(&p)?);
+    }
+    Ok(files)
+}
+fn saved(root: &Path) -> io::Result<String> {
+    check_parents(&at(root, "/boot"), "grub2")?;
+    let p = at(root, "/boot/grub2/grubenv");
+    if !exists(&p)? { return Ok(String::new()); }
+    // grubenv is deliberately not hashed: GRUB rewrites it on boot.
+    let data = open_read(&p, 65536)?;
+    let text = std::str::from_utf8(&data).map_err(|_| bad("invalid grubenv"))?;
+    let mut value = None;
+    for line in text.lines() { if let Some(v) = line.strip_prefix("saved_entry=") {
+        if value.is_some() || v.is_empty() || v.len() > 512 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)) { return Err(bad("invalid saved_entry")); }
+        value = Some(v.to_owned());
+    } }
+    Ok(value.unwrap_or_default())
+}
+#[derive(Debug)]
+struct Snapshot { record: Record, saved: String }
+fn snapshot(root: &Path) -> io::Result<Snapshot> {
+    let files = select(root)?;
+    let default = if root == Path::new("/") {
+        let out = Command::new("/usr/sbin/grubby").arg("--default-kernel").env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8").output()?;
+        if !out.status.success() || out.stdout.len() > 4096 { return Err(bad("grubby failed")); }
+        std::str::from_utf8(&out.stdout).map_err(|_| bad("invalid grubby output"))?.trim_end_matches('\n').to_owned()
+    } else { files.keys().find(|p| p.starts_with("/boot/vmlinuz-")).cloned().ok_or_else(|| bad("no kernel"))? };
+    let record = Record { default, files }; record.encode()?;
+    Ok(Snapshot { record, saved: saved(root)? })
+}
+fn encode(s: &Snapshot) -> io::Result<Vec<u8>> {
+    let mut data = s.record.encode()?; data.extend_from_slice(format!("saved_entry={}\n", hex::encode(s.saved.as_bytes())).as_bytes()); Ok(data)
+}
+fn decode(data: &[u8]) -> io::Result<Snapshot> {
+    let text = std::str::from_utf8(data).map_err(|_| bad("invalid baseline"))?;
+    let pos = text.rfind("saved_entry=").ok_or_else(|| bad("missing saved_entry"))?;
+    if pos == 0 || !text[..pos].ends_with('\n') { return Err(bad("invalid saved_entry record")); }
+    let h = text[pos..].strip_prefix("saved_entry=").and_then(|s| s.strip_suffix('\n')).ok_or_else(|| bad("invalid saved_entry record"))?;
+    let bytes = hex::decode(h).map_err(|_| bad("invalid saved_entry record"))?;
+    let saved = String::from_utf8(bytes).map_err(|_| bad("invalid saved_entry record"))?;
+    if saved.len() > 512 || !saved.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)) { return Err(bad("invalid saved_entry record")); }
+    Ok(Snapshot { record: Record::parse(text[..pos].as_bytes())?, saved })
+}
+fn changed(old: &Snapshot, new: &Snapshot) -> bool {
+    !old.record.changed_paths(&new.record).is_empty() || old.record.default != new.record.default ||
+        (old.saved != new.saved && !old.record.files.keys().any(|p| p.strip_prefix("/boot/loader/entries/").and_then(|x| x.strip_suffix(".conf")) == Some(new.saved.as_str())))
+}
+fn load(dir: &Path) -> io::Result<Option<Snapshot>> {
+    match open_read(&dir.join(BASE), 4 * 1024 * 1024) { Ok(b) => Ok(Some(decode(&b)?)), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None), Err(e) => Err(e) }
+}
+fn marker(dir: &Path, n: &str) -> io::Result<bool> { exists(&dir.join(n)) }
+fn log(dir: &Path, event: &str, paths: &[String]) -> io::Result<()> {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| bad("clock before epoch"))?.as_secs();
+    // Paths are JSON-escaped without adding a serialization dependency.
+    let quote = |s: &str| {
+        let mut out = String::from("\"");
+        for c in s.chars() { match c { '\\' => out.push_str("\\\\"), '"' => out.push_str("\\\""), c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)), _ => out.push(c) } }
+        out.push('"'); out
+    };
+    let line = format!("{{\"time\":{timestamp},\"event\":{},\"paths\":[{}]}}\n", quote(event), paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","));
+    let mut f = OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir.join("boot-baseline.log"))?;
+    if !f.metadata()?.is_file() { return Err(bad("invalid log")); } f.write_all(line.as_bytes())?; f.sync_all()?; File::open(dir)?.sync_all()
+}
+fn identity(root: &Path) -> io::Result<(String, String)> {
+    let boot = String::from_utf8(open_read(&at(root, "/proc/sys/kernel/random/boot_id"), 128)?).map_err(|_| bad("invalid boot id"))?.trim().to_owned();
+    if boot.len() != 36 || !boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') { return Err(bad("invalid boot id")); }
+    let status = String::from_utf8(open_read(&at(root, "/proc/self/status"), 65536)?).map_err(|_| bad("invalid process status"))?;
+    let ppid = status.lines().find_map(|l| l.strip_prefix("PPid:")).ok_or_else(|| bad("missing parent pid"))?.trim();
+    if ppid.is_empty() || !ppid.bytes().all(|b| b.is_ascii_digit()) { return Err(bad("invalid parent pid")); }
+    Ok((boot, ppid.to_owned()))
+}
+fn refuse(dir: &Path, paths: &[String]) -> io::Result<()> {
+    eprintln!("boot-baseline: refresh refused; administrator review required");
+    atomic_write(dir, "boot-baseline.unreconciled", b"refresh refused\n")?;
+    atomic_write(dir, "boot-baseline.alarm", b"refresh refused\n")?;
+    log(dir, "refused", paths)
+}
+pub fn run(root: &Path, verb: &str) -> io::Result<i32> {
+    let dir = at(root, "/var/lib/avalonos"); let runtime = at(root, "/run/avalonos");
+    private_dir(&dir)?; private_dir(&runtime)?; let _lock = lock(&runtime)?;
+    if verb == "pre" {
+        match fs::remove_file(runtime.join("boot-baseline.prestate")) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
+    }
+    let old = match load(&dir) {
+        Ok(old) => old,
+        Err(e) if verb == "post" => {
+            match fs::remove_file(runtime.join("boot-baseline.prestate")) { Ok(()) => (), Err(err) if err.kind() == io::ErrorKind::NotFound => (), Err(err) => return Err(err) }
+            refuse(&dir, &[])?; return Err(e);
+        },
+        Err(e) => return Err(e),
+    };
+    match verb {
+        "init" => {
+            if old.is_some() || !marker(&dir, "user-ready")? || marker(&dir, "boot-baseline.unreconciled")? || marker(&dir, "boot-baseline.log")? { return Err(bad("init not permitted")); }
+            atomic_write(&dir, BASE, &encode(&snapshot(root)?)?)?; log(&dir, "initialized", &[])?; Ok(0)
+        }
+        "verify" => {
+            if marker(&dir, "boot-baseline.alarm")? || marker(&dir, "boot-baseline.unreconciled")? { return Ok(1); }
+            match old { None => Ok(if marker(&dir, "user-ready")? { 1 } else { 0 }), Some(old) => match snapshot(root) { Ok(now) => Ok(i32::from(changed(&old, &now))), Err(_) => Ok(1) } }
+        }
+        "pre" => {
+            let state = match &old { None => "NOBASE", Some(o) => match snapshot(root) { Ok(n) if !changed(o, &n) && !marker(&dir, "boot-baseline.alarm")? && !marker(&dir, "boot-baseline.unreconciled")? => "OK", _ => "MISMATCH" } };
+            let (boot, ppid) = identity(root)?; let mut nonce = [0u8; 16];
+            File::open(at(root, "/dev/urandom"))?.read_exact(&mut nonce)?;
+            atomic_write(&runtime, "boot-baseline.prestate", format!("{state} {boot} {} {ppid}\n", hex::encode(nonce)).as_bytes())?; Ok(0)
+        }
+        "post" => {
+            let pre = open_read(&runtime.join("boot-baseline.prestate"), 512).ok();
+            match fs::remove_file(runtime.join("boot-baseline.prestate")) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
+            let state = pre.as_deref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| {
+                let parts: Vec<_> = s.split_whitespace().collect(); let (boot, ppid) = identity(root).ok()?;
+                if parts.len() == 4 && parts[1] == boot && parts[3] == ppid && parts[2].len() == 32 && parts[2].bytes().all(|b| b.is_ascii_hexdigit()) && matches!(parts[0], "OK" | "MISMATCH" | "NOBASE") { Some(parts[0].to_owned()) } else { None }
+            });
+            let Some(old) = old else { if marker(&dir, "user-ready")? { refuse(&dir, &[])?; } return Ok(0); };
+            let now = match snapshot(root) { Ok(n) => n, Err(_) => { refuse(&dir, &[])?; return Ok(0); } };
+            let paths = old.record.changed_paths(&now.record);
+            if state.as_deref() == Some("MISMATCH") || marker(&dir, "boot-baseline.alarm")? || marker(&dir, "boot-baseline.unreconciled")? || (state.as_deref() != Some("OK") && changed(&old, &now)) { refuse(&dir, &paths)?; }
+            else if state.as_deref() == Some("OK") {
+                atomic_write(&dir, "boot-baseline.prev", &encode(&old)?)?;
+                atomic_write(&dir, BASE, &encode(&now)?)?; log(&dir, "refreshed", &paths)?;
+            }
+            Ok(0)
+        }
+        _ => Err(bad("invalid verb"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+    fn put(root: &Path, path: &str, data: &[u8]) {
+        let p = at(root, path); fs::create_dir_all(p.parent().expect("parent")).expect("mkdir"); fs::write(p, data).expect("write");
+    }
+    fn fixture() -> TempDir {
+        let d = tempfile::tempdir().expect("tempdir"); let r = d.path();
+        put(r, "/boot/vmlinuz-1", b"kernel"); put(r, "/boot/initramfs-1.img", b"initramfs");
+        put(r, "/boot/loader/entries/entry-1.conf", b"entry"); put(r, "/boot/grub2/grub.cfg", b"grub");
+        put(r, "/boot/grub2/user.cfg", b"user"); put(r, "/boot/grub2/grubenv", b"saved_entry=entry-1\n");
+        put(r, "/proc/sys/kernel/random/boot_id", b"12345678-1234-1234-1234-123456789abc\n");
+        put(r, "/proc/self/status", b"PPid:\t123\n"); put(r, "/dev/urandom", &[7; 16]);
+        let dir = at(r, "/var/lib/avalonos"); fs::create_dir_all(&dir).expect("state"); fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
+        put(r, "/var/lib/avalonos/user-ready", b""); d
+    }
+    #[test] fn init_refresh_and_deleted_baseline() {
+        let d = fixture(); let r = d.path(); assert_eq!(run(r, "init").expect("init"), 0); assert_eq!(run(r, "verify").expect("verify"), 0);
+        run(r, "pre").expect("pre"); put(r, "/boot/vmlinuz-2", b"new"); run(r, "post").expect("post");
+        assert_eq!(run(r, "verify").expect("verify"), 0); assert!(at(r, "/var/lib/avalonos/boot-baseline.prev").exists());
+        fs::remove_file(at(r, "/var/lib/avalonos/boot-baseline.v1")).expect("delete"); assert_eq!(run(r, "verify").expect("verify"), 1); assert!(run(r, "init").is_err());
+    }
+    #[test] fn mismatch_refuses_and_persists() {
+        let d = fixture(); let r = d.path(); run(r, "init").expect("init"); let old = fs::read(at(r, "/var/lib/avalonos/boot-baseline.v1")).expect("baseline");
+        put(r, "/boot/initramfs-1.img", b"Initramfs"); assert_eq!(run(r, "verify").expect("verify"), 1);
+        run(r, "pre").expect("pre"); put(r, "/boot/vmlinuz-1", b"updated"); run(r, "post").expect("post");
+        assert_eq!(fs::read(at(r, "/var/lib/avalonos/boot-baseline.v1")).expect("baseline"), old);
+        assert!(at(r, "/var/lib/avalonos/boot-baseline.unreconciled").exists()); assert_eq!(run(r, "verify").expect("verify"), 1);
+    }
+    #[test] fn symlink_and_saved_entry() {
+        let d = fixture(); let r = d.path(); run(r, "init").expect("init");
+        put(r, "/boot/grub2/grubenv", b"saved_entry=unknown\n"); assert_eq!(run(r, "verify").expect("verify"), 1);
+        put(r, "/boot/grub2/grubenv", b"saved_entry=entry-1\n");
+        fs::remove_file(at(r, "/boot/vmlinuz-1")).expect("remove"); symlink("initramfs-1.img", at(r, "/boot/vmlinuz-1")).expect("link");
+        assert_eq!(run(r, "verify").expect("verify"), 1);
+    }
+    #[test] fn stale_prestate_cannot_authorize_refresh() {
+        let d = fixture(); let r = d.path(); run(r, "init").expect("init"); run(r, "pre").expect("pre");
+        put(r, "/proc/self/status", b"PPid:\t124\n"); put(r, "/boot/vmlinuz-1", b"changed"); run(r, "post").expect("post");
+        assert!(at(r, "/var/lib/avalonos/boot-baseline.alarm").exists()); assert_eq!(run(r, "verify").expect("verify"), 1);
+    }
+}
