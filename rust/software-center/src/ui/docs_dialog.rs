@@ -27,7 +27,7 @@ impl DocsDialog {
                 let name = self.packages.get(self.selected_app).map(|p| clean(&p.name)).unwrap_or_else(|| "None".into());
                 for (i, label) in [format!("Selected app: {name}"), "Choose apps...".into(), "All eligible installed apps".into()].iter().enumerate() { lines.push(format!("{}({}) {}", marker(!self.buttons && self.cursor == i), if self.scope == i { "o" } else { " " }, label)); }
                 let (d,s) = self.totals(); lines.push(format!("Estimated download: {}     Additional space: {}", size(d), size(s))); lines.push(format!("Already included or unavailable: {} app(s)", self.packages.iter().filter(|p| !p.eligible).count())); "Add documentation" },
-            Page::Choose => { for (i,p) in self.packages.iter().enumerate() { lines.push(format!("{}[{}] {}  {}  {}", marker(!self.buttons && self.cursor == i), if !p.eligible { "-" } else if self.checked[i] { "x" } else { " " }, clean(&p.name), clean(&p.source), if p.eligible { size(p.space) } else { "Included or unavailable".into() })); } let (_,s) = self.totals(); lines.push(format!("Selected: {}    Estimated additional space: {}", self.chosen().len(), size(s))); "Choose apps for documentation" },
+            Page::Choose => { if self.packages.is_empty() { lines.push("No eligible installed apps.".into()); } for (i,p) in self.packages.iter().enumerate() { lines.push(format!("{}[{}] {}  {}  {}", marker(!self.buttons && self.cursor == i), if !p.eligible { "-" } else if self.checked[i] { "x" } else { " " }, clean(&p.name), clean(&p.source), if p.eligible { size(p.space) } else { "Included or unavailable".into() })); } let (_,s) = self.totals(); lines.push(format!("Selected: {}    Estimated additional space: {}", self.chosen().len(), size(s))); "Choose apps for documentation" },
             Page::Review => { for p in self.chosen() { for n in &p.nevras { lines.push(clean(n)); } } let (d,s) = self.totals(); lines.push(format!("Estimated download: {}     Additional space: {}", size(d), size(s))); lines.push("An administrator must approve this change each time.".into()); "Review documentation" }
         };
         if !self.status.is_empty() { lines.push(clean(&self.status)); }
@@ -38,11 +38,11 @@ impl DocsDialog {
     pub fn handle_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => self.closed = true,
-            KeyCode::Tab | KeyCode::BackTab => { if self.page == Page::Review { self.buttons = true; self.confirm = !self.confirm; } else if !self.buttons { self.buttons = true; self.confirm = false; } else if !self.confirm { self.confirm = true; } else { self.buttons = false; self.confirm = false; } },
+            KeyCode::Tab | KeyCode::BackTab => { if self.page == Page::Review || (self.page == Page::Choose && self.packages.is_empty()) { self.buttons = true; self.confirm = !self.confirm; } else if !self.buttons { self.buttons = true; self.confirm = false; } else if !self.confirm { self.confirm = true; } else { self.buttons = false; self.confirm = false; } },
             KeyCode::Up if !self.buttons => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down if !self.buttons => { let count = if self.page == Page::Scope { 3 } else if self.page == Page::Choose { self.packages.len() } else { 0 }; self.cursor = self.cursor.saturating_add(1).min(count.saturating_sub(1)); },
             KeyCode::Char(' ') if !self.buttons => match self.page { Page::Scope => self.scope = self.cursor, Page::Choose => if let Some(p) = self.packages.get(self.cursor) { if p.eligible { self.checked[self.cursor] = !self.checked[self.cursor]; } }, Page::Review => {} },
-            KeyCode::Enter if self.buttons => { if !self.confirm { if self.page == Page::Choose { self.page = Page::Scope; self.buttons = false; self.cursor = 1; } else { self.closed = true; } } else if self.page == Page::Scope && self.scope == 1 { self.page = Page::Choose; self.cursor = 0; self.buttons = false; self.confirm = false; } else if self.page != Page::Review { if self.chosen().is_empty() || self.chosen().iter().any(|p| p.nevras.is_empty()) { self.status = "Choose eligible packages with known installed versions.".into(); } else { self.page = Page::Review; self.buttons = true; self.confirm = false; self.status.clear(); } } else { let nevras: Vec<String> = self.chosen().iter().flat_map(|p| p.nevras.iter().cloned()).collect(); match helper_client::call(Wrapper::Docs, "docs-restore", &serde_json::json!({"nevras": nevras})) { Ok(out) if out.success => { self.status = "Documentation added.".into(); self.closed = true; }, Ok(out) => self.status = format!("Could not add documentation: {}", out.result), Err(e) => self.status = format!("Could not add documentation: {e}") } } },
+            KeyCode::Enter if self.buttons => { if !self.confirm { if self.page == Page::Choose { self.page = Page::Scope; self.buttons = false; self.cursor = 1; } else { self.closed = true; } } else if self.page == Page::Scope && self.scope == 1 { self.page = Page::Choose; self.cursor = 0; self.buttons = self.packages.is_empty(); self.confirm = false; } else if self.page != Page::Review { if self.chosen().is_empty() || self.chosen().iter().any(|p| p.nevras.is_empty() || p.nevras.iter().any(|n| n.is_empty())) { self.status = "Choose eligible packages with known installed versions.".into(); } else { self.page = Page::Review; self.buttons = true; self.confirm = false; self.status.clear(); } } else { let nevras: Vec<String> = self.chosen().iter().flat_map(|p| p.nevras.iter().cloned()).collect(); match helper_client::call(Wrapper::Docs, "docs-restore", &serde_json::json!({"nevras": nevras})) { Ok(out) if out.success => { self.status = "Documentation added.".into(); self.closed = true; }, Ok(out) => self.status = format!("Could not add documentation: {}", out.result), Err(e) => self.status = format!("Could not add documentation: {e}") } } },
             _ => {}
         }
     }
@@ -56,4 +56,25 @@ mod tests {
     fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }
     fn render(v: &DocsDialog) -> String { let mut t = Terminal::new(TestBackend::new(120, 25)).unwrap(); t.draw(|f| v.render(f, f.area())).unwrap(); let b = t.backend().buffer(); (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x,y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n") }
     #[test] fn scope_choose_review_and_cancel() { let p = DocPackage { name: "Notes".into(), source: "Fedora".into(), nevras: vec!["notes-2-1.x86_64".into()], eligible: true, space: None, download: Some(4) }; let mut d = DocsDialog::new(vec![p], 0); let s = render(&d); assert!(s.contains("Choose installed apps that have documentation available.")); assert!(s.contains(">(o) Selected app: Notes")); assert!(s.contains("Unknown")); assert_eq!(s.matches('>').count(), 1); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter)); let s = render(&d); assert!(s.contains("notes-2-1.x86_64")); assert!(s.contains(">[Cancel]")); d.handle_key(key(KeyCode::Enter)); assert!(d.closed); }
+    #[test] fn choose_scope_has_one_focus_and_counts_only_eligible_apps() {
+        let package = |name: &str, eligible: bool, space| DocPackage { name: name.into(), source: "Fedora".into(), nevras: vec![format!("{name}-1-1.x86_64")], eligible, space, download: Some(4) };
+        let mut d = DocsDialog::new(vec![package("Notes", true, Some(12)), package("Calendar", true, None), package("Image", false, Some(2))], 0);
+        d.handle_key(key(KeyCode::Down)); d.handle_key(key(KeyCode::Char(' ')));
+        d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter));
+        assert_eq!(render(&d).matches('>').count(), 1);
+        d.handle_key(key(KeyCode::Down)); d.handle_key(key(KeyCode::Char(' ')));
+        let screen = render(&d); assert!(screen.contains("Selected: 2")); assert!(screen.contains("Unknown"));
+        d.handle_key(key(KeyCode::Down)); d.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(d.chosen().len(), 2);
+        d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter));
+        let screen = render(&d); assert_eq!(screen.matches('>').count(), 1); assert!(screen.contains("notes-1-1.x86_64") || screen.contains("Notes-1-1.x86_64")); assert!(!screen.contains("Image-1-1.x86_64"));
+    }
+    #[test] fn empty_choose_keeps_focus_on_buttons() {
+        let mut d = DocsDialog::new(vec![], 0);
+        d.handle_key(key(KeyCode::Down)); d.handle_key(key(KeyCode::Char(' ')));
+        d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter));
+        let screen = render(&d); assert!(screen.contains("No eligible installed apps.")); assert!(screen.contains(">[Back]")); assert_eq!(screen.matches('>').count(), 1);
+        d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter)); assert!(render(&d).contains("Choose eligible packages"));
+    }
+
 }

@@ -32,4 +32,15 @@ mod tests {
     use ratatui::{backend::TestBackend, Terminal};
     fn render(v: &CategoriesView) -> String { let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap(); t.draw(|f| v.render(f, f.area())).unwrap(); let b = t.backend().buffer(); (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x,y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n") }
     #[test] fn render_and_open() { let mut v = CategoriesView::default(); assert!(render(&v).contains("No categories available.")); v.categories.push(Category { name: "Creativity".into(), apps: vec!["Paint".into()] }); v.failed_sources.push("Flathub".into()); v.error = Some("Error\u{1b}".into()); let s = render(&v); for text in ["Creativity", "Could not check Flathub.", "Error"] { assert!(s.contains(text)); } assert!(!s.contains('\u{1b}')); v.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); assert!(render(&v).contains("Paint")); v.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)); assert!(!v.opened); }
+    #[test] fn drill_down_navigation_and_empty_category() {
+        let mut v = CategoriesView::default();
+        v.categories = vec![Category { name: "Office".into(), apps: vec!["Notes".into(), "Calendar".into()] }, Category { name: "Empty".into(), apps: vec![] }];
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        v.handle_key(key(KeyCode::Enter)); v.handle_key(key(KeyCode::Down));
+        assert!(render(&v).contains(">Calendar"));
+        v.handle_key(key(KeyCode::Esc)); v.handle_key(key(KeyCode::Down)); v.handle_key(key(KeyCode::Enter));
+        assert!(render(&v).contains("No apps in this category."));
+        assert_eq!(v.handle_key(key(KeyCode::Char('?'))), Action::OpenHelp);
+    }
+
 }
