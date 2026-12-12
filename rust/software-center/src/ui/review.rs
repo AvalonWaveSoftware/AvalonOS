@@ -4,25 +4,52 @@ use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use software_center::helper_client::{self, Wrapper};
 use super::{Action, tab_browse::{AppEntry, Kind, clean}};
 
-pub struct Review { pub entry: AppEntry, pub with_docs: bool, pub install_focused: bool, pub message: Option<String> }
+pub struct Review {
+    pub entry: AppEntry, pub with_docs: bool, pub install_focused: bool,
+    pub message: Option<String>, show_focused: bool, expanded: bool, scroll: u16,
+}
 impl Review {
-    pub fn new(entry: AppEntry, with_docs: bool) -> Self { let with_docs = with_docs && entry.kind == Kind::Rpm && entry.docs_available; Self { entry, with_docs, install_focused: false, message: None } }
+    pub fn new(entry: AppEntry, with_docs: bool) -> Self {
+        let with_docs = with_docs && entry.kind == Kind::Rpm && entry.docs_available;
+        Self { entry, with_docs, install_focused: false, message: None, show_focused: false, expanded: false, scroll: 0 }
+    }
+    fn focus(&mut self, forward: bool) {
+        let index = if self.show_focused { 2 } else if self.install_focused { 1 } else { 0 };
+        let next = if forward { (index + 1) % 3 } else { (index + 2) % 3 };
+        self.install_focused = next == 1;
+        self.show_focused = next == 2;
+    }
+    fn request(&self) -> serde_json::Value {
+        serde_json::json!({"names": [self.entry.id], "kind": self.entry.kind.request(), "with_docs": self.with_docs})
+    }
     pub fn render(&self, f: &mut Frame<'_>, area: Rect) {
         let e = &self.entry;
-        let mut text = format!("Install: {} {} from {}\nAlso install: {} required components{}\nDownload: {}        Additional space: {}\nYour files will be kept.\nRequires an administrator\nRPM: {}    Flatpak: {}\n\n{}[Cancel]  {}[Install]\n{}", clean(&e.name), clean(&e.version), clean(&e.source), e.components.len(), if self.with_docs { "; documentation" } else { "" }, clean(&e.download), clean(&e.disk), usize::from(e.kind == Kind::Rpm), usize::from(e.kind == Kind::Flatpak), if self.install_focused { " " } else { ">" }, if self.install_focused { ">" } else { " " }, super::super::hints::REVIEW);
+        // The catalog identifies only the selected app's source, not those of its dependencies.
+        let mut text = format!("Install: {} {} from {}\nAlso install: {} required components{}\nDownload: {}        Additional space: {}        Free: Unknown\nYour files will be kept.\nRequires an administrator\nSelected apps: RPM: {}    Flatpak: {}\nSource: {}: 1; component sources unknown\n{}[Show all changes]\n", clean(&e.name), clean(&e.version), clean(&e.source), e.components.len(), if self.with_docs { "; documentation" } else { "" }, clean(&e.download), clean(&e.disk), usize::from(e.kind == Kind::Rpm), usize::from(e.kind == Kind::Flatpak), clean(&e.source), if self.show_focused { ">" } else { " " });
+        if self.expanded {
+            text.push_str(&format!("  {} ({})\n", clean(&e.name), clean(&e.version)));
+            for component in &e.components { text.push_str(&format!("  {}\n", clean(component))); }
+            if self.with_docs { text.push_str("  Documentation\n"); }
+            text.push_str("  Catalog changes only; the transaction is resolved during installation.\n  Component sources, versions and sizes are unavailable.\n");
+        }
+        text.push_str(&format!("\n{}[Cancel]  {}[Install]\n{}", if !self.install_focused && !self.show_focused { ">" } else { " " }, if self.install_focused { ">" } else { " " }, super::super::hints::REVIEW));
+        if self.expanded { text.push_str("  Up/Down scroll"); }
         if let Some(message) = &self.message { text.push_str(&format!("\n{}", clean(message))); }
-        f.render_widget(Paragraph::new(text).block(Block::default().title("Review installation").borders(Borders::ALL)).wrap(Wrap { trim: false }), area);
+        f.render_widget(Paragraph::new(text).block(Block::default().title("Review installation").borders(Borders::ALL)).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), area);
     }
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Esc => return Action::Close,
             KeyCode::Char('?') => return Action::OpenHelp,
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => self.install_focused = !self.install_focused,
+            KeyCode::Tab | KeyCode::Right => self.focus(true),
+            KeyCode::BackTab | KeyCode::Left => self.focus(false),
+            KeyCode::Down if self.expanded => self.scroll = self.scroll.saturating_add(1).min(u16::try_from(self.entry.components.len().saturating_add(10)).unwrap_or(u16::MAX)),
+            KeyCode::Up if self.expanded => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Enter if self.show_focused => { self.expanded = !self.expanded; self.scroll = 0; },
             KeyCode::Enter if !self.install_focused => return Action::Close,
             KeyCode::Enter if self.message.is_none() => {
-                let request = serde_json::json!({"names": [self.entry.id], "kind": self.entry.kind.request(), "with_docs": self.with_docs});
-                self.message = Some(match helper_client::call(Wrapper::Apps, "install", &request) {
+                self.message = Some(match helper_client::call(Wrapper::Apps, "install", &self.request()) {
                     Ok(outcome) if outcome.success => "Installation completed.".into(),
                     Ok(_) => "Installation failed. No successful result was returned.".into(),
                     Err(error) => format!("Installation failed: {error}"),
@@ -31,5 +58,43 @@ impl Review {
             _ => {}
         }
         Action::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use ratatui::{backend::TestBackend, Terminal};
+    fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }
+    fn entry(kind: Kind) -> AppEntry { AppEntry { name: "Notes".into(), id: "notes".into(), summary: "Write notes".into(), source: "Fedora\u{1b}".into(), kind, status: "Available".into(), version: "2.1".into(), download: "18 MB".into(), disk: "52 MB".into(), requirements: "64-bit".into(), components: vec!["library".into(), "runtime".into()], docs_available: true } }
+    fn render(review: &Review) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| { let area = f.area(); review.render(f, area); }).unwrap();
+        let b = terminal.backend().buffer();
+        (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+    #[test]
+    fn review_defaults_to_cancel_and_exposes_changes() {
+        let mut review = Review::new(entry(Kind::Rpm), true);
+        let text = render(&review);
+        for expected in [">[Cancel]", "Requires an administrator", "RPM: 1", "Fedora: 1", "2 required components; documentation", "Free: Unknown", "[Show all changes]"] { assert!(text.contains(expected), "{expected}"); }
+        assert!(!text.contains('\u{1b}'));
+        assert_eq!(review.request(), serde_json::json!({"names": ["notes"], "kind": "rpm", "with_docs": true}));
+        review.handle_key(key(KeyCode::BackTab));
+        review.handle_key(key(KeyCode::Enter));
+        assert!(render(&review).contains("library"));
+        review.handle_key(key(KeyCode::Down));
+        assert_eq!(review.scroll, 1);
+        review.handle_key(key(KeyCode::Enter));
+        assert_eq!(review.scroll, 0);
+        review.handle_key(key(KeyCode::Tab));
+        assert_eq!(review.handle_key(key(KeyCode::Enter)), Action::Close);
+    }
+    #[test]
+    fn flatpak_never_requests_separate_docs() {
+        let review = Review::new(entry(Kind::Flatpak), true);
+        assert_eq!(review.request()["with_docs"], false);
+        assert!(render(&review).contains("Flatpak: 1"));
     }
 }
