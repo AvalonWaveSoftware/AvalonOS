@@ -72,7 +72,8 @@ def run(binary):
             os.write(master, b'u')
             wait_for(lambda: 'resolve' in methods(), proc, master, 'preview did not resolve')
             time.sleep(0.3)
-            os.write(master, b'\r')
+            # The preview defaults to Cancel; select Continue before accepting.
+            os.write(master, b'\t\r')
             wait_for(lambda: 'do_transaction' in methods(), proc, master, 'transaction did not start')
             os.kill(proc.pid, signal.SIGTERM)
             end = time.monotonic() + 10
