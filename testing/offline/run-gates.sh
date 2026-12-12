@@ -72,6 +72,12 @@ run_gate firstboot-root-gate-negative "$root/testing/offline/firstboot-root-gate
 run_gate ipsec-default-gate.sh "$root/testing/offline/ipsec-default-gate.sh"
 run_gate ipsec-default-gate-negative "$root/testing/offline/ipsec-default-gate.sh" --negative
 run_gate integrity-migrate-test.sh bash "$root/testing/offline/integrity-migrate-test.sh" "$root"
+if [[ -n $prev ]]; then
+    run_gate install-upgrade-gate.sh "$root/testing/offline/install-upgrade-gate.sh" "$repo" "$prev" "$root"
+else
+    echo 'SKIP: install-upgrade-gate.sh needs --prev-repo (rc=77)'
+    skips+=(install-upgrade-gate.sh); ((skip_count+=1))
+fi
 run_gate docs-vault-test.sh bash "$root/testing/offline/docs-vault-test.sh"
 # 0.3.2: first-boot Flathub installs (Obsidian, ADR 0021; Zen, ADR 0022) and the Firefox retirement.
 run_gate flathub-obsidian-test.sh bash "$root/testing/offline/flathub-obsidian-test.sh"
