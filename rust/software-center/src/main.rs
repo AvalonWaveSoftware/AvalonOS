@@ -1,13 +1,13 @@
 mod ui;
 // The UI is also compiled by the library, so give it the same crate-root
 // backend modules when it is compiled as part of this binary.
-use software_center::{backend, dnf5daemon, fake, flatpak, helper_client, palette, restart, sanitize};
+use software_center::{backend, catalog, dnf5daemon, fake, flatpak, helper_client, inventory, palette, restart, sanitize};
 
 use std::{io::{self, stdout, Write}, panic::{self, AssertUnwindSafe}, sync::mpsc, thread, time::Duration};
-use crossterm::{cursor::{Hide, Show}, event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
+use crossterm::{cursor::{Hide, Show}, event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use nix::sys::signal::{SigSet, Signal};
 use ratatui::{backend::CrosstermBackend, Terminal};
-use ui::{App, Effect, Event, Screen, worker::{Command, Reply, Worker}};
+use ui::{App, Effect, Event, Screen, app_tabs::TabApp, tabs::Action, worker::{Command, Reply, Worker}};
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
@@ -30,18 +30,6 @@ fn signals() -> Result<mpsc::Receiver<Signal>, String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || { if let Ok(signal) = set.wait() { let _ = tx.send(signal); } });
     Ok(rx)
-}
-fn map_key(key: event::KeyEvent, modal: bool) -> Option<Event> {
-    if key.kind == KeyEventKind::Release { return None; }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) { return Some(Event::Quit); }
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k') => Some(Event::Up), KeyCode::Down | KeyCode::Char('j') => Some(Event::Down),
-        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => Some(Event::Tab),
-        KeyCode::Char(' ') => Some(Event::Space), KeyCode::Char('a') => Some(Event::All), KeyCode::Char('s') => Some(Event::Security),
-        KeyCode::Char('i') => Some(Event::Info), KeyCode::Enter if modal => Some(Event::Accept), KeyCode::Enter => Some(Event::Info),
-        KeyCode::Char('u') => Some(Event::Update), KeyCode::Char('f') => Some(Event::Full), KeyCode::Char('r') => Some(Event::Refresh),
-        KeyCode::Esc => Some(Event::Cancel), KeyCode::Char('q') => Some(Event::Quit), _ => None,
-    }
 }
 /// Translate terminal mouse coordinates to the same actions as keyboard input.
 fn mouse_action(app: &mut App, mouse: MouseEvent, width: u16, height: u16) -> Option<Event> {
@@ -117,34 +105,52 @@ fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
         Reply::FlatpakDone(rows) => { app.flatpak_selected.clear(); app.replace_flatpak(rows); },
     }
 }
-fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>) -> Result<(), String> {
+// The tab strip occupies row zero; the legacy Updates renderer and mouse
+// geometry both use a viewport beginning one row below it.
+fn route_mouse(tabs: &mut TabApp, mut mouse: MouseEvent, width: u16, height: u16) -> Action {
+    if mouse.row > 0 && tabs.updates_mouse_active() {
+        mouse.row = mouse.row.saturating_sub(1);
+        let app = tabs.apply_update_effect_target();
+        return match mouse_action(app, mouse, width, height.saturating_sub(1)) {
+            Some(event) => Action::Update(app.event(event)),
+            None => Action::None,
+        };
+    }
+    tabs.handle_mouse(mouse, width, height)
+}
+
+fn route_action(action: Action, tabs: &mut TabApp, worker: &Worker) -> bool {
+    match action {
+        Action::Quit => true,
+        Action::Update(effect) => dispatch(effect, tabs.apply_update_effect_target(), worker),
+        _ => false,
+    }
+}
+
+fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>, demo: bool) -> Result<(), String> {
     let _guard = TerminalGuard::enter().map_err(|e| e.to_string())?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).map_err(|e| e.to_string())?;
     let theme = ui::theme::load();
-    let mut app = App::default();
+    let mut tabs = TabApp::new(&theme, demo);
+    let app = tabs.apply_update_effect_target();
     app.loading = true;
     app.set_status(theme.warning.as_deref().unwrap_or("Ready"));
     worker.sender.send(Command::Load).map_err(|e| e.to_string())?;
     loop {
-        while let Ok(reply) = worker.receiver.try_recv() { apply_reply(&mut app, reply, &theme.warning); }
-        terminal.draw(|frame| ui::draw(frame, &app, theme.fg, theme.bg, theme.accent, theme.primary)).map_err(|e| e.to_string())?;
+        while let Ok(reply) = worker.receiver.try_recv() { apply_reply(tabs.apply_update_effect_target(), reply, &theme.warning); }
+        tabs.poll();
+        terminal.draw(|frame| tabs.render(frame)).map_err(|e| e.to_string())?;
         if signal_rx.try_recv().is_ok() { break; }
         if event::poll(Duration::from_millis(100)).map_err(|e| e.to_string())? {
             let action = match event::read().map_err(|e| e.to_string())? {
-                TermEvent::Key(key) => {
-                    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) { break; }
-                    map_key(key, !matches!(app.screen, Screen::Main))
-                },
+                TermEvent::Key(key) => tabs.handle_key(key),
                 TermEvent::Mouse(mouse) => {
                     let (width, height) = crossterm::terminal::size().map_err(|e| e.to_string())?;
-                    mouse_action(&mut app, mouse, width, height)
+                    route_mouse(&mut tabs, mouse, width, height)
                 },
-                _ => None,
+                _ => Action::None,
             };
-            if let Some(action) = action {
-                let effect = app.event(action);
-                if dispatch(effect, &mut app, worker) { break; }
-            }
+            if route_action(action, &mut tabs, worker) { break; }
         }
     }
     Ok(())
@@ -161,7 +167,7 @@ fn run() -> i32 {
     }
     let signals = match signals() { Ok(s) => s, Err(e) => { eprintln!("avalonos-software-center: {}", e); software_center::backend::stop_helper_daemons(); return 1; } };
     let mut worker = match Worker::start(demo) { Ok(w) => w, Err(e) => { eprintln!("avalonos-software-center: {}", e); software_center::backend::stop_helper_daemons(); return 1; } };
-    let result = panic::catch_unwind(AssertUnwindSafe(|| session(&worker, &signals)));
+    let result = panic::catch_unwind(AssertUnwindSafe(|| session(&worker, &signals, demo)));
     // session's terminal guard has dropped before the daemon session is closed.
     worker.close();
     match result { Ok(Ok(())) => 0, Ok(Err(e)) => { eprintln!("avalonos-software-center: {}", e); 1 }, Err(_) => 1 }
@@ -190,12 +196,64 @@ fn main() {
 mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
-    #[test]
-    fn enter_routes_to_information_and_preview_confirmation() {
-        let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(map_key(key, false), Some(Event::Info)));
-        assert!(matches!(map_key(key, true), Some(Event::Accept)));
+    fn demo_tabs() -> TabApp {
+        use ratatui::style::Color;
+        TabApp::new(&ui::theme::Theme { fg: Color::White, bg: Color::Black, accent: Color::Cyan, primary: Color::Green, warning: None }, true)
     }
+
+    #[test]
+    fn demo_cycles_and_renders_every_tab() {
+        use ratatui::backend::TestBackend;
+        use ui::tabs::Tab;
+        let mut tabs = demo_tabs();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..Tab::ALL.len() {
+            seen.push(tabs.tab);
+            // Wait for the data requested on tab entry, where applicable.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                tabs.poll();
+                let ready = match tabs.tab {
+                    Tab::Browse => !tabs.browse.entries.is_empty(),
+                    Tab::Search => !tabs.search.browse.entries.is_empty(),
+                    Tab::Installed => !tabs.installed.items.is_empty(),
+                    Tab::Categories => !tabs.categories.categories.is_empty(),
+                    Tab::Sources => !tabs.sources.sources.is_empty(),
+                    Tab::Updates => true,
+                };
+                if ready { break; }
+                assert!(std::time::Instant::now() < deadline, "demo loader timed out");
+                thread::yield_now();
+            }
+            terminal.draw(|frame| tabs.render(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let body: String = (1..buffer.area.height).flat_map(|y| (0..buffer.area.width).map(move |x| buffer[(x, y)].symbol())).collect();
+            assert!(!body.trim().is_empty(), "empty {:?} view", tabs.tab);
+            tabs.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        }
+        for tab in Tab::ALL { assert!(seen.contains(&tab)); }
+        assert_eq!(tabs.tab, Tab::Updates);
+    }
+
+    #[test]
+    fn tab_actions_quit_and_refresh_the_worker() {
+        use software_center::fake::{FakeBackend, FakeFlatpakBackend};
+        let mut tabs = demo_tabs();
+        let worker = Worker::with_fake(FakeBackend::new(), FakeFlatpakBackend::new());
+        let action = tabs.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(route_action(action, &mut tabs, &worker));
+        let action = tabs.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::Update(Effect::Refresh)));
+        assert!(!route_action(action, &mut tabs, &worker));
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(reply, Reply::Loaded(_)) { break; }
+        }
+        let action = tabs.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(route_action(action, &mut tabs, &worker));
+    }
+
     #[test]
     fn mouse_switches_tabs_and_cancels_preview() {
         let mut app = App::default();
