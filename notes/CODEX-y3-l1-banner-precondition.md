@@ -1,0 +1,7 @@
+# y3-l1-banner-precondition
+
+- Kept the approved combined-g fixture and its size/hash check independent of the old RPM. Extract the old cis RPM's banner into the gate's private temporary directory and compare all three installed paths with it, retaining the link check.
+- Added an old-RPM-content cleanup case so an unrecognised banner fails the gate; the existing upgrade and cleanup assertions remain in place.
+- CERT self-check: STR02-C: archive member is a fixed path, and the extracted banner must be a nonempty regular file; comparisons are byte-for-byte. ERR33-C: extraction and pipeline failures are checked with pipefail, and failed assertions are recorded. FIO21-C: extraction uses the existing mktemp-created private directory, removed by the EXIT trap. ENV03-C: no new environment-controlled executable or shell invocation was introduced.
+- Gap: the released RPM and its banner bytes are not supplied in this workspace, and the evidence log does not show the banner content. Therefore the released exact match cannot be identified or safely added to the helper. The log's `left ... alone` lines accompany the admin-edit tests and do not identify the released content. Run the gate with the released RPM in a disposable Fedora 44 container; if its new old-RPM-content case fails, add the actual exact bytes to the helper and rerun. The full RPM path cannot be exercised on this host (no rpm/rpm2cpio or Fedora 44 container supplied).
+- Validation: `bash -n testing/offline/banner-cleanup-gate.sh`; `git diff --check`.

@@ -50,14 +50,6 @@ if [[ -n $from && -n $repo ]]; then
     }
 fi
 banner=${AVALONOS_LEGACY_BANNER_FILE:-}
-if [[ -z $banner && -n $from ]]; then
-    mapfile -t oldrpms < <(find "$from" -type f -name 'avalonos-cis-0.2.0-4*.rpm')
-    if (( ${#oldrpms[@]} == 1 )); then
-        mkdir "$work/extract"
-        (cd "$work/extract" && rpm2cpio "${oldrpms[0]}" | cpio -id --quiet './usr/share/avalonos/banner.txt')
-        banner=$work/extract/usr/share/avalonos/banner.txt
-    fi
-fi
 if [[ ! -f $banner ]]; then
     banner=$work/legacy-banner
     cat > "$banner" <<'BANNER'
@@ -73,6 +65,21 @@ If you are not an authorized user, disconnect now.
 BANNER
 fi
 [[ $(wc -c < "$banner") -eq 442 && $(sha256sum "$banner" | cut -d ' ' -f1) == c49bb41e9d3fc925cbf44c7914d895e4c9c50a6e956cd3603cd57c9190344d7e ]] || { echo 'Approved banner size or SHA-256 mismatch.' >&2; exit 1; }
+# Keep the approved combined-g fixture separate from the package-derived
+# precondition. Extract only the known archive member into our private directory.
+old_banner=
+if [[ -n $from && -n $repo ]]; then
+    mkdir "$work/extract"
+    if ! (cd "$work/extract" && rpm2cpio "${oldrpms[0]}" | cpio -id --quiet './usr/share/avalonos/banner.txt'); then
+        echo 'Unable to extract the old RPM banner.' >&2
+        exit 1
+    fi
+    old_banner=$work/extract/usr/share/avalonos/banner.txt
+    [[ -f $old_banner && ! -L $old_banner && -s $old_banner ]] || {
+        echo 'The old RPM does not contain a nonempty regular banner file.' >&2
+        exit 1
+    }
+fi
 printf '%s\n' '\S' 'Kernel \r on \m (\l)' '' > "$work/issue"
 printf '%s\n' '\S' 'Kernel \r on \m (\l)' > "$work/issue.net"
 ok=0 fail=0
@@ -83,7 +90,7 @@ issue_link=$(readlink /etc/issue); net_link=$(readlink /etc/issue.net)
 defaults() { cmp -s "$work/issue" /usr/lib/issue && cmp -s "$work/issue.net" /usr/lib/issue.net && { [[ ! -e /etc/motd ]] || [[ ! -s /etc/motd ]]; } && links; }
 set_defaults() { cp "$work/issue" /usr/lib/issue; cp "$work/issue.net" /usr/lib/issue.net; : > /etc/motd; }
 old_install() { cp -f "$banner" /etc/issue && cp -f "$banner" /etc/issue.net && cp -f "$banner" /etc/motd; }
-check_old() { cmp -s "$banner" /etc/issue && cmp -s "$banner" /etc/issue.net && cmp -s "$banner" /etc/motd && links; }
+check_old() { [[ -n $old_banner ]] && cmp -s "$old_banner" /etc/issue && cmp -s "$old_banner" /etc/issue.net && cmp -s "$old_banner" /etc/motd && links; }
 cleanup_test() { old_install && "$helper" && defaults; }
 admin_test() { printf 'admin issue\n' > /usr/lib/issue; printf 'admin net\n' > /usr/lib/issue.net; printf 'admin motd\n' > /etc/motd; "$helper" && [[ $(cat /usr/lib/issue) == 'admin issue' && $(cat /usr/lib/issue.net) == 'admin net' && $(cat /etc/motd) == 'admin motd' ]] && links; }
 unchanged_test() { cp -a /usr/lib/issue "$work/before-issue"; cp -a /usr/lib/issue.net "$work/before-net"; cp -a /etc/motd "$work/before-motd"; "$helper" && cmp -s "$work/before-issue" /usr/lib/issue && cmp -s "$work/before-net" /usr/lib/issue.net && cmp -s "$work/before-motd" /etc/motd && links; }
@@ -110,6 +117,14 @@ label='missing motd remains absent'; record missing_test
 label='unexpected symlink target left alone (P-I53)'; record odd_target_test
 set_defaults
 if [[ -n $from && -n $repo ]]; then
+    # Exercise the helper against the exact old RPM content independently of
+    # the upgrade, so an unrecognised released banner cannot pass unnoticed.
+    rpm_banner_cleanup_test() {
+        cp -f "$old_banner" /etc/issue && cp -f "$old_banner" /etc/issue.net &&
+            cp -f "$old_banner" /etc/motd && "$helper" && defaults
+    }
+    label='old RPM banner cleanup'; record rpm_banner_cleanup_test
+    set_defaults
     # Resolve paths before passing file URLs to dnf; never enable another repo.
     from=$(cd "$from" && pwd); repo=$(cd "$repo" && pwd)
     label='install old banner build and verify legacy banner'
