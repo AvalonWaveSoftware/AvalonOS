@@ -25,6 +25,7 @@ pub const SETPRIV: &str = "/usr/bin/setpriv";
 pub const SCAN: &str = "/usr/libexec/avalonos/dnf-config-scan";
 const STREAM_CAP: usize = 8 * 1024 * 1024;
 const HISTORY_CAP: usize = 64 * 1024;
+const HISTORY_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum CoreError {
@@ -200,8 +201,43 @@ pub fn history_append(root: &Path, entry: &serde_json::Value) -> Result<(), Core
     let base = rooted(root, Path::new("/var/lib/avalonos"))?;
     secure_dir(&base, 0o755)?;
     let dir = base.join("software-center"); secure_dir(&dir, 0o700)?;
-    let mut f = OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir.join("history.jsonl"))?;
-    regular(&f, true)?; f.write_all(&line)?; f.sync_all()?; File::open(dir)?.sync_all()?;
+    let live = dir.join("history.jsonl");
+    let backup = dir.join("history.1.jsonl");
+    let directory = File::open(&dir)?;
+    let mut f = OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&live)?;
+    regular(&f, true)?;
+    let metadata = f.metadata()?;
+    let size = metadata.len();
+    let line_size = u64::try_from(line.len()).map_err(|_| CoreError::Invalid("history too large"))?;
+    if size.checked_add(line_size).ok_or(CoreError::Invalid("history too large"))? > HISTORY_ROTATE_BYTES {
+        if metadata.mode() & 0o7777 != 0o600 { return Err(CoreError::Invalid("unsafe history mode")); }
+        match fs::symlink_metadata(&backup) {
+            Ok(meta) if meta.is_file() && meta.uid() == nix::unistd::geteuid().as_raw() => (),
+            Ok(_) => return Err(CoreError::Invalid("unsafe history backup")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        f.sync_all()?;
+        // P-L51 bounded undo index: undo and the history view read only the live
+        // file. Rotated entries can no longer be undone: "History entry not found".
+        fs::rename(&live, &backup)?;
+        if let Err(e) = directory.sync_all() {
+            // Best effort: preserve the original live name if rotation cannot finish.
+            if fs::rename(&backup, &live).is_ok() { let _ = directory.sync_all(); }
+            return Err(e.into());
+        }
+        f = match OpenOptions::new().append(true).create_new(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&live) {
+            Ok(file) => file,
+            Err(e) => {
+                if matches!(fs::symlink_metadata(&live), Err(ref missing) if missing.kind() == io::ErrorKind::NotFound)
+                    && fs::rename(&backup, &live).is_ok() { let _ = directory.sync_all(); }
+                return Err(e.into());
+            }
+        };
+        regular(&f, true)?;
+    }
+    f.write_all(&line)?; f.sync_all()?; directory.sync_all()?;
     Ok(())
 }
 
@@ -234,6 +270,55 @@ mod tests {
         history_append(d.path(), &serde_json::json!({"a": 1})).unwrap(); history_append(d.path(), &serde_json::json!({"b": 2})).unwrap();
         assert_eq!(fs::read_to_string(d.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap(), "{\"a\":1}\n{\"b\":2}\n");
         assert!(history_append(d.path(), &serde_json::json!("x".repeat(HISTORY_CAP))).is_err());
+    }
+    #[test] fn history_rotation_keeps_one_private_generation() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap();
+        let dir = d.path().join("var/lib/avalonos/software-center");
+        let live = dir.join("history.jsonl");
+        let backup = dir.join("history.1.jsonl");
+        history_append(d.path(), &serde_json::json!({"first": 1})).unwrap();
+        assert!(!backup.exists());
+        assert_eq!(fs::metadata(&live).unwrap().mode() & 0o777, 0o600);
+
+        // Leave exactly enough room for one line; the next append must rotate.
+        let f = OpenOptions::new().write(true).open(&live).unwrap();
+        f.set_len(HISTORY_ROTATE_BYTES - 2).unwrap();
+        history_append(d.path(), &serde_json::json!(0)).unwrap();
+        assert_eq!(fs::metadata(&live).unwrap().len(), HISTORY_ROTATE_BYTES);
+        assert!(!backup.exists());
+        history_append(d.path(), &serde_json::json!({"second": 2})).unwrap();
+        let old = fs::read(&backup).unwrap();
+        assert_eq!(old.len() as u64, HISTORY_ROTATE_BYTES);
+        assert!(old.starts_with(b"{\"first\":1}\n"));
+        assert!(old.ends_with(b"0\n"));
+        assert_eq!(fs::read(&live).unwrap(), b"{\"second\":2}\n");
+        assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&live).unwrap().mode() & 0o777, 0o600);
+
+        OpenOptions::new().write(true).open(&live).unwrap().set_len(HISTORY_ROTATE_BYTES).unwrap();
+        history_append(d.path(), &serde_json::json!({"third": 3})).unwrap();
+        let old = fs::read(&backup).unwrap();
+        assert_eq!(old.len() as u64, HISTORY_ROTATE_BYTES);
+        assert!(old.starts_with(b"{\"second\":2}\n"));
+        assert_eq!(fs::read(&live).unwrap(), b"{\"third\":3}\n");
+        assert!(fs::metadata(&live).unwrap().len() <= HISTORY_ROTATE_BYTES + HISTORY_CAP as u64);
+        assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&live).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+    #[test] fn history_rotation_refuses_symlink_backup() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap();
+        history_append(d.path(), &serde_json::json!("original")).unwrap();
+        let dir = d.path().join("var/lib/avalonos/software-center");
+        let live = dir.join("history.jsonl");
+        OpenOptions::new().write(true).open(&live).unwrap().set_len(HISTORY_ROTATE_BYTES).unwrap();
+        let before = fs::read(&live).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join("history.1.jsonl")).unwrap();
+        assert!(history_append(d.path(), &serde_json::json!("new")).is_err());
+        assert_eq!(fs::read(&live).unwrap(), before);
+        assert!(fs::symlink_metadata(dir.join("history.1.jsonl")).unwrap().file_type().is_symlink());
     }
     #[test] fn lock_exclusion() {
         let d = tempfile::tempdir().unwrap(); fs::create_dir(d.path().join("run")).unwrap();
