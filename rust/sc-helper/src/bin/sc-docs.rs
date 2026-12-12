@@ -1,1 +1,25 @@
-fn main() { std::process::exit(sc_helper::run(&["docs-restore", "docs-undo", "docs-default", "docs-state", "repair-dnf-config"])); }
+#[path = "../core.rs"] mod core;
+#[path = "../docs.rs"] mod docs;
+
+fn main() {
+    let caller = match core::privileged_entry() {
+        Ok(caller) => caller,
+        Err(_) => { core::result(false, "unauthorized", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
+    };
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 || !["docs-restore", "docs-undo", "docs-default", "docs-state", "repair-dnf-config"].contains(&args[1].as_str()) {
+        core::result(false, "invalid-input", serde_json::json!({})); std::process::exit(core::EXIT_INVALID);
+    }
+    let request: serde_json::Value = match core::read_request(128 * 1024) {
+        Ok(value) => value,
+        Err(_) => { core::result(false, "invalid-input", serde_json::json!({})); std::process::exit(core::EXIT_INVALID); }
+    };
+    let root = std::path::Path::new("/");
+    let _lock = match core::HelperLock::acquire(root) {
+        Ok(lock) => lock,
+        Err(_) => { core::result(false, "lock-failed", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
+    };
+    let (code, detail) = docs::dispatch(root, &core::SystemRunner, &args[1], request, caller.uid);
+    core::result(code == core::EXIT_OK, if code == core::EXIT_OK { "ok" } else if code == core::EXIT_INVALID { "invalid-input" } else if code == core::EXIT_DRIFT { "drift" } else { "operation-failed" }, detail);
+    std::process::exit(code);
+}
