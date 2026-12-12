@@ -1,8 +1,9 @@
-//! Fail-closed scaffolding for the Software Center privilege boundaries.
-//! No privileged transactions are enabled until their trust checks are implemented.
+//! Software Center privilege boundaries. Privileged transactions remain disabled
+//! until their required trust checks are implemented.
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use unicode_normalization::UnicodeNormalization;
+mod readonly;
 
 const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 const ID: &str = "/usr/bin/id";
@@ -65,13 +66,35 @@ pub fn valid_source_name(name: &str) -> bool {
     !["fedora", "avalonos", "flathub", "rpm fusion"].contains(&folded.as_str())
 }
 
-fn result(ok: bool, code: &str, detail: &str) {
+fn result<T: serde::Serialize>(ok: bool, code: &str, detail: T) -> bool {
     let value = serde_json::json!({"type":"result", "ok":ok, "code":code, "detail":detail});
     let mut stdout = io::stdout().lock();
-    let _ = writeln!(stdout, "{value}");
+    writeln!(stdout, "{value}").is_ok()
 }
 
-/// Entry point used by each separately compiled wrapper. Currently no operation is enabled.
+fn lock() -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    match std::fs::DirBuilder::new().mode(0o755).create("/run/avalonos") {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    let dir = std::fs::symlink_metadata("/run/avalonos")?;
+    if !dir.is_dir() || dir.uid() != 0 || dir.mode() & 0o022 != 0 {
+        return Err(io::Error::other("invalid lock directory"));
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/run/avalonos/sc.lock")?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other("invalid lock file"));
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+/// Entry point used by each separately compiled wrapper.
 pub fn run(verbs: &[&str]) -> i32 {
     if std::env::set_current_dir("/").is_err() || !authorized() {
         result(false, "unauthorized", "Caller authorization failed"); return 1;
@@ -83,6 +106,17 @@ pub fn run(verbs: &[&str]) -> i32 {
     let mut input = Vec::new();
     if io::stdin().lock().take(MAX_REQUEST + 1).read_to_end(&mut input).is_err() || input.len() as u64 > MAX_REQUEST {
         result(false, "invalid-input", "Invalid request size"); return 2;
+    }
+    let _lock = match lock() {
+        Ok(lock) => lock,
+        Err(_) => { result(false, "lock-failed", "Unable to acquire Software Center lock"); return 1; }
+    };
+    if let Some(response) = readonly::dispatch(&readonly::SystemRunner, &args[1], &input) {
+        return match response {
+            Ok(detail) => if result(true, "ok", detail) { 0 } else { 1 },
+            Err("invalid-input") => { result(false, "invalid-input", "Invalid request schema"); 2 },
+            Err(code) => { result(false, code, "Unable to read system state"); 1 },
+        };
     }
     if serde_json::from_slice::<EmptyRequest>(&input).is_err() {
         result(false, "invalid-input", "Invalid request schema"); return 2;
