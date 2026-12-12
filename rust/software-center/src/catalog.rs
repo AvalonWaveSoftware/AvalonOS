@@ -37,27 +37,29 @@ fn entry(name: &str, id: &str, summary: &str, source: &str, kind: Kind, status: 
 trait CatalogSource { fn load(&mut self) -> Result<(Vec<CatalogApp>, Vec<String>), String>; }
 fn collect_sources(rpm: &mut dyn CatalogSource, flatpak: &mut dyn CatalogSource) -> CatalogResult {
     let mut result = CatalogResult { apps: Vec::new(), failed_sources: Vec::new() };
-    for (name, source) in [("RPM", rpm), ("Flatpak", flatpak)] {
-        match source.load() {
-            Ok((apps, warnings)) => {
-                for warning in warnings.into_iter().take(4) { result.failed_sources.push(format!("{name}: {}", clean(&warning))); }
-                let available = MAX_APPS.saturating_sub(result.apps.len());
-                if apps.len() > available { result.failed_sources.push(format!("{name}: catalog truncated")); }
-                for mut app in apps.into_iter().take(available) {
-                    // Sources and test doubles have the same trust boundary.
-                    let e = &mut app.entry;
-                    e.name = clean(&e.name); e.id = clean(&e.id); e.summary = clean(&e.summary);
-                    e.source = clean(&e.source); e.status = clean(&e.status); e.version = clean(&e.version);
-                    e.download = clean(&e.download); e.disk = clean(&e.disk); e.requirements = clean(&e.requirements);
-                    e.components = std::mem::take(&mut e.components).into_iter().take(MAX_CATEGORIES).map(|s| clean(&s)).collect();
-                    app.categories = app.categories.into_iter().take(MAX_CATEGORIES).map(|s| clean(&s)).collect();
-                    result.apps.push(app);
-                }
-            }
-            Err(error) => result.failed_sources.push(format!("{name}: {}", clean(&error))),
-        }
-    }
+    collect_source(&mut result, "RPM", rpm);
+    collect_source(&mut result, "Flatpak", flatpak);
     result
+}
+fn collect_source(result: &mut CatalogResult, name: &str, source: &mut dyn CatalogSource) {
+    match source.load() {
+        Ok((apps, warnings)) => {
+            for warning in warnings.into_iter().take(4) { result.failed_sources.push(format!("{name}: {}", clean(&warning))); }
+            let available = MAX_APPS.saturating_sub(result.apps.len());
+            if apps.len() > available { result.failed_sources.push(format!("{name}: catalog truncated")); }
+            for mut app in apps.into_iter().take(available) {
+                // Sources and test doubles have the same trust boundary.
+                let e = &mut app.entry;
+                e.name = clean(&e.name); e.id = clean(&e.id); e.summary = clean(&e.summary);
+                e.source = clean(&e.source); e.status = clean(&e.status); e.version = clean(&e.version);
+                e.download = clean(&e.download); e.disk = clean(&e.disk); e.requirements = clean(&e.requirements);
+                e.components = std::mem::take(&mut e.components).into_iter().take(MAX_CATEGORIES).map(|s| clean(&s)).collect();
+                app.categories = app.categories.into_iter().take(MAX_CATEGORIES).map(|s| clean(&s)).collect();
+                result.apps.push(app);
+            }
+        }
+        Err(error) => result.failed_sources.push(format!("{name}: {}", clean(&error))),
+    }
 }
 
 /// Synchronous I/O: invoke from a worker and send the result to the UI over a channel.

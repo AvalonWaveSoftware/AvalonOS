@@ -47,14 +47,19 @@ impl DocsDialog {
     }
     fn restore_with(&mut self, call: fn(Wrapper, &str, &serde_json::Value) -> Result<HelperOutcome, ClientError>) {
         let mut nevras = Vec::new();
-        for package in self.chosen() {
+        let mut invalid = false;
+        'packages: for package in self.chosen() {
             for name in &package.nevras {
                 if nevras.len() >= 200 || name.len() > 255 {
-                    self.status = "Too many packages or an invalid package version; narrow the selection.".into();
-                    return;
+                    invalid = true;
+                    break 'packages;
                 }
                 nevras.push(name.clone());
             }
+        }
+        if invalid {
+            self.status = "Too many packages or an invalid package version; narrow the selection.".into();
+            return;
         }
         match call(Wrapper::Docs, "docs-restore", &serde_json::json!({"nevras": nevras})) {
             Ok(out) if out.success => { self.status = "Documentation added.".into(); self.closed = true; },
@@ -81,7 +86,7 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
     fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }
-    fn render(v: &DocsDialog) -> String { let mut t = Terminal::new(TestBackend::new(120, 25)).unwrap(); t.draw(|f| v.render(f, f.area())).unwrap(); let b = t.backend().buffer(); (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x,y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n") }
+    fn render(v: &DocsDialog) -> String { let mut t = Terminal::new(TestBackend::new(120, 25)).unwrap(); t.draw(|f| { let area = f.area(); v.render(f, area); }).unwrap(); let b = t.backend().buffer(); (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x,y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n") }
     #[test] fn scope_choose_review_and_cancel() { let p = DocPackage { name: "Notes".into(), source: "Fedora".into(), nevras: vec!["notes-2-1.x86_64".into()], eligible: true, space: None, download: Some(4) }; let mut d = DocsDialog::new(vec![p], 0); let s = render(&d); assert!(s.contains("Choose installed apps that have documentation available.")); assert!(s.contains(">(o) Selected app: Notes")); assert!(s.contains("Unknown")); assert_eq!(s.matches('>').count(), 1); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter)); let s = render(&d); assert!(s.contains("notes-2-1.x86_64")); assert!(s.contains(">[Cancel]")); d.handle_key(key(KeyCode::Enter)); assert!(d.closed); }
     #[test] fn choose_scope_has_one_focus_and_counts_only_eligible_apps() {
         let package = |name: &str, eligible: bool, space| DocPackage { name: name.into(), source: "Fedora".into(), nevras: vec![format!("{name}-1-1.x86_64")], eligible, space, download: Some(4) };
@@ -120,6 +125,16 @@ mod tests {
         d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter));
         let screen = render(&d); assert!(screen.contains("No eligible installed apps.")); assert!(screen.contains(">[Back]")); assert_eq!(screen.matches('>').count(), 1);
         d.handle_key(key(KeyCode::Tab)); d.handle_key(key(KeyCode::Enter)); assert!(render(&d).contains("Choose eligible packages"));
+    }
+    #[test] fn restore_rejects_oversized_selection_before_calling_helper() {
+        fn unexpected(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> {
+            panic!("helper must not be called");
+        }
+        let package = DocPackage { name: "Notes".into(), source: "Fedora".into(), nevras: vec!["x".repeat(256)], eligible: true, space: None, download: None };
+        let mut dialog = DocsDialog::new(vec![package], 0);
+        dialog.restore_with(unexpected);
+        assert!(dialog.status.contains("invalid package version"));
+        assert!(!dialog.closed);
     }
 
 }
