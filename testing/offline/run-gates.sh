@@ -72,6 +72,7 @@ run_gate firstboot-root-gate.sh "$root/testing/offline/firstboot-root-gate.sh"
 run_gate firstboot-root-gate-negative "$root/testing/offline/firstboot-root-gate.sh" --negative
 run_gate ipsec-default-gate.sh "$root/testing/offline/ipsec-default-gate.sh"
 run_gate ipsec-default-gate-negative "$root/testing/offline/ipsec-default-gate.sh" --negative
+run_gate ks-marker-test.sh bash "$root/testing/offline/ks-marker-test.sh" "$root"
 run_gate integrity-migrate-test.sh bash "$root/testing/offline/integrity-migrate-test.sh" "$root"
 if [[ -n $prev ]]; then
     run_gate install-upgrade-gate.sh "$root/testing/offline/install-upgrade-gate.sh" "$repo" "$prev" "$root"

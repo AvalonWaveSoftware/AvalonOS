@@ -38,10 +38,4 @@ mod tests {
         assert!(!valid(format!("{FORMAT_V1}created={}\n", "1".repeat(256)).as_bytes()));
     }
 
-    #[test]
-    fn installer_uses_marker_writer() {
-        let kickstart = include_str!("../../../kickstart/AvalonOS.ks");
-        assert!(kickstart.contains("hardening-verify --write-marker"));
-        assert!(!kickstart.contains("PYMARKER"));
-    }
 }
