@@ -114,6 +114,30 @@ mod tests {
         change(root.path(), &Fake, "core-on", br#"{"id":"fedora"}"#, 1000).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "[avalonos-sc-test]\nenabled=1\n");
     }
+    struct RejectScan;
+    impl Runner for RejectScan {
+        fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, CoreError> {
+            use std::os::unix::process::ExitStatusExt;
+            Ok(std::process::Output { status: std::process::ExitStatus::from_raw(2 << 8), stdout: b"rejected".to_vec(), stderr: vec![] })
+        }
+    }
+    #[test] fn failed_scan_restores_override_and_does_not_record_success() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("etc/dnf/repos.override.d")).unwrap();
+        fs::create_dir_all(root.path().join("var/lib/avalonos")).unwrap();
+        let path = root.path().join(OVERRIDE.trim_start_matches('/'));
+        let original = "[avalonos-sc-test]\nenabled=1\n";
+        fs::write(&path, original).unwrap();
+        assert!(matches!(change(root.path(), &RejectScan, "core-off", br#"{"id":"fedora","confirm":"TURN OFF"}"#, 1000), Err(CoreError::ScanFailed(_))));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert!(!root.path().join("var/lib/avalonos/software-center/history.jsonl").exists());
+    }
+    #[test] fn rejects_unknown_fields_and_foreign_override_sections() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(matches!(change(root.path(), &Fake, "core-on", br#"{"id":"fedora","extra":true}"#, 1000), Err(CoreError::Json(_))));
+        assert!(parse("[foreign]\nenabled=0\n").is_err());
+        assert!(parse("[fedora]\nenabled=0\n[fedora]\nenabled=1\n").is_err());
+    }
     #[test] fn override_round_trip_and_rejects_extra_keys() {
         let map = parse("[fedora]\nenabled=0\n[avalonos-sc-test]\nenabled=1\n").unwrap();
         assert_eq!(parse(&render(&map)).unwrap(), map);
