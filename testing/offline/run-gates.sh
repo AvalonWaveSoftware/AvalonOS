@@ -74,7 +74,10 @@ run_gate ipsec-default-gate.sh "$root/testing/offline/ipsec-default-gate.sh"
 run_gate ipsec-default-gate-negative "$root/testing/offline/ipsec-default-gate.sh" --negative
 run_gate ks-marker-test.sh bash "$root/testing/offline/ks-marker-test.sh" "$root"
 run_gate integrity-migrate-test.sh bash "$root/testing/offline/integrity-migrate-test.sh" "$root"
-if [[ -n $prev ]]; then
+if ! command -v podman >/dev/null 2>&1; then
+    echo 'SKIP: install-upgrade-gate.sh needs podman on the host (run it directly: testing/offline/install-upgrade-gate.sh NEW_REPO PREV_REPO ROOT) (rc=77)'
+    skips+=(install-upgrade-gate.sh); ((skip_count+=1))
+elif [[ -n $prev ]]; then
     run_gate install-upgrade-gate.sh "$root/testing/offline/install-upgrade-gate.sh" "$repo" "$prev" "$root"
 else
     echo 'SKIP: install-upgrade-gate.sh needs --prev-repo (rc=77)'

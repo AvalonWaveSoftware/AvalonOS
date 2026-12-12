@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Exercise packaged fresh-install and upgrade login gates in Fedora 44.
+# Run on the host with podman; this gate creates Fedora containers.
 # Dummy BLS, kernel, initramfs and grubenv files stand in for /boot in a
 # container; real boot integrity and login still require the VM boot tests.
 set -euo pipefail
@@ -111,11 +112,26 @@ install_rpms() {
     local id=$1 dir=$2
     inside "$id" /usr/bin/bash -c '
         set -euo pipefail
+        /usr/bin/sed -i "/^\[fedora-cisco-openh264\]/,/^\[/ s/^enabled[[:space:]]*=.*/enabled=1/" /etc/yum.repos.d/fedora-cisco-openh264.repo
         shopt -s nullglob
         rpms=("$1"/*.rpm)
         ((${#rpms[@]} > 0))
-        /usr/bin/dnf -y --setopt=install_weak_deps=False --setopt=fedora-cisco-openh264.enabled=1 install "${rpms[@]}"
+        /usr/bin/dnf -y --setopt=install_weak_deps=False --exclude=openh264 install "${rpms[@]}"
     ' bash "$dir"
+}
+install_with_log() {
+    local id=$1 dir=$2 rc=0
+    install_rpms "$id" "$dir" >"$work/install.log" 2>&1 || rc=$?
+    if (( rc != 0 )); then
+        printf "Install command output (last 80 lines):\n" >&2
+        tail -n 80 "$work/install.log" >&2 || return 1
+        return "$rc"
+    fi
+}
+repo_enabled() {
+    local output
+    output=$(inside "$1" /usr/bin/dnf5 repo list --enabled) || return 1
+    printf "%s\n" "$output" | /usr/bin/grep -Eq "^fedora-cisco-openh264[[:space:]]"
 }
 fixture() {
     inside "$1" /usr/bin/bash -c '
@@ -161,20 +177,21 @@ run_path() {
     id=${containers[${#containers[@]}-1]}
     record "$path container start" true
     if [[ $path == fresh ]]; then
-        if ! install_rpms "$id" /gate-new; then record "$path RPM install" false; return; fi
+        if ! install_with_log "$id" /gate-new; then record "$path RPM install" false; return; fi
         record "$path RPM install" true
         if ! inside "$id" /usr/bin/bash -euo pipefail /gate-input/marker; then record "$path kickstart marker" false; return; fi
         record "$path kickstart marker" true
     else
-        if ! install_rpms "$id" /gate-old; then record "$path previous RPM install" false; return; fi
+        if ! install_with_log "$id" /gate-old; then record "$path previous RPM install" false; return; fi
         record "$path previous RPM install" true
         if ! inside "$id" /usr/bin/bash -c '/usr/bin/install -d -m 0755 /var/lib/avalonos && /usr/bin/chmod 0755 /var/lib/avalonos && /usr/bin/touch /var/lib/avalonos/user-ready'; then record "$path old state" false; return; fi
         record "$path old state" true
-        if ! install_rpms "$id" /gate-new; then record "$path RPM upgrade" false; return; fi
+        if ! install_with_log "$id" /gate-new; then record "$path RPM upgrade" false; return; fi
         record "$path RPM upgrade" true
         if ! inside "$id" /usr/bin/bash -c 'f=/var/lib/avalonos/integrity-migrate; [[ -f $f && ! -L $f && $(/usr/bin/stat -c %a "$f") == 600 ]]'; then record "$path migration stamp" false; return; fi
         record "$path migration stamp" true
     fi
+    record "$path openh264 repo stays enabled" repo_enabled "$id"
     if ! fixture "$id"; then record "$path boot fixture" false; return; fi
     record "$path boot fixture" true
     if [[ $path == upgrade ]]; then
