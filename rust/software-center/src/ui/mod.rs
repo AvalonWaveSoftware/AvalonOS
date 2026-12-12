@@ -1,5 +1,8 @@
 //! Terminal-independent Update Center state and rendering.
 //! Backend adapters must translate their results into these display models.
+pub mod tabs;
+pub mod hints;
+pub mod help;
 pub mod worker;
 pub mod theme;
 use std::collections::BTreeSet;
