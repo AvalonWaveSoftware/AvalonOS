@@ -3,9 +3,29 @@
 #[path = "../flatpak_remote.rs"] mod flatpak_remote;
 #[path = "../source.rs"] mod source;
 #[path = "../source_add.rs"] mod source_add;
+#[path = "../source_manage.rs"] mod source_manage;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && ["repo-edit", "repo-enable", "repo-disable", "repo-remove", "repo-undo"].contains(&args[1].as_str()) {
+        let caller = match core::privileged_entry() {
+            Ok(caller) => caller,
+            Err(_) => { core::result(false, "unauthorized", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
+        };
+        let request = match core::read_request::<source_manage::Request>(65536) {
+            Ok(request) => request,
+            Err(_) => { core::result(false, "invalid-input", serde_json::json!({})); std::process::exit(core::EXIT_INVALID); }
+        };
+        let root = std::path::Path::new("/");
+        let _lock = match core::HelperLock::acquire(root) {
+            Ok(lock) => lock,
+            Err(_) => { core::result(false, "lock-failed", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
+        };
+        let result = source_manage::dispatch(root, &core::SystemRunner, &args[1], request, caller.uid);
+        let (exit, code) = match result { Ok(()) => (core::EXIT_OK, "ok"), Err(core::CoreError::Invalid(_) | core::CoreError::Json(_)) => (core::EXIT_INVALID, "invalid-input"), Err(_) => (core::EXIT_FAIL, "operation-failed") };
+        core::result(exit == core::EXIT_OK, code, serde_json::json!({}));
+        std::process::exit(exit);
+    }
     if args.len() != 2 || !["remote-remove", "repo-add"].contains(&args[1].as_str()) {
         std::process::exit(sc_helper::run(&["repo-list", "repo-add", "repo-edit", "repo-remove", "repo-enable", "repo-disable", "repo-undo", "remote-list", "remote-add", "remote-remove", "flathub-readd"]));
     }
