@@ -535,17 +535,7 @@ pub fn mark_done() -> io::Result<()> {
     Ok(())
 }
 
-/// Match the existing first-boot update and reboot sequence.
-pub fn upgrade_and_reboot() {
-    println!("\nfirst-boot setup complete.\nwaiting for network...");
-    let _ = run("nm-online", &["-t", "90"]);
-    println!("updating packages (this can take a few minutes)...\n");
-    let _ = command("dnf")
-        .args(["-y", "--setopt=install_weak_deps=False", "upgrade"])
-        .status();
-    println!("\nrebooting...");
-    let _ = run("systemctl", &["reboot"]);
-}
+
 
 #[cfg(test)]
 mod tests {

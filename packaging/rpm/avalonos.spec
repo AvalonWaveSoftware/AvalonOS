@@ -21,8 +21,8 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.3.2
-Release:        3%{?dist}
+Version:        0.4.0
+Release:        1%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -46,6 +46,7 @@ Requires:       %{name}-docs = %{version}-%{release}
 Requires:       %{name}-tailwhip = %{version}-%{release}
 Requires:       %{name}-update-center = %{version}-%{release}
 Requires:       %{name}-cis = %{version}-%{release}
+Requires:       %{name}-dnf-config = %{version}-%{release}
 Requires:       avalonos-rs = %{version}-%{release}
 Requires:       avalonos-autotyper = %{version}-%{release}
 # 0.3.2 (Master Chief, Dec 6 2026): Zen replaces Firefox (ADR 0022). The
@@ -57,6 +58,12 @@ Obsoletes:      avalonos-firefox < 0.3.2
 AvalonOS is a minimal Fedora-based desktop built on niri, greetd/tuigreet,
 waybar and rofi. This meta-package pulls in every AvalonOS component that
 the installer ships. The Fedora package set itself comes from the kickstart.
+
+%package dnf-config
+Summary:        AvalonOS DNF performance defaults
+
+%description dnf-config
+Managed DNF performance defaults, verified and restored by RPM.
 
 %package branding
 Summary:        AvalonOS palette, wallpaper and color themes
@@ -376,6 +383,7 @@ done
 # Nothing to build: scripts and data only.
 
 %install
+install -Dpm 0644 packaging/rpm/50-avalonos-optimize.conf %{buildroot}%{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
 cp -a overlay/. %{buildroot}/
 # Stage the Rust shims without changing the Python reference files in the tree.
 for menu in net-menu monitor-menu; do
@@ -413,6 +421,12 @@ install -d %{buildroot}%{_datadir}/avalonos/docs/.obsidian
 cp -a docs/avalonos-docs-vault/. %{buildroot}%{_datadir}/avalonos/docs/
 
 %check
+# minrate=100k is 102400 bytes/second in libdnf5.
+conf=%{buildroot}%{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
+for line in "[main]" max_parallel_downloads=15 fastestmirror=True minrate=100k timeout=10 install_weak_deps=False tsflags=nodocs; do
+    grep -Fxq "$line" "$conf" || exit 1
+done
+test "$(grep -cvE '^(#|$)' "$conf")" -eq 7
 # Session files (wayland-sessions) use DesktopNames, which
 # desktop-file-validate does not know; only application entries are checked.
 for f in %{buildroot}%{_datadir}/AvalonOS/xdg-data/applications/*.desktop \
@@ -551,6 +565,9 @@ fi
 %{_sysconfdir}/pki/rpm-gpg/%{avalonos_key}
 %config(noreplace) %{_sysconfdir}/yum.repos.d/avalonos.repo
 
+
+%files dnf-config
+%attr(0644,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
 
 %files cis
 %license LICENSE
@@ -831,6 +848,9 @@ fi
 %endif
 
 %changelog
+* Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
+- Update the AvalonOS suite to 0.4.0.
+
 * Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
 - Email Alerts: the relay certificate is now VERIFIED (P-H5; Master Chief, Dec 6
   9:15 PM CT: "Fix P-H5: verify relay certificates, with pin or custom CA for

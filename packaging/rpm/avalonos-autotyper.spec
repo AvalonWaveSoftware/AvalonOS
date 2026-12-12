@@ -1,6 +1,6 @@
 Name:           avalonos-autotyper
-Version:        0.3.2
-Release:        3%{?dist}
+Version:        0.4.0
+Release:        1%{?dist}
 Summary:        AvalonOS clipboard auto typer
 License:        Apache-2.0 AND (MIT OR Apache-2.0) AND (Apache-2.0 OR MIT)
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -77,6 +77,9 @@ fi
 %{_libexecdir}/avalonos/autotyper-toggle
 
 %changelog
+* Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
+- Update the AvalonOS suite to 0.4.0.
+
 * Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
 - Rebuilt with the suite at 0.3.2-3; no change.
 

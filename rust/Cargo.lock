@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "make-user"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "nix",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-layout"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nix",
  "regex",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-menu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gtk4",
  "monitor-layout",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "net-menu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gtk4",
  "nix",
@@ -1645,7 +1645,7 @@ checksum = ""
 
 [[package]]
 name = "update-center"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "nix",

@@ -98,8 +98,6 @@ def main() -> int:
     print(f"testseed-user: created test user {seed['user']}", file=sys.stderr)
     if shutil.which("grubby"):  # one-shot: drop the test flag again
         subprocess.run(["grubby", "--update-kernel=ALL", f"--remove-args={SEED_ARG}"], check=False)
-    if seed["upgrade"]:
-        mu.upgrade_and_reboot()
     return 0
 
 

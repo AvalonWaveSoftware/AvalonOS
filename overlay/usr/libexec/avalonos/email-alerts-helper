@@ -325,13 +325,16 @@ tls_lines() {
     local relay=$1 port=$2 login=$3 mode=${4:-$TLS_MODE_DEFAULT} pin=${5:-} dbtype f
     [ -n "$relay" ] || { mode=public; pin=; }
     tls_mode_ok "$mode" || return 1
+    if [ "$mode" != ca ]; then
+        printf 'unset smtp_tls_CApath\nunset tls_append_default_CA\n'
+    fi
     case $mode in
         public)
             printf 'set smtp_tls_security_level = verify\nset smtp_tls_CAfile = %s\nset smtp_tls_verify_cert_match = hostname\n' "$SYSTEM_CA"
             printf 'unset smtp_tls_fingerprint_digest\nunset smtp_tls_fingerprint_cert_match\nremove %s\n' "$CAFILE" ;;
         ca)
             printf 'set smtp_tls_security_level = verify\nset smtp_tls_CAfile = %s\nset smtp_tls_verify_cert_match = hostname\n' "$CAFILE"
-            printf 'unset smtp_tls_fingerprint_digest\nunset smtp_tls_fingerprint_cert_match\n' ;;
+            printf 'set smtp_tls_CApath = \nset tls_append_default_CA = no\nunset smtp_tls_fingerprint_digest\nunset smtp_tls_fingerprint_cert_match\n' ;;
         pin)
             valid_pin "$pin" || return 1
             printf 'set smtp_tls_security_level = fingerprint\nset smtp_tls_fingerprint_digest = sha256\nset smtp_tls_fingerprint_cert_match = %s\n' "$(norm_pin "$pin")"
@@ -561,7 +564,23 @@ cmd_test() {
     local addr; addr=$(state_get ADDRESS)
     valid_address "$addr" || fail
     [ -z "$(tls_overrides)" ] || { note "test not run: a Postfix TLS policy override is present"; fail_why policy; }
-    local since host id qid cur fwd line status="" kind=other n u
+    # Reapply the validated managed policy immediately before sending.
+    local managed rest line
+    managed=$(cmd_managed_tls) || fail
+    [ -n "$managed" ] || fail
+    rest=$managed
+    while [ -n "$rest" ]; do
+        line=${rest%%$'\n'*}
+        if [[ $rest == *$'\n'* ]]; then rest=${rest#*$'\n'}; else rest=; fi
+        case $line in
+            "set "*) postfix_set "${line#set }" || fail ;;
+            "unset "*) "$POSTCONF" -c "$POSTFIX_DIR" -X "${line#unset }" >/dev/null 2>&1 || fail ;;
+            "remove "*) : ;;
+            *) fail ;;
+        esac
+    done
+    reload_postfix || fail
+    local since host id qid cur fwd status="" kind=other n u
     since=$(date +%s)
     host=$(hostname 2>/dev/null || echo localhost)
     [[ $host =~ ^[A-Za-z0-9.-]{1,253}$ ]] || host=localhost

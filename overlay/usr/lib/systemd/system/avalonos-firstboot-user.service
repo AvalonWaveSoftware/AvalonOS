@@ -21,6 +21,8 @@ RemainAfterExit=yes
 ExecStartPre=-/usr/bin/plymouth quit
 ExecStartPre=-/usr/bin/avalonos-console-setup
 ExecStart=/usr/bin/avalonos-make-user
+ExecStartPost=-/usr/bin/systemctl --no-block start avalonos-boot-baseline-init.service
+ExecStartPost=-/usr/bin/systemctl --no-block start greetd.service
 Environment=TERM=linux
 StandardInput=tty
 StandardOutput=tty

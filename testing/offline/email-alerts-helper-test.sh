@@ -460,6 +460,11 @@ if [ "$HAVE_SSL" = 1 ]; then
 fi
 input "${base}tls_mode=pin"$'\ntls_pin='"$PIN64"$'\n'; run set "$T/in"
 out=$("$H" managed-tls)
+chk "custom CA isolates trust from default CA paths" sh -c '
+    f=$(sed -n "/^valid_pin()/,/^}/p;/^norm_pin()/,/^}/p;/^tls_mode_ok()/p;/^tls_lines()/,/^}/p" "$1"); eval "$f"
+    CAFILE=/tmp/ca.pem; SYSTEM_CA=/tmp/system.pem; SASL=/tmp/sasl; TLS_MODE_DEFAULT=public
+    out=$(tls_lines smtp.example.test 587 no ca "") || exit 1
+    printf "%s\n" "$out" | grep -Fxq "set smtp_tls_CApath = " && printf "%s\n" "$out" | grep -Fxq "set tls_append_default_CA = no"' sh "$HELPER"
 chk "managed-tls for a pin relay: fingerprint level, digest, cert_match; unset CAfile and verify_cert_match" sh -c 'for l in "set smtp_tls_security_level = fingerprint" "set smtp_tls_fingerprint_digest = sha256" "set smtp_tls_fingerprint_cert_match = $2" "unset smtp_tls_CAfile" "unset smtp_tls_verify_cert_match"; do printf "%s\n" "$1" | grep -Fxq "$l" || exit 1; done' sh "$out" "$PINC"
 cp "$T/etc/avalonos/email-alerts.conf" "$T/state.pin"
 sed -i 's/^TLS_MODE=.*/TLS_MODE=encrypt/' "$T/etc/avalonos/email-alerts.conf"; out=$("$H" managed-tls)
