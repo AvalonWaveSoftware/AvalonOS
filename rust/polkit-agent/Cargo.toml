@@ -8,3 +8,13 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+zbus.workspace = true
+zbus_polkit = "5.1"
+serde.workspace = true
+serde_json.workspace = true
+nix.workspace = true
+zeroize = "1"
+ratatui.workspace = true
+crossterm.workspace = true

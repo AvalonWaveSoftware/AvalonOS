@@ -1,0 +1,11 @@
+# w2-pk-registrar work notes
+
+Status: incomplete; do not ship this as an authentication agent. The new registrar module is not included by any binary or library, so its tests are not currently discovered by Cargo. No registrar binary has been created and no existing agent is displaced.
+
+Implemented standalone pieces in `rust/polkit-agent/src/registrar.rs`: session-ID validation, unix-user UID resolution, a request state-machine wrapper with an injectable helper runner, and a bounded helper protocol exchange with a zeroizing password owner. Added the requested dependencies. Unit tests are included alongside those pieces but have not been compiled or executed: Cargo and rustc are not available on this machine.
+
+Integration blocker: the brief specifies attaching pipes to Alacritty's standard input and output and having the program launched by `alacritty -e` use those pipes. Alacritty instead attaches that program's standard input/output to its pseudoterminal. A separate channel must be agreed with the prompt implementation (for example the private runtime-directory socket permitted by POLKIT-SCOPE-v3, or a demonstrably inherited descriptor) and implemented at both ends. The prompt implementation is outside this job's allowed files and is absent from this checkout. Wiring the specified pipes would not provide the stated protocol and registering such an agent could prevent authentication.
+
+Remaining: prompt transport and cleanup; lock and fallback condition; lxpolkit detection and stop; session-ID fallback; D-Bus registration, caller authentication and cancellable request handling; integration of this module and actual executable; full Linux build and system-bus, helper, fallback, and graphical-session tests. The helper currently has no timeout or cancellation and needs integration with request lifecycle management. The code requires review and compilation before use.
+
+CERT self-check (partial code only): no shell, fixed helper path, cleared helper environment, no secret or cookie logging or command arguments; cookie/password lines reject newline, CR and NUL; helper messages and count are bounded; password owner zeroizes on drop. Errors are propagated or fail closed. Filesystem and D-Bus checks are not implemented. The code has not had a compiler, runtime, or security review, and does not establish overall CERT compliance.
