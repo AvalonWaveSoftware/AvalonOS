@@ -306,7 +306,9 @@ chk "a relay is accepted for any valid address (relay with no login)" test "$out
 # ---- managed-tls: the one TLS policy, also used by cis-apply (P-M9, P-L44) -------
 out=$("$H" managed-tls --no-relay)
 chk "managed-tls --no-relay: public-mode floor (verify + system bundle), unset wrappermode + 4 SASL keys, remove the sasl map files and any custom CA" \
-    test "$out" = "set smtp_tls_security_level = verify
+    test "$out" = "unset smtp_tls_CApath
+unset tls_append_default_CA
+set smtp_tls_security_level = verify
 set smtp_tls_CAfile = /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
 set smtp_tls_verify_cert_match = hostname
 unset smtp_tls_fingerprint_digest
