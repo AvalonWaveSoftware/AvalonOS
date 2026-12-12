@@ -1,4 +1,5 @@
 use boot_integrity::{atomic_write, hash_file, valid_boot_path, Record};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -75,26 +76,68 @@ fn select(root: &Path) -> io::Result<BTreeMap<String, boot_integrity::Entry>> {
         if !canonical.starts_with(&canonical_boot) { return Err(bad("path outside boot")); }
         let path = format!("/boot/{}", rel.to_str().ok_or_else(|| bad("invalid path"))?);
         if !valid_boot_path(&path) { return Err(bad("invalid boot path")); }
-        files.insert(path, hash_file(&p)?);
+        let entry = if path.starts_with("/boot/loader/entries/") && path.ends_with(".conf") {
+            let data = open_read(&p, 1024 * 1024)?;
+            check_bls(&data)?;
+            boot_integrity::Entry { digest: hex::encode(&Sha256::digest(&data)[..]), size: data.len() as u64 }
+        } else { hash_file(&p)? };
+        files.insert(path, entry);
     }
     Ok(files)
 }
-fn saved(root: &Path) -> io::Result<String> {
+// Only these GRUB variables are treated as grubenv-backed. Other expansions
+// are allowed; literal dollar signs and comments do not affect boot options.
+fn check_bls(data: &[u8]) -> io::Result<()> {
+    let text = std::str::from_utf8(data).map_err(|_| bad("invalid BLS entry UTF-8"))?;
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with('#') { continue; }
+        let Some((key, value)) = line.split_once(char::is_whitespace) else { continue; };
+        if !matches!(key, "options" | "linux" | "initrd" | "devicetree") { continue; }
+        let bytes = value.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'$' { i += 1; continue; }
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'{' { i += 1; }
+            let start = i;
+            if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                let name = &value[start..i];
+                if matches!(name, "kernelopts" | "tuned_params" | "tuned_initrd" | "next_entry" | "saved_entry" | "boot_indeterminate" | "boot_success" | "boot_counter") {
+                    return Err(bad(&format!("BLS entry references grubenv variable: {name}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn valid_entry(value: &str) -> bool {
+    value.len() <= 512 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+fn saved(root: &Path) -> io::Result<(String, String)> {
     check_parents(&at(root, "/boot"), "grub2")?;
     let p = at(root, "/boot/grub2/grubenv");
-    if !exists(&p)? { return Ok(String::new()); }
+    if !exists(&p)? { return Ok((String::new(), String::new())); }
     // grubenv is deliberately not hashed: GRUB rewrites it on boot.
     let data = open_read(&p, 65536)?;
     let text = std::str::from_utf8(&data).map_err(|_| bad("invalid grubenv"))?;
-    let mut value = None;
-    for line in text.lines() { if let Some(v) = line.strip_prefix("saved_entry=") {
-        if value.is_some() || v.is_empty() || v.len() > 512 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)) { return Err(bad("invalid saved_entry")); }
-        value = Some(v.to_owned());
-    } }
-    Ok(value.unwrap_or_default())
+    let mut saved = None;
+    let mut next = None;
+    for line in text.lines() {
+        let (slot, value, error) = if let Some(v) = line.strip_prefix("saved_entry=") {
+            (&mut saved, v, "invalid saved_entry")
+        } else if let Some(v) = line.strip_prefix("next_entry=") {
+            (&mut next, v, "invalid next_entry")
+        } else { continue; };
+        if slot.is_some() || value.is_empty() || !valid_entry(value) { return Err(bad(error)); }
+        *slot = Some(value.to_owned());
+    }
+    Ok((saved.unwrap_or_default(), next.unwrap_or_default()))
 }
 #[derive(Debug)]
-struct Snapshot { record: Record, saved: String }
+struct Snapshot { record: Record, saved: String, next: String }
 fn snapshot(root: &Path) -> io::Result<Snapshot> {
     let files = select(root)?;
     let default = if root == Path::new("/") {
@@ -103,24 +146,42 @@ fn snapshot(root: &Path) -> io::Result<Snapshot> {
         std::str::from_utf8(&out.stdout).map_err(|_| bad("invalid grubby output"))?.trim_end_matches('\n').to_owned()
     } else { files.keys().find(|p| p.starts_with("/boot/vmlinuz-")).cloned().ok_or_else(|| bad("no kernel"))? };
     let record = Record { default, files }; record.encode()?;
-    Ok(Snapshot { record, saved: saved(root)? })
+    let (saved, next) = saved(root)?;
+    Ok(Snapshot { record, saved, next })
 }
 fn encode(s: &Snapshot) -> io::Result<Vec<u8>> {
-    let mut data = s.record.encode()?; data.extend_from_slice(format!("saved_entry={}\n", hex::encode(s.saved.as_bytes())).as_bytes()); Ok(data)
+    if !valid_entry(&s.saved) || !valid_entry(&s.next) { return Err(bad("invalid entry record")); }
+    let mut data = s.record.encode()?;
+    data.extend_from_slice(format!("saved_entry={}\nnext_entry={}\n", hex::encode(s.saved.as_bytes()), hex::encode(s.next.as_bytes())).as_bytes());
+    Ok(data)
+}
+fn decode_value(line: &str, prefix: &str) -> io::Result<String> {
+    let h = line.strip_prefix(prefix).ok_or_else(|| bad("invalid entry record"))?;
+    if h.len() > 1024 { return Err(bad("invalid entry record")); }
+    let bytes = hex::decode(h).map_err(|_| bad("invalid entry record"))?;
+    let value = String::from_utf8(bytes).map_err(|_| bad("invalid entry record"))?;
+    if !valid_entry(&value) { return Err(bad("invalid entry record")); }
+    Ok(value)
 }
 fn decode(data: &[u8]) -> io::Result<Snapshot> {
     let text = std::str::from_utf8(data).map_err(|_| bad("invalid baseline"))?;
-    let pos = text.rfind("saved_entry=").ok_or_else(|| bad("missing saved_entry"))?;
-    if pos == 0 || !text[..pos].ends_with('\n') { return Err(bad("invalid saved_entry record")); }
-    let h = text[pos..].strip_prefix("saved_entry=").and_then(|s| s.strip_suffix('\n')).ok_or_else(|| bad("invalid saved_entry record"))?;
-    let bytes = hex::decode(h).map_err(|_| bad("invalid saved_entry record"))?;
-    let saved = String::from_utf8(bytes).map_err(|_| bad("invalid saved_entry record"))?;
-    if saved.len() > 512 || !saved.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)) { return Err(bad("invalid saved_entry record")); }
-    Ok(Snapshot { record: Record::parse(text[..pos].as_bytes())?, saved })
+    let text = text.strip_suffix('\n').ok_or_else(|| bad("invalid baseline"))?;
+    let (before_last, last) = text.rsplit_once('\n').ok_or_else(|| bad("invalid baseline"))?;
+    let (record, saved_line, next) = if last.starts_with("next_entry=") {
+        let (record, saved_line) = before_last.rsplit_once('\n').ok_or_else(|| bad("missing saved_entry"))?;
+        (record, saved_line, decode_value(last, "next_entry=")?)
+    } else { (before_last, last, String::new()) };
+    let saved = decode_value(saved_line, "saved_entry=")?;
+    // Record::parse accepts a final line without a newline.
+    Ok(Snapshot { record: Record::parse(record.as_bytes())?, saved, next })
+}
+fn has_entry(record: &Record, value: &str) -> bool {
+    record.files.keys().any(|p| p.strip_prefix("/boot/loader/entries/").and_then(|x| x.strip_suffix(".conf")) == Some(value))
 }
 fn changed(old: &Snapshot, new: &Snapshot) -> bool {
     !old.record.changed_paths(&new.record).is_empty() || old.record.default != new.record.default ||
-        (old.saved != new.saved && !old.record.files.keys().any(|p| p.strip_prefix("/boot/loader/entries/").and_then(|x| x.strip_suffix(".conf")) == Some(new.saved.as_str())))
+        (old.saved != new.saved && !has_entry(&old.record, &new.saved)) ||
+        (!new.next.is_empty() && !has_entry(&old.record, &new.next))
 }
 fn load(dir: &Path) -> io::Result<Option<Snapshot>> {
     match open_read(&dir.join(BASE), 4 * 1024 * 1024) { Ok(b) => Ok(Some(decode(&b)?)), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None), Err(e) => Err(e) }
@@ -173,7 +234,7 @@ pub fn run(root: &Path, verb: &str) -> io::Result<i32> {
         }
         "verify" => {
             if marker(&dir, "boot-baseline.alarm")? || marker(&dir, "boot-baseline.unreconciled")? { return Ok(1); }
-            match old { None => Ok(if marker(&dir, "user-ready")? { 1 } else { 0 }), Some(old) => match snapshot(root) { Ok(now) => Ok(i32::from(changed(&old, &now))), Err(_) => Ok(1) } }
+            match old { None => Ok(if marker(&dir, "user-ready")? { 1 } else { 0 }), Some(old) => match snapshot(root) { Ok(now) => Ok(i32::from(changed(&old, &now))), Err(e) => { eprintln!("boot-baseline: snapshot failed: {e}"); Ok(1) } } }
         }
         "pre" => {
             let state = match &old { None => "NOBASE", Some(o) => match snapshot(root) { Ok(n) if !changed(o, &n) && !marker(&dir, "boot-baseline.alarm")? && !marker(&dir, "boot-baseline.unreconciled")? => "OK", _ => "MISMATCH" } };
@@ -245,4 +306,52 @@ mod tests {
         put(r, "/proc/self/status", b"PPid:\t124\n"); put(r, "/boot/vmlinuz-1", b"changed"); run(r, "post").expect("post");
         assert!(at(r, "/var/lib/avalonos/boot-baseline.alarm").exists()); assert_eq!(run(r, "verify").expect("verify"), 1);
     }
+    #[test] fn next_entry_validation_and_selection() {
+        let d = fixture(); let r = d.path();
+        assert_eq!(saved(r).expect("absent next").1, "");
+        put(r, "/boot/grub2/grubenv", b"saved_entry=entry-1\nnext_entry=entry-1\n");
+        assert_eq!(saved(r).expect("valid next").1, "entry-1");
+        for value in ["next_entry=\n".to_owned(), "next_entry=bad/value\n".to_owned(),
+            format!("next_entry={}\n", "a".repeat(513)),
+            "next_entry=entry-1\nnext_entry=entry-1\n".to_owned()] {
+            put(r, "/boot/grub2/grubenv", value.as_bytes());
+            assert_eq!(saved(r).expect_err("invalid next").to_string(), "invalid next_entry");
+        }
+        put(r, "/boot/grub2/grubenv", b"saved_entry=entry-1\n");
+        run(r, "init").expect("init");
+        put(r, "/boot/grub2/grubenv", b"saved_entry=entry-1\nnext_entry=entry-1\n");
+        assert_eq!(run(r, "verify").expect("hashed next"), 0);
+        put(r, "/boot/grub2/grubenv", b"saved_entry=entry-1\nnext_entry=unknown\n");
+        assert_eq!(run(r, "verify").expect("unhashed next"), 1);
+        let now = snapshot(r).expect("snapshot");
+        assert!(changed(&now, &now), "an unchanged unknown next entry must fail");
+    }
+    #[test] fn baseline_compatibility_and_next_round_trip() {
+        let d = fixture(); let mut current = snapshot(d.path()).expect("snapshot");
+        let mut old = current.record.encode().expect("record");
+        old.extend_from_slice(format!("saved_entry={}\n", hex::encode(current.saved.as_bytes())).as_bytes());
+        let decoded = decode(&old).expect("old baseline");
+        assert_eq!(decoded.saved, "entry-1"); assert_eq!(decoded.next, "");
+        current.next = "entry-1".to_owned();
+        let decoded = decode(&encode(&current).expect("encode")).expect("decode");
+        assert_eq!(decoded.next, current.next); assert!(!changed(&current, &decoded));
+        assert!(decode(format!("{}next_entry=zz\n", String::from_utf8(old).expect("utf8")).as_bytes()).is_err());
+    }
+    #[test] fn bls_grubenv_expansions_fail_closed() {
+        let d = fixture(); let r = d.path(); let path = "/boot/loader/entries/entry-1.conf";
+        let normal = b"title Fedora Linux (6.18) 44\nversion 6.18\nlinux /vmlinuz-6.18\ninitrd /initramfs-6.18.img\noptions root=UUID=1234 ro quiet\n# options $kernelopts\n";
+        put(r, path, normal); run(r, "init").expect("normal Fedora entry");
+        assert_eq!(run(r, "verify").expect("normal verify"), 0);
+        for (key, variable) in [("options", "$kernelopts"), ("options", "${tuned_params}"),
+            ("initrd", "$tuned_initrd"), ("linux", "$next_entry"),
+            ("devicetree", "$saved_entry"), ("options", "$boot_indeterminate"),
+            ("options", "$boot_success"), ("options", "$boot_counter")] {
+            put(r, path, format!("{key} {variable}\n").as_bytes());
+            assert!(snapshot(r).expect_err("rejected expansion").to_string().contains("BLS entry references grubenv variable"));
+            assert_eq!(run(r, "verify").expect("verify fail closed"), 1);
+        }
+        assert!(check_bls(b"options root=$other cost=$5\n# options $kernelopts\ntitle $kernelopts\n").is_ok());
+        assert!(check_bls(b"options $kernelopts_suffix\n").is_ok());
+    }
+
 }
