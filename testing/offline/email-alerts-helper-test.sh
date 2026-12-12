@@ -83,7 +83,21 @@ if [ -e "$base/send.reason" ]; then sed -i "s/(fake)/($(cat "$base/send.reason")
 exit 0
 F
 fake journalctl <<'F'
-cat "${0%/bin/*}/logs/journal" 2>/dev/null || :
+base=${0%/bin/*}
+if [ -e "$base/journal.track" ]; then printf 'call\n' >> "$base/journal.calls"; fi
+if [ -e "$base/journal.fail" ]; then exit 1; fi
+if [ -e "$base/journal.fail-once" ]; then
+    rm -f "$base/journal.fail-once"
+    cat "$base/logs/journal"
+    exit 1
+fi
+if [ -e "$base/journal.large" ]; then
+    awk 'NR == 1 { print; sub(/^ABC123:/, "WRONG:"); duplicate=$0; next }
+         { print }
+         END { for (i=0; i<30000; i++) print "unrelated journal line padding 012345678901234567890123456789"; print duplicate }' "$base/logs/journal"
+else
+    cat "$base/logs/journal" 2>/dev/null || :
+fi
 F
 fake logger <<'F'
 printf '%s\n' "$*" >> "${0%/bin/*}/logs/logger.log"
@@ -243,6 +257,36 @@ expect_test() { # label status reason want
     chk "test email, $1 -> '$4' (rc $5)" sh -c '[ "$1" = "$2" ] && [ "$3" = "$4" ]' sh "$out" "$4" "$rc" "$5"
 }
 expect_test "delivery sent" sent "" ok 0
+
+# The first matching line precedes more than a pipe buffer of journal output.
+# A later match has a different queue ID, so success also checks first-match wins.
+touch "$T/journal.large"
+expect_test "large journal, first matching queue ID" sent "" ok 0
+
+# Recreate the original early-exit pipeline without the new failure guard, so
+# this control proves that the large producer actually triggers SIGPIPE.
+mkhelper "$HELPER" "$T/helper.sigpipe.base"
+sed 's/!found \&\& index($0, id) { sub(\/:.\*\/, "", $1); print $1; found=1 }/index($0, id) { sub(\/:.\*\/, "", $1); print $1; exit }/; s/) || qid=$/)/' "$T/helper.sigpipe.base" > "$T/helper.sigpipe"
+chmod 0755 "$T/helper.sigpipe"
+if cmp -s "$T/helper.sigpipe.base" "$T/helper.sigpipe"; then
+    nok "SIGPIPE negative control mutation applied"
+else
+    : > "$T/logs/journal"
+    sigpipe_out=$("$T/helper.sigpipe" test 2>>"$T/logs/stderr.all"); sigpipe_rc=$?
+    chk "SIGPIPE negative control: original lookup exits 141 silently" sh -c '[ "$1" = 141 ] && [ -z "$2" ]' sh "$sigpipe_rc" "$sigpipe_out"
+fi
+rm -f "$T/journal.large"
+
+# A producer may emit a match and then fail; discard that partial result and
+# retry instead of exiting silently or treating the failed read as successful.
+touch "$T/journal.fail-once" "$T/journal.track"
+expect_test "transient journal failure is retried" sent "" ok 0
+chk "transient failure discards partial queue ID and retries lookup" sh -c '[ ! -e "$1/journal.fail-once" ] && [ "$(wc -l < "$1/journal.calls")" -eq 3 ]' sh "$T"
+rm -f "$T/journal.track"
+touch "$T/journal.fail"
+expect_test "persistent journal failure reports failed" sent "" failed 1
+rm -f "$T/journal.fail"
+
 expect_test "bounced" bounced "" failed 1
 expect_test "deferred" deferred "" failed 1
 expect_test "no result in time" none "" failed 1

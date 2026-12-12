@@ -596,7 +596,7 @@ cmd_test() {
     for ((n = 0; n < TEST_WAIT; n += 2)); do
         if [ -z "${qid:-}" ]; then
             qid=$("$JOURNALCTL" -q --no-pager -o cat -u postfix.service --since "@$((since - 1))" 2>/dev/null \
-                | awk -v id="message-id=<$id>" 'index($0, id) { sub(/:.*/, "", $1); print $1; exit }')
+                | awk -v id="message-id=<$id>" '!found && index($0, id) { sub(/:.*/, "", $1); print $1; found=1 }') || qid=
         fi
         if [ -n "${qid:-}" ]; then
             # The root alias makes local(8) log "status=sent (forwarded as NEWQID)"
