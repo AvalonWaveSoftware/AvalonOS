@@ -80,6 +80,7 @@ run_gate email-alerts-helper-test.sh bash "$root/testing/offline/email-alerts-he
 run_gate email-alerts-helper-test-nc bash "$root/testing/offline/email-alerts-helper-test.sh" --negative-control
 # 0.3.0 item 7: helper shutdown + polkit stop rule (with a permissive-rule
 # negative control) run inside the full update-center suite.
+run_gate polkit-stop-rule-test.sh bash "$root/testing/offline/polkit-stop-rule-test.sh" "$repo"
 run_gate update-center-pytest env PYTHONPATH="$root/overlay/usr/share/avalonos-update-center" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider "$root/testing/offline/update-center"
 # 0.3.0 Phase B: always-on offline tests.
 run_gate rofi-config-migrate-test.sh "$root/testing/offline/rofi-config-migrate-test.sh"

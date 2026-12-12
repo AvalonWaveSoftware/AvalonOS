@@ -1,3 +1,9 @@
+// P-L54: Software Center exits via a non-interactive StopUnit call, so an
+// authentication prompt would prevent cleanup. This grant permits only stop
+// of the two named units; it cannot start, restart, enable, disable, kill or
+// mask them, or touch other units. Other polkit rules may grant other actions.
+// Review residual: any active local wheel user can stop either helper, even
+// during another session's transaction; polkit cannot identify this exit path.
 polkit.addRule(function(action, subject) {
     var unit = action.lookup("unit");
     var verb = action.lookup("verb");
