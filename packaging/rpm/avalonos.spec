@@ -32,8 +32,6 @@ BuildArch:      noarch
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  desktop-file-utils
 BuildRequires:  fedora-repos
-BuildRequires:  rpmfusion-free-release
-BuildRequires:  rpmfusion-nonfree-release
 
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       %{name}-session = %{version}-%{release}
@@ -450,15 +448,16 @@ sed -e 's|@AVALONOS_REPO_BASEURL@|%{avalonos_repo_baseurl}|g' \
     packaging/rpm/avalonos.repo.in \
     > %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo
 chmod 0644 %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo
-# Use the installed release packages' actual repository definitions, not the
-# installer's temporary repository configuration or arbitrary build-host files.
-rpm -ql fedora-repos rpmfusion-free-release rpmfusion-nonfree-release > repo-files.list
+# Use Fedora's packaged repository definitions and the shipped AvalonOS template.
+# RPM Fusion release repo files set none of these policy keys, so use DNF defaults.
+rpm -ql fedora-repos > repo-files.list
 grep -E '/[^/]+\.repo$' repo-files.list | LC_ALL=C sort -u > repo-policy-inputs.list
 mapfile -t repos < repo-policy-inputs.list
 test "${#repos[@]}" -gt 0
 install -d %{buildroot}%{_datadir}/avalonos
-bash packaging/dnf-config-scan/gen-dnf-policy.sh "${repos[@]}" \
-    %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo > %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
+bash packaging/dnf-config-scan/gen-dnf-policy.sh \
+    --default-ids rpmfusion-free,rpmfusion-free-updates,rpmfusion-nonfree,rpmfusion-nonfree-updates \
+    "${repos[@]}" packaging/rpm/avalonos.repo.in > %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
 chmod 0644 %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
 # Obsidian vault: read-only at /usr/share/avalonos/docs (dot files under
 # .obsidian must be listed explicitly in %%files; rpm globs skip them).
@@ -480,8 +479,9 @@ for id in fedora updates avalonos rpmfusion-free rpmfusion-free-updates rpmfusio
     done
 done
 mapfile -t repos < repo-policy-inputs.list
-bash packaging/dnf-config-scan/gen-dnf-policy.sh "${repos[@]}" \
-    %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo > policy-check
+bash packaging/dnf-config-scan/gen-dnf-policy.sh \
+    --default-ids rpmfusion-free,rpmfusion-free-updates,rpmfusion-nonfree,rpmfusion-nonfree-updates \
+    "${repos[@]}" packaging/rpm/avalonos.repo.in > policy-check
 cmp "$policy" policy-check
 # Session files (wayland-sessions) use DesktopNames, which
 # desktop-file-validate does not know; only application entries are checked.
