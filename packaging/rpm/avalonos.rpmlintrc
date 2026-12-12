@@ -91,3 +91,6 @@ addFilter(r"avalonos\.noarch: W: obsolete-not-provided avalonos-firefox")
 
 # RPM verification and reinstall must restore this managed configuration.
 addFilter(r"non-conffile-in-etc /etc/dnf/libdnf5\.conf\.d/50-avalonos-optimize\.conf$")
+
+# The dnf5 actions plugin is a package dependency, not a shared-library soname.
+addFilter(r"avalonos-integrity\.noarch: E: explicit-lib-dependency libdnf5-plugin-actions$")

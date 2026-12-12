@@ -656,8 +656,8 @@ fi
 %{_unitdir}/systemd-user-sessions.service.d/20-avalonos-gate.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins/actions.d
-%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
-%{_sysconfdir}/pam.d/avalonos-rebaseline
+%config %{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
+%config %{_sysconfdir}/pam.d/avalonos-rebaseline
 %dir %attr(0755,root,root) %{_datadir}/avalonos
 %{_datadir}/avalonos/dnf-policy.v1
 
