@@ -351,6 +351,10 @@ Everything else is the unmodified upstream file.
 
 ## Test builds (QA only)
 
+When two Podman containers bind-mount the same directory, do not use `:Z` on
+both: their SELinux relabels can race. Use `--security-opt label=disable` or
+`:z`, as `install-upgrade-gate.sh` does.
+
 Decision 2026-11-14 11:31 CT: "Strip the test-seed from release ISOs, keep it
 for test builds only". A **release** ISO (the default, and every CI release
 job: `AVALONOS_TEST_BUILD: "0"`) has no seed code, unit or kickstart line:
