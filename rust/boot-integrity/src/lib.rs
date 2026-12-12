@@ -107,7 +107,7 @@ pub fn hash_file(path: &Path) -> io::Result<Entry> {
         size = size.checked_add(count as u64).ok_or_else(|| invalid("file too large"))?;
         hash.update(&buffer[..count]);
     }
-    Ok(Entry { digest: hex::encode(hash.finalize()), size })
+    Ok(Entry { digest: hex::encode(&hash.finalize()[..]), size })
 }
 
 /// Replace a file inside an already trusted, private directory, and sync both

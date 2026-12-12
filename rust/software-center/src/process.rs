@@ -49,7 +49,7 @@ mod tests {
     }
     #[test]
     fn child_environment_is_restricted() {
-        let out = run(Command::new("/usr/bin/env"), Duration::from_secs(5)).unwrap();
+        let out = run(&mut Command::new("/usr/bin/env"), Duration::from_secs(5)).unwrap();
         assert_eq!(out.code, 0);
         let lines: Vec<_> = out.stdout.lines().collect();
         assert_eq!(lines.len(), 2);
