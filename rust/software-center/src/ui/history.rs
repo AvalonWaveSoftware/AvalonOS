@@ -11,9 +11,9 @@ const LIMIT: u64 = 1024 * 1024;
 pub struct Entry { pub summary: String, pub result: String, pub verb: String, pub history_id: Option<String> }
 #[derive(Default)]
 pub struct History { entries: Vec<Entry>, selected: usize, message: String }
-fn clean(s: &str) -> String { software_center::sanitize::strip_controls(s).replace(['\n', '\t'], " ") }
+fn clean(s: &str) -> String { crate::sanitize::strip_controls(s).replace(['\n', '\t'], " ") }
 fn read(path: &Path) -> io::Result<Vec<Entry>> {
-    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path) {
+    let file = match OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC).open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()), result => result?,
     };
     let m = file.metadata()?;

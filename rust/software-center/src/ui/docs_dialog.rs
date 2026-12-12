@@ -1,7 +1,7 @@
 //! Documentation scope selection and confirmation.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
-use software_center::{helper_client::{self, Wrapper}, sanitize};
+use crate::{helper_client::{self, Wrapper}, sanitize};
 
 const HINT: &str = "Up/Down move  Space choose  Tab buttons  Enter activate  Esc cancel";
 #[derive(Clone, Debug)]

@@ -1,7 +1,7 @@
 //! Installed-app view. The caller supplies installed records and resolved plans.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
-use software_center::{helper_client::{self, Wrapper}, sanitize};
+use crate::{helper_client::{self, Wrapper}, sanitize};
 use super::{Action, TabView};
 use super::docs_dialog::{DocPackage, DocsDialog};
 

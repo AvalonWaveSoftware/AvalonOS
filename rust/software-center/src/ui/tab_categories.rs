@@ -1,7 +1,7 @@
 //! Categories supplied by AppStream and Flathub metadata.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
-use software_center::sanitize;
+use crate::sanitize;
 use super::{Action, TabView};
 #[derive(Clone, Debug)]
 pub struct Category { pub name: String, pub apps: Vec<String> }

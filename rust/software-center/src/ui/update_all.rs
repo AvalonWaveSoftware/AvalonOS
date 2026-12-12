@@ -3,14 +3,14 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use software_center::helper_client::{self, ClientError, Wrapper};
+use crate::helper_client::{self, ClientError, Wrapper};
 use super::{Action, TabView};
 
 #[derive(Default)]
 pub struct UpdateAll { plan: Option<Value>, screen: Screen, selected: usize, message: String, scroll: u16, source_names: BTreeMap<String, String> }
 #[derive(Default, PartialEq, Eq)]
 enum Screen { #[default] Review, Changes, Drift, Result, Error }
-fn text(value: &str) -> String { software_center::sanitize::strip_controls(value).replace(['\n', '\t'], " ") }
+fn text(value: &str) -> String { crate::sanitize::strip_controls(value).replace(['\n', '\t'], " ") }
 fn strings(value: &Value) -> impl Iterator<Item = &str> { value.as_array().into_iter().flatten().filter_map(Value::as_str) }
 // DNF's dump is INI-like; retain names only for the exact source ID.
 fn valid_plan(p: &Value) -> bool {

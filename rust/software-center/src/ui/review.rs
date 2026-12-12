@@ -1,7 +1,7 @@
 //! Review before invoking the privileged install wrapper.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
-use software_center::helper_client::{self, Wrapper};
+use crate::helper_client::{self, Wrapper};
 use super::{Action, tab_browse::{AppEntry, Kind, clean}};
 
 pub struct Review {

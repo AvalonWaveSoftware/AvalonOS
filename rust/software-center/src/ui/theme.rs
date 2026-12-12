@@ -1,6 +1,6 @@
 //! Convert the shared AvalonOS palette into terminal colors.
 use ratatui::style::Color;
-use software_center::palette;
+use crate::palette;
 
 /// Colors used by the terminal and the optional fallback warning.
 pub struct Theme {

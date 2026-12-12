@@ -10,3 +10,4 @@ pub mod helper_shutdown;
 pub mod dnf5daemon;
 
 pub mod helper_client;
+pub mod ui;

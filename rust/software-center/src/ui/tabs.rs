@@ -39,7 +39,7 @@ impl TabView for UpdatesView {
     fn render(&self, f: &mut Frame<'_>, area: Rect) {
         // The legacy renderer uses the whole frame. Render into a viewport-sized
         // buffer so the adapter honors the rectangle supplied by the shell.
-        let Ok(mut terminal) = ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)) else { return };
+        let Ok(mut terminal) = ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height));
         if terminal.draw(|frame| super::draw(frame, &self.app, self.foreground, self.background, self.accent, self.primary)).is_err() { return; }
         let source = terminal.backend().buffer();
         let target = f.buffer_mut();

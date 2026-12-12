@@ -1,4 +1,7 @@
 mod ui;
+// The UI is also compiled by the library, so give it the same crate-root
+// backend modules when it is compiled as part of this binary.
+use software_center::{backend, dnf5daemon, fake, flatpak, helper_client, palette, restart, sanitize};
 
 use std::{io::{self, stdout, Write}, panic::{self, AssertUnwindSafe}, sync::mpsc, thread, time::Duration};
 use crossterm::{cursor::{Hide, Show}, event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};

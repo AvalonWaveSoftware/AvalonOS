@@ -55,7 +55,7 @@ pub struct App {
 /// Ratatui renders literal text; remove terminal controls even if a backend
 /// adapter has already sanitized its data. Preserve line breaks for dialogs.
 pub fn clean(s: &str) -> String {
-    software_center::sanitize::strip_controls(s)
+    crate::sanitize::strip_controls(s)
 }
 fn single_line(s: &str) -> String { clean(s).replace(['\n', '\t'], " ") }
 impl App {

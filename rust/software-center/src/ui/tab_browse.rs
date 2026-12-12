@@ -2,7 +2,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use super::{Action, TabView};
-use software_center::sanitize::sanitize_text;
+use crate::sanitize::sanitize_text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Rpm, Flatpak }
