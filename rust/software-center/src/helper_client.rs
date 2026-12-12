@@ -1,8 +1,7 @@
 //! Bounded client for the privileged Software Center wrappers.
 use std::{env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write},
-    os::unix::process::CommandExt, process::{Child, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc, thread, time::{Duration, Instant}};
-use nix::{sys::signal::{killpg, Signal}, unistd::Pid};
 use crossterm::{execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use serde_json::Value;
 
@@ -41,12 +40,24 @@ impl std::fmt::Display for ClientError {
             Self::PlanDrift => "The plan changed; review it again.",
             Self::AuthCancelled => "Authentication was cancelled.",
             Self::AuthFailed => "Authentication failed.",
-            Self::Timeout => "The helper operation timed out.",
+            Self::Timeout => "The helper did not finish in time and may still be running. Check History before trying again.",
             Self::Terminal(_) => "Could not restore the terminal.",
         })
     }
 }
 impl std::error::Error for ClientError {}
+
+/// Describe an operation without implying that a timed-out helper stopped.
+pub fn describe(action: &str, error: &ClientError) -> String {
+    let suffix = match error {
+        ClientError::Timeout => ": the helper may still be running. Check History before trying again.".to_owned(),
+        ClientError::AuthCancelled => ": authentication was cancelled.".to_owned(),
+        _ => format!(" failed: {error}"),
+    };
+    let action_limit = 240usize.saturating_sub(suffix.chars().count());
+    let clean_action: String = action.chars().filter(|c| !c.is_control()).take(action_limit).collect();
+    format!("{clean_action}{suffix}").chars().take(240).collect()
+}
 
 fn valid_env(name: &str, value: &OsString) -> bool {
     let Some(s) = value.to_str() else { return false };
@@ -148,12 +159,8 @@ fn parse_output<R: BufRead>(mut input: R) -> Result<(Vec<Value>, Value), ClientE
 fn exit_error(code: Option<i32>) -> Option<ClientError> {
     match code { Some(75) => Some(ClientError::PlanDrift), Some(126) => Some(ClientError::AuthCancelled), Some(127) => Some(ClientError::AuthFailed), _ => None }
 }
-// A private process group also covers descendants that keep a pipe open after pkexec exits.
+// Stop and reap only our direct child; the helper may have changed uid.
 fn stop_child(child: &mut Child) {
-    if let Ok(id) = i32::try_from(child.id()) {
-        let _ = killpg(Pid::from_raw(id), Signal::SIGKILL);
-    }
-    // Also try the direct child in case it left the group. Reap it in either case.
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -171,7 +178,7 @@ fn run_args(program: &str, args: &[&str], wrapper: Wrapper, verb: &str, request:
     let started = Instant::now();
     let mut command = Command::new(program);
     command.args(args).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     // pkexec needs these to locate the user's authentication agent. This is the
     // documented POS/ENV03-C deviation from the otherwise minimal environment.
     for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_ID"] {
@@ -196,7 +203,7 @@ fn run_args(program: &str, args: &[&str], wrapper: Wrapper, verb: &str, request:
     loop {
         if started.elapsed() >= timeout {
             stop_child(&mut child);
-            // A descendant outside the group could still hold a pipe; dropping a
+            // A descendant could still hold a pipe; dropping a
             // JoinHandle detaches it so terminal restoration is never held hostage.
             return Err(ClientError::Timeout);
         }
@@ -287,7 +294,7 @@ mod tests {
         assert!(!valid_env("WAYLAND_DISPLAY", &OsString::from("../socket")));
         assert!(!valid_env("OTHER", &OsString::from("value")));
     }
-    #[test] fn deadline_covers_open_pipes_and_reaps_process_group() {
+    #[test] fn deadline_covers_open_pipes() {
         // The shell exits but its child holds stdout open; waiting only for the
         // direct process would leave the reader blocked. Shell use is test-only.
         let start = Instant::now();
@@ -307,9 +314,62 @@ mod tests {
     #[test] fn auth_errors_are_short_fixed_text() {
         assert_eq!(ClientError::AuthCancelled.to_string(), "Authentication was cancelled.");
         assert_eq!(ClientError::AuthFailed.to_string(), "Authentication failed.");
-        assert_eq!(ClientError::Timeout.to_string(), "The helper operation timed out.");
+        assert_eq!(ClientError::Timeout.to_string(), "The helper did not finish in time and may still be running. Check History before trying again.");
         assert_eq!(ClientError::Io(io::Error::other("secret\x1b[31m")).to_string(),
             "Could not communicate with the helper.");
     }
 
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_text_is_honest() {
+        let text = ClientError::Timeout.to_string();
+        assert!(text.contains("may still be running"));
+        assert!(!text.contains("failed"));
+    }
+
+    #[test]
+    fn describes_every_error_variant() {
+        let errors = [
+            ClientError::InvalidInput, ClientError::Io(io::Error::other("private")),
+            ClientError::InvalidResponse, ClientError::NoResponse, ClientError::ResponseTooLarge,
+            ClientError::PlanDrift, ClientError::AuthCancelled, ClientError::AuthFailed,
+            ClientError::Timeout, ClientError::Terminal(io::Error::other("private")),
+        ];
+        for error in &errors {
+            let expected = match error {
+                ClientError::Timeout => "Installation: the helper may still be running. Check History before trying again.".to_owned(),
+                ClientError::AuthCancelled => "Installation: authentication was cancelled.".to_owned(),
+                _ => format!("Installation failed: {error}"),
+            };
+            assert_eq!(describe("Installation", error), expected);
+        }
+        assert_eq!(describe("In\nstall\u{1b}ation", &ClientError::AuthCancelled),
+            "Installation: authentication was cancelled.");
+        let long = describe(&"é".repeat(300), &ClientError::Timeout);
+        assert_eq!(long.chars().count(), 240);
+        assert!(long.ends_with("Check History before trying again."));
+    }
+
+    #[test]
+    fn child_inherits_callers_process_group() {
+        // Fixed shell script is test-only and emits a valid helper response.
+        let script = "pgid=$(/bin/ps -o pgid= -p $$); printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":\"%s\"}\\n' \"$pgid\"";
+        let outcome = run_args("/bin/sh", &["-c", script], Wrapper::Apps, "install",
+            &serde_json::json!({}), Duration::from_secs(2)).unwrap();
+        let pgid: i32 = outcome.result["detail"].as_str().unwrap().trim().parse().unwrap();
+        assert_eq!(pgid, nix::unistd::getpgrp().as_raw());
+    }
+
+    #[test]
+    fn stop_child_kills_and_reaps_direct_child() {
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        stop_child(&mut child);
+        let status = child.try_wait().unwrap().expect("child must be reaped");
+        assert!(!status.success());
+    }
 }
