@@ -298,10 +298,6 @@ License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       %{name}-desktop-tools = %{version}-%{release}
 Requires:       python3
-Requires:       python3-textual
-Requires:       python3-rich
-Requires:       python3-dasbus
-Requires:       python3-gobject-base
 Requires:       dnf5daemon-server
 Requires:       dnf5-plugins
 Requires:       polkit
@@ -311,13 +307,12 @@ Requires:       /usr/bin/notify-send
 Requires:       lxpolkit
 
 %description software-center
-A Textual terminal UI, opened in a floating Alacritty window, to review and
-install updates: the RPM update list with security advisories and
-multi-select, package details and change history, a full system update, manual
-Flatpak updates, and a banner when a restart is needed (notification only;
-it never restarts the machine). Updates go through dnf5daemon-server on the
-system bus; a polkit rule asks members of wheel for the administrator
-password on every transaction. Signature checking is never turned off.
+A ratatui terminal Software Center in a floating Alacritty window, with
+Browse, Search, Installed, Categories, Updates and Sources tabs. Install,
+remove and update RPM and Flatpak apps. System changes go through five
+pkexec-gated root helpers that ask for the administrator password through
+polkit. Signature checking is never turned off. A banner shows when a restart
+is needed (notification only; it never restarts the machine).
 
 
 %package cis
