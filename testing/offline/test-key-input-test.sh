@@ -11,8 +11,12 @@ mkdir -m 700 "$t/other"
 gpg --batch --homedir "$t/other" --pinentry-mode loopback --passphrase '' --quick-gen-key 'Ordinary <ordinary@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
 gpg --batch --homedir "$t/other" --armor --export > "$t/bad.asc"
 check() { env -u AVALONOS_TEST_KEY_FILE -u AVALONOS_TEST_BUILD ROOT="$ROOT" "$@"; }
-check bash -c '. "$ROOT/scripts/avalonos-keys.sh"; [[ $AV_PROD_PIN == f0aa82e5feb779364658a18d96508b1357fdab48 && $AV_TEST_PIN == f2bc6934fb6501b6114177a7e221dd18ae8eaae9 && $AV_KEY_PIN == "$AV_PROD_PIN" ]]'
-check env AVALONOS_TEST_BUILD=1 bash -c '. "$ROOT/scripts/avalonos-keys.sh"; [[ $AV_KEY_PIN == f2bc6934fb6501b6114177a7e221dd18ae8eaae9 ]]'
+pin_home=$(mktemp -d "$t/pin-gpg.XXXXXXXX")
+prod_fpr=$(GNUPGHOME="$pin_home" gpg --batch --show-keys --with-colons "$ROOT/keys/RPM-GPG-KEY-avalonos" | awk -F: '$1=="fpr" {print tolower($10); exit}')
+test_fpr=$(GNUPGHOME="$pin_home" gpg --batch --show-keys --with-colons "$ROOT/keys/RPM-GPG-KEY-avalonos-test" | awk -F: '$1=="fpr" {print tolower($10); exit}')
+[[ -n $prod_fpr && -n $test_fpr ]]
+check env EXPECTED="$prod_fpr" bash -c '. "$ROOT/scripts/avalonos-keys.sh"; [[ $AV_KEY_PIN == "$AV_PROD_PIN" && $AV_PROD_PIN == "$EXPECTED" ]]'
+check env AVALONOS_TEST_BUILD=1 EXPECTED="$test_fpr" bash -c '. "$ROOT/scripts/avalonos-keys.sh"; [[ $AV_KEY_PIN == "$AV_TEST_PIN" && $AV_KEY_PIN == "$EXPECTED" ]]'
 reject() {
     local rc=0
     check env AVALONOS_TEST_BUILD="$1" AVALONOS_TEST_KEY_FILE="$2" bash -c '. "$ROOT/scripts/avalonos-keys.sh"' >/dev/null 2>&1 || rc=$?
