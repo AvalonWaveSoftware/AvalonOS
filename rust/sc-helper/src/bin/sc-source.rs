@@ -22,17 +22,17 @@ fn main() {
             Err(_) => { core::result(false, "lock-failed", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
         };
         let result = source_manage::dispatch(root, &core::SystemRunner, &args[1], request, caller.uid);
-        let (exit, code) = match result { Ok(()) => (core::EXIT_OK, "ok"), Err(core::CoreError::Invalid(_) | core::CoreError::Json(_)) => (core::EXIT_INVALID, "invalid-input"), Err(_) => (core::EXIT_FAIL, "operation-failed") };
+        let (exit, code) = match result { Ok(()) => (core::EXIT_OK, "ok"), Err(core::CoreError::HistoryFailed) => (core::EXIT_FAIL, "history-failed"), Err(core::CoreError::Invalid(_) | core::CoreError::Json(_)) => (core::EXIT_INVALID, "invalid-input"), Err(_) => (core::EXIT_FAIL, "operation-failed") };
         core::result(exit == core::EXIT_OK, code, serde_json::json!({}));
         std::process::exit(exit);
     }
     if args.len() != 2 || !["remote-remove", "repo-add", "remote-add", "flathub-readd"].contains(&args[1].as_str()) {
         std::process::exit(sc_helper::run(&["repo-list", "repo-add", "repo-edit", "repo-remove", "repo-enable", "repo-disable", "repo-undo", "remote-list", "remote-add", "remote-remove", "flathub-readd"]));
     }
-    if core::privileged_entry().is_err() {
-        core::result(false, "unauthorized", serde_json::json!("Caller authorization failed"));
-        std::process::exit(core::EXIT_FAIL);
-    }
+    let caller = match core::privileged_entry() {
+        Ok(caller) => caller,
+        Err(_) => { core::result(false, "unauthorized", serde_json::json!("Caller authorization failed")); std::process::exit(core::EXIT_FAIL); }
+    };
     if args[1] == "repo-add" {
         let request = match core::read_request::<source_add::AddRequest>(65536) {
             Ok(r) => r,
@@ -42,7 +42,7 @@ fn main() {
             Ok(lock) => lock,
             Err(_) => { core::result(false, "lock-failed", serde_json::json!("Unable to acquire lock")); std::process::exit(core::EXIT_FAIL); }
         };
-        match source_add::add(std::path::Path::new("/"), &core::SystemRunner, request) {
+        match source_add::add(std::path::Path::new("/"), &core::SystemRunner, request, caller.uid) {
             Ok(()) => { core::result(true, "ok", serde_json::json!({})); std::process::exit(core::EXIT_OK); }
             Err(code) => { core::result(false, code, serde_json::json!({})); std::process::exit(if code == "invalid-input" { core::EXIT_INVALID } else { core::EXIT_FAIL }); }
         }
@@ -52,7 +52,7 @@ fn main() {
         let outcome = if args[1] == "remote-add" {
             match core::read_request::<source::AddRequest>(65536) {
                 Ok(request) => match core::HelperLock::acquire(root) {
-                    Ok(_lock) => source::add_remote(root, &core::SystemRunner, request),
+                    Ok(_lock) => source::add_remote(root, &core::SystemRunner, request, caller.uid),
                     Err(_) => Err("lock-failed"),
                 },
                 Err(_) => Err("invalid-input"),
@@ -60,7 +60,7 @@ fn main() {
         } else {
             match core::read_request::<source::FlathubRequest>(65536) {
                 Ok(request) => match core::HelperLock::acquire(root) {
-                    Ok(_lock) => source::flathub_readd(root, &core::SystemRunner, request),
+                    Ok(_lock) => source::flathub_readd(root, &core::SystemRunner, request, caller.uid),
                     Err(_) => Err("lock-failed"),
                 },
                 Err(_) => Err("invalid-input"),
@@ -78,7 +78,7 @@ fn main() {
         Ok(lock) => lock,
         Err(_) => { core::result(false, "lock-failed", serde_json::json!("Unable to acquire lock")); std::process::exit(core::EXIT_FAIL); }
     };
-    match source::remove_remote(&core::SystemRunner, request) {
+    match source::remove_remote(std::path::Path::new("/"), &core::SystemRunner, request, caller.uid) {
         Ok(()) => { core::result(true, "ok", serde_json::json!({})); std::process::exit(core::EXIT_OK); }
         Err(code) => { core::result(false, code, serde_json::json!("Unable to remove remote")); std::process::exit(core::EXIT_FAIL); }
     }

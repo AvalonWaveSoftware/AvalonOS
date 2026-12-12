@@ -18,7 +18,7 @@ pub struct Request {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry { id: String, verb: String, names: Vec<String>, kind: String, time: u64, before: Vec<String> }
+struct Entry { id: String, verb: String, names: Vec<String>, kind: String, time: u64, before: Vec<String>, #[serde(default)] uid: u32, #[serde(default)] result: String }
 #[derive(Debug)]
 pub struct Error { pub code: &'static str, pub detail: String }
 fn err(code: &'static str, detail: &str) -> Error { Error { code, detail: detail.into() } }
@@ -71,7 +71,7 @@ fn protected(root: &Path, names: &[String]) -> Result<(), Error> {
 }
 // Parse transaction table rows only within explicit dnf5 action sections; reject unknown layouts.
 fn replacement_check(r: &dyn Runner, verb: &str, names: &[String], docs: bool) -> Result<(), Error> {
-    let mut a = Vec::new(); if docs { a.push("--setopt=tsflags=".into()); }
+    let mut a = Vec::new(); if verb == "install" { a.push(if docs { "--setopt=tsflags=" } else { "--setopt=tsflags=nodocs" }.into()); }
     a.extend(strings(&[verb, "--assumeno", "--"])); a.extend_from_slice(names);
     let out = dnf(r, &a)?; let output = text(&out.stdout)?;
     if !out.status.success() && !(out.status.code() == Some(1) && (output.contains("Operation aborted") || output.contains("Is this ok"))) { return Err(err("preview-failed", "Transaction preview failed")); }
@@ -128,7 +128,7 @@ fn load_history(root: &Path, id: &str) -> Result<Entry, Error> {
     for line in data.lines() { if let Ok(entry) = serde_json::from_str::<Entry>(line) { if entry.id == id { if found.is_some() { return Err(err("history-failed", "Duplicate history id")); } found = Some(entry); } } }
     found.ok_or_else(|| err("invalid-input", "History entry not found"))
 }
-pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request) -> Result<serde_json::Value, Error> {
+pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u32) -> Result<serde_json::Value, Error> {
     let undo = verb == "undo";
     if undo && (!request.names.is_empty() || request.kind.is_some() || request.with_docs.is_some() || request.history_id.is_none()) || !undo && (request.history_id.is_some() || (verb != "install" && request.with_docs.is_some())) { return Err(err("invalid-input", "Fields do not match verb")); }
     let (action, names, kind, old_before) = if undo {
@@ -146,7 +146,7 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request) -> Res
     } else if !valid_refs(&names) { return Err(err("invalid-input", "Invalid Flatpak references")); }
     let before = if kind == "rpm" && (action == "remove" || action == "update") { installed(r, &names)? } else { Vec::new() };
     let out = if kind == "rpm" {
-        let mut a = Vec::new(); if action == "install" && request.with_docs.unwrap_or(false) { a.push("--setopt=tsflags=".into()); }
+        let mut a = Vec::new(); if action == "install" { a.push(if request.with_docs.unwrap_or(false) { "--setopt=tsflags=" } else { "--setopt=tsflags=nodocs" }.into()); }
         a.push(if action == "update" { "upgrade".into() } else { action.clone() }); a.push("--".into());
         a.extend_from_slice(if action == "downgrade" { &old_before } else { &names }); dnf(r, &a)?
     } else {
@@ -154,7 +154,7 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request) -> Res
     };
     if !out.status.success() { return Err(err("transaction-failed", "Package transaction failed")); }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| err("history-failed", "System clock invalid"))?;
-    let entry = Entry { id: now.as_nanos().to_string(), verb: if undo { "undo".into() } else { verb.into() }, names, kind, time: now.as_secs(), before };
+    let entry = Entry { id: now.as_nanos().to_string(), verb: if undo { "undo".into() } else { verb.into() }, names, kind, time: now.as_secs(), before, uid, result: "ok".into() };
     core::history_append(root, &serde_json::to_value(&entry).map_err(|_| err("history-failed", "Cannot encode history"))?).map_err(|_| err("history-failed", "Transaction succeeded but history could not be saved"))?;
     Ok(serde_json::json!({"history_id":entry.id, "message":if undo { WARNING } else { "Transaction completed" }}))
 }
@@ -185,33 +185,53 @@ mod tests {
     #[test] fn verbs_and_undo() {
         let d = root(); let r = fake();
         let mut req = request(&["demo"], "rpm"); req.with_docs = Some(true);
-        let result = execute(d.path(), &r, "install", req).unwrap();
+        let result = execute(d.path(), &r, "install", req, 1000).unwrap();
         assert!(r.calls.borrow().iter().any(|(_, a)| a.contains(&"--setopt=tsflags=".into()) && !a.contains(&"--assumeno".into())));
         let id = result["history_id"].as_str().unwrap().to_string();
         let undo = Request { names: vec![], kind: None, with_docs: None, history_id: Some(id) };
-        assert_eq!(execute(d.path(), &r, "undo", undo).unwrap()["message"], WARNING);
-        let result = execute(d.path(), &r, "update", request(&["demo"], "rpm")).unwrap();
+        assert_eq!(execute(d.path(), &r, "undo", undo, 1000).unwrap()["message"], WARNING);
+        let result = execute(d.path(), &r, "update", request(&["demo"], "rpm"), 1000).unwrap();
         let undo = Request { names: vec![], kind: None, with_docs: None, history_id: Some(result["history_id"].as_str().unwrap().into()) };
-        execute(d.path(), &r, "undo", undo).unwrap();
+        execute(d.path(), &r, "undo", undo, 1000).unwrap();
         assert!(r.calls.borrow().iter().any(|(_, a)| a.contains(&"downgrade".into()) && a.contains(&"demo-0:1-1.x86_64".into())));
-        let removed = execute(d.path(), &r, "remove", request(&["demo"], "rpm")).unwrap();
+        let removed = execute(d.path(), &r, "remove", request(&["demo"], "rpm"), 1000).unwrap();
         let undo = Request { names: vec![], kind: None, with_docs: None, history_id: Some(removed["history_id"].as_str().unwrap().into()) };
-        execute(d.path(), &r, "undo", undo).unwrap();
-        for verb in ["install", "remove", "update"] { execute(d.path(), &r, verb, request(&["org.example.App/x86_64/stable"], "flatpak")).unwrap(); }
+        execute(d.path(), &r, "undo", undo, 1000).unwrap();
+        for verb in ["install", "remove", "update"] { execute(d.path(), &r, verb, request(&["org.example.App/x86_64/stable"], "flatpak"), 1000).unwrap(); }
+    }
+    #[test] fn install_docs_choice_applies_to_preview_and_transaction() {
+        for choice in [None, Some(false), Some(true)] {
+            let d = root(); let r = fake(); let mut req = request(&["demo"], "rpm"); req.with_docs = choice;
+            execute(d.path(), &r, "install", req, 42).unwrap();
+            let expected = if choice == Some(true) { "--setopt=tsflags=" } else { "--setopt=tsflags=nodocs" };
+            let calls = r.calls.borrow();
+            let installs: Vec<_> = calls.iter().filter(|(p, a)| p == core::DNF5 && a.iter().any(|v| v == "install")).collect();
+            assert_eq!(installs.len(), 2);
+            assert!(installs.iter().all(|(_, a)| a.iter().any(|v| v == expected)));
+            let history = fs::read_to_string(d.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+            let entries: Vec<serde_json::Value> = history.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(entries.len(), 1); assert_eq!(entries[0]["uid"], 42); assert_eq!(entries[0]["result"], "ok");
+        }
+    }
+    #[test] fn history_failure_does_not_reverse_install() {
+        let d = root(); fs::write(d.path().join("var/lib/avalonos/software-center"), "block").unwrap();
+        let r = fake(); assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm"), 42).unwrap_err().code, "history-failed");
+        assert!(r.calls.borrow().iter().any(|(_, a)| a.iter().any(|v| v == "install") && !a.iter().any(|v| v == "--assumeno")));
+        assert!(!r.calls.borrow().iter().any(|(_, a)| a.iter().any(|v| v == "remove")));
     }
     #[test] fn refusals() {
         let d = root(); let r = fake();
-        assert_eq!(execute(d.path(), &r, "install", request(&["-bad"], "rpm")).unwrap_err().code, "invalid-input");
-        assert_eq!(execute(d.path(), &r, "install", request(&["bad/ref/$"], "flatpak")).unwrap_err().code, "invalid-input");
-        assert_eq!(execute(d.path(), &r, "remove", request(&["kernel-core"], "rpm")).unwrap_err().code, "protected");
+        assert_eq!(execute(d.path(), &r, "install", request(&["-bad"], "rpm"), 1000).unwrap_err().code, "invalid-input");
+        assert_eq!(execute(d.path(), &r, "install", request(&["bad/ref/$"], "flatpak"), 1000).unwrap_err().code, "invalid-input");
+        assert_eq!(execute(d.path(), &r, "remove", request(&["kernel-core"], "rpm"), 1000).unwrap_err().code, "protected");
         fs::create_dir_all(d.path().join("etc/dnf/protected.d")).unwrap(); fs::write(d.path().join("etc/dnf/protected.d/local.conf"), "demo*\n").unwrap();
-        assert_eq!(execute(d.path(), &r, "remove", request(&["demo"], "rpm")).unwrap_err().code, "protected");
+        assert_eq!(execute(d.path(), &r, "remove", request(&["demo"], "rpm"), 1000).unwrap_err().code, "protected");
         let mut r = fake(); r.ambiguous = true;
-        assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm")).unwrap_err().code, "invalid-input");
+        assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm"), 1000).unwrap_err().code, "invalid-input");
         r.ambiguous = false; r.replace = true;
-        assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm")).unwrap_err().code, "replaces-system-package");
-        assert_eq!(execute(d.path(), &r, "update", request(&["demo"], "rpm")).unwrap_err().code, "replaces-system-package");
+        assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm"), 1000).unwrap_err().code, "replaces-system-package");
+        assert_eq!(execute(d.path(), &r, "update", request(&["demo"], "rpm"), 1000).unwrap_err().code, "replaces-system-package");
         assert!(serde_json::from_str::<Request>(r#"{"names":[],"extra":1}"#).is_err());
-        assert_eq!(execute(d.path(), &r, "undo", Request { names: vec![], kind: None, with_docs: None, history_id: Some("../x".into()) }).unwrap_err().code, "invalid-input");
+        assert_eq!(execute(d.path(), &r, "undo", Request { names: vec![], kind: None, with_docs: None, history_id: Some("../x".into()) }, 1000).unwrap_err().code, "invalid-input");
     }
 }

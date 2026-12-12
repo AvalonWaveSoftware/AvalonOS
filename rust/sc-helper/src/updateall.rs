@@ -174,7 +174,7 @@ pub fn dispatch(runner: &dyn Runner, root: &Path, uid: u32, verb: &str) -> i32 {
                 Err(_) => failure("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
                 Ok(Some(outcome)) => {
                     let ok = outcome.rpm.failed == 0 && outcome.flatpak.failed == 0;
-                    let history = serde_json::json!({"action":"update-all", "uid":uid, "plan":plan, "result":outcome});
+                    let history = serde_json::json!({"verb":"update-all", "uid":uid, "plan":plan, "result":if ok { "ok" } else { "partial" }, "outcome":outcome});
                     let logged = core::history_append(root, &history).is_ok();
                     core::result(ok && logged, if !logged { "history-failed" } else if ok { "ok" } else { "partial" }, serde_json::json!(outcome));
                     if ok && logged { core::EXIT_OK } else { core::EXIT_FAIL }

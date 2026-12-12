@@ -116,7 +116,7 @@ fn add_at<R: Runner>(root: &Path, runner: &R, name: &str, url: &str, key: &[u8])
     Ok(())
 }
 pub fn remove_remote<R: Runner>(runner: &R, name: &str) -> Result<(), CoreError> { remove_at(Path::new("/"), runner, name) }
-fn remove_at<R: Runner>(root: &Path, runner: &R, name: &str) -> Result<(), CoreError> {
+pub(crate) fn remove_at<R: Runner>(root: &Path, runner: &R, name: &str) -> Result<(), CoreError> {
     if !name_ok(name) { return Err(invalid()); } directory(root)?;
     let mut names = records(root)?; let pos = names.iter().position(|s| s == name).ok_or_else(invalid)?;
     delete(runner, name)?; names.remove(pos); save(root, &names)

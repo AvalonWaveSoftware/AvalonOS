@@ -121,8 +121,8 @@ fn set_default(root: &Path, runner: &dyn Runner, always: bool) -> Result<(), Cor
 fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32) -> Result<serde_json::Value, CoreError> {
     match verb {
         "docs-state" => { let _: Empty = serde_json::from_value(request)?; return match config_read(root)? { None => Ok(serde_json::json!({"enabled":false})), Some((data, _)) if data == TEMPLATE => Ok(serde_json::json!({"enabled":true})), _ => Err(CoreError::Invalid("unrecognized docs configuration")) }; }
-        "docs-default" => { let req: DefaultRequest = serde_json::from_value(request)?; set_default(root, runner, req.always)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"always":req.always,"result":"ok"}))?; return Ok(serde_json::json!({"always":req.always})); }
-        "repair-dnf-config" => { let _: Empty = serde_json::from_value(request)?; success(dnf(runner, &["reinstall".into(), "--".into(), "avalonos-dnf-config".into()])?)?; success(run(runner, core::SCAN, vec![])?)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"result":"ok"}))?; return Ok(serde_json::json!({})); }
+        "docs-default" => { let req: DefaultRequest = serde_json::from_value(request)?; set_default(root, runner, req.always)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"always":req.always,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({"always":req.always})); }
+        "repair-dnf-config" => { let _: Empty = serde_json::from_value(request)?; success(dnf(runner, &["reinstall".into(), "--".into(), "avalonos-dnf-config".into()])?)?; success(run(runner, core::SCAN, vec![])?)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({})); }
         _ => ()
     }
     let (names, recorded) = if verb == "docs-restore" {
@@ -151,14 +151,15 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
             .and_then(|_| inspect(runner, &package.nevra)).and_then(|(_, repo)| if repo == package.repo { Ok(()) } else { Err(CoreError::Invalid("origin changed")) });
         if result.is_ok() { completed.push(package.clone()); }
         let entry = serde_json::json!({"id":id,"verb":verb,"uid":uid,"packages":completed,"result":if result.is_ok() {"ok"} else {"failed"}});
-        if result.is_err() { core::history_append(root, &entry)?; return Err(CoreError::Invalid("reinstall failed or origin changed")); }
+        if result.is_err() { core::history_append(root, &entry).map_err(|_| CoreError::HistoryFailed)?; return Err(CoreError::Invalid("reinstall failed or origin changed")); }
     }
-    core::history_append(root, &serde_json::json!({"id":id,"verb":verb,"uid":uid,"packages":completed,"result":"ok"}))?;
+    core::history_append(root, &serde_json::json!({"id":id,"verb":verb,"uid":uid,"packages":completed,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?;
     Ok(serde_json::json!({"history_id":id,"packages":completed}))
 }
 pub fn dispatch(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32) -> (i32, serde_json::Value) {
     match perform(root, runner, verb, request, uid) {
         Ok(detail) => (core::EXIT_OK, detail),
+        Err(CoreError::HistoryFailed) => (core::EXIT_FAIL, serde_json::json!({"code":"history-failed", "message":"Operation completed but history could not be saved"})),
         Err(CoreError::Json(_)) => (core::EXIT_INVALID, serde_json::json!({"message":"Invalid request schema"})),
         Err(CoreError::Invalid(message)) => (core::EXIT_FAIL, serde_json::json!({"message":message})),
         Err(CoreError::ScanFailed(_)) => (core::EXIT_FAIL, serde_json::json!({"message":"Configuration scan failed; previous configuration restored"})),

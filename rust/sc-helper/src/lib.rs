@@ -1,5 +1,5 @@
-//! Software Center privilege boundaries. Privileged transactions remain disabled
-//! until their required trust checks are implemented.
+//! Software Center privilege boundaries. The library dispatches read-only verbs;
+//! separate privileged wrappers authorize and execute mutating transactions.
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 mod confusables;

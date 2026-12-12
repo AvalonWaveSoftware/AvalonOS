@@ -23,7 +23,7 @@ fn checked_key(bytes: &[u8], preview: &str) -> Result<(), &'static str> {
     if sha256(bytes) != preview.to_ascii_lowercase() { return Err("key-changed"); }
     Ok(())
 }
-pub fn add_remote<R: Runner>(root: &Path, runner: &R, req: AddRequest) -> Result<(), &'static str> {
+pub fn add_remote<R: Runner>(root: &Path, runner: &R, req: AddRequest, uid: u32) -> Result<(), &'static str> {
     if !name_ok(&req.name) || !digest_ok(&req.preview_key_sha256) { return Err("invalid-input"); }
     let (url, key) = match (&req.flatpakrepo_url, &req.url, &req.key_url) {
         (Some(repo), None, None) => flatpak_remote::parse_flatpakrepo(&retrieve(runner, repo, LIMIT * 2)?).map_err(|_| "invalid-input")?,
@@ -32,7 +32,7 @@ pub fn add_remote<R: Runner>(root: &Path, runner: &R, req: AddRequest) -> Result
     };
     checked_key(&key, &req.preview_key_sha256)?;
     flatpak_remote::add_remote(runner, &req.name, &url, &key).map_err(|_| "remote-add-failed")?;
-    core::history_append(root, &serde_json::json!({"action":"remote-add", "name":req.name})).map_err(|_| "history-failed")
+    core::history_append(root, &serde_json::json!({"verb":"remote-add", "uid":uid, "result":"ok", "name":req.name})).map_err(|_| "history-failed")
 }
 fn run_flatpak<R: Runner>(runner: &R, args: &[String]) -> Result<Vec<u8>, &'static str> {
     let out = runner.run(core::FLATPAK, args, None, Duration::from_secs(30)).map_err(|_| "remote-add-failed")?;
@@ -90,16 +90,16 @@ fn install_flathub<R: Runner>(root: &Path, runner: &R, url: &str, key: &[u8]) ->
     match fs::remove_file(tombstone) { Ok(()) => File::open(root.join("var/lib/avalonos")).and_then(|f| f.sync_all()).map_err(|_| "tombstone-failed")?, Err(e) if e.kind() == std::io::ErrorKind::NotFound => (), Err(_) => return Err("tombstone-failed") }
     Ok(())
 }
-pub fn flathub_readd<R: Runner>(root: &Path, runner: &R, req: FlathubRequest) -> Result<(), &'static str> {
-    flathub_readd_from(root, runner, req, FLATHUB_REPO)
+pub fn flathub_readd<R: Runner>(root: &Path, runner: &R, req: FlathubRequest, uid: u32) -> Result<(), &'static str> {
+    flathub_readd_from(root, runner, req, FLATHUB_REPO, uid)
 }
-fn flathub_readd_from<R: Runner>(root: &Path, runner: &R, req: FlathubRequest, repo_url: &str) -> Result<(), &'static str> {
+fn flathub_readd_from<R: Runner>(root: &Path, runner: &R, req: FlathubRequest, repo_url: &str, uid: u32) -> Result<(), &'static str> {
     if !digest_ok(&req.preview_key_sha256) { return Err("invalid-input"); }
     if rows(runner)?.iter().any(|r| r[0] == "flathub") { return Err("remote-exists"); }
     let (url, key) = flatpak_remote::parse_flatpakrepo(&retrieve(runner, repo_url, LIMIT * 2)?).map_err(|_| "invalid-input")?;
     checked_key(&key, &req.preview_key_sha256)?;
     install_flathub(root, runner, &url, &key)?;
-    core::history_append(root, &serde_json::json!({"action":"flathub-readd", "name":"flathub"})).map_err(|_| "history-failed")
+    core::history_append(root, &serde_json::json!({"verb":"flathub-readd", "uid":uid, "result":"ok", "name":"flathub"})).map_err(|_| "history-failed")
 }
 
 fn sha256(data: &[u8]) -> String {
@@ -124,8 +124,9 @@ fn sha256(data: &[u8]) -> String {
 #[serde(deny_unknown_fields)]
 pub struct RemoveRequest { name: String }
 
-pub fn remove_remote<R: Runner>(runner: &R, request: RemoveRequest) -> Result<(), &'static str> {
-    flatpak_remote::remove_remote(runner, &request.name).map_err(|_| "remote-remove-failed")
+pub fn remove_remote<R: Runner>(root: &Path, runner: &R, request: RemoveRequest, uid: u32) -> Result<(), &'static str> {
+    flatpak_remote::remove_at(root, runner, &request.name).map_err(|_| "remote-remove-failed")?;
+    core::history_append(root, &serde_json::json!({"verb":"remote-remove", "uid":uid, "result":"ok", "name":request.name})).map_err(|_| "history-failed")
 }
 
 #[cfg(test)]
@@ -145,7 +146,7 @@ mod tests {
     fn remove_rejects_protected_and_invalid_names_before_running_commands() {
         let runner = Fake(Cell::new(0));
         for name in ["flathub", "../bad", ""] {
-            assert!(remove_remote(&runner, RemoveRequest { name: name.into() }).is_err());
+            assert!(remove_remote(Path::new("/"), &runner, RemoveRequest { name: name.into() }, 1000).is_err());
         }
         assert_eq!(runner.0.get(), 0);
         assert!(serde_json::from_str::<RemoveRequest>(r#"{"name":"test","extra":true}"#).is_err());
@@ -165,12 +166,33 @@ mod tests {
     }
     fn remote_fake(existing: bool, repo: bool) -> RemoteFake { RemoteFake { calls: RefCell::new(vec![]), existing, repo } }
     fn setup() -> tempfile::TempDir { let d = tempfile::tempdir().unwrap(); fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap(); d }
+    #[test] fn remote_remove_records_once_and_preserves_removal_on_history_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        for fail in [false, true] {
+            let d = setup(); let dir = d.path().join("var/lib/avalonos/software-center");
+            fs::create_dir(&dir).unwrap(); fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let records = dir.join("flatpak-remotes"); fs::write(&records, "test\n").unwrap();
+            fs::set_permissions(&records, fs::Permissions::from_mode(0o600)).unwrap();
+            if fail { fs::create_dir(dir.join("history.jsonl")).unwrap(); }
+            let f = remote_fake(false, false);
+            let result = remove_remote(d.path(), &f, RemoveRequest { name: "test".into() }, 42);
+            assert_eq!(result, if fail { Err("history-failed") } else { Ok(()) });
+            assert_eq!(fs::read_to_string(records).unwrap(), "");
+            assert_eq!(f.calls.borrow().iter().filter(|a| a[0] == "remote-delete").count(), 1);
+            if !fail {
+                let history = fs::read_to_string(dir.join("history.jsonl")).unwrap();
+                let entries: Vec<serde_json::Value> = history.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+                assert_eq!(entries.len(), 1); assert_eq!(entries[0]["verb"], "remote-remove");
+                assert_eq!(entries[0]["uid"], 42); assert_eq!(entries[0]["result"], "ok");
+            }
+        }
+    }
     #[test] fn remote_add_checks_both_forms_and_preview() {
         let d = setup();
         for repo in [false, true] {
             let f = remote_fake(false, repo);
             let r = AddRequest { name: "test".into(), flatpakrepo_url: repo.then(|| "https://8.8.8.8/repo".into()), url: (!repo).then(|| "https://example.com/repo".into()), key_url: (!repo).then(|| "https://8.8.8.8/key".into()), preview_key_sha256: "0".repeat(64) };
-            assert_eq!(add_remote(d.path(), &f, r), Err("key-changed"));
+            assert_eq!(add_remote(d.path(), &f, r, 1000), Err("key-changed"));
             assert_eq!(f.calls.borrow().len(), 1);
         }
         assert!(serde_json::from_str::<AddRequest>(r#"{"name":"x","preview_key_sha256":"a","extra":1}"#).is_err());
@@ -178,18 +200,18 @@ mod tests {
     #[test] fn flathub_existing_changed_and_success() {
         let d = setup(); let repo = "https://8.8.8.8/repo";
         let req = || FlathubRequest { preview_key_sha256: sha256(b"abc") };
-        let f = remote_fake(true, true); assert_eq!(flathub_readd_from(d.path(), &f, req(), repo), Err("remote-exists")); assert_eq!(f.calls.borrow().len(), 1);
-        let f = remote_fake(false, true); assert_eq!(flathub_readd_from(d.path(), &f, FlathubRequest { preview_key_sha256: "0".repeat(64) }, repo), Err("key-changed"));
+        let f = remote_fake(true, true); assert_eq!(flathub_readd_from(d.path(), &f, req(), repo, 1000), Err("remote-exists")); assert_eq!(f.calls.borrow().len(), 1);
+        let f = remote_fake(false, true); assert_eq!(flathub_readd_from(d.path(), &f, FlathubRequest { preview_key_sha256: "0".repeat(64) }, repo, 1000), Err("key-changed"));
         assert!(!f.calls.borrow().iter().any(|a| a[0] == "remote-add"));
         fs::create_dir_all(d.path().join("var/lib/flatpak/repo")).unwrap();
         fs::write(d.path().join("var/lib/flatpak/repo/config"), b"[remote \"flathub\"]\nurl=https://example.com/repo\ngpg-verify=true\ngpg-verify-summary=true\n").unwrap();
         fs::write(d.path().join("var/lib/flatpak/repo/flathub.trustedkeys.gpg"), b"key").unwrap();
         fs::write(d.path().join("var/lib/avalonos/flathub-remote.removed"), b"").unwrap();
-        let f = remote_fake(false, true); assert_eq!(flathub_readd_from(d.path(), &f, req(), repo), Ok(()));
+        let f = remote_fake(false, true); assert_eq!(flathub_readd_from(d.path(), &f, req(), repo, 1000), Ok(()));
         assert!(!d.path().join("var/lib/avalonos/flathub-remote.removed").exists());
         assert!(fs::read_to_string(d.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap().contains("flathub-readd"));
         fs::remove_file(d.path().join("var/lib/flatpak/repo/config")).unwrap();
-        let f = remote_fake(false, true); assert_eq!(flathub_readd_from(d.path(), &f, req(), repo), Err("remote-add-failed"));
+        let f = remote_fake(false, true); assert_eq!(flathub_readd_from(d.path(), &f, req(), repo, 1000), Err("remote-add-failed"));
         assert!(f.calls.borrow().iter().any(|a| a[0] == "remote-delete"));
     }
 

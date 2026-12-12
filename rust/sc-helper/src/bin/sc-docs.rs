@@ -20,6 +20,6 @@ fn main() {
         Err(_) => { core::result(false, "lock-failed", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
     };
     let (code, detail) = docs::dispatch(root, &core::SystemRunner, &args[1], request, caller.uid);
-    core::result(code == core::EXIT_OK, if code == core::EXIT_OK { "ok" } else if code == core::EXIT_INVALID { "invalid-input" } else if code == core::EXIT_DRIFT { "drift" } else { "operation-failed" }, detail);
+    core::result(code == core::EXIT_OK, if code == core::EXIT_OK { "ok" } else if code == core::EXIT_INVALID { "invalid-input" } else if code == core::EXIT_DRIFT { "drift" } else if detail.get("code").and_then(|v| v.as_str()) == Some("history-failed") { "history-failed" } else { "operation-failed" }, detail);
     std::process::exit(code);
 }

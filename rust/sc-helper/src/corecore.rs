@@ -81,7 +81,7 @@ pub fn change(root: &Path, runner: &dyn Runner, verb: &str, input: &[u8], uid: u
     let meta = fs::symlink_metadata(&dir)?;
     if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o022 != 0 { return Err(CoreError::Invalid("unsafe override directory")); }
     core::write_then_scan(root, &RunnerRef(runner), Path::new(OVERRIDE), render(&map).as_bytes())?;
-    core::history_append(root, &serde_json::json!({"verb":verb,"id":id,"uid":uid,"result":"ok"}))?;
+    core::history_append(root, &serde_json::json!({"verb":verb,"id":id,"uid":uid,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?;
     Ok(())
 }
 

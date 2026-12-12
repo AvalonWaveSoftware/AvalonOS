@@ -29,7 +29,7 @@ const HISTORY_CAP: usize = 64 * 1024;
 #[derive(Debug)]
 pub enum CoreError {
     Io(io::Error), Invalid(&'static str), Unauthorized, Timeout, OutputLimit,
-    ScanFailed(String), ScanError, Json(serde_json::Error),
+    ScanFailed(String), ScanError, HistoryFailed, Json(serde_json::Error),
 }
 impl From<io::Error> for CoreError { fn from(e: io::Error) -> Self { Self::Io(e) } }
 impl From<serde_json::Error> for CoreError { fn from(e: serde_json::Error) -> Self { Self::Json(e) } }

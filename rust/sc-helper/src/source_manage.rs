@@ -117,9 +117,7 @@ pub fn dispatch<R: Runner>(root: &Path, runner: &R, verb: &str, request: Request
         if let Err(error) = restore(root, runner, id, &after, &before) {
             let current = snapshot(root, id)?; restore(root, runner, id, &current, &after)?; return Err(error);
         }
-        if let Err(error) = core::history_append(root, &serde_json::json!({"verb":verb,"id":id,"uid":uid,"result":"ok"})) {
-            restore(root, runner, id, &before, &after)?; return Err(error);
-        }
+        core::history_append(root, &serde_json::json!({"verb":verb,"id":id,"uid":uid,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?;
         return Ok(());
     }
     let id = request.id.as_deref().filter(|id| valid_id(id)).ok_or(CoreError::Invalid("invalid id"))?;
@@ -145,9 +143,7 @@ pub fn dispatch<R: Runner>(root: &Path, runner: &R, verb: &str, request: Request
     if let Err(error) = restore(root, runner, id, &before, &after) {
         let current = snapshot(root, id)?; restore(root, runner, id, &current, &before)?; return Err(error);
     }
-    if let Err(error) = core::history_append(root, &entry) {
-        restore(root, runner, id, &after, &before)?; return Err(error);
-    }
+    core::history_append(root, &entry).map_err(|_| CoreError::HistoryFailed)?;
     Ok(())
 }
 
@@ -193,6 +189,16 @@ mod tests {
         dispatch(root, &Fake, "repo-undo", request("{}"), 1).unwrap();
         assert!(read(root, &names("avalonos-sc-test").0).unwrap().is_some());
         assert_eq!(read(root, &names("avalonos-sc-test").1).unwrap().as_deref(), Some("key"));
+    }
+    #[test] fn history_failure_keeps_completed_edit() {
+        let d = setup(); let root = d.path();
+        fs::write(root.join("var/lib/avalonos/software-center"), "block").unwrap();
+        assert!(matches!(dispatch(root, &Fake, "repo-edit", request(r#"{"id":"avalonos-sc-test","name":"New"}"#), 7), Err(CoreError::HistoryFailed)));
+        assert!(read(root, &names("avalonos-sc-test").0).unwrap().unwrap().contains("name=New"));
+        fs::remove_file(root.join("var/lib/avalonos/software-center")).unwrap();
+        dispatch(root, &Fake, "repo-edit", request(r#"{"id":"avalonos-sc-test","name":"Later"}"#), 7).unwrap();
+        dispatch(root, &Fake, "repo-undo", request("{}"), 7).unwrap();
+        let entries = fs::read_to_string(root.join(HISTORY)).unwrap(); assert_eq!(entries.lines().count(), 2);
     }
     #[test] fn refusals_and_shared_key() {
         let d = setup(); let root = d.path();

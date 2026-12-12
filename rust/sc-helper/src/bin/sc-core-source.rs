@@ -20,6 +20,7 @@ fn main() {
     core::progress("Changing source state");
     match corecore::change(root, &core::SystemRunner, &args[1], &bytes, caller.uid) {
         Ok(()) => { core::result(true, "ok", serde_json::json!({})); }
+        Err(core::CoreError::HistoryFailed) => { core::result(false, "history-failed", serde_json::json!("Source changed but history could not be saved")); std::process::exit(core::EXIT_FAIL); }
         Err(core::CoreError::Invalid(_) | core::CoreError::Json(_)) => { core::result(false, "invalid-input", serde_json::json!("Invalid request or configuration")); std::process::exit(core::EXIT_INVALID); }
         Err(_) => { core::result(false, "failed", serde_json::json!("Source change failed; check system state and history")); std::process::exit(core::EXIT_FAIL); }
     }

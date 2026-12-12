@@ -59,7 +59,7 @@ fn cleanup<R: Runner>(root: &Path, runner: &R, key: &str, before: &BTreeSet<Stri
     fs::remove_file(rooted(root, key)).map_err(|_| "rollback-failed")?;
     Ok(())
 }
-pub fn add<R: Runner>(root: &Path, runner: &R, req: AddRequest) -> Result<(), &'static str> {
+pub fn add<R: Runner>(root: &Path, runner: &R, req: AddRequest, uid: u32) -> Result<(), &'static str> {
     if !sc_helper::valid_source_name(&req.name) || !valid_url(&req.baseurl) || !valid_url(&req.key_url) || req.preview_key_sha256.len() != 64 || !req.preview_key_sha256.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid-input"); }
     let slug = slug(&req.name).ok_or("invalid-input")?;
     let id = format!("avalonos-sc-{slug}");
@@ -83,7 +83,7 @@ pub fn add<R: Runner>(root: &Path, runner: &R, req: AddRequest) -> Result<(), &'
         if core::write_then_scan(root, runner, Path::new(&repo), text.as_bytes()).is_err() {
             cleanup(root, runner, &key, &before)?; return Err("scan-failed");
         }
-        core::history_append(root, &serde_json::json!({"action":"repo-add", "id":id, "name":req.name})).map_err(|_| "history-failed")?;
+        core::history_append(root, &serde_json::json!({"verb":"repo-add", "uid":uid, "result":"ok", "id":id, "name":req.name})).map_err(|_| "history-failed")?;
         Ok(())
     })();
     if result.is_err() {
@@ -140,23 +140,23 @@ mod tests {
         assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
     #[test] fn exact_template() {
-        let d = setup(); let f = fake(); add(d.path(), &f, request()).unwrap();
+        let d = setup(); let f = fake(); add(d.path(), &f, request(), 1000).unwrap();
         let text = fs::read_to_string(d.path().join("etc/yum.repos.d/avalonos-sc-example-source.repo")).unwrap();
         assert_eq!(text, "# managed by AvalonOS Software Center\n[avalonos-sc-example-source]\nname=Example Source\nbaseurl=https://8.8.8.8/repo\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\nsslverify=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-sc-example-source\npriority=200\nskip_if_unavailable=0\nexcludepkgs=avalonos-*,kernel,kernel-*,glibc,glibc-*,systemd,systemd-*,sudo,openssl,openssl-*,polkit,polkit-*,pam,rpm,rpm-*,dnf,dnf5,dnf5-*,libdnf5,libdnf5-*,shim-*,grub2-*,selinux-policy,selinux-policy-*,flatpak,flatpak-*,greetd,bash,coreutils,filesystem,setup\n");
         assert_eq!(fs::read(d.path().join("etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-sc-example-source")).unwrap(), KEY);
     }
     #[test] fn changed_key_and_invalid_requests() {
         let d = setup(); let f = fake(); let mut r = request(); r.preview_key_sha256 = "0".repeat(64);
-        assert_eq!(add(d.path(), &f, r), Err("key-changed")); assert!(!f.calls.borrow().contains(&core::RPMKEYS));
-        for url in ["http://8.8.8.8", "https://u@8.8.8.8/", "https://8.8.8.8/?q=x", "https:///foo", "https://8.8.8.8/#x"] { let mut r = request(); r.baseurl = url.into(); assert_eq!(add(d.path(), &f, r), Err("invalid-input")); }
-        let mut r = request(); r.name = "Fedоra".into(); assert_eq!(add(d.path(), &f, r), Err("invalid-input"));
+        assert_eq!(add(d.path(), &f, r, 1000), Err("key-changed")); assert!(!f.calls.borrow().contains(&core::RPMKEYS));
+        for url in ["http://8.8.8.8", "https://u@8.8.8.8/", "https://8.8.8.8/?q=x", "https:///foo", "https://8.8.8.8/#x"] { let mut r = request(); r.baseurl = url.into(); assert_eq!(add(d.path(), &f, r, 1000), Err("invalid-input")); }
+        let mut r = request(); r.name = "Fedоra".into(); assert_eq!(add(d.path(), &f, r, 1000), Err("invalid-input"));
         fs::write(d.path().join("etc/yum.repos.d/avalonos-sc-example-source.repo"), b"existing").unwrap();
-        assert_eq!(add(d.path(), &f, request()), Err("collision"));
+        assert_eq!(add(d.path(), &f, request(), 1000), Err("collision"));
         assert_eq!(fs::read(d.path().join("etc/yum.repos.d/avalonos-sc-example-source.repo")).unwrap(), b"existing");
     }
     #[test] fn scan_failure_removes_files() {
         let d = setup(); let mut f = fake(); f.scan_ok = false;
-        assert_eq!(add(d.path(), &f, request()), Err("scan-failed"));
+        assert_eq!(add(d.path(), &f, request(), 1000), Err("scan-failed"));
         assert!(!d.path().join("etc/yum.repos.d/avalonos-sc-example-source.repo").exists());
         assert!(!d.path().join("etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-sc-example-source").exists());
         assert!(f.args.borrow().iter().any(|a| a.iter().map(String::as_str).eq(["-e", "--", "gpg-pubkey-12345678-abcdef01"])));
