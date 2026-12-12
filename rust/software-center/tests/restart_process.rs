@@ -14,8 +14,12 @@ fn restart_hook_runs_exact_argv_and_parses_rc_one() {
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("dnf5");
     let log = dir.join("argv");
+    assert!(script.is_absolute());
     fs::write(&script, r##"#!/bin/sh
-printf '%s\n' "$@" > "$UC_TEST_ARGV"
+[ "${UC_TEST_ARGV+x}" != x ] || exit 2
+[ "$PATH" = /usr/sbin:/usr/bin ] || exit 2
+[ "$LC_ALL" = C.UTF-8 ] || exit 2
+printf '%s\n' "$@" > "${0%/*}/argv" || exit 2
 printf '%s\n' '[{"type":"reboot","reboot_required":true,"packages":[{"name":"kernel-core"},"glibc"]}]'
 exit 1
 "##).unwrap();
@@ -23,7 +27,7 @@ exit 1
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "restart_hook_runs_exact_argv_and_parses_rc_one"])
         .env("UC_RESTART_TEST_CHILD", "1")
-        .env("UC_TEST_ARGV", &log)
+        .env("UC_TEST_ARGV", "must-not-be-inherited")
         .env("AVALONOS_TEST_HOOKS", "1")
         .env("AVALONOS_DNF5", &script)
         .status().unwrap();
