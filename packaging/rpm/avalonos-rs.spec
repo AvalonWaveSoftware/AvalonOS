@@ -23,6 +23,8 @@ BuildRequires:  rust-unicode-normalization-devel
 BuildRequires:  rust-zbus_polkit-devel
 BuildRequires:  rust-pam-devel
 BuildRequires:  rust-ipnet-devel
+BuildRequires:  rust-zeroize-devel
+BuildRequires:  rust-const-oid-devel
 BuildRequires:  pam-devel
 BuildRequires:  gtk4-devel
 # %%check only: update-center tests run a fake dnf5daemon on a private session bus.
@@ -51,7 +53,7 @@ cd rust
 
 %build
 cd rust
-%cargo_build
+%cargo_build --workspace --bins
 %{cargo_license_summary}
 # The macro prints the absolute build directory of each workspace crate as
 # "( OR tmp OR dir OR crate)" (it turns the slashes into " OR "), so the file
@@ -65,7 +67,12 @@ if grep -q '( OR ' LICENSE.dependencies; then echo 'LICENSE.dependencies still c
 install -Dpm 0755 rust/target/rpm/avalonos-monitor-menu %{buildroot}%{_libexecdir}/avalonos/avalonos-monitor-menu
 install -Dpm 0755 rust/target/rpm/avalonos-net-menu %{buildroot}%{_libexecdir}/avalonos/avalonos-net-menu
 install -Dpm 0755 rust/target/rpm/avalonos-make-user %{buildroot}%{_bindir}/avalonos-make-user
-install -Dpm 0755 rust/target/rpm/avalonos-update-center %{buildroot}%{_bindir}/avalonos-update-center
+install -Dpm 0755 rust/target/rpm/avalonos-software-center %{buildroot}%{_bindir}/avalonos-software-center
+ln -s avalonos-software-center %{buildroot}%{_bindir}/avalonos-update-center
+for bin in sc-apps sc-docs sc-update-all sc-source sc-core-source dnf-config-scan \
+    boot-baseline hardening-verify hardening-recovery avalonos-polkit-agent avalonos-polkit-prompt; do
+    install -Dpm 0755 "rust/target/rpm/$bin" "%{buildroot}%{_libexecdir}/avalonos/$bin"
+done
 
 %check
 cd rust
@@ -77,11 +84,23 @@ cd rust
 %{_libexecdir}/avalonos/avalonos-monitor-menu
 %{_libexecdir}/avalonos/avalonos-net-menu
 %{_bindir}/avalonos-make-user
+%{_bindir}/avalonos-software-center
 %{_bindir}/avalonos-update-center
+%{_libexecdir}/avalonos/sc-apps
+%{_libexecdir}/avalonos/sc-docs
+%{_libexecdir}/avalonos/sc-update-all
+%{_libexecdir}/avalonos/sc-source
+%{_libexecdir}/avalonos/sc-core-source
+%{_libexecdir}/avalonos/dnf-config-scan
+%{_libexecdir}/avalonos/boot-baseline
+%{_libexecdir}/avalonos/hardening-verify
+%{_libexecdir}/avalonos/hardening-recovery
+%{_libexecdir}/avalonos/avalonos-polkit-agent
+%{_libexecdir}/avalonos/avalonos-polkit-prompt
 
 %changelog
 * Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
-- Update the AvalonOS suite to 0.4.0.
+- Package the Software Center, helpers, integrity tools and polkit agent.
 
 * Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
 - net-menu Email Alerts page: certificate-check choice (public CA, pinned SHA-256 fingerprint, custom CA file) with input validation, explains the relay requirement, the TLS policy refusal and certificate failures, empties the password entry after Test or Clear and when the page is left, port validation matches the helper.
