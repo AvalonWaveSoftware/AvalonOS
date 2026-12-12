@@ -13,9 +13,22 @@ pub struct InstalledItem { pub name: String, pub version: String, pub source: Op
 #[derive(Clone, Debug)]
 pub struct RemovalPlan { pub key: String, pub effects: Vec<String>, pub exceptions: Vec<String>, pub download: Option<u64>, pub freed: Option<u64> }
 #[derive(Default)]
-pub struct InstalledView { pub items: Vec<InstalledItem>, pub failed_sources: Vec<String>, pub error: Option<String>, pub plan: Option<RemovalPlan>, pub cursor: usize, pub status: String, review: bool, confirm: bool, pub docs: Option<DocsDialog> }
+pub struct InstalledView { pub demo: bool, pub items: Vec<InstalledItem>, pub failed_sources: Vec<String>, pub error: Option<String>, pub plan: Option<RemovalPlan>, pub cursor: usize, pub status: String, review: bool, confirm: bool, pub docs: Option<DocsDialog> }
 impl InstalledView {
     pub fn is_list(&self) -> bool { !self.review && self.docs.is_none() }
+    fn review_with(&mut self, resolve: &dyn Fn(bool, &str, &str) -> Result<RemovalPlan, String>) {
+        if let Some(item) = self.items.get(self.cursor) {
+            if let Some(reason) = &item.protected_reason { self.status = format!("Cannot remove: {}", clean(reason)); return; }
+            if !self.plan.as_ref().is_some_and(|p| p.key == item.key) {
+                match resolve(self.demo, &item.key, &item.kind) {
+                    Ok(plan) if plan.key == item.key => self.plan = Some(plan),
+                    Ok(_) => { self.plan = None; self.status = "Cannot remove: Removal plan unavailable".into(); return; },
+                    Err(error) => { self.plan = None; self.status = format!("Cannot remove: {}", clean(&error)); return; }
+                }
+            }
+            self.review = true; self.confirm = false; self.status.clear();
+        }
+    }
 }
 impl TabView for InstalledView {
     fn title(&self) -> &'static str { "Installed" }
@@ -53,7 +66,7 @@ impl TabView for InstalledView {
         }, _ => {} } return Action::None; }
         match key.code {
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1), KeyCode::Down => self.cursor = self.cursor.saturating_add(1).min(self.items.len().saturating_sub(1)),
-            KeyCode::Char('r') => if let Some(item) = self.items.get(self.cursor) { if let Some(reason) = &item.protected_reason { self.status = format!("Cannot remove: {}", clean(reason)); } else if self.plan.as_ref().is_some_and(|p| p.key == item.key) { self.review = true; self.confirm = false; self.status.clear(); } else { self.status = "Cannot review removal: the resolved changes are unavailable.".into(); } },
+            KeyCode::Char('r') => self.review_with(&crate::inventory::removal_plan),
             KeyCode::Char('d') if !self.items.is_empty() => self.docs = Some(DocsDialog::new(self.items.iter().map(|i| i.docs.clone()).collect(), self.cursor)),
             KeyCode::Char('?') => return Action::OpenHelp, KeyCode::Char('m') => return Action::OpenMore, KeyCode::Char('q') => return Action::Quit, _ => {}
         } Action::None
@@ -69,5 +82,19 @@ mod tests {
     fn item() -> InstalledItem { InstalledItem { name: "Notes\u{1b}".into(), version: "2.0".into(), source: None, documentation: "Skipped".into(), kind: "rpm".into(), key: "notes".into(), protected_reason: None, docs: DocPackage { name: "Notes".into(), source: "Fedora".into(), nevras: vec!["notes-2-1.x86_64".into()], eligible: true, space: Some(12), download: Some(4) } } }
     fn render(view: &InstalledView) -> String { let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap(); t.draw(|f| { let area = f.area(); view.render(f, area); }).unwrap(); let b = t.backend().buffer(); (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x,y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n") }
     #[test] fn list_empty_offline_and_error() { let mut v = InstalledView::default(); assert!(render(&v).contains("No apps are installed yet")); v.items.push(item()); v.failed_sources.push("Fedora".into()); v.error = Some("Error\u{1b}".into()); let s = render(&v); for text in ["Notes", "Source missing", "Skipped", "Could not check Fedora.", "Error"] { assert!(s.contains(text)); } assert!(!s.contains('\u{1b}')); }
-    #[test] fn review_cancel_and_protection() { let mut v = InstalledView::default(); v.items.push(item()); v.handle_key(key(KeyCode::Char('r'))); assert!(v.status.contains("unavailable")); v.items[0].protected_reason = Some("required by system".into()); v.handle_key(key(KeyCode::Char('r'))); assert!(v.status.contains("required by system")); v.items[0].protected_reason = None; v.plan = Some(RemovalPlan { key: "notes".into(), effects: vec!["component".into()], exceptions: vec!["settings".into()], download: Some(0), freed: None }); v.handle_key(key(KeyCode::Char('r'))); let s = render(&v); for text in ["Review removal", "Personal files: kept.", "Exceptions:", "settings", ">[Cancel]", "Unknown"] { assert!(s.contains(text)); } v.handle_key(key(KeyCode::Enter)); assert!(!v.review); }
+    #[test] fn review_cancel_and_protection() { let mut v = InstalledView::default(); v.items.push(item()); v.review_with(&|_, _, _| Err("unavailable".into())); assert!(v.status.contains("unavailable")); v.items[0].protected_reason = Some("required by system".into()); v.handle_key(key(KeyCode::Char('r'))); assert!(v.status.contains("required by system")); v.items[0].protected_reason = None; v.review_with(&|_, key, _| Ok(RemovalPlan { key: key.into(), effects: vec!["component".into()], exceptions: vec!["settings".into()], download: Some(0), freed: None })); let s = render(&v); for text in ["Review removal", "Personal files: kept.", "Exceptions:", "settings", ">[Cancel]", "Unknown"] { assert!(s.contains(text)); } v.handle_key(key(KeyCode::Enter)); assert!(!v.review); }
+    #[test] fn resolve_review_and_recompute_wrong_key() {
+        let mut v = InstalledView::default(); v.demo = true; v.items.push(item());
+        let calls = std::cell::Cell::new(0);
+        let resolve = |demo: bool, key: &str, kind: &str| { calls.set(calls.get() + 1); assert!(demo); assert_eq!(kind, "rpm"); Ok(RemovalPlan { key: key.into(), effects: vec![], exceptions: vec![], download: Some(0), freed: Some(1) }) };
+        v.review_with(&resolve); assert!(v.review); assert_eq!(calls.get(), 1);
+        v.handle_key(key(KeyCode::Esc)); v.plan.as_mut().unwrap().key = "other".into();
+        v.review_with(&resolve); assert!(v.review); assert_eq!(calls.get(), 2); assert_eq!(v.plan.as_ref().unwrap().key, "notes");
+    }
+    #[test] fn failed_plan_refuses_review() {
+        let mut v = InstalledView::default(); v.items.push(item());
+        v.review_with(&|_, _, _| Err("bad\u{1b}query".into()));
+        assert!(!v.review); assert!(v.plan.is_none()); assert_eq!(v.status, "Cannot remove: badquery");
+    }
+
 }

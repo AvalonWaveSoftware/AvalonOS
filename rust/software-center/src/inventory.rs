@@ -259,9 +259,87 @@ pub fn load_sources(demo: bool) -> SourcesResult {
     if demo { return sources_from(Ok("[fedora]\nname=Fedora\nenabled=1\ngpgcheck=1\nbaseurl=https://example.org/repo\n".into()), Ok("flathub\thttps://flathub.org/repo\n".into())); }
     sources_with(Path::new("/"), &run_process)
 }
-pub fn removal_plan(_demo: bool, _key: &str, _kind: &str) -> Result<RemovalPlan, String> {
-    // sc-apps implements no read-only remove-plan verb.
-    Err("Removal plan unavailable".into())
+const MAX_PLAN_ENTRIES: usize = 100;
+const PLAN_ERROR: &str = "Removal plan unavailable";
+type PlanRunner<'a> = dyn Fn(&str, &[String]) -> Result<(i32, String, String), ()> + 'a;
+
+fn plan_query(run: &PlanRunner<'_>, program: &str, args: &[&str]) -> Result<(i32, String, String), String> {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let result = run(program, &args).map_err(|_| PLAN_ERROR.to_string())?;
+    if result.1.len() > 8 * 1024 * 1024 || result.2.len() > 8 * 1024 * 1024 { return Err(PLAN_ERROR.into()); }
+    Ok(result)
+}
+fn successful(result: (i32, String, String)) -> Result<String, String> {
+    if result.0 != 0 || !result.2.trim().is_empty() { return Err(PLAN_ERROR.into()); }
+    Ok(result.1)
+}
+fn capped(lines: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    let mut omitted = 0usize;
+    for line in lines {
+        let line = clean(&line);
+        if line.is_empty() || !seen.insert(line.clone()) { continue; }
+        if result.len() < MAX_PLAN_ENTRIES { result.push(line); } else { omitted += 1; }
+    }
+    if omitted > 0 { result.push(format!("... and {omitted} more")); }
+    result
+}
+// Flatpak 1.18 --show-size prints the installed size as decimal bytes.
+fn flatpak_size(text: &str) -> Option<u64> {
+    let value = text.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    value.parse().ok()
+}
+fn removal_plan_with(demo: bool, key: &str, kind: &str, run: &PlanRunner<'_>) -> Result<RemovalPlan, String> {
+    if !valid_key(key) || !["rpm", "flatpak"].contains(&kind) { return Err("Invalid package selection".into()); }
+    if demo { return Ok(RemovalPlan { key: key.into(), effects: vec!["Example component".into()], exceptions: vec![], download: Some(0), freed: Some(1_000_000) }); }
+    let mut plan = RemovalPlan { key: key.into(), effects: vec![], exceptions: vec![], download: Some(0), freed: None };
+    if kind == "flatpak" {
+        let output = successful(plan_query(run, "/usr/bin/flatpak", &["info", "--system", "--show-size", "--", key])?)?;
+        plan.freed = Some(flatpak_size(output.trim()).ok_or_else(|| PLAN_ERROR.to_string())?);
+        return Ok(plan);
+    }
+    let size = successful(plan_query(run, "/usr/bin/rpm", &["-q", "--qf", "%{SIZE}\n", "--", key])?)?;
+    let mut total = Some(0u64); let mut count = 0usize;
+    for line in size.lines() {
+        count += 1;
+        total = total.and_then(|n| line.trim().parse::<u64>().ok().and_then(|v| n.checked_add(v)));
+    }
+    if count == 0 { return Err(PLAN_ERROR.into()); }
+    plan.freed = total;
+    let (code, output, stderr) = plan_query(run, "/usr/bin/rpm", &["-q", "--whatrequires", "--qf", "%{NAME}\n", "--", key])?;
+    if code == 0 && stderr.trim().is_empty() {
+        plan.effects = capped(output.lines().map(str::to_owned).collect());
+    } else if code == 1 && format!("{}{}", output, stderr).trim().starts_with("no package requires ") {
+        // rpm reports no dependants with status 1.
+    } else { return Err(PLAN_ERROR.into()); }
+    let (code, output, stderr) = plan_query(run, "/usr/bin/rpm", &["-V", "--noscripts", "--", key])?;
+    if (code != 0 && code != 1) || !stderr.trim().is_empty() || (code == 1 && output.trim().is_empty()) { return Err(PLAN_ERROR.into()); }
+    let mut exceptions = Vec::new();
+    for line in output.lines() {
+        let bytes = line.as_bytes();
+        // rpm uses nine flags, two spaces, a file-type marker, a space, and a path.
+        if line.starts_with("missing   ") { continue; }
+        if bytes.len() < 14 || !line.is_char_boundary(13) || bytes[9] != b' ' || bytes[10] != b' ' || bytes[12] != b' ' { return Err(PLAN_ERROR.into()); }
+        if bytes[11] == b'c' && (bytes[0] == b'S' || bytes[2] == b'5') {
+            exceptions.push(format!("Modified configuration may be saved as .rpmsave: {}", &line[13..]));
+        }
+    }
+    let files = successful(plan_query(run, "/usr/bin/rpm", &["-q", "--qf", "[%{FILENAMES}\t%{FILEFLAGS}\n]", "--", key])?)?;
+    for line in files.lines() {
+        let (path, flags) = line.split_once('\t').ok_or_else(|| PLAN_ERROR.to_string())?;
+        let flags = flags.parse::<u64>().map_err(|_| PLAN_ERROR.to_string())?;
+        if flags & 1 == 0 && (path.starts_with("/home/") || path.starts_with("/root/")) { exceptions.push(format!("Package file removed: {path}")); }
+    }
+    plan.exceptions = capped(exceptions);
+    Ok(plan)
+}
+pub fn removal_plan(demo: bool, key: &str, kind: &str) -> Result<RemovalPlan, String> {
+    removal_plan_with(demo, key, kind, &|program, args| {
+        process::run(Command::new(program).args(args), Duration::from_secs(30))
+            .map(|o| (o.code, o.stdout, o.stderr)).map_err(|_| ())
+    })
 }
 
 #[cfg(test)]
@@ -318,6 +396,42 @@ mod tests {
         let lines = "A\torg.example.App\t1\tremote\tstable\n".repeat(MAX_ITEMS + 1);
         let (items, incomplete) = flatpak_items(&lines); assert_eq!(items.len(), MAX_ITEMS); assert!(incomplete);
         assert!(!load_installed(true).items.is_empty()); assert_eq!(load_sources(true).sources.len(), 2);
-        assert!(removal_plan(false, "x", "rpm").is_err());
+        assert!(removal_plan_with(false, "x", "rpm", &|_, _| Err(())).is_err());
     }
+    fn fake_rpm(args: &[String], requires: &str, verify: &str, files: &str) -> Result<(i32, String, String), ()> {
+        if args.iter().any(|s| s == "%{SIZE}\n") { Ok((0, "12\n30\n".into(), String::new())) }
+        else if args.iter().any(|s| s == "--whatrequires") {
+            if requires.is_empty() { Ok((1, "no package requires notes\n".into(), String::new())) }
+            else { Ok((0, requires.into(), String::new())) }
+        } else if args[0] == "-V" { Ok((if verify.is_empty() { 0 } else { 1 }, verify.into(), String::new())) }
+        else { Ok((0, files.into(), String::new())) }
+    }
+    #[test] fn removal_rpm_queries_and_exceptions() {
+        let run = |_: &str, a: &[String]| fake_rpm(a, "dependent\ndependent\nother\n", "S.5......  c /etc/notes.conf\n", "/home/user/file\t0\n/root/config\t1\n");
+        let p = removal_plan_with(false, "notes", "rpm", &run).unwrap();
+        assert_eq!(p.freed, Some(42)); assert_eq!(p.download, Some(0)); assert_eq!(p.effects, vec!["dependent", "other"]);
+        assert_eq!(p.exceptions.len(), 2); assert!(p.exceptions[0].contains(".rpmsave")); assert!(p.exceptions[1].contains("/home/user/file"));
+        let empty = removal_plan_with(false, "notes", "rpm", &|_, a| fake_rpm(a, "", "", "")).unwrap();
+        assert!(empty.effects.is_empty()); assert!(empty.exceptions.is_empty());
+    }
+    #[test] fn removal_failures_and_bounds() {
+        assert!(removal_plan_with(false, "-bad", "rpm", &|_, _| panic!("invalid key ran query")).is_err());
+        assert!(removal_plan_with(false, "notes", "invalid", &|_, _| panic!("invalid kind ran query")).is_err());
+        assert!(removal_plan_with(false, "notes", "rpm", &|_, _| Err(())).is_err());
+        let deps = (0..MAX_PLAN_ENTRIES + 3).map(|i| format!("dep{i}\n")).collect::<String>();
+        let p = removal_plan_with(false, "notes", "rpm", &|_, a| fake_rpm(a, &deps, "", "")).unwrap();
+        assert_eq!(p.effects.len(), MAX_PLAN_ENTRIES + 1); assert_eq!(p.effects[MAX_PLAN_ENTRIES], "... and 3 more");
+        let p = removal_plan_with(false, "notes", "rpm", &|_, a| fake_rpm(a, "dep\u{1b}name\n", "", "")).unwrap();
+        assert!(!p.effects[0].contains('\u{1b}'));
+    }
+    #[test] fn removal_flatpak_and_demo() {
+        let p = removal_plan_with(false, "org.example.App", "flatpak", &|program, args| {
+            assert_eq!(program, "/usr/bin/flatpak"); assert!(args.contains(&"--show-size".to_string()));
+            Ok((0, "1250000\n".into(), String::new()))
+        }).unwrap();
+        assert_eq!(p.freed, Some(1_250_000)); assert!(p.effects.is_empty()); assert!(p.exceptions.is_empty());
+        assert!(removal_plan_with(false, "org.example.App", "flatpak", &|_, _| Ok((0, "bad".into(), String::new()))).is_err());
+        assert_eq!(removal_plan_with(true, "notes", "rpm", &|_, _| panic!("demo ran query")).unwrap().freed, Some(1_000_000));
+    }
+
 }

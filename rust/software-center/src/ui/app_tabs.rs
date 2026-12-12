@@ -38,7 +38,7 @@ impl TabApp {
     pub fn new(theme: &Theme, demo: bool) -> Self {
         Self {
             tab: Tab::Updates, loader: Loader::new(demo),
-            browse: Default::default(), search: Default::default(), installed: Default::default(),
+            browse: Default::default(), search: Default::default(), installed: { let mut view = tabs::tab_installed::InstalledView::default(); view.demo = demo; view },
             categories: Default::default(), sources: Default::default(),
             updates: tabs::UpdatesView { app: Default::default(), foreground: theme.fg, background: theme.bg, accent: theme.accent, primary: theme.primary },
             more: Default::default(), settings: Default::default(), history: Default::default(),
