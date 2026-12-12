@@ -14,6 +14,9 @@ pub struct InstalledItem { pub name: String, pub version: String, pub source: Op
 pub struct RemovalPlan { pub key: String, pub effects: Vec<String>, pub exceptions: Vec<String>, pub download: Option<u64>, pub freed: Option<u64> }
 #[derive(Default)]
 pub struct InstalledView { pub items: Vec<InstalledItem>, pub failed_sources: Vec<String>, pub error: Option<String>, pub plan: Option<RemovalPlan>, pub cursor: usize, pub status: String, review: bool, confirm: bool, pub docs: Option<DocsDialog> }
+impl InstalledView {
+    pub fn is_list(&self) -> bool { !self.review && self.docs.is_none() }
+}
 impl TabView for InstalledView {
     fn title(&self) -> &'static str { "Installed" }
     fn hints(&self) -> &'static str { if self.review { super::super::hints::REVIEW } else { super::super::hints::INSTALLED } }

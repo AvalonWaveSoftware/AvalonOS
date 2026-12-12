@@ -1,6 +1,7 @@
 //! Terminal-independent Update Center state and rendering.
 //! Backend adapters must translate their results into these display models.
 pub mod tabs;
+#[path = "app_tabs.rs"] pub mod app_tabs;
 pub mod hints;
 pub mod help;
 pub mod worker;
