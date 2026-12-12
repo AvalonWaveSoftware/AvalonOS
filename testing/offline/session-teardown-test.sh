@@ -2,7 +2,15 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+cleanup() {
+    local status=$?
+    if (( status != 0 )); then
+        echo "FAIL session teardown test (exit $status); recorded calls:" >&2
+        if [[ -f $tmp/calls ]]; then cat "$tmp/calls" >&2; else echo '(no calls recorded)' >&2; fi
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
@@ -67,7 +75,7 @@ guard="$tmp/guard"
 : > "$CALLS"
 sh "$tmp/session"
 grep -Fx "timeout 10 $AVALONOS_ROFI_MIGRATE" "$CALLS" >/dev/null
-[[ $(grep -c 'start --job-mode=replace-irreversibly -- niri-shutdown.target' "$CALLS") == 1 ]]
+[[ $(grep -c '^systemctl --user start --job-mode=replace-irreversibly -- niri-shutdown.target$' "$CALLS") == 1 ]]
 ! grep -q 'stop -- niri.service' "$CALLS"
 echo 'PASS normal logout'
 term_case() {

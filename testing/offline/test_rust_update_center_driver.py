@@ -70,6 +70,15 @@ class DriverTest(unittest.TestCase):
             self.assertEqual(DRIVER.main(), 0)
         self.assertIn("PASS negative control detected", output.getvalue())
 
+    def test_baseline_rejects_wrong_rust_screen(self):
+        def frames(argv, cases):
+            if argv[0] == sys.executable:
+                return ([" ".join(case["expect"]) for case in cases], None)
+            return (["" for _ in cases], None)
+
+        with patch.object(DRIVER, "capture", side_effect=frames), patch.object(sys, "argv", [str(DRIVER_PATH)]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(DRIVER.main(), 1)
+
     def test_baseline_rejects_missing_output(self):
         def frames(_argv, cases):
             return (["" for _ in cases], None)

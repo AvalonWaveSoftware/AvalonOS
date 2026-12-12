@@ -34,7 +34,7 @@ def run(binary, stop):
                     break
             if proc.poll() is not None:
                 break
-        if not all(text in output for text in (b"AvalonOS Update Center", b"kernel-core")):
+        if not all(text in output for text in (b"AvalonOS Software Center", b"kernel-core")):
             raise AssertionError("demo did not display the expected update list")
         # The backend emits rows just before the load-finished notification.
         time.sleep(0.5)
@@ -44,7 +44,7 @@ def run(binary, stop):
             os.write(master, b"u")
             # Demo preview resolution takes 0.2s, as in the Python reference.
             time.sleep(0.6)
-            os.write(master, b"\r")
+            os.write(master, b"\t\r")
             deadline = time.monotonic() + 8
             # Ratatui may retain the initial "Up" from "Updates loaded." and
             # emit only the changed suffix of "Upgrading" to the terminal.
@@ -58,7 +58,8 @@ def run(binary, stop):
             os.kill(proc.pid, {"term": signal.SIGTERM, "int": signal.SIGINT, "hup": signal.SIGHUP}[stop])
         else:
             os.write(master, b"q")
-        proc.wait(timeout=8)
+        if proc.wait(timeout=8) != 0:
+            raise AssertionError("application exited unsuccessfully")
         after = termios.tcgetattr(slave)
         if before != after:
             raise AssertionError("terminal attributes were not restored")
