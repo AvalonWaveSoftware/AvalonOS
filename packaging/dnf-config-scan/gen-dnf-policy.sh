@@ -23,7 +23,7 @@ function bad() { print "invalid or duplicate repository policy" > "/dev/stderr";
 function add(repo) {
     if (repo in ids) bad()
     ids[repo] = 1
-    value[repo, "priority"] = "99"; value[repo, "cost"] = "1000"; value[repo, "skip_if_unavailable"] = "0"
+    value[repo, "priority"] = "99"; value[repo, "cost"] = "1000"; value[repo, "skip_if_unavailable"] = "1"
 }
 BEGIN {
     if (defaults != "") {

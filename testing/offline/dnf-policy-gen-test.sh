@@ -7,6 +7,7 @@ cat > "$tmp/one.repo" <<'DATA'
 [fedora]
 name=Fedora
 priority=10
+skip_if_unavailable=False
 [updates]
 skip_if_unavailable=True
 [other]
@@ -22,7 +23,7 @@ DATA
 cat > "$tmp/expected" <<'DATA'
 avalonos.cost=42
 avalonos.priority=99
-avalonos.skip_if_unavailable=0
+avalonos.skip_if_unavailable=1
 fedora.cost=1000
 fedora.priority=10
 fedora.skip_if_unavailable=0
@@ -48,7 +49,7 @@ cost=42
 DATA
 sed '/^rpmfusion-free\./d' "$tmp/expected" > "$tmp/default-expected"
 for id in rpmfusion-free rpmfusion-free-updates rpmfusion-nonfree rpmfusion-nonfree-updates; do
-    printf '%s.cost=1000\n%s.priority=99\n%s.skip_if_unavailable=0\n' "$id" "$id" "$id" >> "$tmp/default-expected"
+    printf '%s.cost=1000\n%s.priority=99\n%s.skip_if_unavailable=1\n' "$id" "$id" "$id" >> "$tmp/default-expected"
 done
 sort -o "$tmp/default-expected" "$tmp/default-expected"
 defaults=rpmfusion-free,rpmfusion-free-updates,rpmfusion-nonfree,rpmfusion-nonfree-updates

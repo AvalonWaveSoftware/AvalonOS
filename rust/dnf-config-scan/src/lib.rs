@@ -404,6 +404,32 @@ mod tests {
             assert!(check(&main, &changed, &inventory, &policy).iter().any(|f| f.id == unknown && f.key == "id" && f.actual == "unrecognized" && f.severity == "FAIL"));
         }
     }
+    struct RpmfusionRunner(&'static str);
+    impl Runner for RpmfusionRunner {
+        fn run(&self, args: &[&str]) -> Result<String, String> {
+            if args[0] == "--dump-main-config" { return Ok(MAIN.into()); }
+            if args[0] != "--dump-repo-config=*" {
+                return Ok("[{\"id\":\"rpmfusion-free\",\"is_enabled\":true}]".into());
+            }
+            Ok(format!("======== \"rpmfusion-free\" repository configuration: ========\nbaseurl=\nmetalink=https://mirrors.rpmfusion.org/metalink?repo=free-fedora-44&arch=x86_64\nmirrorlist=\ngpgcheck=1\nsslverify=1\nrepo_gpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-free-fedora-44\nenabled=1\nexcludepkgs=\nincludepkgs=\npriority=99\ncost=1000\nskip_if_unavailable={}\n", self.0))
+        }
+    }
+    fn scan_rpmfusion(skip: &'static str) -> Report {
+        let dir = std::env::temp_dir().join(format!("dnf-scan-rpmfusion-{}-{skip}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
+        std::fs::write(dir.join(POLICY), "rpmfusion-free.priority=99\nrpmfusion-free.cost=1000\nrpmfusion-free.skip_if_unavailable=1\n").expect("policy");
+        let report = scan_with(&RpmfusionRunner(skip), &dir);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        report
+    }
+    #[test] fn rpmfusion_f44_defaults_match_policy() {
+        let report = scan_rpmfusion("1");
+        assert!(report.findings.iter().all(|f| f.severity != "FAIL"), "{:?}", report.findings);
+    }
+    #[test] fn rpmfusion_skip_mismatch_fails() {
+        let report = scan_rpmfusion("0");
+        assert!(report.findings.iter().any(|f| f.id == "rpmfusion-free" && f.key == "skip_if_unavailable" && f.severity == "FAIL"), "{:?}", report.findings);
+    }
     #[test] fn bare_keys_and_main_header_are_validated() {
         let main = parse_main("# comment\n======== Main configuration: ========\ngpgcheck\nproxy\n").expect("main");
         assert_eq!(main.get("proxy").map(String::as_str), Some(""));

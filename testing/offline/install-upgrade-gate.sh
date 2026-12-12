@@ -155,6 +155,29 @@ fixture() {
         [[ $default == "/boot/vmlinuz-$kver" ]] || exit 1
     '
 }
+rpmfusion_repos() {
+    inside "$1" /usr/bin/bash -c '
+        set -euo pipefail
+        for kind in free nonfree; do
+            for suffix in "" -updates; do
+                id="rpmfusion-$kind$suffix"
+                repo="$kind-fedora"
+                if [[ -n $suffix ]]; then repo="$kind-fedora-updates-released"; fi
+                /usr/bin/cat > "/etc/yum.repos.d/$id.repo" <<EOF
+[$id]
+name=RPM Fusion $kind$suffix
+metalink=https://mirrors.rpmfusion.org/metalink?repo=$repo-\$releasever&arch=\$basearch
+enabled=1
+metadata_expire=14d
+type=rpm-md
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-$kind-fedora-\$releasever
+EOF
+            done
+        done
+    '
+}
 scan() {
     local rc=0
     inside "$1" /usr/libexec/avalonos/dnf-config-scan || rc=$?
@@ -206,6 +229,8 @@ run_path() {
         record "$path migration stamp" true
     fi
     record "$path openh264 repo stays enabled" repo_enabled "$id"
+    if ! rpmfusion_repos "$id"; then record "$path rpmfusion repo files present" false; return; fi
+    record "$path rpmfusion repo files present" true
     if [[ $path == upgrade ]]; then
         while IFS= read -r line; do
             ((n+=1))
