@@ -138,6 +138,20 @@ fn baseline(root: &Path, runner: &impl Runner) -> Result<&'static str, &'static 
     else if out.code == Some(0) { Ok("pass") } else { Err("boot baseline verification failed") }
 }
 
+pub(crate) fn classify_scan(code: Option<i32>) -> Result<&'static str, &'static str> {
+    match code {
+        Some(0) => Ok("pass"),
+        Some(1) => Ok("warn"),
+        _ => Err("dnf config scan failed"),
+    }
+}
+
+pub(crate) fn scan(runner: &impl Runner) -> Result<&'static str, &'static str> {
+    let out = runner.run("/usr/libexec/avalonos/dnf-config-scan", &[])
+        .map_err(|_| "dnf config scan could not run")?;
+    classify_scan(out.code)
+}
+
 pub(crate) fn run(root: &Path, runner: &impl Runner) -> io::Result<()> {
     let mut reasons = Vec::new();
     let mut checks = Vec::new();
@@ -145,11 +159,7 @@ pub(crate) fn run(root: &Path, runner: &impl Runner) -> io::Result<()> {
         Ok(state) => checks.push(($name, state)), Err(reason) => { checks.push(($name, "fail")); reasons.push(reason); }
     } }; }
     check!("rpm", rpm(runner));
-    let scan = match runner.run("/usr/libexec/avalonos/dnf-config-scan", &[]) {
-        Ok(out) => match out.code { Some(0) => Ok("pass"), Some(1) => Ok("warn"), _ => Err("dnf config scan failed") },
-        Err(_) => Err("dnf config scan could not run"),
-    };
-    check!("dnf_scan", scan);
+    check!("dnf_scan", scan(runner));
     check!("dnf_config", if read_file(root, "/etc/dnf/dnf.conf").is_ok_and(|b| dnf_config(&b)) { Ok("pass") } else { Err("dnf.conf required settings missing or invalid") });
     check!("sshd", match exists(root, "/usr/sbin/sshd") { Ok(false) => Ok("pass"), _ => Err("sshd present or cannot be inspected") });
     check!("root_password", if read_file(root, "/etc/shadow").is_ok_and(|b| root_password(&b)) { Ok("pass") } else { Err("root password field empty or unreadable") });
@@ -194,6 +204,13 @@ mod tests {
         let p = path(root, name);
         fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
         fs::write(p, data).expect("write");
+    }
+    #[test]
+    fn scan_classifies_exit_status() {
+        assert_eq!(classify_scan(Some(0)), Ok("pass"));
+        assert_eq!(classify_scan(Some(1)), Ok("warn"));
+        assert!(classify_scan(Some(2)).is_err());
+        assert!(classify_scan(None).is_err());
     }
     #[test]
     fn rpm_classifies_only_config_differences_as_warnings() {

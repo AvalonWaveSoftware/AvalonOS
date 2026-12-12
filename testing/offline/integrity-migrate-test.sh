@@ -16,7 +16,7 @@ for line in \
     grep -Fxq "$line" "$unit"
 done
 ! grep -q '^OnFailure=' "$unit"
-expected=$(printf '%s\n' 'ExecStart=/usr/libexec/avalonos/dnf-config-scan' 'ExecStart=/usr/libexec/avalonos/boot-baseline init' 'ExecStart=/usr/libexec/avalonos/hardening-verify --write-marker' 'ExecStart=/usr/bin/rm -f /var/lib/avalonos/integrity-migrate')
+expected=$(printf '%s\n' 'ExecStart=/usr/libexec/avalonos/hardening-verify --scan-gate' 'ExecStart=/usr/libexec/avalonos/boot-baseline init' 'ExecStart=/usr/libexec/avalonos/hardening-verify --write-marker' 'ExecStart=/usr/bin/rm -f /var/lib/avalonos/integrity-migrate')
 [[ $(grep '^ExecStart=' "$unit") == "$expected" ]]
 grep '^After=' "$verify" | grep -qw 'avalonos-integrity-migrate.service'
 grep -Fxq 'enable avalonos-integrity-migrate.service' "$preset"
