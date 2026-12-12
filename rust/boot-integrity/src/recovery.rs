@@ -56,7 +56,7 @@ mod baseline {
     pub fn review_and_accept(root: &Path, offline: bool) -> io::Result<()> {
         let dir = at(root, "/var/lib/avalonos");
         let runtime = at(root, "/run/avalonos");
-        private_dir(&dir)?; private_dir(&runtime)?;
+        private_dir(root, &dir)?; private_dir(root, &runtime)?;
         let _guard = lock(&runtime)?;
         let old = load(&dir)?.ok_or_else(|| bad("baseline missing; cannot review"))?;
         let now = snapshot(root)?;

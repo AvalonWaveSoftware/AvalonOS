@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,11 +20,54 @@ fn open_read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) { Ok(_) => Ok(true), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false), Err(e) => Err(e) }
 }
-fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new(); builder.recursive(true).mode(0o700); builder.create(path)?;
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_dir() || m.file_type().is_symlink() || m.permissions().mode() & 0o077 != 0 { return Err(bad("insecure state directory")); }
+fn private_dir_with(path: &Path, expected_uid: u32) -> io::Result<()> {
+    let expected_gid = if expected_uid == 0 { 0 } else { nix::unistd::getgid().as_raw() };
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            // A competing creator may win; validate its entry in either case.
+            match builder.create(path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+            fs::symlink_metadata(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    check_private_metadata(&metadata, expected_uid, expected_gid)?;
+    let dir = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    check_private_metadata(&metadata, expected_uid, expected_gid)?;
+    if metadata.mode() & 0o7077 != 0 {
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        eprintln!("repaired mode of {} to 0700", path.display());
+    }
     Ok(())
+}
+fn check_private_metadata(m: &fs::Metadata, uid: u32, gid: u32) -> io::Result<()> {
+    if m.file_type().is_symlink() { return Err(bad("insecure state directory: symlink")); }
+    if !m.is_dir() { return Err(bad("insecure state directory: not a directory")); }
+    if m.uid() != uid || m.gid() != gid { return Err(bad("insecure state directory: wrong owner")); }
+    Ok(())
+}
+fn private_dir(root: &Path, path: &Path) -> io::Result<()> {
+    let expected_uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
+    let relative = path.strip_prefix(root).map_err(|_| bad("invalid state directory path"))?;
+    let mut parent = root.to_path_buf();
+    let parent_rel = relative.parent().ok_or_else(|| bad("invalid state directory path"))?;
+    for component in std::iter::once(None).chain(parent_rel.components().map(Some)) {
+        if let Some(c) = component { parent.push(c.as_os_str()); }
+        let m = fs::symlink_metadata(&parent)?;
+        if m.file_type().is_symlink() { return Err(bad("insecure state directory: symlink")); }
+        if !m.is_dir() { return Err(bad("insecure state directory: not a directory")); }
+        if m.uid() != expected_uid { return Err(bad("insecure state directory: wrong owner")); }
+    }
+    private_dir_with(path, expected_uid)
 }
 fn lock(run: &Path) -> io::Result<File> {
     let f = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
@@ -215,7 +258,7 @@ fn refuse(dir: &Path, paths: &[String]) -> io::Result<()> {
 }
 pub fn run(root: &Path, verb: &str) -> io::Result<i32> {
     let dir = at(root, "/var/lib/avalonos"); let runtime = at(root, "/run/avalonos");
-    private_dir(&dir)?; private_dir(&runtime)?; let _lock = lock(&runtime)?;
+    private_dir(root, &dir)?; private_dir(root, &runtime)?; let _lock = lock(&runtime)?;
     if verb == "pre" {
         match fs::remove_file(runtime.join("boot-baseline.prestate")) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
     }
@@ -279,7 +322,26 @@ mod tests {
         put(r, "/proc/sys/kernel/random/boot_id", b"12345678-1234-1234-1234-123456789abc\n");
         put(r, "/proc/self/status", b"PPid:\t123\n"); put(r, "/dev/urandom", &[7; 16]);
         let dir = at(r, "/var/lib/avalonos"); fs::create_dir_all(&dir).expect("state"); fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
-        put(r, "/var/lib/avalonos/user-ready", b""); d
+        put(r, "/var/lib/avalonos/user-ready", b""); fs::create_dir_all(at(r, "/run")).expect("run parent"); d
+    }
+    #[test] fn private_directory_creation_repair_and_refusals() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let uid = nix::unistd::getuid().as_raw();
+        let path = d.path().join("state");
+        private_dir_with(&path, uid).expect("create");
+        assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, 0o700);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("loosen");
+        private_dir_with(&path, uid).expect("repair");
+        assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, 0o700);
+        assert_eq!(private_dir_with(&path, uid.checked_add(1).expect("uid" )).expect_err("wrong owner").to_string(), "insecure state directory: wrong owner");
+        let target = d.path().join("target");
+        fs::create_dir(&target).expect("target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("target mode");
+        let link = d.path().join("link"); symlink(&target, &link).expect("symlink");
+        assert_eq!(private_dir_with(&link, uid).expect_err("symlink").to_string(), "insecure state directory: symlink");
+        assert_eq!(fs::metadata(&target).expect("target metadata").mode() & 0o7777, 0o755);
+        let file = d.path().join("file"); fs::write(&file, b"data").expect("file");
+        assert_eq!(private_dir_with(&file, uid).expect_err("file").to_string(), "insecure state directory: not a directory");
     }
     #[test] fn init_refresh_and_deleted_baseline() {
         let d = fixture(); let r = d.path(); assert_eq!(run(r, "init").expect("init"), 0); assert_eq!(run(r, "verify").expect("verify"), 0);
