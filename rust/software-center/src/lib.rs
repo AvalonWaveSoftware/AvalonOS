@@ -1,5 +1,6 @@
 //! Backend building blocks for the Update Center.
 pub mod backend;
+#[path = "catalog.rs"] pub mod catalog;
 pub mod palette;
 pub mod restart;
 pub mod sanitize;
