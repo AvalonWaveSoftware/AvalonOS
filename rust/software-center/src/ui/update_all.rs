@@ -2,20 +2,44 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use software_center::helper_client::{self, ClientError, Wrapper};
 use super::{Action, TabView};
 
 #[derive(Default)]
-pub struct UpdateAll { plan: Option<Value>, screen: Screen, selected: usize, message: String }
+pub struct UpdateAll { plan: Option<Value>, screen: Screen, selected: usize, message: String, scroll: u16, source_names: BTreeMap<String, String> }
 #[derive(Default, PartialEq, Eq)]
 enum Screen { #[default] Review, Changes, Drift, Result, Error }
 fn text(value: &str) -> String { software_center::sanitize::strip_controls(value).replace(['\n', '\t'], " ") }
 fn strings(value: &Value) -> impl Iterator<Item = &str> { value.as_array().into_iter().flatten().filter_map(Value::as_str) }
+// DNF's dump is INI-like; retain names only for the exact source ID.
+fn valid_plan(p: &Value) -> bool {
+    p["rpm"].is_array() && p["flatpak"].is_array() && p["sources"].as_object().is_some_and(|s| s.values().all(|v| v.as_u64().is_some()))
+        && p["third_party"].as_array().is_some_and(|s| s.iter().all(Value::is_string)) && p["components"].as_u64().is_some()
+}
+fn parse_source_names(output: &str) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    let mut id = "";
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) { id = section; }
+        else if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "name" && !id.is_empty() && !value.trim().is_empty() { names.insert(id.to_owned(), value.trim().to_owned()); }
+        }
+    }
+    names
+}
 impl UpdateAll {
     pub fn load(&mut self) {
-        self.plan = None; self.selected = 0;
+        self.plan = None; self.selected = 0; self.scroll = 0; self.message.clear(); self.source_names.clear();
         match helper_client::call(Wrapper::UpdateAll, "update-all-plan", &json!({})) {
-            Ok(out) if out.success && out.result["detail"].is_object() => { self.plan = Some(out.result["detail"].clone()); self.screen = Screen::Review; }
+            Ok(out) if out.success && valid_plan(&out.result["detail"]) => { self.plan = Some(out.result["detail"].clone()); self.screen = Screen::Review;
+                if self.plan.as_ref().is_some_and(|p| p["third_party"].as_array().is_some_and(|a| !a.is_empty())) {
+                if let Ok(sources) = helper_client::call(Wrapper::Source, "repo-list", &json!({})) {
+                    if sources.success {
+                        if let Some(output) = sources.result["detail"]["output"].as_str() { self.source_names = parse_source_names(output); }
+                    }
+                } } }
             _ => { self.message = "Could not check updates.".into(); self.screen = Screen::Error; }
         }
     }
@@ -44,14 +68,14 @@ impl UpdateAll {
                 let flatpak = p["flatpak"].as_array().map_or(0, Vec::len);
                 let mut lines = vec![format!("Update: {rpm} RPM packages, {flatpak} Flatpaks"), format!("Components: {}", p["components"].as_u64().unwrap_or(0))];
                 if let Some(sources) = p["sources"].as_object() { for (name, count) in sources { lines.push(format!("{}: {}", text(name), count.as_u64().unwrap_or(0))); } }
-                for source in strings(&p["third_party"]) { lines.push(format!("Third-party source ID: {}", text(source))); }
+                for source in strings(&p["third_party"]) { let name = self.source_names.get(source).map(String::as_str).unwrap_or("Name unavailable"); lines.push(format!("Third-party source: {} (ID: {})", text(name), text(source))); }
                 if let Some(items) = p["flatpak"].as_array() { for item in items { for access in strings(&item["more_access"]) { lines.push(format!("{} asks for MORE access: {}", text(item["ref"].as_str().unwrap_or("Flatpak")), text(access))); } } }
                 lines.push("Flatpak: system apps only.".into());
                 if self.screen == Screen::Changes {
-                    if let Some(items) = p["rpm"].as_array() { for item in items { lines.push(format!("{} {}", text(item["action"].as_str().unwrap_or("change")), text(item["nevra"].as_str().unwrap_or("")))); } }
-                    if let Some(items) = p["flatpak"].as_array() { for item in items { lines.push(format!("{}  {}", text(item["ref"].as_str().unwrap_or("")), text(item["new_commit"].as_str().unwrap_or("")))); } }
-                    lines.push("Esc back".into());
-                } else { lines.push("[Show all changes]".into()); lines.push(format!("{}[Cancel]  {}[Update all]", if self.selected == 0 { ">" } else { " " }, if self.selected == 1 { ">" } else { " " })); lines.push(super::super::hints::REVIEW.into()); }
+                    if let Some(items) = p["rpm"].as_array() { for item in items { lines.push(format!("{} {}", text(item["action"].as_str().unwrap_or("change")), format!("{}  Source: {}", text(item["nevra"].as_str().unwrap_or("")), text(item["repo"].as_str().unwrap_or("unknown"))))); } }
+                    if let Some(items) = p["flatpak"].as_array() { for item in items { lines.push(format!("{}  {}", text(item["ref"].as_str().unwrap_or("")), format!("{} -> {}  Source: {}", text(item["current_commit"].as_str().unwrap_or("")), text(item["new_commit"].as_str().unwrap_or("")), text(item["remote"].as_str().unwrap_or("unknown"))))); } }
+                    lines.push("Up/Down scroll  Esc back".into());
+                } else { lines.push("[Show all changes] (s)".into()); lines.push(format!("{}[Cancel]  {}[Update all]", if self.selected == 0 { ">" } else { " " }, if self.selected == 1 { ">" } else { " " })); lines.push(format!("Up/Down scroll  s show all changes  {}", super::super::hints::REVIEW)); }
                 lines.join("\n")
             }
         }
@@ -59,15 +83,17 @@ impl UpdateAll {
 }
 impl TabView for UpdateAll {
     fn title(&self) -> &'static str { "Updates" }
-    fn render(&self, f: &mut Frame<'_>, area: Rect) { let title = match self.screen { Screen::Review => "Review update all", Screen::Changes => "All changes", Screen::Drift => "Updates changed", Screen::Result => "Result", Screen::Error => "Updates" }; f.render_widget(Paragraph::new(self.body()).block(Block::default().title(title).borders(Borders::ALL)).wrap(Wrap { trim: false }), area); }
+    fn render(&self, f: &mut Frame<'_>, area: Rect) { let title = match self.screen { Screen::Review => "Review update all", Screen::Changes => "All changes", Screen::Drift => "Updates changed", Screen::Result => "Result", Screen::Error => "Updates" }; f.render_widget(Paragraph::new(self.body()).block(Block::default().title(title).borders(Borders::ALL)).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), area); }
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Char('?') => return Action::OpenHelp,
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Esc if self.screen == Screen::Changes => self.screen = Screen::Review,
+            KeyCode::Esc if self.screen == Screen::Changes => { self.screen = Screen::Review; self.scroll = 0; },
+            KeyCode::Up if self.screen == Screen::Changes || self.screen == Screen::Review => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down if self.screen == Screen::Changes || self.screen == Screen::Review => self.scroll = self.scroll.saturating_add(1).min(self.body().lines().count().saturating_sub(1).min(u16::MAX as usize) as u16),
             KeyCode::Esc => return Action::Close,
             KeyCode::Tab if self.screen == Screen::Review || self.screen == Screen::Drift => self.selected = 1 - self.selected,
-            KeyCode::Char('s') if self.screen == Screen::Review => self.screen = Screen::Changes,
+            KeyCode::Char('s') if self.screen == Screen::Review => { self.screen = Screen::Changes; self.scroll = 0; },
             KeyCode::Enter if self.screen == Screen::Review && self.selected == 1 => self.apply(),
             KeyCode::Enter if self.screen == Screen::Drift && self.selected == 1 => self.load(),
             KeyCode::Enter if self.screen != Screen::Changes => return Action::Close,
@@ -93,4 +119,22 @@ mod tests {
         assert!(output.contains(">[Cancel]"));
         assert_eq!(view.handle_key(KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE)), Action::Close);
     }
+    #[test]
+    fn source_names_changes_and_navigation() {
+        let mut view = UpdateAll::default();
+        view.source_names = parse_source_names("[avalonos-sc-extra]\nname = Extra Repo\n");
+        view.plan = Some(json!({"rpm":[{"action":"upgrade","nevra":"pkg-2.x86_64","repo":"avalonos-sc-extra"}],"flatpak":[{"ref":"app/example/x/stable","remote":"flathub","current_commit":"old","new_commit":"new","more_access":["filesystems=home"]}],"components":1,"sources":{"avalonos-sc-extra":1,"flathub":1},"third_party":["avalonos-sc-extra"]}));
+        let body = view.body();
+        for value in ["Components: 1", "avalonos-sc-extra: 1", "Extra Repo (ID: avalonos-sc-extra)", "MORE access", "system apps only", "[Show all changes]"] { assert!(body.contains(value), "{value}"); }
+        let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        view.handle_key(key(KeyCode::Char('s')));
+        assert!(view.body().contains("old -> new"));
+        assert!(view.body().contains("pkg-2.x86_64"));
+        view.handle_key(key(KeyCode::Down));
+        assert_eq!(view.scroll, 1);
+        view.handle_key(key(KeyCode::Esc));
+        assert!(view.screen == Screen::Review);
+        assert_eq!(view.scroll, 0);
+    }
+
 }

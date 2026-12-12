@@ -12,7 +12,7 @@ impl Settings {
         self.enabled = match helper_client::call(Wrapper::Docs, "docs-state", &json!({})) {
             Ok(out) if out.success => out.result["detail"]["enabled"].as_bool(), _ => None,
         };
-        if self.enabled.is_none() { self.message = "Could not check documentation settings.".into(); }
+        if self.enabled.is_none() { self.message = "Could not check documentation settings.".into(); } else { self.message.clear(); }
     }
     fn set(&mut self, enabled: bool) {
         match helper_client::call(Wrapper::Docs, "docs-default", &json!({"always": enabled})) {
@@ -32,4 +32,21 @@ impl TabView for Settings {
         match key.code { KeyCode::Char(' ') => if let Some(on) = self.enabled { self.set(!on); }, KeyCode::Char('r') => self.set(false), KeyCode::Esc => return Action::Close, KeyCode::Char('?') => return Action::OpenHelp, KeyCode::Char('q') => return Action::Quit, _ => {} } Action::None
     }
     fn hints(&self) -> &'static str { "Space change  r Restore default  Esc back  ? help  q quit" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    #[test]
+    fn displays_unknown_and_enabled_state() {
+        let mut view = Settings::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        terminal.draw(|f| { let area = f.area(); view.render(f, area); }).unwrap();
+        assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "[");
+        view.enabled = Some(true);
+        terminal.draw(|f| { let area = f.area(); view.render(f, area); }).unwrap();
+        assert_eq!(terminal.backend().buffer()[(3, 1)].symbol(), "x");
+        assert_eq!(view.handle_key(KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE)), Action::Close);
+    }
 }

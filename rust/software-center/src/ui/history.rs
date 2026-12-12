@@ -51,3 +51,23 @@ impl TabView for History {
     }
     fn hints(&self) -> &'static str { "Up/Down move  Esc back  ? help  q quit" }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    #[test]
+    fn renders_history_and_empty_state() {
+        let mut view = History::default();
+        let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
+        terminal.draw(|f| { let area = f.area(); view.render(f, area); }).unwrap();
+        let output = |terminal: &Terminal<TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x,y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        assert!(output(&terminal).contains("No changes yet."));
+        view.entries.push(Entry { summary: "Updated app".into(), result: "Complete".into(), verb: "update".into(), history_id: Some("1".into()) });
+        terminal.draw(|f| { let area = f.area(); view.render(f, area); }).unwrap();
+        assert!(output(&terminal).contains("Updated app"));
+    }
+}
