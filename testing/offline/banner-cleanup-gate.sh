@@ -69,16 +69,29 @@ fi
 # precondition. Extract only the known archive member into our private directory.
 old_banner=
 if [[ -n $from && -n $repo ]]; then
-    mkdir "$work/extract"
-    if ! (cd "$work/extract" && rpm2cpio "${oldrpms[0]}" | cpio -id --quiet './usr/share/avalonos/banner.txt'); then
-        echo 'Unable to extract the old RPM banner.' >&2
+    if ! rpm -qlp "${oldrpms[0]}" > "$work/old-rpm-files"; then
+        echo 'Unable to list the old RPM files.' >&2
         exit 1
     fi
-    old_banner=$work/extract/usr/share/avalonos/banner.txt
-    [[ -f $old_banner && ! -L $old_banner && -s $old_banner ]] || {
-        echo 'The old RPM does not contain a nonempty regular banner file.' >&2
-        exit 1
-    }
+    if grep -Fxq '/usr/share/avalonos/banner.txt' "$work/old-rpm-files"; then
+        mkdir "$work/extract"
+        if ! (cd "$work/extract" && rpm2cpio "${oldrpms[0]}" | cpio -id --quiet './usr/share/avalonos/banner.txt'); then
+            echo 'Unable to extract the old RPM banner.' >&2
+            exit 1
+        fi
+        old_banner=$work/extract/usr/share/avalonos/banner.txt
+        [[ -f $old_banner && ! -L $old_banner && -s $old_banner ]] || {
+            echo 'The old RPM does not contain a nonempty regular banner file.' >&2
+            exit 1
+        }
+    else
+        status=$?
+        if (( status != 1 )); then
+            echo 'Unable to inspect the old RPM file list.' >&2
+            exit 1
+        fi
+        printf 'skip: %s ships no legacy banner; nothing to clean (released 0.2.0-4); fixture cases cover cleanup\n' "${oldrpms[0]##*/}"
+    fi
 fi
 printf '%s\n' '\S' 'Kernel \r on \m (\l)' '' > "$work/issue"
 printf '%s\n' '\S' 'Kernel \r on \m (\l)' > "$work/issue.net"
@@ -123,8 +136,10 @@ if [[ -n $from && -n $repo ]]; then
         cp -f "$old_banner" /etc/issue && cp -f "$old_banner" /etc/issue.net &&
             cp -f "$old_banner" /etc/motd && "$helper" && defaults
     }
-    label='old RPM banner cleanup'; record rpm_banner_cleanup_test
-    set_defaults
+    if [[ -n $old_banner ]]; then
+        label='old RPM banner cleanup'; record rpm_banner_cleanup_test
+        set_defaults
+    fi
     # Resolve paths before passing file URLs to dnf; never enable another repo.
     from=$(cd "$from" && pwd); repo=$(cd "$repo" && pwd)
     label='install old banner build and verify legacy banner'
@@ -133,9 +148,9 @@ if [[ -n $from && -n $repo ]]; then
     rpm_old() {
         dnf -y --setopt=fedora-cisco-openh264.enabled=0 --setopt=combined-g.gpgcheck=0 \
             --repofrompath="combined-g,file://$from" --enablerepo=combined-g \
-            install "${oldrpms[0]}" avalonos-greeter avalonos-branding avalonos-firstboot > "$work/dnf-old.log" 2>&1 && check_old || { echo "old banner install or assertion failed; dnf output:" >&2; tail -n 40 "$work/dnf-old.log" >&2; return 1; }
+            install "${oldrpms[0]}" avalonos-greeter avalonos-branding avalonos-firstboot > "$work/dnf-old.log" 2>&1 && { if [[ -n $old_banner ]]; then check_old; else defaults; fi; } || { echo "old banner install or assertion failed; dnf output:" >&2; tail -n 40 "$work/dnf-old.log" >&2; return 1; }
     }
-    record rpm_old
+    if [[ -n $old_banner ]]; then record rpm_old; fi
     label='upgrade to this build and verify cleanup'
     # Works for a higher NVR (0.3.0-1 over 0.2.0-4) and for the same NVR
     # (dnf reinstalls if requested by the installed package state). Exactly one RPM per package.
@@ -148,7 +163,14 @@ if [[ -n $from && -n $repo ]]; then
         done
         dnf -y --setopt=fedora-cisco-openh264.enabled=0 install "${rpms[@]}" && defaults
     }
-    record rpm_new
+    if [[ -n $old_banner ]]; then
+        record rpm_new
+    else
+        released_upgrade_test() {
+            rpm_old && rpm_new && /usr/libexec/avalonos/cis-remove-legacy-banner && defaults
+        }
+        label='released 0.2.0-4 -> this build keeps Fedora defaults'; record released_upgrade_test
+    fi
     helper=/usr/libexec/avalonos/cis-remove-legacy-banner
     label='packaged helper preserves admin edits (simulated upgrade)'
     old_install
