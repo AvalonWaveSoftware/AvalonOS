@@ -5,8 +5,16 @@ if ! command -v node >/dev/null 2>&1; then
     echo 'SKIP: polkit stop rule test requires node (rc=77)'
     exit 77
 fi
-root=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
-node - "$root/overlay/usr/share/polkit-1/rules.d/50-avalonos-update-center-stop.rules" <<'JS'
+rule_path=overlay/usr/share/polkit-1/rules.d/50-avalonos-update-center-stop.rules
+root=${1:-}
+if [[ -z $root || ! -f "$root/$rule_path" ]]; then
+    root=$(cd "$(dirname "$0")/../.." && pwd)
+fi
+if [[ ! -f "$root/$rule_path" ]]; then
+    printf 'FAIL: polkit stop rule not found: %s\n' "$root/$rule_path" >&2
+    exit 1
+fi
+node - "$root/$rule_path" <<'JS'
 const fs = require("fs");
 const vm = require("vm");
 const source = fs.readFileSync(process.argv[2], "utf8");
