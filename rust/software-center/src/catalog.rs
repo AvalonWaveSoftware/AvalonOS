@@ -44,7 +44,11 @@ fn collect_sources(rpm: &mut dyn CatalogSource, flatpak: &mut dyn CatalogSource)
 fn collect_source(result: &mut CatalogResult, name: &str, source: &mut dyn CatalogSource) {
     match source.load() {
         Ok((apps, warnings)) => {
-            for warning in warnings.into_iter().take(4) { result.failed_sources.push(format!("{name}: {}", clean(&warning))); }
+            for warning in warnings.into_iter().take(4) {
+                if name == "RPM" && warning.starts_with("(installed state): ") {
+                    result.failed_sources.push(format!("RPM {}", clean(&warning)));
+                } else { result.failed_sources.push(format!("{name}: {}", clean(&warning))); }
+            }
             let available = MAX_APPS.saturating_sub(result.apps.len());
             if apps.len() > available { result.failed_sources.push(format!("{name}: catalog truncated")); }
             for mut app in apps.into_iter().take(available) {
@@ -128,35 +132,80 @@ impl CatalogSource for Flatpak {
 }
 
 // AppStream metadata is parsed as bounded, non-recursive component fragments.
+trait RpmRunner {
+    fn installed(&mut self) -> Result<process::Output, String>;
+    fn decompress(&mut self, path: &Path) -> Result<process::Output, String>;
+}
+struct SystemRpmRunner;
+impl RpmRunner for SystemRpmRunner {
+    fn installed(&mut self) -> Result<process::Output, String> {
+        process::run(Command::new("/usr/bin/rpm").args(["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"]), Duration::from_secs(60)).map_err(|e| e.to_string())
+    }
+    fn decompress(&mut self, path: &Path) -> Result<process::Output, String> {
+        process::run(Command::new("/usr/bin/gzip").args(["-dc", "--"]).arg(path), Duration::from_secs(60)).map_err(|e| e.to_string())
+    }
+}
 struct AppStream;
 impl CatalogSource for AppStream {
-    fn load(&mut self) -> Result<(Vec<CatalogApp>, Vec<String>), String> { appstream_at(Path::new("/")) }
+    fn load(&mut self) -> Result<(Vec<CatalogApp>, Vec<String>), String> { appstream_at(Path::new("/"), &mut SystemRpmRunner) }
 }
-fn appstream_at(root: &Path) -> Result<(Vec<CatalogApp>, Vec<String>), String> {
+fn appstream_at(root: &Path, runner: &mut dyn RpmRunner) -> Result<(Vec<CatalogApp>, Vec<String>), String> {
     let component = Regex::new(r#"(?s)<component\s+[^>]*type=["'](?:desktop-application|console-application)["'][^>]*>.*?</component\s*>"#).map_err(|e| e.to_string())?;
     let field = Regex::new(r"(?s)<(id|pkgname|name|summary|category)(?:\s[^>]*)?>([^<]*)</(?:id|pkgname|name|summary|category)\s*>").map_err(|e| e.to_string())?;
+    let origin_re = Regex::new(r#"(?s)<components\b[^>]*\sorigin\s*=\s*["']([^"']*)["']"#).map_err(|e| e.to_string())?;
+    let releases_re = Regex::new(r"(?s)<releases(?:\s[^>]*)?>.*?</releases\s*>").map_err(|e| e.to_string())?;
+    let version_re = Regex::new(r#"<release\b[^>]*\sversion\s*=\s*["']([^"']*)["']"#).map_err(|e| e.to_string())?;
+    let mut errors = Vec::new();
+    let (installed, installed_known) = match runner.installed() {
+        Ok(out) if out.code == 0 => {
+            let mut packages = BTreeMap::new();
+            let mut lines = out.stdout.lines();
+            let mut malformed = false;
+            for line in lines.by_ref().take(MAX_APPS) {
+                if let Some((name, version)) = line.split_once('\t') {
+                    if !name.is_empty() && name.len() <= MAX_FIELD && version.len() <= MAX_FIELD {
+                        packages.entry(name.to_owned()).or_insert_with(|| bounded(version));
+                    } else { malformed = true; }
+                } else { malformed = true; }
+            }
+            let truncated = lines.next().is_some();
+            let complete = !truncated && !malformed;
+            if truncated { errors.push("(installed state): package list truncated".into()); }
+            if malformed { errors.push("(installed state): invalid or oversized package record".into()); }
+            (packages, complete)
+        }
+        Ok(out) => { errors.push(format!("(installed state): {}", clean(&out.stderr))); (BTreeMap::new(), false) }
+        Err(e) => { errors.push(format!("(installed state): {}", clean(&e))); (BTreeMap::new(), false) }
+    };
     let mut paths = Vec::new();
     for dir in ["usr/share/swcatalog/xml", "var/cache/swcatalog"] {
         let p = root.join(dir);
         if p.exists() { paths.push((p, 0usize)); }
     }
-    let mut files = 0usize; let mut apps = Vec::new(); let mut errors = Vec::new();
+    let mut files = 0usize; let mut apps = Vec::new();
     while let Some((path, depth)) = paths.pop() {
         if files >= MAX_FILES { errors.push("file limit reached".to_owned()); break; }
         if path.is_dir() {
             match fs::read_dir(&path) {
                 Ok(entries) => for item in entries.take(MAX_FILES) {
-                    match item { Ok(item) => { let p = item.path(); if p.is_dir() && depth < 2 { paths.push((p, depth.saturating_add(1))); } else if p.extension().is_some_and(|e| e == "xml" || e == "gz") { paths.push((p, depth)); } }, Err(e) => errors.push(e.to_string()) }
+                    match item { Ok(item) => { let p = item.path(); if p.is_dir() && depth < 2 { paths.push((p, depth.saturating_add(1))); } else if p.extension().is_some_and(|e| e == "xml") || (p.extension().is_some_and(|e| e == "gz") && p.file_stem().is_some_and(|s| Path::new(s).extension().is_some_and(|e| e == "xml"))) { paths.push((p, depth)); } }, Err(e) => { if errors.len() < MAX_FILES { errors.push(e.to_string()); } } }
                 },
-                Err(e) => errors.push(e.to_string()),
+                Err(e) => { if errors.len() < MAX_FILES { errors.push(e.to_string()); } },
             }
             continue;
         }
         files = files.saturating_add(1);
-        if path.extension().is_some_and(|e| e == "gz") { errors.push("compressed AppStream metadata unsupported".into()); continue; }
-        let read = fs::File::open(&path).and_then(|f| { let mut bytes = Vec::new(); f.take(MAX_FILE.saturating_add(1)).read_to_end(&mut bytes)?; Ok(bytes) });
-        let bytes = match read { Ok(b) if b.len() as u64 <= MAX_FILE => b, Ok(_) => { errors.push("AppStream file exceeds limit".into()); continue; }, Err(e) => { errors.push(e.to_string()); continue; } };
-        let text = String::from_utf8_lossy(&bytes);
+        let text = if path.extension().is_some_and(|e| e == "gz") {
+            match runner.decompress(&path) {
+                Ok(out) if out.code == 0 => out.stdout,
+                Ok(out) => { errors.push(format!("gzip: {}", clean(&out.stderr))); continue; },
+                Err(e) => { errors.push(format!("gzip: {}", clean(&e))); continue; },
+            }
+        } else {
+            let read = fs::File::open(&path).and_then(|f| { let mut bytes = Vec::new(); f.take(MAX_FILE.saturating_add(1)).read_to_end(&mut bytes)?; Ok(bytes) });
+            match read { Ok(b) if b.len() as u64 <= MAX_FILE => String::from_utf8_lossy(&b).into_owned(), Ok(_) => { errors.push("AppStream file exceeds limit".into()); continue; }, Err(e) => { errors.push(e.to_string()); continue; } }
+        };
+        let origin = origin_re.captures(&text).and_then(|c| c.get(1)).map(|m| xml_text(m.as_str())).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Fedora".into());
         for fragment in component.find_iter(&text) {
             if apps.len() >= MAX_APPS { errors.push("catalog truncated".into()); break; }
             let (mut id, mut pkg, mut name, mut summary) = (String::new(), String::new(), String::new(), String::new());
@@ -170,8 +219,11 @@ fn appstream_at(root: &Path) -> Result<(Vec<CatalogApp>, Vec<String>), String> {
                 }
             }
             if id.is_empty() && pkg.is_empty() { continue; }
+            let metadata_version = releases_re.find(fragment.as_str()).and_then(|m| version_re.captures(m.as_str())).and_then(|c| c.get(1)).map(|m| xml_text(m.as_str())).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into());
+            let installed_version = if pkg.is_empty() { None } else { installed.get(&pkg) };
+            let status = if installed_version.is_some() { "Installed" } else if !installed_known { "unknown" } else { "Available" };
             let key = if pkg.is_empty() { &id } else { &pkg };
-            apps.push(CatalogApp { entry: entry(if name.is_empty() { key } else { &name }, key, &summary, "RPM", Kind::Rpm, "Available", "unknown"), categories });
+            apps.push(CatalogApp { entry: entry(if name.is_empty() { key } else { &name }, key, &summary, &origin, Kind::Rpm, status, installed_version.unwrap_or(&metadata_version)), categories });
         }
     }
     if files == 0 { errors.push("no AppStream catalog files found".into()); }
@@ -220,6 +272,61 @@ mod tests {
         assert_eq!(groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Art", "Other", "Work"]);
         assert_eq!(groups[0].apps, ["A", "Z"]);
         assert_eq!(groups[1].apps, ["B"]);
+    }
+    struct FakeRpm {
+        installed: Result<process::Output, String>,
+        gzip: Result<process::Output, String>,
+        queries: usize,
+        paths: Vec<std::path::PathBuf>,
+    }
+    fn output(code: i32, stdout: &str, stderr: &str) -> process::Output {
+        process::Output { code, stdout: stdout.into(), stderr: stderr.into() }
+    }
+    impl RpmRunner for FakeRpm {
+        fn installed(&mut self) -> Result<process::Output, String> {
+            self.queries += 1;
+            self.installed.as_ref().map(|o| output(o.code, &o.stdout, &o.stderr)).map_err(Clone::clone)
+        }
+        fn decompress(&mut self, path: &Path) -> Result<process::Output, String> {
+            self.paths.push(path.to_path_buf());
+            self.gzip.as_ref().map(|o| output(o.code, &o.stdout, &o.stderr)).map_err(Clone::clone)
+        }
+    }
+    #[test]
+    fn compressed_catalog_maps_origin_versions_and_installed_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("var/cache/swcatalog/xml");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("repo.xml.gz"), b"fixture").unwrap();
+        let xml = r#"<components origin="fedora&amp;updates"><component type="desktop-application"><id>org.example.App</id><pkgname>example</pkgname><name>Example</name><releases><release version="2.0"/></releases></component><component type="console-application"><id>other</id><pkgname>other</pkgname><releases><release version="3.0"/></releases></component></components>"#;
+        let mut runner = FakeRpm { installed: Ok(output(0, "example\t1.2-3\n", "")), gzip: Ok(output(0, xml, "")), queries: 0, paths: vec![] };
+        let (apps, errors) = appstream_at(root.path(), &mut runner).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(runner.queries, 1);
+        assert_eq!(runner.paths, [dir.join("repo.xml.gz")]);
+        assert_eq!(apps[0].entry.source, "fedora&updates");
+        assert_eq!((&*apps[0].entry.status, &*apps[0].entry.version), ("Installed", "1.2-3"));
+        assert_eq!((&*apps[1].entry.status, &*apps[1].entry.version), ("Available", "3.0"));
+    }
+    #[test]
+    fn rpm_failure_and_bad_gzip_are_isolated() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("usr/share/swcatalog/xml");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("bad.xml.gz"), b"fixture").unwrap();
+        fs::write(dir.join("good.xml"), r#"<components><component type="desktop-application"><pkgname>example</pkgname></component></components>"#).unwrap();
+        let mut runner = FakeRpm { installed: Err("unavailable\u{1b}".into()), gzip: Ok(output(1, "", "corrupt")), queries: 0, paths: vec![] };
+        let (apps, warnings) = appstream_at(root.path(), &mut runner).unwrap();
+        let mut rpm = Fake(Ok((apps, warnings)));
+        let mut flatpak = Fake(Ok((vec![app("Flatpak", &[])], vec![])));
+        let result = collect_sources(&mut rpm, &mut flatpak);
+        assert_eq!(result.apps.len(), 2);
+        assert_eq!(result.apps[0].entry.source, "Fedora");
+        assert_eq!(result.apps[0].entry.status, "unknown");
+        assert_eq!(result.apps[0].entry.version, "unknown");
+        assert!(result.failed_sources.iter().any(|s| s == "RPM (installed state): unavailable"));
+        assert!(result.failed_sources.iter().any(|s| s.contains("gzip: corrupt")));
+        assert_eq!(runner.queries, 1);
     }
     #[test]
     fn xml_entities_are_decoded() {
