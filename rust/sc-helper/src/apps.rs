@@ -1,0 +1,217 @@
+use crate::core::{self, Runner};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const WARNING: &str = "Warning: older versions may have known security problems.";
+const LIMIT: u64 = 8 * 1024 * 1024;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    #[serde(default)] names: Vec<String>,
+    #[serde(default)] kind: Option<String>,
+    #[serde(default)] with_docs: Option<bool>,
+    #[serde(default)] history_id: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry { id: String, verb: String, names: Vec<String>, kind: String, time: u64, before: Vec<String> }
+#[derive(Debug)]
+pub struct Error { pub code: &'static str, pub detail: String }
+fn err(code: &'static str, detail: &str) -> Error { Error { code, detail: detail.into() } }
+fn call(r: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<std::process::Output, Error> {
+    r.run(program, &args, None, Duration::from_secs(1800)).map_err(|_| err("command-failed", "Unable to run package manager"))
+}
+fn dnf(r: &dyn Runner, tail: &[String]) -> Result<std::process::Output, Error> {
+    let mut args: Vec<String> = ["-y", "--setopt=skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
+    args.extend_from_slice(tail); call(r, core::DNF5, args)
+}
+fn strings(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
+fn text(out: &[u8]) -> Result<&str, Error> { std::str::from_utf8(out).map_err(|_| err("command-failed", "Invalid package manager output")) }
+fn valid_ref(s: &str) -> bool {
+    s.len() <= 1024 && regex::Regex::new(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]*){0,3}$").map_or(false, |r| r.is_match(s))
+}
+fn valid_refs(names: &[String]) -> bool { !names.is_empty() && names.len() <= 200 && names.iter().map(|s| s.len()).sum::<usize>() <= 65536 && names.iter().all(|s| valid_ref(s)) }
+fn exact_names(r: &dyn Runner, names: &[String]) -> Result<(), Error> {
+    for name in names {
+        let mut a = strings(&["repoquery", "--qf", "%{name}\\n", "--"]); a.push(name.clone());
+        let out = dnf(r, &a)?;
+        if !out.status.success() { return Err(err("invalid-input", "Package name could not be resolved")); }
+        let lines: Vec<_> = text(&out.stdout)?.lines().collect();
+        if lines.len() != 1 || lines[0] != name { return Err(err("invalid-input", "Package name must resolve exactly once")); }
+    }
+    Ok(())
+}
+fn protected(root: &Path, names: &[String]) -> Result<(), Error> {
+    let mut patterns = vec!["avalonos".to_string(), "avalonos-*".into(), "dnf5".into(), "rpm".into(), "systemd".into(), "kernel*".into()];
+    let dir = root.join("etc/dnf/protected.d");
+    match fs::read_dir(dir) {
+        Ok(entries) => for entry in entries {
+            let entry = entry.map_err(|_| err("protected-check-failed", "Cannot read protected packages"))?;
+            if entry.path().extension().and_then(|s| s.to_str()) != Some("conf") { continue; }
+            let mut f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(entry.path()).map_err(|_| err("protected-check-failed", "Cannot open protected package list"))?;
+            let meta = f.metadata().map_err(|_| err("protected-check-failed", "Cannot inspect protected package list"))?;
+            if !meta.is_file() || meta.len() > 65536 { return Err(err("protected-check-failed", "Invalid protected package list")); }
+            let mut data = String::new(); f.read_to_string(&mut data).map_err(|_| err("protected-check-failed", "Invalid protected package list"))?;
+            for line in data.lines() { let line = line.split('#').next().unwrap_or("").trim(); if !line.is_empty() { patterns.push(line.to_string()); } }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err(err("protected-check-failed", "Cannot read protected packages")),
+    }
+    for pattern in patterns {
+        if pattern.len() > 255 || !pattern.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-*?".contains(&b)) { return Err(err("protected-check-failed", "Invalid protected package pattern")); }
+        let re = format!("^{}$", regex::escape(&pattern).replace("\\*", ".*").replace("\\?", "."));
+        let matcher = regex::Regex::new(&re).map_err(|_| err("protected-check-failed", "Invalid protected package pattern"))?;
+        for name in names { if matcher.is_match(name) { return Err(err("protected", &format!("{name} matches protected package rule {pattern}"))); } }
+    }
+    Ok(())
+}
+// Parse transaction table rows only within explicit dnf5 action sections; reject unknown layouts.
+fn replacement_check(r: &dyn Runner, verb: &str, names: &[String], docs: bool) -> Result<(), Error> {
+    let mut a = Vec::new(); if docs { a.push("--setopt=tsflags=".into()); }
+    a.extend(strings(&[verb, "--assumeno", "--"])); a.extend_from_slice(names);
+    let out = dnf(r, &a)?; let output = text(&out.stdout)?;
+    if !out.status.success() && !(out.status.code() == Some(1) && (output.contains("Operation aborted") || output.contains("Is this ok"))) { return Err(err("preview-failed", "Transaction preview failed")); }
+    let mut section = false; let mut saw_table = false;
+    for line in output.lines() {
+        let s = line.trim();
+        if s.starts_with("Installing:") || s.starts_with("Upgrading:") || s.starts_with("Installing dependencies:") || s.starts_with("Upgrading dependencies:") { section = true; saw_table = true; continue; }
+        if section && (s.is_empty() || s.starts_with("Transaction Summary") || s.starts_with("Removing:") || s.starts_with("Replacing:") || s.starts_with("Downgrading:")) { section = false; continue; }
+        if !section {
+            if s.starts_with("Installing") || s.starts_with("Upgrading") { return Err(err("preview-failed", "Unrecognized transaction section")); }
+            continue;
+        }
+        let fields: Vec<_> = s.split_whitespace().collect();
+        if fields.len() < 4 || !sc_helper::valid_names(&[fields[0].to_string()]) { return Err(err("preview-failed", "Unrecognized transaction preview")); }
+        let repo = fields[3];
+        if !repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b)) { return Err(err("preview-failed", "Unrecognized repository in preview")); }
+        if repo.starts_with("avalonos-sc-") {
+            // Refuse any already-installed package with this name, including one whose
+            // original repository is no longer enabled.
+            let installed = call(r, core::RPM, strings(&["-q", "--qf", "%{NAME}\\n", "--", fields[0]]))?;
+            if installed.status.success() {
+                if text(&installed.stdout)?.lines().any(|line| line == fields[0]) { return Err(err("replaces-system-package", &format!("{} from {} would replace an installed package", fields[0], repo))); }
+                return Err(err("preview-failed", "Unexpected installed package query output"));
+            }
+            if installed.status.code() != Some(1) || !text(&installed.stdout)?.contains("is not installed") { return Err(err("preview-failed", "Cannot check installed package")); }
+            let a = strings(&["repoquery", "--repo=fedora", "--repo=updates", "--repo=avalonos", "--qf", "%{name}\\n", "--", fields[0]]);
+            let result = dnf(r, &a)?;
+            if !result.status.success() { return Err(err("preview-failed", "Cannot check system repositories")); }
+            if text(&result.stdout)?.lines().any(|line| line == fields[0]) { return Err(err("replaces-system-package", &format!("{} from {} would replace a system package", fields[0], repo))); }
+        }
+    }
+    if !saw_table && !output.contains("Nothing to do") { return Err(err("preview-failed", "Unrecognized transaction preview")); }
+    Ok(())
+}
+fn installed(r: &dyn Runner, names: &[String]) -> Result<Vec<String>, Error> {
+    let mut before = Vec::new();
+    for name in names {
+        let a = strings(&["-q", "--qf", "%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n", "--", name]);
+        let out = call(r, core::RPM, a)?;
+        if !out.status.success() { return Err(err("command-failed", "Cannot determine installed package versions")); }
+        for line in text(&out.stdout)?.lines() { if !sc_helper::valid_names(&[line.to_string()]) { return Err(err("command-failed", "Invalid installed package version")); } before.push(line.to_string()); }
+    }
+    if before.is_empty() || before.len() > 200 { return Err(err("command-failed", "Missing installed package versions")); }
+    Ok(before)
+}
+fn load_history(root: &Path, id: &str) -> Result<Entry, Error> {
+    if id.is_empty() || id.len() > 40 || !id.bytes().all(|b| b.is_ascii_digit()) { return Err(err("invalid-input", "Invalid history id")); }
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root.join("var/lib/avalonos/software-center/history.jsonl")).map_err(|_| err("history-failed", "Cannot open history"))?;
+    let m = f.metadata().map_err(|_| err("history-failed", "Cannot inspect history"))?;
+    if !m.is_file() || m.uid() != nix::unistd::geteuid().as_raw() || m.nlink() != 1 || m.mode() & 0o077 != 0 || m.len() > LIMIT { return Err(err("history-failed", "Unsafe or oversized history")); }
+    let mut data = String::new(); f.take(LIMIT + 1).read_to_string(&mut data).map_err(|_| err("history-failed", "Cannot read history"))?;
+    if data.len() as u64 > LIMIT { return Err(err("history-failed", "History too large")); }
+    let mut found = None;
+    for line in data.lines() { if let Ok(entry) = serde_json::from_str::<Entry>(line) { if entry.id == id { if found.is_some() { return Err(err("history-failed", "Duplicate history id")); } found = Some(entry); } } }
+    found.ok_or_else(|| err("invalid-input", "History entry not found"))
+}
+pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request) -> Result<serde_json::Value, Error> {
+    let undo = verb == "undo";
+    if undo && (!request.names.is_empty() || request.kind.is_some() || request.with_docs.is_some() || request.history_id.is_none()) || !undo && (request.history_id.is_some() || (verb != "install" && request.with_docs.is_some())) { return Err(err("invalid-input", "Fields do not match verb")); }
+    let (action, names, kind, old_before) = if undo {
+        let entry = load_history(root, request.history_id.as_deref().unwrap_or(""))?;
+        let action = match entry.verb.as_str() { "install" => "remove", "remove" => "install", "update" if entry.kind == "rpm" => "downgrade", _ => return Err(err("invalid-input", "History entry cannot be undone")) };
+        (action.to_string(), entry.names, entry.kind, entry.before)
+    } else { (verb.to_string(), request.names, request.kind.ok_or_else(|| err("invalid-input", "Missing kind"))?, Vec::new()) };
+    if !["install", "remove", "update", "downgrade"].contains(&action.as_str()) || !["rpm", "flatpak"].contains(&kind.as_str()) { return Err(err("invalid-input", "Invalid verb or kind")); }
+    if kind == "rpm" {
+        if !sc_helper::valid_names(&names) { return Err(err("invalid-input", "Invalid package names")); }
+        exact_names(r, &names)?;
+        if action == "remove" { protected(root, &names)?; }
+        if action == "install" || action == "update" { replacement_check(r, if action == "update" { "upgrade" } else { "install" }, &names, request.with_docs.unwrap_or(false))?; }
+        if action == "downgrade" && (old_before.is_empty() || !sc_helper::valid_names(&old_before)) { return Err(err("invalid-input", "Invalid recorded versions")); }
+    } else if !valid_refs(&names) { return Err(err("invalid-input", "Invalid Flatpak references")); }
+    let before = if kind == "rpm" && (action == "remove" || action == "update") { installed(r, &names)? } else { Vec::new() };
+    let out = if kind == "rpm" {
+        let mut a = Vec::new(); if action == "install" && request.with_docs.unwrap_or(false) { a.push("--setopt=tsflags=".into()); }
+        a.push(if action == "update" { "upgrade".into() } else { action.clone() }); a.push("--".into());
+        a.extend_from_slice(if action == "downgrade" { &old_before } else { &names }); dnf(r, &a)?
+    } else {
+        let mut a = strings(&[if action == "remove" { "uninstall" } else { &action }, "--system", "--noninteractive", "--"]); a.extend_from_slice(&names); call(r, core::FLATPAK, a)?
+    };
+    if !out.status.success() { return Err(err("transaction-failed", "Package transaction failed")); }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| err("history-failed", "System clock invalid"))?;
+    let entry = Entry { id: now.as_nanos().to_string(), verb: if undo { "undo".into() } else { verb.into() }, names, kind, time: now.as_secs(), before };
+    core::history_append(root, &serde_json::to_value(&entry).map_err(|_| err("history-failed", "Cannot encode history"))?).map_err(|_| err("history-failed", "Transaction succeeded but history could not be saved"))?;
+    Ok(serde_json::json!({"history_id":entry.id, "message":if undo { WARNING } else { "Transaction completed" }}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::os::unix::process::ExitStatusExt;
+    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, replace: bool, ambiguous: bool }
+    impl Runner for Fake {
+        fn run(&self, prog: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+            self.calls.borrow_mut().push((prog.into(), args.to_vec()));
+            let output = if prog == core::RPM && args.iter().any(|a| a == "%{NAME}\\n") { "demo\n".to_string() }
+            else if prog == core::RPM { "demo-0:1-1.x86_64\n".to_string() }
+            else if args.iter().any(|a| a == "repoquery") {
+                if args.iter().any(|a| a == "--repo=fedora") { if self.replace { "demo\n".into() } else { String::new() } }
+                else if self.ambiguous { "demo\ndemo\n".into() } else { format!("{}\n", args.last().unwrap()) }
+            } else if args.iter().any(|a| a == "--assumeno") {
+                if self.replace { "Installing:\n demo x86_64 1-1 avalonos-sc-test 10k\n\nTransaction Summary\nOperation aborted\n".into() } else { "Nothing to do\n".into() }
+            } else { String::new() };
+            Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: output.into_bytes(), stderr: vec![] })
+        }
+    }
+    fn fake() -> Fake { Fake { calls: RefCell::new(Vec::new()), replace: false, ambiguous: false } }
+    fn root() -> tempfile::TempDir { let d = tempfile::tempdir().unwrap(); fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap(); d }
+    fn request(names: &[&str], kind: &str) -> Request { Request { names: strings(names), kind: Some(kind.into()), with_docs: None, history_id: None } }
+    #[test] fn verbs_and_undo() {
+        let d = root(); let r = fake();
+        let mut req = request(&["demo"], "rpm"); req.with_docs = Some(true);
+        let result = execute(d.path(), &r, "install", req).unwrap();
+        assert!(r.calls.borrow().iter().any(|(_, a)| a.contains(&"--setopt=tsflags=".into()) && !a.contains(&"--assumeno".into())));
+        let id = result["history_id"].as_str().unwrap().to_string();
+        let undo = Request { names: vec![], kind: None, with_docs: None, history_id: Some(id) };
+        assert_eq!(execute(d.path(), &r, "undo", undo).unwrap()["message"], WARNING);
+        let result = execute(d.path(), &r, "update", request(&["demo"], "rpm")).unwrap();
+        let undo = Request { names: vec![], kind: None, with_docs: None, history_id: Some(result["history_id"].as_str().unwrap().into()) };
+        execute(d.path(), &r, "undo", undo).unwrap();
+        assert!(r.calls.borrow().iter().any(|(_, a)| a.contains(&"downgrade".into()) && a.contains(&"demo-0:1-1.x86_64".into())));
+        let removed = execute(d.path(), &r, "remove", request(&["demo"], "rpm")).unwrap();
+        let undo = Request { names: vec![], kind: None, with_docs: None, history_id: Some(removed["history_id"].as_str().unwrap().into()) };
+        execute(d.path(), &r, "undo", undo).unwrap();
+        for verb in ["install", "remove", "update"] { execute(d.path(), &r, verb, request(&["org.example.App/x86_64/stable"], "flatpak")).unwrap(); }
+    }
+    #[test] fn refusals() {
+        let d = root(); let r = fake();
+        assert_eq!(execute(d.path(), &r, "install", request(&["-bad"], "rpm")).unwrap_err().code, "invalid-input");
+        assert_eq!(execute(d.path(), &r, "install", request(&["bad/ref/$"], "flatpak")).unwrap_err().code, "invalid-input");
+        assert_eq!(execute(d.path(), &r, "remove", request(&["kernel-core"], "rpm")).unwrap_err().code, "protected");
+        fs::create_dir_all(d.path().join("etc/dnf/protected.d")).unwrap(); fs::write(d.path().join("etc/dnf/protected.d/local.conf"), "demo*\n").unwrap();
+        assert_eq!(execute(d.path(), &r, "remove", request(&["demo"], "rpm")).unwrap_err().code, "protected");
+        let mut r = fake(); r.ambiguous = true;
+        assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm")).unwrap_err().code, "invalid-input");
+        r.ambiguous = false; r.replace = true;
+        assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm")).unwrap_err().code, "replaces-system-package");
+        assert_eq!(execute(d.path(), &r, "update", request(&["demo"], "rpm")).unwrap_err().code, "replaces-system-package");
+        assert!(serde_json::from_str::<Request>(r#"{"names":[],"extra":1}"#).is_err());
+        assert_eq!(execute(d.path(), &r, "undo", Request { names: vec![], kind: None, with_docs: None, history_id: Some("../x".into()) }).unwrap_err().code, "invalid-input");
+    }
+}
