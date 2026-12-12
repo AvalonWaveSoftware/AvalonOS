@@ -1,6 +1,8 @@
 //! Components for a future registrar. This module is not yet wired to a binary.
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
+use std::sync::mpsc;
 use std::process::{Command, Stdio};
 
 use polkit_agent::{HelperMessage, MAX_FRAME, RequestEvent, RequestState, parse_helper_line, read_helper_line};
@@ -63,19 +65,80 @@ impl HelperRunner for SystemHelper {
         let mut command = Command::new("/usr/lib/polkit-1/polkit-agent-helper-1");
         command.arg(user).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        self.job.start(&mut command)?;
-        let result = (|| {
-            let (mut input, mut output) = {
-                let mut slot = self.job.child.lock().map_err(|_| ())?;
-                let child = slot.as_mut().ok_or(())?;
-                (child.stdin.take().ok_or(())?, child.stdout.take().ok_or(())?)
-            };
-            helper_exchange(&mut input, &mut output, cookie, password)
-        })();
-        if result.is_err() { self.job.cancel(); }
-        let status = self.job.finish();
-        if result.is_ok() && status.is_ok() { Ok(()) } else { Err(()) }
+        run_helper(&self.job, &mut command, cookie, password, Duration::from_secs(30))
     }
+}
+
+// Nonblocking descriptors ensure the worker can always stop even if another
+// process inherited a pipe. The channel also bounds the caller's wait.
+struct DeadlinePipe<T> { pipe: T, job: Arc<Job>, deadline: Instant }
+impl<T> DeadlinePipe<T> {
+    fn ready(&self) -> io::Result<()> {
+        if self.job.cancelled.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "helper deadline or cancellation"))
+        } else { Ok(()) }
+    }
+    fn retry(&self) { std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(5))); }
+}
+impl<T: Read> Read for DeadlinePipe<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            self.ready()?;
+            match self.pipe.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => self.retry(),
+                result => return result,
+            }
+        }
+    }
+}
+impl<T: Write> Write for DeadlinePipe<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            self.ready()?;
+            match self.pipe.write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => self.retry(),
+                result => return result,
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> { self.ready()?; self.pipe.flush() }
+}
+fn nonblocking(fd: &impl AsFd) -> Result<(), ()> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(|_| ())?;
+    fcntl(fd, FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK)).map_err(|_| ())?;
+    Ok(())
+}
+
+fn run_helper(job: &Arc<Job>, command: &mut Command, cookie: &str, password: &str, timeout: Duration) -> Result<(), ()> {
+    let deadline = Instant::now().checked_add(timeout).ok_or(())?;
+    job.start(command)?;
+    let result = (|| {
+        let (input, output) = {
+            let mut slot = job.child.lock().map_err(|_| ())?;
+            let child = slot.as_mut().ok_or(())?;
+            (child.stdin.take().ok_or(())?, child.stdout.take().ok_or(())?)
+        };
+        nonblocking(&input)?;
+        nonblocking(&output)?;
+        let worker_job = job.clone();
+        let cookie = cookie.to_owned();
+        let password = Zeroizing::new(password.to_owned());
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().spawn(move || {
+            let mut input = DeadlinePipe { pipe: input, job: worker_job.clone(), deadline };
+            let mut output = DeadlinePipe { pipe: output, job: worker_job, deadline };
+            let result = helper_exchange(&mut input, &mut output, &cookie, &password);
+            let _ = sender.send(result);
+        }).map_err(|_| ())?;
+        let exchange = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or(Err(()));
+        if exchange.is_err() || Instant::now() >= deadline { job.cancel(); }
+        let joined = worker.join().map_err(|_| ());
+        if exchange.is_err() || joined.is_err() || Instant::now() >= deadline { Err(()) } else { Ok(()) }
+    })();
+    if result.is_err() { job.cancel(); }
+    let status = job.finish(Some(deadline));
+    if result.is_ok() && status.is_ok() { Ok(()) } else { Err(()) }
 }
 
 fn helper_exchange(input: &mut impl Write, output: &mut impl Read, cookie: &str, password: &str) -> Result<(), ()> {
@@ -239,17 +302,37 @@ impl Job {
         *slot = Some(command.spawn().map_err(|_| ())?);
         Ok(())
     }
-    fn finish(&self) -> Result<(), ()> {
+    fn finish(&self, deadline: Option<Instant>) -> Result<(), ()> {
         loop {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                self.cancel();
+                // Take ownership before waiting: cancellation never waits on this lock.
+                let mut child = self.child.lock().map_err(|_| ())?.take().ok_or(())?;
+                let _ = child.kill();
+                let _ = child.wait().map_err(|_| ())?;
+                return Err(());
+            }
             {
                 let mut slot = self.child.lock().map_err(|_| ())?;
                 let child = slot.as_mut().ok_or(())?;
-                if let Some(status) = child.try_wait().map_err(|_| ())? {
-                    *slot = None;
-                    return if status.success() && !self.cancelled.load(Ordering::SeqCst) { Ok(()) } else { Err(()) };
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        *slot = None;
+                        return if status.success() && !self.cancelled.load(Ordering::SeqCst)
+                            && deadline.is_none_or(|end| Instant::now() < end) { Ok(()) } else { Err(()) };
+                    }
+                    Ok(None) => {},
+                    Err(_) => {
+                        let mut child = slot.take().ok_or(())?;
+                        drop(slot);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(());
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_millis(50));
+            let delay = deadline.map_or(Duration::from_millis(50), |end| end.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+            std::thread::sleep(delay);
         }
     }
 }
@@ -282,11 +365,11 @@ fn prompt(job: &Job, message: &str, action_id: &str, names: &[String]) -> Result
     job.start(&mut command)?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut stream = loop {
-        if job.cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline { job.cancel(); let _ = job.finish(); return Err(()); }
+        if job.cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline { job.cancel(); let _ = job.finish(None); return Err(()); }
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => { job.cancel(); let _ = job.finish(); return Err(()); }
+            Err(_) => { job.cancel(); let _ = job.finish(None); return Err(()); }
         }
     };
     *job.stream.lock().map_err(|_| ())? = Some(stream.try_clone().map_err(|_| ())?);
@@ -300,7 +383,7 @@ fn prompt(job: &Job, message: &str, action_id: &str, names: &[String]) -> Result
     })();
     if let Ok(mut slot) = job.stream.lock() { *slot = None; }
     if result.is_err() { job.cancel(); }
-    if job.finish().is_err() { return Err(()); }
+    if job.finish(None).is_err() { return Err(()); }
     result
 }
 
@@ -425,6 +508,71 @@ pub fn run() -> Result<(), ()> {
 mod registrar_integration_tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn helper_command(script: &str) -> Command {
+        let mut command = Command::new("/usr/bin/python3");
+        command.args(["-u", "-c", script]).env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command
+    }
+
+    #[test]
+    fn helper_deadline_kills_and_reaps_a_stalled_child() {
+        let job = Arc::new(Job::default());
+        let runner_job = job.clone();
+        let started = Instant::now();
+        let runner = std::thread::spawn(move || {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("10").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            run_helper(&runner_job, &mut command, "cookie", "secret", Duration::from_millis(250))
+        });
+        let pid = loop {
+            if let Some(pid) = job.child.lock().unwrap().as_ref().map(|c| c.id()) { break pid; }
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(runner.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(job.child.lock().unwrap().is_none());
+        assert_eq!(nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid as i32), Some(nix::sys::wait::WaitPidFlag::WNOHANG)), Err(nix::errno::Errno::ECHILD));
+    }
+
+    #[test]
+    fn helper_success_and_late_output() {
+        let success = "import sys; sys.stdin.readline(); print('PAM_PROMPT_ECHO_OFF Password: ', flush=True); sys.stdin.readline(); print('SUCCESS', flush=True)";
+        let late = "import sys,time; sys.stdin.readline(); time.sleep(1); print('PAM_PROMPT_ECHO_OFF Password: ', flush=True); sys.stdin.readline(); print('SUCCESS', flush=True)";
+        let job = Arc::new(Job::default());
+        assert!(run_helper(&job, &mut helper_command(success), "cookie", "secret", Duration::from_secs(3)).is_ok());
+        let job = Arc::new(Job::default());
+        assert!(run_helper(&job, &mut helper_command(late), "cookie", "secret", Duration::from_millis(200)).is_err());
+        assert!(job.child.lock().unwrap().is_none());
+        let hanging_exit = "import sys,time; sys.stdin.readline(); print('PAM_PROMPT_ECHO_OFF Password: ', flush=True); sys.stdin.readline(); print('SUCCESS', flush=True); time.sleep(10)";
+        let job = Arc::new(Job::default());
+        assert!(run_helper(&job, &mut helper_command(hanging_exit), "cookie", "secret", Duration::from_millis(300)).is_err());
+        assert!(job.child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn cancellation_interrupts_helper_wait() {
+        let job = Arc::new(Job::default());
+        let runner_job = job.clone();
+        let started = Instant::now();
+        let runner = std::thread::spawn(move || {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("10").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            run_helper(&runner_job, &mut command, "cookie", "secret", Duration::from_secs(5))
+        });
+        loop {
+            if job.child.lock().unwrap().is_some() { break; }
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        job.cancel();
+        assert!(runner.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(job.child.lock().unwrap().is_none());
+    }
 
     #[test]
     fn lock_is_exclusive_and_rejects_symlinks() -> Result<(), Box<dyn std::error::Error>> {
