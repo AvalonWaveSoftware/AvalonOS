@@ -34,14 +34,17 @@ ck "helper, polkit action and rule installed by avalonos-cis" 'owners=$(rpm -qf 
 ck "helper mode 0755 root" 'test "$(stat -c %a:%U $H)" = 755:root'
 mkdir -p /run/dbus || exit 1; dbus-daemon --system --fork >/dev/null 2>&1 || exit 1; /usr/lib/polkit-1/polkitd --no-debug >"$WORK/polkitd.log" 2>&1 &
 polkit_has_owner() {
-    dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.PolicyKit1 2>/dev/null | grep -q "boolean true"
+    local out
+    out=$(dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.PolicyKit1 2>/dev/null) || return 1
+    case $out in *"boolean true"*) return 0;; esac
+    return 1
 }
 if ! wait_until --timeout 20 polkit_has_owner || ! pkaction --action-id com.avalonwave.avalonos.email-alerts >/dev/null 2>&1; then
     echo "polkit did not start" >&2
     cat "$WORK/polkitd.log" >&2
     exit 1
 fi
-ck "pkexec maps the helper to the action (pkaction)" 'pkaction --action-id com.avalonwave.avalonos.email-alerts --verbose | grep -q "org.freedesktop.policykit.exec.path -> /usr/libexec/avalonos/email-alerts-helper" && pkaction --action-id com.avalonwave.avalonos.email-alerts --verbose | grep -q "implicit active: *auth_admin$"'
+ck "pkexec maps the helper to the action (pkaction)" 'action=$(pkaction --action-id com.avalonwave.avalonos.email-alerts --verbose) && grep -q "org.freedesktop.policykit.exec.path -> /usr/libexec/avalonos/email-alerts-helper" <<< "$action" && grep -q "implicit active: *auth_admin$" <<< "$action"'
 # ---- test CA and relay certificate (container only) ----
 C=$WORK/ca; mkdir -p "$C" && cd "$C" || exit 1
 openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj "/CN=AvalonOS E2E Test CA (not real)" >/dev/null 2>&1 || exit 1
@@ -66,7 +69,7 @@ sed "s#^JOURNALCTL=.*#JOURNALCTL=$WORK/jshim#; s#^SYSTEMCTL=.*#SYSTEMCTL=$WORK/s
 ck "helper copy differs from the shipped one only in SYSTEMCTL/JOURNALCTL" '[ "$(diff $H $WORK/helper-e2e | grep -c "^[<>]")" = 4 ]'
 HE=$WORK/helper-e2e
 setrelay() { printf 'address=alerts@example.test\nrelay=127.0.0.1\nport=%s\nuser=test\npassword=%s\n' "$1" "${2:-$PW}" | $HE set 2>&1; }
-queue_empty() { postqueue -p | grep -q "Mail queue is empty"; }
+queue_empty() { local out; out=$(postqueue -p) || return 1; grep -q "Mail queue is empty" <<< "$out"; }
 queue_drained() { wait_until queue_empty; }
 auth_received() { grep -qx "test:$PW" "$1/auth.txt"; }
 ck "status before: empty" '[ "$($H status)" = "$(printf "address=\nrelay=\nport=\nuser=\npassword=unset\ntls_mode=\ntls_pin=\ntls_ca=unset")" ]'
@@ -150,11 +153,11 @@ ck "helper set restores verify after the experiment" 'postconf -h smtp_tls_secur
 echo "=== CASE 6: cis-apply"
 postconf -e "smtp_tls_security_level = may" "smtp_sasl_tls_security_options = noplaintext"
 /usr/libexec/avalonos/cis-apply > $WORK/cis.out 2>&1; echo "cis-apply rc=$?"; grep -i postfix $WORK/cis.out | sed 's/^/  cis: /'
-ck "cis-apply keeps relayhost [127.0.0.1]:2525, SASL maps, loopback-only" 'postconf -n | grep -qx "relayhost = \[127.0.0.1\]:2525" && postconf -n | grep -q "^smtp_sasl_password_maps" && postconf -h inet_interfaces | grep -qx loopback-only && postconf -h mynetworks_style | grep -qx host'
+ck "cis-apply keeps relayhost [127.0.0.1]:2525, SASL maps, loopback-only" 'n=$(postconf -n) && grep -qx "relayhost = \[127.0.0.1\]:2525" <<< "$n" && grep -q "^smtp_sasl_password_maps" <<< "$n" && postconf -h inet_interfaces | grep -qx loopback-only && postconf -h mynetworks_style | grep -qx host'
 ck "cis-apply forces verify and noanonymous options back (repairs 'may'/noplaintext)" 'postconf -h smtp_tls_security_level | grep -qx verify && postconf -h smtp_sasl_security_options | grep -qx noanonymous && postconf -h smtp_sasl_tls_security_options | grep -qx noanonymous'
 postconf -e "relayhost = [evil.example.test]:25"; /usr/libexec/avalonos/cis-apply >/dev/null 2>&1
-ck "cis-apply removes a relayhost it does not manage" '! postconf -n | grep -q "^relayhost"'
-ck "P-L44: dropping the relay also unset the SASL keys and wrappermode and removed the sasl map; verified floor stays" '! postconf -n | grep -Eq "^(smtp_sasl|smtp_tls_wrappermode)" && postconf -h smtp_tls_security_level | grep -qx verify && [ ! -e /etc/postfix/sasl_passwd ] && [ ! -e /etc/postfix/sasl_passwd.db ]'
+ck "cis-apply removes a relayhost it does not manage" 'n=$(postconf -n) && ! grep -q "^relayhost" <<< "$n"'
+ck "P-L44: dropping the relay also unset the SASL keys and wrappermode and removed the sasl map; verified floor stays" 'n=$(postconf -n) && ! grep -Eq "^(smtp_sasl|smtp_tls_wrappermode)" <<< "$n" && postconf -h smtp_tls_security_level | grep -qx verify && [ ! -e /etc/postfix/sasl_passwd ] && [ ! -e /etc/postfix/sasl_passwd.db ]'
 setrelay 2526 >/dev/null
 ck "auditd still mails root" 'grep -qx "action_mail_acct = root" /etc/audit/auditd.conf'
 
@@ -164,21 +167,21 @@ ck "oversize input is refused" 'out=$(head -c 100000 /dev/zero | tr "\0" a | $H 
 ck "no txn directory left behind" '[ ! -e /etc/avalonos/.txn ]'
 ck "main.cf unchanged by the refused inputs (still relay 2526)" 'postconf -h relayhost | grep -qx "\[127.0.0.1\]:2526"'
 # Leak scan: the fake password only in sasl_passwd(+map); not in logs/outputs
-ck "password not in maillog, main.cf, aliases, state, /tmp outputs, /var/log" '! grep -rlF "$PW" /var/log /etc/postfix/main.cf /etc/aliases /etc/avalonos $WORK/cis.out $WORK/ck.out 2>/dev/null | grep -q .'
+ck "password not in maillog, main.cf, aliases, state, /tmp outputs, /var/log" 'matches=$(grep -rlF "$PW" /var/log /etc/postfix/main.cf /etc/aliases /etc/avalonos $WORK/cis.out $WORK/ck.out 2>/dev/null); rc=$?; [ "$rc" -eq 1 ]'
 ck "password files: only sasl_passwd and its map under /etc" '[ "$(grep -rlF "$PW" /etc 2>/dev/null | sort | tr "\n" " ")" = "$(ls /etc/postfix/sasl_passwd /etc/postfix/sasl_passwd.* | sort | tr "\n" " ")" ]'
-ck "no stray password staging files in /tmp or /etc" '! grep -rlF "$PW" /tmp --exclude-dir=relay-plain --exclude-dir=relay-starttls --exclude-dir=relay-implicit --exclude-dir=relay-self --exclude=ck.out 2>/dev/null | grep -q . && ! ls /etc/postfix/.sasl_passwd.* /etc/avalonos/.email-alerts.* /etc/aliases.?????? 2>/dev/null | grep -q .'
-c=$($HE clear); ck "clear -> ok and back to local root (no relay, SASL keys; no map files); the verified floor STAYS" '[ "$c" = ok ] && ! postconf -n | grep -Eq "^(relayhost|smtp_sasl|smtp_tls_wrappermode)" && postconf -h smtp_tls_security_level | grep -qx verify && ! postalias -q root $(postconf -h alias_maps | cut -d, -f1) >/dev/null && [ ! -e /etc/postfix/sasl_passwd ]'
+ck "no stray password staging files in /tmp or /etc" 'matches=$(grep -rlF "$PW" /tmp --exclude-dir=relay-plain --exclude-dir=relay-starttls --exclude-dir=relay-implicit --exclude-dir=relay-self --exclude=ck.out 2>/dev/null); rc=$?; [ "$rc" -eq 1 ] && listing=$(ls /etc/postfix/.sasl_passwd.* /etc/avalonos/.email-alerts.* /etc/aliases.?????? 2>/dev/null); [ -z "$listing" ]'
+c=$($HE clear); ck "clear -> ok and back to local root (no relay, SASL keys; no map files); the verified floor STAYS" '[ "$c" = ok ] && n=$(postconf -n) && ! grep -Eq "^(relayhost|smtp_sasl|smtp_tls_wrappermode)" <<< "$n" && postconf -h smtp_tls_security_level | grep -qx verify && ! postalias -q root $(postconf -h alias_maps | cut -d, -f1) >/dev/null && [ ! -e /etc/postfix/sasl_passwd ]'
 ck "non-root set is refused" 'out=$(printf "address=alerts@example.test\n" | setpriv --reuid=65534 --regid=65534 --clear-groups $H set 2>&1); [ "$out" = failed ]'
 
 echo "=== CASE 8: no relay (P-M9), TLS policy overrides (P-L43), cis-apply floor"
 postconf -e "myhostname = mail.avalonos.example.test" "mydestination = mail.avalonos.example.test, localhost"
 o=$(printf 'address=alerts@example.test\nrelay=\nport=587\n' | $HE set 2>&1); rc=$?
-ck "no relay + address that is not on this machine -> invalid: relay (rc 2), nothing changed" '[ "$o" = "invalid: relay" ] && [ $rc -eq 2 ] && ! postconf -n | grep -q "^relayhost"'
+ck "no relay + address that is not on this machine -> invalid: relay (rc 2), nothing changed" '[ "$o" = "invalid: relay" ] && [ $rc -eq 2 ] && n=$(postconf -n) && ! grep -q "^relayhost" <<< "$n"'
 o=$(printf 'address=alerts@mail.avalonos.example.test\nrelay=\nport=587\n' | $HE set 2>&1)
-ck "no relay + address on this machine (mydestination) -> ok; verified floor set, no relayhost, no SASL" '[ "$o" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && ! postconf -n | grep -Eq "^(relayhost|smtp_sasl|smtp_tls_wrappermode)" && [ ! -e /etc/postfix/sasl_passwd ]'
-ck "postconf shows no may/none TLS level anywhere (main.cf)" '! postconf -n | grep -Eq "^smtp_tls_security_level = (may|none|dane)"'
+ck "no relay + address on this machine (mydestination) -> ok; verified floor set, no relayhost, no SASL" '[ "$o" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && n=$(postconf -n) && ! grep -Eq "^(relayhost|smtp_sasl|smtp_tls_wrappermode)" <<< "$n" && [ ! -e /etc/postfix/sasl_passwd ]'
+ck "postconf shows no may/none TLS level anywhere (main.cf)" 'n=$(postconf -n) && ! grep -Eq "^smtp_tls_security_level = (may|none|dane)" <<< "$n"'
 postconf -e "smtp_tls_security_level = may"; /usr/libexec/avalonos/cis-apply >/dev/null 2>&1
-ck "cis-apply with no relay: repairs may to verify (floor)" 'postconf -h smtp_tls_security_level | grep -qx verify && ! postconf -n | grep -q "^relayhost"'
+ck "cis-apply with no relay: repairs may to verify (floor)" 'postconf -h smtp_tls_security_level | grep -qx verify && n=$(postconf -n) && ! grep -q "^relayhost" <<< "$n"'
 ck "check-policy: ok when clean" '[ "$($H check-policy)" = ok ]'
 postconf -e "smtp_tls_policy_maps = hash:/etc/postfix/tls_policy"
 o=$(printf 'address=alerts@mail.avalonos.example.test\nrelay=\nport=587\n' | $HE set 2>&1)
@@ -201,12 +204,12 @@ SELFPIN=$(openssl x509 -in $C/self.pem -noout -fingerprint -sha256 | sed 's/^.*=
 echo "  self-signed relay fingerprint: $SELFPIN"
 reset_auth "$RT" || exit 1; : > "$RT/tls.txt"
 o=$(setself ""); postfix reload >/dev/null 2>&1 || exit 1
-ck "public (default) set ok; main.cf has verify + system bundle + hostname, no fingerprint keys" '[ "$o" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && postconf -h smtp_tls_CAfile | grep -qx /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem && postconf -h smtp_tls_verify_cert_match | grep -qx hostname && ! postconf -n | grep -q "^smtp_tls_fingerprint"'
+ck "public (default) set ok; main.cf has verify + system bundle + hostname, no fingerprint keys" '[ "$o" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && postconf -h smtp_tls_CAfile | grep -qx /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem && postconf -h smtp_tls_verify_cert_match | grep -qx hostname && n=$(postconf -n) && ! grep -q "^smtp_tls_fingerprint" <<< "$n"'
 t=$($HE test 2>&1)
 ck "self-signed relay with the public CA mode -> 'failed: cert' (not ok, not 'failed: tls')" '[ "$t" = "failed: cert" ]'
 ck "no login reached the self-signed relay (verification failed before AUTH); queue is empty" 'queue_drained && [ ! -e $RT/auth.txt ] && [ ! -e $RT/auth-clear.txt ]'
 grep -E 'certificate|Untrusted|not trusted|verif' /var/log/maillog | tail -3 | sed 's/^/  maillog: /'
-ck "the failed verification did not relax anything: level is still verify, never encrypt/may" 'postconf -h smtp_tls_security_level | grep -qx verify && ! postconf -n | grep -Eq "^smtp_tls_security_level = (encrypt|may|none)"'
+ck "the failed verification did not relax anything: level is still verify, never encrypt/may" 'postconf -h smtp_tls_security_level | grep -qx verify && n=$(postconf -n) && ! grep -Eq "^smtp_tls_security_level = (encrypt|may|none)" <<< "$n"'
 # pin: wrong, then right
 if [ "${SELFPIN:0:2}" = FF ]; then WRONG="00${SELFPIN:2}"; else WRONG="FF${SELFPIN:2}"; fi
 reset_auth "$RT" || exit 1
@@ -226,7 +229,7 @@ ck "cis-apply repairs a hand-edited encrypt level back to the pin mode" 'postcon
 # ca: wrong CA, then the relay's own certificate as the CA
 reset_auth "$RT" || exit 1
 o=$(setself $'tls_mode=ca\ntls_ca='"$(base64 -w0 $C/other.pem)"$'\n'); postfix reload >/dev/null 2>&1 || exit 1
-ck "ca mode set ok: verify + /etc/postfix/avalonos-relay-ca.pem (0644 root)" '[ "$o" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && postconf -h smtp_tls_CAfile | grep -qx /etc/postfix/avalonos-relay-ca.pem && [ "$(stat -c %a:%U /etc/postfix/avalonos-relay-ca.pem)" = 644:root ] && ! postconf -n | grep -q "^smtp_tls_fingerprint"'
+ck "ca mode set ok: verify + /etc/postfix/avalonos-relay-ca.pem (0644 root)" '[ "$o" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && postconf -h smtp_tls_CAfile | grep -qx /etc/postfix/avalonos-relay-ca.pem && [ "$(stat -c %a:%U /etc/postfix/avalonos-relay-ca.pem)" = 644:root ] && n=$(postconf -n) && ! grep -q "^smtp_tls_fingerprint" <<< "$n"'
 t=$($HE test 2>&1)
 ck "a CA that did not sign the relay certificate -> 'failed: cert'" '[ "$t" = "failed: cert" ] && queue_drained && [ ! -e $RT/auth.txt ] && [ ! -e $RT/auth-clear.txt ]'
 reset_auth "$RT" || exit 1
@@ -245,7 +248,7 @@ ck "back to public mode on the system-trusted relay (:2526): ok, the custom CA f
 postconf -e "smtp_tls_security_level = may"; echo "  (cis-apply drops an unmanaged relay with a ca/pin leftover)"
 postconf -e "relayhost = [evil.example.test]:25" "smtp_tls_fingerprint_digest = sha256" "smtp_tls_fingerprint_cert_match = $SELFPIN"; cp $C/self.pem /etc/postfix/avalonos-relay-ca.pem
 /usr/libexec/avalonos/cis-apply >/dev/null 2>&1
-ck "cis-apply drop: relay, fingerprint keys and the custom CA gone; public verified mode set" '! postconf -n | grep -Eq "^(relayhost|smtp_tls_fingerprint|smtp_sasl)" && [ ! -e /etc/postfix/avalonos-relay-ca.pem ] && postconf -h smtp_tls_security_level | grep -qx verify'
+ck "cis-apply drop: relay, fingerprint keys and the custom CA gone; public verified mode set" 'n=$(postconf -n) && ! grep -Eq "^(relayhost|smtp_tls_fingerprint|smtp_sasl)" <<< "$n" && [ ! -e /etc/postfix/avalonos-relay-ca.pem ] && postconf -h smtp_tls_security_level | grep -qx verify'
 c=$($HE clear); ck "final clear: ok, verified floor stays, no CA file" '[ "$c" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && [ ! -e /etc/postfix/avalonos-relay-ca.pem ]'
 
 postfix stop >/dev/null 2>&1
