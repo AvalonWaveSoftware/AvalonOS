@@ -21,8 +21,75 @@ impl Wrapper {
         Self::Docs => ["docs-restore", "docs-undo", "docs-default", "docs-state", "repair-dnf-config"].contains(&verb),
         Self::UpdateAll => ["update-all", "update-all-plan"].contains(&verb),
         Self::Source => ["repo-list", "repo-add", "repo-edit", "repo-remove", "repo-enable", "repo-disable", "repo-undo", "remote-list", "remote-add", "remote-remove", "flathub-readd"].contains(&verb),
-        Self::CoreSource => ["core-source-enable", "core-source-disable"].contains(&verb),
+        Self::CoreSource => ["core-on", "core-off"].contains(&verb),
     } }
+}
+#[cfg(test)]
+mod verb_tests {
+    use super::Wrapper;
+
+    // Only collect a literal immediately following the wrapper argument. Dynamic
+    // expressions and wrapper references in unrelated tests are not literals.
+    fn literals<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
+        let marker = format!("Wrapper::{name}");
+        source.match_indices(&marker).filter_map(|(pos, _)| {
+            let tail = &source[pos + marker.len()..];
+            let after_comma = tail.trim_start().strip_prefix(',')?;
+            let before_literal = after_comma.trim_start();
+            let offset = tail.len() - before_literal.len();
+            if offset > 20 { return None; }
+            let quoted = before_literal.strip_prefix('"')?;
+            let end = quoted.find('"')?;
+            Some(&quoted[..end])
+        }).collect()
+    }
+
+    #[test]
+    fn core_helper_accept_check_matches_client() {
+        let helper = include_str!("../../sc-helper/src/bin/sc-core-source.rs");
+        let check = helper.lines().find(|line| line.contains("matches!(args[1].as_str()"))
+            .expect("core helper must check its verb");
+        assert!(check.contains("\"core-on\""));
+        assert!(check.contains("\"core-off\""));
+        assert!(!helper.contains("\"core-source-enable\""));
+        assert!(!helper.contains("\"core-source-disable\""));
+    }
+
+    #[test]
+    fn gui_literal_verbs_are_accepted() {
+        let sources = include_str!("ui/tab_sources.rs");
+        let files = [include_str!("ui/tab_installed.rs"), include_str!("ui/review.rs"),
+            include_str!("ui/docs_dialog.rs"), include_str!("ui/settings.rs"),
+            include_str!("ui/update_all.rs"), sources];
+        for (name, wrapper) in [("CoreSource", Wrapper::CoreSource), ("Source", Wrapper::Source),
+            ("Apps", Wrapper::Apps), ("Docs", Wrapper::Docs), ("UpdateAll", Wrapper::UpdateAll)] {
+            let mut count = 0;
+            for file in files {
+                for verb in literals(file, name) {
+                    count += 1;
+                    assert!(wrapper.accepts(verb), "{name} rejects GUI verb {verb}");
+                }
+            }
+            assert!(count > 0, "no GUI literals found for {name}");
+        }
+        assert_eq!(literals(sources, "CoreSource"), ["core-off", "core-on"]);
+        assert!(!literals(sources, "Source").is_empty());
+    }
+
+    #[test]
+    fn extractor_ignores_expressions_and_distant_literals() {
+        let input = "Wrapper::Source, \"repo-edit\"; Wrapper::Source, verb, json!({\"name\": 1}); \
+            Wrapper::Source, if enabled { \"repo-enable\" }; Wrapper::Source,                     \"too-far\"";
+        assert_eq!(literals(input, "Source"), ["repo-edit"]);
+    }
+
+    #[test]
+    fn core_source_accepts_only_current_verbs() {
+        for verb in ["core-on", "core-off"] { assert!(Wrapper::CoreSource.accepts(verb)); }
+        for verb in ["", "core-source-enable", "core-source-disable", "core", "core-ON", "core-on ", "repo-enable"] {
+            assert!(!Wrapper::CoreSource.accepts(verb), "unexpectedly accepted {verb}");
+        }
+    }
 }
 #[derive(Debug)]
 pub struct HelperOutcome { pub progress: Vec<Value>, pub result: Value, pub success: bool }
