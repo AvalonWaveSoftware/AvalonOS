@@ -10,7 +10,16 @@
 set -u
 umask 077
 WORK=$(mktemp -d /tmp/avalonos-e2e.XXXXXXXX) || exit 1
-trap 'rm -rf -- "$WORK"' EXIT
+pids=()
+cleanup() {
+    local pid
+    # Stop all children before removing their working files; wait to reap them.
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || :; done
+    postfix stop >/dev/null 2>&1 || :
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || :; done
+    rm -rf -- "$WORK"
+}
+trap cleanup EXIT
 pass=0; fail=0
 wait_until() {
     local n limit=15
@@ -23,7 +32,61 @@ wait_until() {
 }
 relays_ready() { [ -f "$RP/ready" ] && [ -f "$RS/ready" ] && [ -f "$RI/ready" ] && [ -f "$RT/ready" ]; }
 reset_auth() { rm -f -- "$1/auth.txt" "$1/auth-clear.txt"; }
-ck(){ if eval "$2" >$WORK/ck.out 2>&1; then echo "PASS: $1"; pass=$((pass+1)); else echo "FAIL: $1"; sed 's/^/    /' $WORK/ck.out | head -12; fail=$((fail+1)); fi; }
+# Diagnostics never dump relay credential files and redact the fake password.
+diag_lines() {
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ -n "${PW:-}" ]; then line=${line//"$PW"/<redacted>}; fi
+        printf '    %s\n' "$line"
+    done
+}
+diag_relay() {
+    local name=$1 dir=$2 file name_file size match result=""
+    for name_file in auth.txt auth-clear.txt ready; do
+        file=$dir/$name_file
+        if [ -f "$file" ]; then
+            size=$(wc -c < "$file" 2>/dev/null | tr -d "[:space:]") || size=unknown
+            match=
+            if [ "$name_file" != ready ]; then
+                if grep -qxF "test:$PW" "$file" 2>/dev/null; then match=match; else match=no-match; fi
+                match=,${match}
+            fi
+            result+=" $name_file=present(${size}B${match})"
+        else
+            result+=" $name_file=absent"
+        fi
+    done
+    printf '%s:%s\n' "$name" "$result"
+}
+ck() {
+    local var value
+    if eval "$2" >"$WORK/ck.out" 2>&1; then
+        echo "PASS: $1"; pass=$((pass+1))
+    else
+        echo "FAIL: $1"
+        {
+            head -3 "$WORK/ck.out"
+            for var in t t5 o; do
+                if [ "${!var+x}" ]; then value=${!var}; printf '%s=%s\n' "$var" "${value//$'\n'/ }"; fi
+            done
+            printf 'postconf -n (tls|relayhost|sasl): '
+            postconf -n 2>/dev/null | grep -E 'tls|relayhost|sasl' | awk 'BEGIN {sep=""} {printf "%s%s", sep, $0; sep=" | "} END {print ""}'
+            echo 'maillog (last 25):'
+            tail -25 /var/log/maillog 2>/dev/null || :
+            if [ -n "${RP:-}" ]; then
+                diag_relay plain "$RP"; diag_relay starttls "$RS"
+                diag_relay implicit "$RI"; diag_relay self "$RT"
+            fi
+            printf 'postqueue -p (first 20): '
+            postqueue -p 2>/dev/null | head -20 | awk 'BEGIN {sep=""} {printf "%s%s", sep, $0; sep=" | "} END {print ""}'
+            if command -v ps >/dev/null 2>&1; then
+                printf 'smtp processes (pid, start, command): '
+                ps -eo pid,lstart,cmd 2>/dev/null | grep '[s]mtp ' | awk 'BEGIN {sep=""} {printf "%s%s", sep, $0; sep=" | "} END {if (sep == "") print "none"; else print ""}'
+            fi
+        } | diag_lines
+        fail=$((fail+1))
+    fi
+}
 PW=not-a-real-password
 H=/usr/libexec/avalonos/email-alerts-helper
 RP=$WORK/relay-plain; RS=$WORK/relay-starttls; RI=$WORK/relay-implicit; RT=$WORK/relay-self; mkdir -p "$RP" "$RS" "$RI" "$RT" || exit 1
@@ -36,6 +99,7 @@ mkdir -p /run/dbus && chmod 0755 /run/dbus || exit 1
 # Service sockets and files must be accessible after daemons drop privileges.
 ( umask 022; dbus-daemon --system --fork >/dev/null 2>&1 ) || exit 1
 ( umask 022; exec /usr/lib/polkit-1/polkitd --no-debug >"$WORK/polkitd.log" 2>&1 ) &
+pids+=("$!")
 polkit_has_owner() {
     local out
     out=$(dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.PolicyKit1 2>/dev/null) || return 1
@@ -63,7 +127,10 @@ postconf -e "maillog_file = /var/log/maillog" "myhostname = avalonos-e2e.example
 ( umask 022; newaliases ) || exit 1; ( umask 022; postfix start >/dev/null 2>&1 ) || exit 1
 wait_until postfix status >/dev/null 2>&1 || { echo "postfix did not start" >&2; exit 1; }
 ck "postfix starts and is loopback-only" 'postfix status && postconf -h inet_interfaces | grep -qx loopback-only'
-python3 /e2e/fake-smtp.py 2525 $RP plain & python3 /e2e/fake-smtp.py 2526 $RS starttls $C/relay.pem $C/relay.key & python3 /e2e/fake-smtp.py 465 $RI implicit $C/relay.pem $C/relay.key & python3 /e2e/fake-smtp.py 2527 $RT starttls $C/self.pem $C/self.key &
+python3 /e2e/fake-smtp.py 2525 "$RP" plain & pids+=("$!")
+python3 /e2e/fake-smtp.py 2526 "$RS" starttls "$C/relay.pem" "$C/relay.key" & pids+=("$!")
+python3 /e2e/fake-smtp.py 465 "$RI" implicit "$C/relay.pem" "$C/relay.key" & pids+=("$!")
+python3 /e2e/fake-smtp.py 2527 "$RT" starttls "$C/self.pem" "$C/self.key" & pids+=("$!")
 ck "four fake relays are up" 'wait_until relays_ready'
 # No systemd PID 1 in a container: run a copy of the shipped helper whose only
 # change is SYSTEMCTL -> "postfix reload" and JOURNALCTL -> postfix's maillog_file.
