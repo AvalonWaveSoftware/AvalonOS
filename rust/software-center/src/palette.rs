@@ -15,7 +15,7 @@ pub fn load_palette(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut data = String::new();
     file.take(262_148).read_to_string(&mut data).map_err(|e| format!("cannot read {display}: {e}"))?;
     if data.chars().count() > 65536 { return Err(format!("{display} is too large")); }
-    let re = Regex::new(r"^(AVALONOS_[A-Z0-9_]+)=(#[0-9A-Fa-f]{6})\s*$").expect("static regex");
+    let re = Regex::new(r"^(AVALONOS_[A-Z0-9_]+)=(#[0-9A-Fa-f]{6})\s*$").map_err(|e| format!("cannot compile palette pattern: {e}"))?;
     let mut out = BTreeMap::new();
     for (n, raw) in data.lines().enumerate() {
         let line = raw.trim();

@@ -1,5 +1,11 @@
 //! Primary tab navigation and the interface implemented by each view.
 #[path = "tab_sources.rs"] pub mod tab_sources;
+#[path = "tab_installed.rs"] pub mod tab_installed;
+#[path = "tab_categories.rs"] pub mod tab_categories;
+#[path = "docs_dialog.rs"] pub mod docs_dialog;
+#[path = "update_all.rs"] pub mod update_all;
+#[path = "history.rs"] pub mod history;
+#[path = "settings.rs"] pub mod settings;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, style::Color};
 use super::{hints, App, Effect, Event};
@@ -65,6 +71,19 @@ impl TabView for UpdatesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registered_views_implement_tab_view() {
+        fn check<T: TabView>() {}
+        check::<tab_browse::BrowseView>();
+        check::<tab_search::SearchView>();
+        check::<tab_installed::InstalledView>();
+        check::<tab_categories::CategoriesView>();
+        check::<UpdatesView>();
+        check::<tab_sources::SourcesView>();
+        check::<update_all::UpdateAll>();
+        check::<history::History>();
+        check::<settings::Settings>();
+    }
     #[test]
     fn switches_in_both_directions_and_wraps() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);

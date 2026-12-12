@@ -19,10 +19,12 @@ fn shipped_polkit_rule_and_dropin_match_reference() {
         assert!(text.contains(expected), "missing {expected}");
     }
     let spec = fs::read_to_string(root().join("packaging/rpm/avalonos.spec")).unwrap();
-    let package = spec.split("%package update-center").nth(1).unwrap().split("%description update-center").next().unwrap();
+    let package = spec.split("%package software-center\n").nth(1).expect("software-center package").split("%description software-center\n").next().expect("software-center description");
     assert!(!package.contains("dnf5daemon-server-polkit"));
-    let files = spec.split("%files update-center").nth(1).unwrap().split("%changelog").next().unwrap();
-    assert!(files.contains("dnf5/libdnf.conf.d/50-avalonos-update-center.conf"));
+    let files = spec.split("%files software-center\n").nth(1).expect("software-center file list").split("\n%if ").next().expect("end of file list");
+    for shipped in ["polkit-1/rules.d/50-avalonos-update-center.rules", "polkit-1/rules.d/50-avalonos-update-center-stop.rules", "dnf5/libdnf.conf.d/50-avalonos-update-center.conf"] {
+        assert!(files.contains(shipped), "missing shipped file {shipped}");
+    }
 }
 #[test]
 fn daemon_options_never_allow_signature_overrides() {
