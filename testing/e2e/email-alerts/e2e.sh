@@ -32,7 +32,10 @@ rpm -q postfix cyrus-sasl-plain avalonos-cis polkit openssl
 NVR=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' avalonos-cis) || exit 1
 ck "helper, polkit action and rule installed by avalonos-cis" 'owners=$(rpm -qf --qf "%{NAME}-%{VERSION}-%{RELEASE}\n" "$H" /usr/share/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy /usr/share/polkit-1/rules.d/50-avalonos-email-alerts.rules) && [ "$owners" = "$(printf "%s\n%s\n%s" "$NVR" "$NVR" "$NVR")" ]' 
 ck "helper mode 0755 root" 'test "$(stat -c %a:%U $H)" = 755:root'
-mkdir -p /run/dbus || exit 1; dbus-daemon --system --fork >/dev/null 2>&1 || exit 1; /usr/lib/polkit-1/polkitd --no-debug >"$WORK/polkitd.log" 2>&1 &
+mkdir -p /run/dbus && chmod 0755 /run/dbus || exit 1
+# Service sockets and files must be accessible after daemons drop privileges.
+( umask 022; dbus-daemon --system --fork >/dev/null 2>&1 ) || exit 1
+( umask 022; exec /usr/lib/polkit-1/polkitd --no-debug >"$WORK/polkitd.log" 2>&1 ) &
 polkit_has_owner() {
     local out
     out=$(dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.PolicyKit1 2>/dev/null) || return 1
@@ -53,18 +56,18 @@ printf 'subjectAltName=IP:127.0.0.1,DNS:smtp.example.test\n' > san.ext
 openssl x509 -req -in relay.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out relay.pem -days 2 -extfile san.ext >/dev/null 2>&1 || exit 1
 openssl req -x509 -newkey rsa:2048 -nodes -keyout self.key -out self.pem -days 2 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:smtp.example.test" >/dev/null 2>&1 || exit 1
 openssl req -x509 -newkey rsa:2048 -nodes -keyout other.key -out other.pem -days 2 -subj "/CN=Other Fake CA (not real)" >/dev/null 2>&1 || exit 1
-cp ca.pem /etc/pki/ca-trust/source/anchors/avalonos-e2e-test-ca.pem && update-ca-trust extract || exit 1; cd / || exit 1
+cp ca.pem /etc/pki/ca-trust/source/anchors/avalonos-e2e-test-ca.pem && chmod 0644 /etc/pki/ca-trust/source/anchors/avalonos-e2e-test-ca.pem && ( umask 022; update-ca-trust extract ) || exit 1; cd / || exit 1
 ck "the self-signed relay certificate is NOT trusted by the system store" '! openssl verify -CApath /etc/pki/tls/certs $C/self.pem 2>&1 | grep -q ": OK"'
 ck "test CA is trusted inside this container only (relay cert verifies against the system store)" 'openssl verify -CApath /etc/pki/tls/certs $C/relay.pem | grep -q ": OK"'
 postconf -e "maillog_file = /var/log/maillog" "myhostname = avalonos-e2e.example.test" "smtp_tls_loglevel = 1" || exit 1
-newaliases || exit 1; postfix start >/dev/null 2>&1 || exit 1
+( umask 022; newaliases ) || exit 1; ( umask 022; postfix start >/dev/null 2>&1 ) || exit 1
 wait_until postfix status >/dev/null 2>&1 || { echo "postfix did not start" >&2; exit 1; }
 ck "postfix starts and is loopback-only" 'postfix status && postconf -h inet_interfaces | grep -qx loopback-only'
 python3 /e2e/fake-smtp.py 2525 $RP plain & python3 /e2e/fake-smtp.py 2526 $RS starttls $C/relay.pem $C/relay.key & python3 /e2e/fake-smtp.py 465 $RI implicit $C/relay.pem $C/relay.key & python3 /e2e/fake-smtp.py 2527 $RT starttls $C/self.pem $C/self.key &
 ck "four fake relays are up" 'wait_until relays_ready'
 # No systemd PID 1 in a container: run a copy of the shipped helper whose only
 # change is SYSTEMCTL -> "postfix reload" and JOURNALCTL -> postfix's maillog_file.
-printf '#!/bin/sh\nsed -E "s/^.*postfix\\/[a-z]+\\[[0-9]+\\]: //" /var/log/maillog\n' > $WORK/jshim; printf '#!/bin/sh\npostfix reload >/dev/null 2>&1 || postfix start >/dev/null 2>&1\n' > $WORK/sshim; chmod 755 $WORK/jshim $WORK/sshim || exit 1
+printf '#!/bin/sh\nsed -E "s/^.*postfix\\/[a-z]+\\[[0-9]+\\]: //" /var/log/maillog\n' > $WORK/jshim; printf '#!/bin/sh\numask 022\npostfix reload >/dev/null 2>&1 || postfix start >/dev/null 2>&1\n' > $WORK/sshim; chmod 755 $WORK/jshim $WORK/sshim || exit 1
 sed "s#^JOURNALCTL=.*#JOURNALCTL=$WORK/jshim#; s#^SYSTEMCTL=.*#SYSTEMCTL=$WORK/sshim#" $H > $WORK/helper-e2e; chmod 755 $WORK/helper-e2e || exit 1
 ck "helper copy differs from the shipped one only in SYSTEMCTL/JOURNALCTL" '[ "$(diff $H $WORK/helper-e2e | grep -c "^[<>]")" = 4 ]'
 HE=$WORK/helper-e2e
@@ -140,7 +143,7 @@ ck "helper repairs may and sends no clear AUTH" '[ "$rc5" -ne 0 ] && { [ "$t5" =
 postconf -e "smtp_tls_security_level = may" || exit 1
 # Stop and start so no smtp(8) process can retain the prior verified policy.
 postfix stop >/dev/null 2>&1 || exit 1
-postfix start >/dev/null 2>&1 || exit 1
+( umask 022; postfix start >/dev/null 2>&1 ) || exit 1
 wait_until postfix status >/dev/null 2>&1 || exit 1
 reset_auth "$RP" || exit 1
 printf 'To: root\nSubject: E2E plaintext negative control\n\nFake credentials only.\n' | /usr/sbin/sendmail -i root || exit 1
@@ -246,7 +249,7 @@ ck "a CA with two certificates / garbage / expired is refused by the real openss
 o=$(setrelay 2526); postfix reload >/dev/null 2>&1 || exit 1
 ck "back to public mode on the system-trusted relay (:2526): ok, the custom CA file is removed" 't=$($HE test 2>&1); [ "$o" = ok ] && [ "$t" = ok ] && [ ! -e /etc/postfix/avalonos-relay-ca.pem ] && postconf -h smtp_tls_CAfile | grep -qx /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem'
 postconf -e "smtp_tls_security_level = may"; echo "  (cis-apply drops an unmanaged relay with a ca/pin leftover)"
-postconf -e "relayhost = [evil.example.test]:25" "smtp_tls_fingerprint_digest = sha256" "smtp_tls_fingerprint_cert_match = $SELFPIN"; cp $C/self.pem /etc/postfix/avalonos-relay-ca.pem
+postconf -e "relayhost = [evil.example.test]:25" "smtp_tls_fingerprint_digest = sha256" "smtp_tls_fingerprint_cert_match = $SELFPIN"; cp $C/self.pem /etc/postfix/avalonos-relay-ca.pem && chmod 0644 /etc/postfix/avalonos-relay-ca.pem || exit 1
 /usr/libexec/avalonos/cis-apply >/dev/null 2>&1
 ck "cis-apply drop: relay, fingerprint keys and the custom CA gone; public verified mode set" 'n=$(postconf -n) && ! grep -Eq "^(relayhost|smtp_tls_fingerprint|smtp_sasl)" <<< "$n" && [ ! -e /etc/postfix/avalonos-relay-ca.pem ] && postconf -h smtp_tls_security_level | grep -qx verify'
 c=$($HE clear); ck "final clear: ok, verified floor stays, no CA file" '[ "$c" = ok ] && postconf -h smtp_tls_security_level | grep -qx verify && [ ! -e /etc/postfix/avalonos-relay-ca.pem ]'

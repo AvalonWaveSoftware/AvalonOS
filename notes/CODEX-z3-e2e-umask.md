@@ -1,0 +1,6 @@
+# z3 E2E umask notes
+
+- Start D-Bus and polkitd with a scoped 022 umask; ensure /run/dbus is traversable so polkitd can connect after dropping privileges. The parent umask stays 077 and WORK remains private.
+- Use 022 for Postfix starts, the reload/start shim, newaliases, and trust-store extraction. Explicitly make the copied public CA files 0644. The fake relays run as root and use private WORK files; they do not require broader access. The helper explicitly maintains its SASL maps at 0600 and its relay CA at 0644; Postfix configuration edits operate on existing installed files.
+- CERT self-check: ERR33-C: new setup commands check failure; background polkit startup is checked by the existing readiness probe. FIO06-C: service umasks and public certificate/directory modes are explicit; private artifacts retain 077. ENV33-C: no new dynamic shell command or external input was introduced; existing harness command conventions remain unchanged.
+- Validation: bash -n and git diff --check pass; a scoped-umask file creation check confirms mode 0644, WORK mode 0700, and unchanged parent umask. Unix socket creation was denied by this environment. Full E2E requires the Fedora 44 container, installed RPMs, and privileged services; it was not run here. Existing harness behavior outside this change was not audited as a complete CERT compliance review.
