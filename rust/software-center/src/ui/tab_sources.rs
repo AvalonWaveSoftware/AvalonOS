@@ -4,6 +4,9 @@ use source_forms::{Form, Kind};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use super::{Action, TabView};
+use crate::helper_client::{self, Wrapper};
+use serde_json::json;
+use std::{io::Read, process::{Command, Stdio}};
 
 const LIST_HINT: &str = "Left/Right or Tab switch tabs  Up/Down select  a add  e edit  o on/off  r remove  Enter details  ? help  q quit";
 const DETAIL_HINT: &str = "o turn off  Esc back  ? help  q quit";
@@ -32,17 +35,39 @@ fn safe(s: &str) -> String {
     out
 }
 #[derive(Default)]
-enum Screen { #[default] List, Details, Choice, Form, Message(String) }
+enum Screen { #[default] List, Details, Choice, Form, Review, TurnOff, Toggle, Remove, Message(String) }
 #[derive(Default)]
 pub struct SourcesView {
     pub sources: Vec<Source>, pub failed_sources: Vec<String>, pub error: Option<String>,
-    cursor: usize, screen: Screen, choice: usize, focus: usize, form: Form,
+    cursor: usize, screen: Screen, choice: usize, focus: usize, form: Form, editing: bool, confirmation: String, preview: String,
 }
 impl SourcesView {
     pub fn new(sources: Vec<Source>) -> Self { Self { sources, ..Self::default() } }
     pub fn warnings(&self) -> Vec<String> { self.sources.iter().filter(|s| s.core() && !s.enabled).map(|s| format!("{} updates are turned off.  Turn on again: Sources > select {} > o", safe(&s.name), safe(&s.name))).collect() }
     fn selected(&self) -> Option<&Source> { self.sources.get(self.cursor) }
     fn kind(&self) -> Kind { if self.choice == 0 { Kind::Rpm } else { Kind::Flatpak } }
+    fn start_action(&mut self, action: char) {
+        let Some(source) = self.selected().cloned() else { return };
+        self.focus = 0;
+        match action {
+            'e' if source.core() || source.flatpak => self.screen = Screen::Message("This source cannot be edited here.".into()),
+            'e' => { self.choice = 0; self.editing = true; self.form = Form::default(); self.form.name = source.name; self.form.address = source.address; self.screen = Screen::Form; },
+            'o' if source.flatpak => self.screen = Screen::Message("Changing the enabled state of Flatpak sources is not supported by the source helper.".into()),
+            'o' if source.core() && source.enabled => { self.confirmation.clear(); self.screen = Screen::TurnOff; },
+            'o' => self.screen = Screen::Toggle,
+            'r' if source.core() => self.screen = Screen::Message("This system source cannot be removed.".into()),
+            'r' => self.screen = Screen::Remove,
+            _ => ()
+        }
+    }
+    fn submit(&mut self, wrapper: Wrapper, verb: &str, request: serde_json::Value) {
+        let message = match helper_client::call(wrapper, verb, &request) {
+            Ok(out) if out.success => "Source change completed. Refresh the source list to see the result.".into(),
+            Ok(out) => format!("Source change failed: {}", safe(&out.result.to_string())),
+            Err(e) => format!("Source change failed: {}", safe(&e.to_string())),
+        };
+        self.screen = Screen::Message(message);
+    }
     fn content(&self) -> String {
         let mut lines = self.warnings();
         match &self.screen {
@@ -72,13 +97,30 @@ impl SourcesView {
                 lines.push(format!("{}[Cancel]  {}[Continue]", if self.focus == 1 { ">" } else { " " }, if self.focus == 2 { ">" } else { " " }));
             }
             Screen::Form => {
-                lines.push(format!("Add software source: {}", if self.choice == 0 { "RPM" } else { "Flatpak" }));
-                for (i, (label, value)) in [("Name", &self.form.name), ("Web address", &self.form.address), ("Signing key", &self.form.key)].iter().enumerate() { lines.push(format!("{}{}: [{}]", if self.focus == i { ">" } else { " " }, label, safe(value))); if !self.form.errors[i].is_empty() { lines.push(format!("  {}", self.form.errors[i])); } }
+                lines.push(if self.editing { "Edit source".into() } else { format!("Add software source: {}", if self.choice == 0 { "RPM" } else { "Flatpak" }) });
+                if self.editing { if let Some(s) = self.selected() { lines.push(s.identity()); } }
+                for (i, (label, value)) in [("Name", &self.form.name), ("Web address", &self.form.address), ("Signing key", &self.form.key)].iter().enumerate() { if self.editing && i == 2 { continue; } lines.push(format!("{}{}: [{}]", if self.focus == i { ">" } else { " " }, label, safe(value))); if !self.form.errors[i].is_empty() { lines.push(format!("  {}", self.form.errors[i])); } }
                 if self.choice == 1 { lines.push("Leave signing key empty if the address is a .flatpakrepo file.".into()); }
                 lines.push("Check signatures: On (required; cannot be changed)".into());
                 if self.form.errors.iter().any(|s| !s.is_empty()) { lines.push("Fix the fields with messages below them.".into()); }
                 lines.push(format!("{}[Cancel]  {}[Review]", if self.focus == 3 { ">" } else { " " }, if self.focus == 4 { ">" } else { " " }));
             }
+            Screen::Review => {
+                lines.push(if self.editing { "Review source changes".into() } else { "Review new source".into() });
+                if self.editing { if let Some(s) = self.selected() { lines.push(s.identity()); lines.push(format!("Address: {} -> {}", safe(&s.address), safe(&self.form.address))); } }
+                else { lines.push(format!("{}  |  Source ID: determined by helper  |  Host: {}", safe(&self.form.name), safe(self.form.address.trim_start_matches("https://").split('/').next().unwrap_or("")))); lines.push(format!("Address: {}", safe(&self.form.address))); lines.push(self.preview.clone()); }
+                lines.push("Signature checks remain on. Apps may receive future updates from this source.".into());
+                lines.push(format!("{}[Cancel]  {}[{}]", if self.focus == 0 { ">" } else { " " }, if self.focus == 1 { ">" } else { " " }, if self.editing { "Save changes" } else { "Add source" }));
+            }
+            Screen::TurnOff | Screen::Toggle | Screen::Remove => if let Some(s) = self.selected() {
+                lines.push(s.identity());
+                match self.screen {
+                    Screen::TurnOff => { lines.push(format!("Warning: turn off {}?", safe(&s.name))); if s.id == "avalonos" { lines.push("This source delivers AvalonOS security fixes, hardening tools and the Software Center. While it is off this computer will NOT get AvalonOS security updates.".into()); } else { lines.push("Apps and system components may stop receiving security and other updates. New installs will be unavailable.".into()); } lines.push(format!("Type TURN OFF to continue: [{}]", safe(&self.confirmation))); },
+                    Screen::Toggle => lines.push(format!("Turn {} {}? Apps may {} receiving updates from this source.", if s.enabled { "off" } else { "on" }, safe(&s.name), if s.enabled { "stop" } else { "resume" })),
+                    Screen::Remove => lines.push("Installed apps remain installed but cannot get updates from this source until it is added again. Affected apps are unknown.".into()), _ => ()
+                }
+                lines.push(format!("{}[Cancel]  {}[{}{}]", if self.focus == 0 { ">" } else { " " }, if self.focus == 1 { ">" } else { " " }, match self.screen { Screen::Remove => "Remove source", Screen::TurnOff => "Turn off", _ => if s.enabled { "Turn off" } else { "Turn on" } }, if matches!(self.screen, Screen::TurnOff) && self.confirmation != "TURN OFF" { ": unavailable" } else { "" }));
+            },
             Screen::Message(message) => { if let Some(s) = self.selected() { lines.push(s.identity()); } lines.push(message.clone()); }
         }
         lines.push(self.hints().into()); lines.join("\n")
@@ -91,18 +133,18 @@ impl TabView for SourcesView {
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.code == KeyCode::Char('?') { return Action::OpenHelp; }
         // Text fields must accept q as ordinary text.
-        if key.code == KeyCode::Char('q') && !matches!(self.screen, Screen::Form) { return Action::Quit; }
+        if key.code == KeyCode::Char('q') && !matches!(self.screen, Screen::Form | Screen::TurnOff) { return Action::Quit; }
         match self.screen {
             Screen::List => match key.code {
                 KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
                 KeyCode::Down => self.cursor = self.cursor.saturating_add(1).min(self.sources.len().saturating_sub(1)),
                 KeyCode::Enter if self.selected().is_some() => self.screen = Screen::Details,
-                KeyCode::Char('a') => { self.choice = 0; self.focus = 0; self.screen = Screen::Choice; },
+                KeyCode::Char('a') => { self.editing = false; self.choice = 0; self.focus = 0; self.screen = Screen::Choice; },
                 KeyCode::Char('m') => return Action::OpenMore,
-                KeyCode::Char('e' | 'o' | 'r') if self.selected().is_some() => self.screen = Screen::Message("Source changes are unavailable until the source helper and inventory are connected.".into()),
+                KeyCode::Char(c @ ('e' | 'o' | 'r')) => self.start_action(c),
                 _ => {}
             },
-            Screen::Details => match key.code { KeyCode::Esc => self.screen = Screen::List, KeyCode::Char('o') => self.screen = Screen::Message("Source changes are unavailable until the source helper and inventory are connected.".into()), _ => {} },
+            Screen::Details => match key.code { KeyCode::Esc => self.screen = Screen::List, KeyCode::Char('o') => self.start_action('o'), _ => {} },
             Screen::Choice => match key.code {
                 KeyCode::Esc => self.screen = Screen::List,
                 KeyCode::Up | KeyCode::Down if self.focus == 0 => self.choice = 1 - self.choice,
@@ -113,17 +155,53 @@ impl TabView for SourcesView {
             },
             Screen::Form => match key.code {
                 KeyCode::Esc => self.screen = Screen::List,
-                KeyCode::Tab => self.focus = (self.focus + 1) % 5,
+                KeyCode::Tab => { self.focus = (self.focus + 1) % 5; if self.editing && self.focus == 2 { self.focus = 3; } },
                 KeyCode::Enter if self.focus == 3 => self.screen = Screen::List,
-                KeyCode::Enter if self.focus == 4 => { let names = self.sources.iter().map(|s| s.name.clone()).collect::<Vec<_>>(); let kind = self.kind(); if self.form.validate(kind, &names) { self.screen = Screen::Message("Source review is unavailable until key preview and the source helper are connected.".into()); } },
+                KeyCode::Enter if self.focus == 4 => { let names = self.sources.iter().enumerate().filter(|(i, _)| !self.editing || *i != self.cursor).map(|(_, s)| s.name.clone()).collect::<Vec<_>>(); let kind = self.kind(); let saved_key = self.form.key.clone(); if self.editing { self.form.key = self.form.address.clone(); } let valid = self.form.validate(kind, &names); if self.editing { self.form.key = saved_key; } if valid { if self.editing { self.focus = 0; self.screen = Screen::Review; } else { match preview(&self.form) { Ok(info) => { self.preview = info; self.focus = 0; self.screen = Screen::Review; }, Err(e) => self.form.errors[if self.form.key.is_empty() { 1 } else { 2 }] = e } } } },
                 KeyCode::Backspace if self.focus < 3 => { self.form.field = self.focus; self.form.backspace(); },
                 KeyCode::Char(c) if self.focus < 3 => { self.form.field = self.focus; self.form.input(c); },
                 _ => {}
+            },
+            Screen::Review | Screen::TurnOff | Screen::Toggle | Screen::Remove => match key.code {
+                KeyCode::Esc => self.screen = Screen::List,
+                KeyCode::Tab | KeyCode::Left | KeyCode::Right => self.focus = 1 - self.focus,
+                KeyCode::Backspace if matches!(self.screen, Screen::TurnOff) => { self.confirmation.pop(); },
+                KeyCode::Char(c) if matches!(self.screen, Screen::TurnOff) && !c.is_control() && self.confirmation.len() < 32 => self.confirmation.push(c),
+                KeyCode::Enter if self.focus == 0 => self.screen = Screen::List,
+                KeyCode::Enter if self.focus == 1 => {
+                    if matches!(self.screen, Screen::TurnOff) && self.confirmation != "TURN OFF" { return Action::None; }
+                    if matches!(self.screen, Screen::Review) && !self.editing {
+                        let verb = if self.kind() == Kind::Rpm { "repo-add" } else { "remote-add" };
+                        self.submit(Wrapper::Source, verb, json!({"name":self.form.name,"url":self.form.address,"key_url":self.form.key}));
+                    } else if let Some(s) = self.selected().cloned() {
+                        let (wrapper, verb, request) = match self.screen {
+                            Screen::Review => (Wrapper::Source, "repo-edit", json!({"id":s.id,"name":self.form.name,"url":self.form.address})),
+                            Screen::TurnOff => (Wrapper::CoreSource, "core-off", json!({"id":s.id,"confirm":self.confirmation})),
+                            Screen::Toggle if s.core() => (Wrapper::CoreSource, "core-on", json!({"id":s.id})),
+                            Screen::Toggle => (Wrapper::Source, if s.enabled { "repo-disable" } else { "repo-enable" }, json!({"id":s.id})),
+                            Screen::Remove if s.flatpak => (Wrapper::Source, "remote-remove", json!({"name":s.id})),
+                            _ => (Wrapper::Source, "repo-remove", json!({"id":s.id})),
+                        }; self.submit(wrapper, verb, request);
+                    }
+                }, _ => ()
             },
             Screen::Message(_) => if key.code == KeyCode::Esc { self.screen = Screen::List; },
         }
         Action::None
     }
+}
+
+// The preview is informational; the privileged helper must independently fetch and verify.
+fn preview(form: &Form) -> Result<String, String> {
+    let url = if form.key.is_empty() { &form.address } else { &form.key };
+    let mut child = Command::new("/usr/bin/curl").args(["--proto", "=https", "--max-time", "15", "--fail", "--silent", "--show-error", "--", url])
+        .env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "Could not fetch the signing key.".to_string())?;
+    let mut bytes = Vec::new();
+    let read = match child.stdout.take() { Some(out) => out.take(1_048_577).read_to_end(&mut bytes), None => { let _ = child.kill(); let _ = child.wait(); return Err("Could not fetch the signing key.".into()); } };
+    if read.is_err() || bytes.len() > 1_048_576 { let _ = child.kill(); let _ = child.wait(); return Err("Signing key is too large or could not be read.".into()); }
+    if !matches!(child.wait(), Ok(status) if status.success()) || bytes.is_empty() { return Err("Could not fetch the signing key; check the address and certificate.".into()); }
+    Ok("Preview fetched. Fingerprint and SHA-256 are not available from this preview.".into())
 }
 
 #[cfg(test)]
@@ -168,6 +246,29 @@ mod tests {
         view.handle_key(key(KeyCode::Enter));
         let text = render(&view);
         assert!(text.contains("Fix the fields with messages below them.")); assert!(text.contains("Use an HTTPS"));
+    }
+    #[test] fn core_off_requires_exact_confirmation_and_defaults_to_cancel() {
+        let mut view = SourcesView::new(vec![source()]);
+        view.handle_key(key(KeyCode::Char('o')));
+        let text = render(&view);
+        assert!(text.contains("Type TURN OFF to continue"));
+        assert!(text.contains(">[Cancel]"));
+        assert!(text.contains("Turn off: unavailable"));
+        for c in "TURN OFF".chars() { view.handle_key(key(KeyCode::Char(c))); }
+        assert!(!render(&view).contains("Turn off: unavailable"));
+        view.handle_key(key(KeyCode::Backspace));
+        assert!(render(&view).contains("Turn off: unavailable"));
+        view.handle_key(key(KeyCode::Enter));
+        assert!(render(&view).contains("Software sources"));
+    }
+    #[test] fn reviews_include_identity_and_default_to_cancel() {
+        let mut added = source(); added.id = "example".into(); added.name = "Example".into(); added.built_in = false;
+        let mut view = SourcesView::new(vec![added]);
+        view.handle_key(key(KeyCode::Char('r')));
+        let text = render(&view);
+        assert!(text.contains("Source ID: example")); assert!(text.contains("mirrors.example.org")); assert!(text.contains(">[Cancel]"));
+        view.handle_key(key(KeyCode::Esc)); view.handle_key(key(KeyCode::Char('e')));
+        assert!(render(&view).contains("Edit source"));
     }
     #[test] fn security_identifiers_escape_controls() { assert_eq!(safe("a\u{202e}b\u{1b}"), "a\\u{202e}b\\u{1b}"); }
 }
