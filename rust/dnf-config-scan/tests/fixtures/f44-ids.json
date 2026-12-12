@@ -1,0 +1,67 @@
+[
+  {
+    "id":"fedora-cisco-openh264",
+    "name":"Fedora 44 openh264 (From Cisco) - x86_64",
+    "is_enabled":true
+  },
+  {
+    "id":"fedora-cisco-openh264-debuginfo",
+    "name":"Fedora 44 openh264 (From Cisco) - x86_64 - Debug",
+    "is_enabled":false
+  },
+  {
+    "id":"updates",
+    "name":"Fedora 44 - x86_64 - Updates",
+    "is_enabled":true
+  },
+  {
+    "id":"avalonos",
+    "name":"AvalonOS 44 - x86_64",
+    "is_enabled":true
+  },
+  {
+    "id":"fedora-cisco-openh264-source",
+    "name":"Fedora 44 openh264 (From Cisco) - x86_64 - Source",
+    "is_enabled":false
+  },
+  {
+    "id":"updates-testing",
+    "name":"Fedora 44 - x86_64 - Test Updates",
+    "is_enabled":false
+  },
+  {
+    "id":"updates-testing-debuginfo",
+    "name":"Fedora 44 - x86_64 - Test Updates Debug",
+    "is_enabled":false
+  },
+  {
+    "id":"updates-testing-source",
+    "name":"Fedora 44 - Test Updates Source",
+    "is_enabled":false
+  },
+  {
+    "id":"fedora",
+    "name":"Fedora 44 - x86_64",
+    "is_enabled":true
+  },
+  {
+    "id":"updates-debuginfo",
+    "name":"Fedora 44 - x86_64 - Updates - Debug",
+    "is_enabled":false
+  },
+  {
+    "id":"updates-source",
+    "name":"Fedora 44 - Updates Source",
+    "is_enabled":false
+  },
+  {
+    "id":"fedora-debuginfo",
+    "name":"Fedora 44 - x86_64 - Debug",
+    "is_enabled":false
+  },
+  {
+    "id":"fedora-source",
+    "name":"Fedora 44 - Source",
+    "is_enabled":false
+  }
+]

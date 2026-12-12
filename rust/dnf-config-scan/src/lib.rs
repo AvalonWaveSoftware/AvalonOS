@@ -21,7 +21,7 @@ fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
 }
 fn assignment(line: &str, map: &mut Config) -> Result<(), &'static str> {
-    let (key, value) = line.split_once('=').ok_or("invalid assignment")?;
+    let (key, value) = line.split_once('=').unwrap_or((line, ""));
     let key = key.trim();
     if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') { return Err("invalid key"); }
     if map.insert(key.to_owned(), value.trim().to_owned()).is_some() { return Err("duplicate key"); }
@@ -29,10 +29,16 @@ fn assignment(line: &str, map: &mut Config) -> Result<(), &'static str> {
 }
 pub fn parse_main(text: &str) -> Result<Config, &'static str> {
     let mut result = Config::new();
+    let mut started = false;
     for (n, line) in text.lines().enumerate() {
         if n >= MAX_LINES || line.len() > MAX_LINE { return Err("dump limit"); }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') { continue; }
+        if !started && line == "======== Main configuration: ========" {
+            started = true;
+            continue;
+        }
+        started = true;
         assignment(line, &mut result)?;
     }
     if result.is_empty() { return Err("empty dump"); }
@@ -275,6 +281,34 @@ mod tests {
         assert!(findings.iter().any(|f| f.key == "baseurl" && f.severity == "FAIL"));
         assert!(findings.iter().any(|f| f.key == "gpgcheck" && f.id == "fedora"));
         assert!(!format!("{findings:?}").contains("secret"));
+    }
+    #[test] fn parses_f44_dumps() {
+        let main = parse_main(include_str!("../tests/fixtures/f44-main.txt")).expect("F44 main");
+        let repos = parse_repos(include_str!("../tests/fixtures/f44-repos.txt")).expect("F44 repos");
+        let ids = parse_inventory(include_str!("../tests/fixtures/f44-ids.json")).expect("F44 inventory");
+        assert!(!main.is_empty());
+        assert!(!repos.is_empty());
+        assert!(!ids.is_empty());
+    }
+    #[test] fn bare_keys_and_main_header_are_validated() {
+        let main = parse_main("# comment\n======== Main configuration: ========\ngpgcheck\nproxy\n").expect("main");
+        assert_eq!(main.get("proxy").map(String::as_str), Some(""));
+        let findings = check(&main, &Repos::new(), &BTreeMap::new(), &Repos::new());
+        assert!(findings.iter().any(|f| f.key == "gpgcheck" && f.severity == "FAIL"));
+        assert!(parse_main("======== Main configuration: ========\n======== Main configuration: ========\nkey=value\n").is_err());
+        assert!(parse_main("key=value\n======== Main configuration: ========\n").is_err());
+        assert!(parse_main("======== Other configuration: ========\nkey=value\n").is_err());
+        assert!(parse_main("bad-key\n").is_err());
+        assert!(parse_main("key\nkey\n").is_err());
+        assert!(parse_main("key\nkey=value\n").is_err());
+        let header = "======== \"fedora\" repository configuration: ========\n";
+        let repos = parse_repos(&(header.to_owned() + "mirrorlist\n")).expect("bare repo key");
+        assert_eq!(repos["fedora"].get("mirrorlist").map(String::as_str), Some(""));
+        assert!(parse_repos(&(header.to_owned() + "bad-key\n")).is_err());
+        assert!(parse_repos(&(header.to_owned() + "mirrorlist\nmirrorlist\n")).is_err());
+        let (main, mut repos, ids, policy) = sample();
+        repos.get_mut("fedora").expect("repo").insert("gpgkey".into(), String::new());
+        assert!(check(&main, &repos, &ids, &policy).iter().any(|f| f.key == "gpgkey" && f.severity == "FAIL"));
     }
     #[test] fn rejects_duplicate_or_unparseable_dumps() {
         assert!(parse_main("gpgcheck=1\ngpgcheck=0\n").is_err());
