@@ -94,3 +94,7 @@ addFilter(r"non-conffile-in-etc /etc/dnf/libdnf5\.conf\.d/50-avalonos-optimize\.
 
 # The dnf5 actions plugin is a package dependency, not a shared-library soname.
 addFilter(r"avalonos-integrity\.noarch: E: explicit-lib-dependency libdnf5-plugin-actions$")
+
+# Updates must restore the hardened integrity hook and PAM stack; rpm -V and
+# hardening-verify detect local changes to these intentionally replaced configs.
+addFilter(r"avalonos-integrity\.noarch: W: conffile-without-noreplace-flag (/etc/dnf/libdnf5-plugins/actions\.d/avalonos-boot-baseline\.actions|/etc/pam\.d/avalonos-rebaseline)$")
