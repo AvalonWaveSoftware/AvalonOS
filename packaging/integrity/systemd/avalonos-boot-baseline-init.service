@@ -1,0 +1,17 @@
+[Unit]
+Description=Initialize AvalonOS boot baseline
+After=avalonos-firstboot-user.service akmods.service akmods-shutdown.service
+Before=greetd.service
+ConditionPathExists=/var/lib/avalonos/user-ready
+ConditionPathExists=!/var/lib/avalonos/boot-baseline.v1
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+ExecStart=/usr/libexec/avalonos/boot-baseline init
+
+[Install]
+WantedBy=graphical.target
