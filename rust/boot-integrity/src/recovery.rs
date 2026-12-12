@@ -53,24 +53,41 @@ use zeroize::{Zeroize, Zeroizing};
 mod baseline {
     include!("baseline.rs");
 
+    fn missing_listing(now: &Snapshot, mut owner: impl FnMut(&str) -> io::Result<String>) -> io::Result<Vec<String>> {
+        let mut lines = vec!["No boot baseline is recorded (upgrade from 0.3.x or an interrupted migration). These boot files will be recorded:".to_owned()];
+        for (path, entry) in &now.record.files {
+            lines.push(super::format_diff(path, None, Some(entry), &owner(path)?));
+        }
+        lines.push(format!("Default kernel: {}", super::display_safe(&now.record.default)));
+        lines.push(format!("GRUB saved entry: {}", super::display_safe(&now.saved)));
+        lines.push(format!("GRUB next entry: {}", super::display_safe(&now.next)));
+        Ok(lines)
+    }
+
     pub fn review_and_accept(root: &Path, offline: bool) -> io::Result<()> {
         let dir = at(root, "/var/lib/avalonos");
         let runtime = at(root, "/run/avalonos");
         private_dir(root, &dir)?; private_dir(root, &runtime)?;
         let _guard = lock(&runtime)?;
-        let old = load(&dir)?.ok_or_else(|| bad("baseline missing; cannot review"))?;
+        let old = load(&dir)?;
         let now = snapshot(root)?;
-        let paths = old.record.changed_paths(&now.record);
-        for path in &paths {
-            let owner = super::owner(path)?;
-            println!("{}", super::format_diff(path, old.record.files.get(path), now.record.files.get(path), &owner));
-        }
-        if old.record.default != now.record.default {
-            println!("Default kernel: {} -> {}", super::display_safe(&old.record.default), super::display_safe(&now.record.default));
-        }
-        if old.saved != now.saved {
-            println!("GRUB saved entry: {} -> {}", super::display_safe(&old.saved), super::display_safe(&now.saved));
-        }
+        let paths = if let Some(old) = &old {
+            let paths = old.record.changed_paths(&now.record);
+            for path in &paths {
+                let owner = super::owner(path)?;
+                println!("{}", super::format_diff(path, old.record.files.get(path), now.record.files.get(path), &owner));
+            }
+            if old.record.default != now.record.default {
+                println!("Default kernel: {} -> {}", super::display_safe(&old.record.default), super::display_safe(&now.record.default));
+            }
+            if old.saved != now.saved {
+                println!("GRUB saved entry: {} -> {}", super::display_safe(&old.saved), super::display_safe(&now.saved));
+            }
+            paths
+        } else {
+            for line in missing_listing(&now, super::owner)? { println!("{line}"); }
+            now.record.files.keys().cloned().collect()
+        };
         match open_read(&dir.join("boot-baseline.log"), 4 * 1024 * 1024) {
             Ok(data) => if let Some(line) = String::from_utf8_lossy(&data).lines().last() {
                 println!("Last baseline event: {}", super::display_safe(line));
@@ -88,7 +105,7 @@ mod baseline {
         let current = snapshot(root)?;
         if encode(&current)? != encode(&now)? { return Err(bad("boot files changed during review; retry")); }
         atomic_write(&dir, "boot-baseline.unreconciled", b"rebaseline in progress\n")?;
-        atomic_write(&dir, "boot-baseline.prev", &encode(&old)?)?;
+        if let Some(old) = &old { atomic_write(&dir, "boot-baseline.prev", &encode(old)?)?; }
         atomic_write(&dir, BASE, &encode(&current)?)?;
         log(&dir, "rebaselined", &paths)?;
         super::command_ok("/usr/bin/logger", &["-t", "avalonos-boot-baseline", "-p", "auth.notice", "boot baseline rebaselined"])?;
@@ -96,8 +113,63 @@ mod baseline {
             match fs::remove_file(dir.join(marker)) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
         }
         File::open(&dir)?.sync_all()?;
+        super::repair_migration_marker(root, || super::command("/usr/libexec/avalonos/dnf-config-scan", &[]).map(|result| result.0))?;
         Ok(())
     }
+
+    #[cfg(test)]
+    mod recovery_listing_tests {
+        use super::*;
+        #[test]
+        fn missing_baseline_lists_every_snapshot_path() {
+            let d = tempfile::tempdir().expect("tempdir");
+            let boot = d.path().join("boot");
+            fs::create_dir_all(&boot).expect("boot");
+            fs::write(boot.join("vmlinuz-1"), b"kernel").expect("kernel");
+            fs::write(boot.join("initramfs-1.img"), b"initramfs").expect("initramfs");
+            let now = snapshot(d.path()).expect("snapshot");
+            let lines = missing_listing(&now, |_| Ok("test-owner".into())).expect("listing");
+            for path in now.record.files.keys() {
+                assert!(lines.iter().any(|line| line.starts_with(path) && line.contains("old: missing") && line.contains("test-owner")));
+            }
+            assert!(lines.iter().any(|line| line.starts_with("Default kernel:")));
+            assert!(lines.iter().any(|line| line.starts_with("GRUB saved entry:")));
+            assert!(lines.iter().any(|line| line.starts_with("GRUB next entry:")));
+        }
+    }
+}
+
+// Called only after the reviewed baseline has been accepted and durably written.
+fn repair_migration_marker(root: &Path, scan: impl FnOnce() -> io::Result<Option<i32>>) -> io::Result<()> {
+    let dir = root.join("var/lib/avalonos");
+    let marker = dir.join("hardening.ok");
+    let valid = match OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(&marker) {
+        Ok(file) => {
+            if !file.metadata()?.is_file() { return Err(bad("invalid hardening marker file")); }
+            let mut data = Vec::new();
+            file.take(257).read_to_end(&mut data)?;
+            boot_integrity::marker::valid(&data)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if valid { return Ok(()); }
+    let stamp = dir.join("integrity-migrate");
+    match fs::symlink_metadata(&stamp) {
+        Ok(meta) if meta.file_type().is_file() => (),
+        Ok(_) => return Err(bad("invalid integrity migration stamp")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    if !matches!(scan(), Ok(Some(0 | 1))) {
+        eprintln!("dnf config scan failed; marker not written (run dnf-config-scan --diagnose)");
+        return Err(bad("dnf config scan failed"));
+    }
+    boot_integrity::marker::write(root)?;
+    fs::remove_file(stamp)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn bad(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
@@ -241,5 +313,47 @@ mod authorization_tests {
         assert!(wheel_member("bob", 10, 10, &members));
         assert!(!wheel_member("mallory", 100, 10, &members));
         assert!(!wheel_member("ali", 100, 10, &members));
+    }
+}
+
+#[cfg(test)]
+mod migration_marker_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn symlink_stamp_is_refused() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let dir = d.path().join("var/lib/avalonos");
+        fs::create_dir_all(&dir).expect("state");
+        fs::write(dir.join("target"), b"").expect("target");
+        symlink("target", dir.join("integrity-migrate")).expect("symlink");
+        assert!(repair_migration_marker(d.path(), || panic!("must not scan")).is_err());
+        assert!(!dir.join("hardening.ok").exists());
+    }
+
+    #[test]
+    fn accepted_scan_writes_marker_and_removes_stamp() {
+        for code in [0, 1] {
+            let d = tempfile::tempdir().expect("tempdir");
+            let dir = d.path().join("var/lib/avalonos");
+            fs::create_dir_all(&dir).expect("state");
+            fs::write(dir.join("integrity-migrate"), b"").expect("stamp");
+            fs::write(dir.join("hardening.ok"), b"invalid").expect("invalid marker");
+            repair_migration_marker(d.path(), || Ok(Some(code))).expect("repair");
+            assert!(boot_integrity::marker::valid(&fs::read(dir.join("hardening.ok")).expect("marker")));
+            assert!(!dir.join("integrity-migrate").exists());
+        }
+    }
+
+    #[test]
+    fn failed_scan_does_not_write_marker() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let dir = d.path().join("var/lib/avalonos");
+        fs::create_dir_all(&dir).expect("state");
+        fs::write(dir.join("integrity-migrate"), b"").expect("stamp");
+        assert!(repair_migration_marker(d.path(), || Ok(Some(2))).is_err());
+        assert!(!dir.join("hardening.ok").exists());
+        assert!(dir.join("integrity-migrate").exists());
     }
 }
