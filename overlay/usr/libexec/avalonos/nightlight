@@ -1,0 +1,64 @@
+#!/bin/bash
+set -euo pipefail
+
+# Wait for niri to publish a display, accepting exactly one runtime socket.
+i=0
+while [[ -z ${WAYLAND_DISPLAY:-} && $i -lt 50 ]]; do
+    candidate=
+    if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+        for s in "$XDG_RUNTIME_DIR"/wayland-*; do
+            if [[ -S $s ]]; then
+                if [[ -n $candidate ]]; then candidate=; break; fi
+                candidate=$s
+            fi
+        done
+        if [[ -n $candidate ]]; then
+            WAYLAND_DISPLAY=${candidate##*/}
+            export WAYLAND_DISPLAY
+        fi
+    fi
+    [[ -n ${WAYLAND_DISPLAY:-} ]] && break
+    i=$((i + 1))
+    sleep 0.2
+done
+if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+    echo 'avalonos-nightlight: WAYLAND_DISPLAY is not set; niri may not be up' >&2
+    exit 1
+fi
+
+# Night light is a plain on/off toggle at one fixed warm temperature. There is no
+# sunrise, sunset, location or time zone logic: the toggle button enables or
+# disables the user unit and wlsunset holds the same temperature all day.
+# Optional ~/.config/avalonos/nightlight.conf accepts only TEMP_LOW=<1000-25000>.
+# The schedule keys from 0.3.0 are recognised and ignored.
+low=4000
+config=${XDG_CONFIG_HOME:-${HOME:?}/.config}/avalonos/nightlight.conf
+if [[ -f $config ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ -z $line || $line =~ ^[[:space:]]*# ]] && continue
+        if [[ $line =~ ^(TEMP_LOW|TEMP_HIGH|LATITUDE|LONGITUDE|SUNRISE|SUNSET)=(.*)$ ]]; then
+            key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+            case $key in
+                TEMP_LOW)
+                    if [[ $value =~ ^[0-9]{4,5}$ ]] && (( 10#$value >= 1000 && 10#$value <= 25000 )); then
+                        low=$((10#$value))
+                        continue
+                    fi ;;
+                *)
+                    echo "avalonos-nightlight: ignoring legacy schedule setting $key (night light is a plain on/off toggle)" >&2
+                    continue ;;
+            esac
+        fi
+        echo 'avalonos-nightlight: ignoring invalid configuration line' >&2
+    done < "$config"
+fi
+
+# wlsunset needs a day/night pair. Sunrise and sunset at 00:00 with a zero-length
+# transition keep it at the low (warm) temperature all day; the high value is
+# never reached and only has to be above the low one.
+args=(-t "$low" -T "$((low + 1))" -S 00:00 -s 00:00 -d 0)
+if [[ ${AVALONOS_NIGHTLIGHT_DRY_RUN:-} == 1 ]]; then
+    printf '%s\n' wlsunset "${args[@]}"
+else
+    exec /usr/bin/wlsunset "${args[@]}"
+fi

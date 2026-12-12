@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- AvalonOS Email Alerts (net-menu): pkexec of the root helper.
+     Admins only, password every time (Master Chief, Dec 6 2026). The
+     matching rule 50-avalonos-email-alerts.rules gives wheel AUTH_ADMIN
+     and refuses everyone else. -->
+<policyconfig>
+  <vendor>AvalonWave Software</vendor>
+  <vendor_url>https://github.com/AvalonWaveSoftware/AvalonOS</vendor_url>
+  <action id="com.avalonwave.avalonos.email-alerts">
+    <description>Change where AvalonOS email alerts are sent</description>
+    <message>Authentication is required to change the email alert address and relay</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/avalonos/email-alerts-helper</annotate>
+  </action>
+</policyconfig>

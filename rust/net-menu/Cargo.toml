@@ -1,0 +1,31 @@
+[package]
+name = "net-menu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "avalonos-net-menu"
+path = "src/main.rs"
+
+# Test-only parity driver (JSON in/out); NOT installed by the RPM.
+[[bin]]
+name = "net-menu-parity"
+path = "src/bin/net-menu-parity.rs"
+
+[lib]
+name = "net_menu_core"
+path = "src/lib.rs"
+
+[dependencies]
+gtk4.workspace = true
+regex.workspace = true
+nix.workspace = true
+tempfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true

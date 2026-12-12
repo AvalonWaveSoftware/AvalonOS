@@ -1,0 +1,3 @@
+# Make the configuration immutable. Audit rule changes then need a reboot.
+# This file is last in version sort so -e 2 is the last loaded directive.
+-e 2

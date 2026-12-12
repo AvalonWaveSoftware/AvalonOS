@@ -1,0 +1,5 @@
+# Daily AIDE check. Requires cronie (packages.inc) and crond enabled.
+SHELL=/bin/bash
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+MAILTO=root
+0 5 * * * root /usr/sbin/aide --check

@@ -1,0 +1,6 @@
+Output "Unknown Unknown Unknown" (DP-2)
+  Disabled
+  Variable refresh rate: not supported
+  Physical size: unknown
+  Available modes:
+    1280x720@60.000 (preferred)

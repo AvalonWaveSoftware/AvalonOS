@@ -1,0 +1,657 @@
+#!/bin/bash
+# AvalonOS Email Alerts helper (root side of the net-menu "Email Alerts" page).
+# Master Chief, Dec 6 2026: users pick the address alerts go to; one address;
+# relay and login are set in the dialog; the password is stored in a root-only
+# file; a test email button; admins only with a password prompt; the relay is
+# kept through CIS apply. Master Chief, 4:47 PM CT: "require encryption for
+# smtp relay", "we cant send plaintext": the relay is ALWAYS reached over TLS.
+# There is no unencrypted mode, no toggle and no opt-out.
+#
+#   email-alerts-helper status        any user; prints address= relay= port= user=
+#                                     password=set|unset tls_mode= tls_pin= tls_ca=
+#                                     (never the password)
+#   email-alerts-helper managed-relay any user; prints [relay]:port of the relay
+#                                     this helper manages (nothing when none)
+#   email-alerts-helper managed-tls [--no-relay]
+#                                     any user; prints the TLS/SASL settings this
+#                                     helper wants in main.cf, one per line:
+#                                     "set key = value", "unset key", "remove path".
+#                                     cis-apply applies exactly these (one policy,
+#                                     no copy of it elsewhere)
+#   email-alerts-helper check-policy  any user; prints ok, or "override: <names>"
+#                                     (exit 1) when a Postfix TLS policy map,
+#                                     smtp_tls_per_site or a master.cf -o setting
+#                                     could weaken the required encryption (P-L43)
+#   email-alerts-helper set           root (pkexec); key=value lines on stdin:
+#                                     address relay port user password|keep_password
+#                                     tls_mode=public|pin|ca tls_pin=<sha256>
+#                                     tls_ca=<base64 of one PEM cert>|keep_ca=yes
+#                                     An empty relay is accepted only for an address
+#                                     on this machine (P-M9)
+#   email-alerts-helper test          root; one test email to the saved address
+#   email-alerts-helper clear         root; back to local root mail
+# Output is only: ok | failed | invalid: <field>; set and test may also print
+# "failed: policy" (a TLS policy override is present, nothing was changed);
+# test may also print "failed: tls" (the relay did not provide TLS) or
+# "failed: cert" (the relay's certificate could not be verified) or
+# "failed: auth" (login refused). Invalid fields also include tls_mode, tls_pin
+# and tls_ca. The password comes only on stdin (read into memory with a deadline
+# and a size cap; no temp file), is written only to the 0600 root file below,
+# and is never echoed, logged or passed on a command line or in the
+# environment. Every child's stderr is discarded so no tool can echo input back.
+# Changes are transactional: the old aliases, main.cf, sasl_passwd (and maps)
+# and state file are snapshotted first and restored if any step fails.
+#
+# Postfix (see docs/avalonos-docs-vault/Email-Alerts.md). The relay certificate is
+# ALWAYS verified (P-H5, Master Chief, Dec 6 9:15 PM CT: "Fix P-H5: verify relay
+# certificates, with pin or custom CA for self-signed"). Three fixed modes, no
+# free-text TLS settings, and a failed verification never relaxes to encrypt/may:
+#   public (default)  smtp_tls_security_level = verify, smtp_tls_CAfile = the system
+#                     bundle, smtp_tls_verify_cert_match = hostname
+#   pin               smtp_tls_security_level = fingerprint, digest sha256,
+#                     smtp_tls_fingerprint_cert_match = <validated sha-256>
+#   ca                verify + smtp_tls_CAfile = /etc/postfix/avalonos-relay-ca.pem
+#                     (root, 0644, exactly one certificate that `openssl x509` parses)
+# Files and keys:
+#   /etc/aliases               root: <address>   (auditd keeps action_mail_acct = root)
+#   relayhost                  = [relay]:port
+#   smtp_tls_wrappermode       = yes       (port 465 only: implicit TLS)
+#   smtp_sasl_auth_enable      = yes       (only with a login)
+#   smtp_sasl_password_maps    = <default_database_type>:/etc/postfix/sasl_passwd
+#   smtp_sasl_security_options = noanonymous          (safe only because verified TLS
+#   smtp_sasl_tls_security_options = noanonymous       is enforced above)
+# With no relay (an address on this machine only) the public-mode settings stay
+# set: a missing relay can make mail wait, never leave in clear or unverified
+# (P-M9; Master Chief, Dec 6 9:05 PM CT: "Yes, fix it in 0.3.2").
+# inet_interfaces = loopback-only and mynetworks_style = host are never touched.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+PATH=/usr/sbin:/usr/bin
+
+# Paths and tools (absolute; the offline test rewrites them in a copy).
+ALIASES=/etc/aliases
+POSTFIX_DIR=/etc/postfix
+SASL=/etc/postfix/sasl_passwd
+CAFILE=/etc/postfix/avalonos-relay-ca.pem
+SYSTEM_CA=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+STATE_DIR=/etc/avalonos
+STATE=/etc/avalonos/email-alerts.conf
+LOCK=/run/avalonos-email-alerts.lock
+TXN=/etc/avalonos/.txn
+POSTCONF=/usr/sbin/postconf
+OPENSSL=/usr/bin/openssl
+BASE64=/usr/bin/base64
+POSTMAP=/usr/sbin/postmap
+POSTSUPER=/usr/sbin/postsuper
+NEWALIASES=/usr/bin/newaliases
+SENDMAIL=/usr/sbin/sendmail
+SYSTEMCTL=/usr/bin/systemctl
+JOURNALCTL=/usr/bin/journalctl
+LOGGER=/usr/bin/logger
+RESTORECON=/usr/sbin/restorecon
+TEST_WAIT=60
+MAX_INPUT=12288
+MAX_PEM=6000
+STDIN_WAIT=30
+
+say() { printf '%s\n' "$1"; }
+fail() { say failed; exit 1; }
+invalid() { say "invalid: $1"; exit 2; }
+fail_why() { say "failed: $1"; exit 1; }
+note() { [ -x "$LOGGER" ] && "$LOGGER" -t avalonos-email-alerts -- "$1" 2>/dev/null || :; }
+need_root() { [ "$(id -u)" = 0 ] || fail; }
+relabel() { [ -x "$RESTORECON" ] && "$RESTORECON" -F "$@" >/dev/null 2>&1 || :; }
+
+valid_address() {
+    local a=$1
+    (( ${#a} <= 254 )) || return 1
+    [[ $a =~ ^[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
+}
+valid_relay() {
+    local h=$1
+    (( ${#h} >= 1 && ${#h} <= 253 )) || return 1
+    [[ $h =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
+}
+valid_port() {
+    [[ $1 =~ ^[0-9]{1,5}$ ]] || return 1
+    (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+valid_user() { [[ $1 =~ ^[A-Za-z0-9._%+@-]{1,128}$ ]]; }
+
+# P-H5 validators. A pin is a SHA-256 fingerprint: 64 hex digits, or 32 hex pairs
+# separated by single colons; nothing else (no spaces, no "sha256:" prefix).
+valid_pin() {
+    [[ $1 =~ ^[0-9A-Fa-f]{64}$ || $1 =~ ^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$ ]]
+}
+norm_pin() { # uppercase, colon-separated pairs
+    local h=${1//:/} out="" i
+    h=${h^^}
+    for ((i = 0; i < 64; i += 2)); do out+=${out:+:}${h:i:2}; done
+    printf '%s' "$out"
+}
+# A custom CA is ONE PEM certificate: BEGIN line, base64 lines, END line, nothing
+# else; openssl must parse it and it must not be expired. The text arrives in
+# memory (never a temp file); openssl reads it from a pipe.
+valid_ca_pem() {
+    local pem=$1 rest line st=0 body=0
+    (( ${#pem} >= 1 && ${#pem} <= MAX_PEM )) || return 1
+    rest=$pem
+    while [ -n "$rest" ]; do
+        line=${rest%%$'\n'*}
+        if [[ $rest == *$'\n'* ]]; then rest=${rest#*$'\n'}; else rest=; fi
+        case $st in
+            0) [ "$line" = "-----BEGIN CERTIFICATE-----" ] || return 1; st=1 ;;
+            1) if [ "$line" = "-----END CERTIFICATE-----" ]; then
+                   (( body > 0 )) || return 1
+                   st=2
+               else
+                   [[ $line =~ ^[A-Za-z0-9+/=]{1,200}$ ]] || return 1
+                   body=$((body + 1))
+               fi ;;
+            *) return 1 ;;
+        esac
+    done
+    [ "$st" = 2 ] || return 1
+    printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend 0 >/dev/null 2>&1
+}
+decode_ca() { # base64 line -> PEM text on stdout, or failure
+    local b=$1
+    [[ $b =~ ^[A-Za-z0-9+/]+={0,2}$ ]] && (( ${#b} % 4 == 0 && ${#b} <= 8200 )) || return 1
+    printf '%s' "$b" | "$BASE64" -d 2>/dev/null
+}
+valid_password() {
+    local p=$1
+    (( ${#p} >= 1 && ${#p} <= 256 )) || return 1
+    [[ $p != *$'\r'* && $p != *$'\n'* ]] || return 1
+    [[ ! $p =~ ^[[:space:]] && ! $p =~ [[:space:]]$ ]]
+}
+
+# State file: non-secret settings only, KEY=value lines, read without sourcing.
+# A key that appears more than once makes that key unreadable (P-I94: never
+# last-wins).
+state_get() {
+    [ -f "$STATE" ] || return 0
+    local line val="" n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in "$1="*) n=$((n + 1)); val=${line#*=} ;; esac
+    done < "$STATE"
+    if [ "$n" -eq 1 ]; then printf '%s' "$val"; fi
+    return 0
+}
+
+cmd_status() {
+    local addr relay port user pwstate=unset mode pin ca=unset
+    addr=$(state_get ADDRESS); relay=$(state_get RELAY); port=$(state_get PORT); user=$(state_get USER)
+    valid_address "$addr" || addr=
+    valid_relay "$relay" || relay=
+    valid_port "$port" || port=
+    valid_user "$user" || user=
+    [ -n "$user" ] && [ -e "$SASL" ] && pwstate=set
+    mode=; pin=
+    if [ -n "$relay" ] && [ -n "$port" ]; then
+        mode=$(state_get TLS_MODE); tls_mode_ok "$mode" || mode=public
+        if [ "$mode" = pin ]; then
+            pin=$(state_get TLS_PIN)
+            if valid_pin "$pin"; then pin=$(norm_pin "$pin"); else pin=; mode=public; fi
+        fi
+        [ "$mode" = ca ] && [ -e "$CAFILE" ] && ca=set
+    else
+        relay=; port=
+    fi
+    printf 'address=%s\nrelay=%s\nport=%s\nuser=%s\npassword=%s\ntls_mode=%s\ntls_pin=%s\ntls_ca=%s\n' \
+        "$addr" "$relay" "$port" "$user" "$pwstate" "$mode" "$pin" "$ca"
+}
+
+# managed-relay: the one relayhost value this helper manages, validated with the
+# same checks as set. cis-apply keeps a relayhost only when it equals this.
+cmd_managed_relay() {
+    local relay port
+    relay=$(state_get RELAY); port=$(state_get PORT)
+    if valid_relay "$relay" && valid_port "$port"; then printf '[%s]:%s\n' "$relay" "$port"; fi
+    return 0
+}
+
+# Stage /etc/aliases as a temp file in the same directory and rename it into
+# place (keeps the mode; the SELinux label is restored with restorecon): drop
+# every root: line and our marker, then add root: ADDRESS when given.
+write_aliases() {
+    local addr=$1 tmp
+    [ -f "$ALIASES" ] || : > "$ALIASES" || return 1
+    tmp=$(mktemp "$ALIASES.XXXXXX") || return 1
+    grep -vE '^[[:space:]]*root[[:space:]]*:|^# AvalonOS Email Alerts' "$ALIASES" > "$tmp" || :
+    if [ -n "$addr" ]; then
+        printf '# AvalonOS Email Alerts (email-alerts-helper): all mail for root goes here.\nroot: %s\n' "$addr" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
+    fi
+    chmod --reference="$ALIASES" -- "$tmp" || { rm -f -- "$tmp"; return 1; }
+    mv -f -- "$tmp" "$ALIASES" || { rm -f -- "$tmp"; return 1; }
+    relabel "$ALIASES"
+    "$NEWALIASES" >/dev/null 2>&1
+}
+
+
+postfix_unset() { "$POSTCONF" -c "$POSTFIX_DIR" -X "$@" >/dev/null 2>&1 || :; }
+postfix_set() { "$POSTCONF" -c "$POSTFIX_DIR" -e "$@" >/dev/null 2>&1; }
+
+reload_postfix() { "$SYSTEMCTL" reload-or-restart postfix.service >/dev/null 2>&1; }
+
+write_state() {
+    local tmp
+    tmp=$(mktemp "$STATE_DIR/.email-alerts.XXXXXX") || return 1
+    printf '# AvalonOS Email Alerts (email-alerts-helper). No password here; it is in %s (0600).\nADDRESS=%s\nRELAY=%s\nPORT=%s\nUSER=%s\nTLS_MODE=%s\nTLS_PIN=%s\n' \
+        "$SASL" "$1" "$2" "$3" "$4" "${5:-}" "${6:-}" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    chmod 0644 "$tmp" && mv -f -- "$tmp" "$STATE" || { rm -f -- "$tmp"; return 1; }
+    relabel "$STATE"
+}
+
+# ---- transaction: snapshot, apply, restore on any failure --------------------
+# Everything a set or clear can change. The snapshot lives in a root-only
+# 0700 directory under /etc/avalonos (never /tmp); a leftover one (crash,
+# SIGKILL) is rolled back by the next set/clear, under the lock.
+txn_files() {
+    TXN_FILES=("$ALIASES" "$ALIASES.db" "$ALIASES.lmdb" "$POSTFIX_DIR/main.cf" \
+        "$SASL" "$SASL.db" "$SASL.lmdb" "$SASL.cdb" "$STATE" "$CAFILE")
+}
+
+txn_begin() {
+    local i f
+    txn_files
+    rm -rf -- "$TXN" || return 1
+    mkdir -m 0700 -- "$TXN" || return 1
+    for i in "${!TXN_FILES[@]}"; do
+        f=${TXN_FILES[i]}
+        if [ -e "$f" ]; then cp -p -- "$f" "$TXN/$i" || return 1; else : > "$TXN/$i.absent" || return 1; fi
+    done
+    : > "$TXN/ready"
+}
+
+txn_rollback() {
+    local i f t ok=1
+    txn_files
+    [ -e "$TXN/ready" ] || { rm -rf -- "$TXN"; return 0; }
+    for i in "${!TXN_FILES[@]}"; do
+        f=${TXN_FILES[i]}
+        if [ -e "$TXN/$i.absent" ]; then
+            rm -f -- "$f" || ok=0
+        elif [ -e "$TXN/$i" ]; then
+            t=$(mktemp "$f.XXXXXX") || { ok=0; continue; }
+            if cp -p -- "$TXN/$i" "$t" && mv -f -- "$t" "$f"; then relabel "$f"; else rm -f -- "$t"; ok=0; fi
+        else
+            ok=0
+        fi
+    done
+    reload_postfix || :
+    if [ "$ok" = 1 ]; then rm -rf -- "$TXN"; else note "rollback incomplete; snapshot kept for the next run"; fi
+    [ "$ok" = 1 ]
+}
+
+txn_commit() { rm -f -- "$TXN/ready"; rm -rf -- "$TXN"; }
+
+lock() {
+    exec 9>"$LOCK" || fail
+    flock -w 30 9 || fail
+    # A snapshot left by an interrupted run: put the old settings back first.
+    if [ -d "$TXN" ]; then txn_rollback || fail; fi
+}
+
+# P-L40/P-L42: the payload is read straight into memory, before the lock, with
+# a deadline and a size cap. No temp file. -d '' makes a NUL byte the delimiter,
+# so a NUL is detected (read returns 0 with at most MAX_INPUT characters);
+# EOF returns 1.
+read_input() {
+    local rc=0 data=
+    IFS= read -r -d '' -n $((MAX_INPUT + 1)) -t "$STDIN_WAIT" data || rc=$?
+    (( rc <= 128 )) || fail
+    (( ${#data} <= MAX_INPUT )) || invalid input
+    [ "$rc" -ne 0 ] || invalid input
+    INPUT=$data
+}
+
+relay_url() { printf '[%s]:%s' "$1" "$2"; }
+
+# ---- TLS policy: ONE place (P-H4, P-H5, P-M9, P-L44) --------------------------
+# tls_lines prints every main.cf TLS/SASL setting for a given relay situation as
+# "set key = value", "unset key" or "remove path". set, clear and (through
+# managed-tls) cis-apply all use it, so the policy exists once. The relay
+# certificate is always verified: modes public (system CA bundle), pin (one
+# SHA-256 fingerprint) and ca (one custom CA certificate). Any other mode string
+# is refused; nothing here ever emits encrypt, may or none. 465 = implicit TLS.
+TLS_MODE_DEFAULT=public
+tls_mode_ok() { case $1 in public|pin|ca) return 0 ;; *) return 1 ;; esac; }
+
+# tls_lines RELAY PORT LOGIN(yes|no) MODE PIN. RELAY empty = no relay: the public
+# mode stays, wrappermode, the login keys, the login file and any custom CA go.
+tls_lines() {
+    local relay=$1 port=$2 login=$3 mode=${4:-$TLS_MODE_DEFAULT} pin=${5:-} dbtype f
+    [ -n "$relay" ] || { mode=public; pin=; }
+    tls_mode_ok "$mode" || return 1
+    case $mode in
+        public)
+            printf 'set smtp_tls_security_level = verify\nset smtp_tls_CAfile = %s\nset smtp_tls_verify_cert_match = hostname\n' "$SYSTEM_CA"
+            printf 'unset smtp_tls_fingerprint_digest\nunset smtp_tls_fingerprint_cert_match\nremove %s\n' "$CAFILE" ;;
+        ca)
+            printf 'set smtp_tls_security_level = verify\nset smtp_tls_CAfile = %s\nset smtp_tls_verify_cert_match = hostname\n' "$CAFILE"
+            printf 'unset smtp_tls_fingerprint_digest\nunset smtp_tls_fingerprint_cert_match\n' ;;
+        pin)
+            valid_pin "$pin" || return 1
+            printf 'set smtp_tls_security_level = fingerprint\nset smtp_tls_fingerprint_digest = sha256\nset smtp_tls_fingerprint_cert_match = %s\n' "$(norm_pin "$pin")"
+            printf 'unset smtp_tls_CAfile\nunset smtp_tls_verify_cert_match\nremove %s\n' "$CAFILE" ;;
+    esac
+    if [ -n "$relay" ] && [ "$port" = 465 ]; then
+        printf 'set smtp_tls_wrappermode = yes\n'
+    else
+        printf 'unset smtp_tls_wrappermode\n'
+    fi
+    if [ -n "$relay" ] && [ "$login" = yes ]; then
+        dbtype=$("$POSTCONF" -c "$POSTFIX_DIR" -h default_database_type 2>/dev/null) || return 1
+        [[ $dbtype =~ ^[a-z]+$ ]] || return 1
+        printf 'set smtp_sasl_auth_enable = yes\nset smtp_sasl_password_maps = %s:%s\n' "$dbtype" "$SASL"
+        printf 'set smtp_sasl_security_options = noanonymous\nset smtp_sasl_tls_security_options = noanonymous\n'
+    else
+        printf 'unset smtp_sasl_auth_enable\nunset smtp_sasl_password_maps\nunset smtp_sasl_security_options\nunset smtp_sasl_tls_security_options\n'
+        for f in "$SASL" "$SASL.db" "$SASL.lmdb" "$SASL.cdb"; do printf 'remove %s\n' "$f"; done
+    fi
+}
+
+apply_tls() {
+    local lines rest line
+    lines=$(tls_lines "$@") || return 1
+    rest=$lines
+    while [ -n "$rest" ]; do
+        line=${rest%%$'\n'*}
+        if [[ $rest == *$'\n'* ]]; then rest=${rest#*$'\n'}; else rest=; fi
+        case $line in
+            "set "*) postfix_set "${line#set }" || return 1 ;;
+            "unset "*) postfix_unset "${line#unset }" ;;
+            "remove "*) rm -f -- "${line#remove }" || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+# P-M9: without a relay Postfix would deliver straight to the recipient's mail
+# server. An address is "on this machine" only when its domain is one of
+# Postfix's own mail destinations (mydestination, expanded), so the mail never
+# leaves the machine.
+is_local_address() {
+    local d=${1#*@} item dest
+    local -a items=()
+    d=${d,,}
+    dest=$("$POSTCONF" -c "$POSTFIX_DIR" -x -h mydestination 2>/dev/null) || return 1
+    mapfile -t items < <(printf '%s\n' "$dest" | tr ', ' '\n\n')
+    for item in "${items[@]}"; do
+        [ -n "$item" ] || continue
+        case $item in *[/:*\$\[]*) continue ;; esac
+        [ "${item,,}" = "$d" ] && return 0
+    done
+    return 1
+}
+
+# P-L43: Postfix settings that can override smtp_tls_security_level for the
+# relay: a TLS policy map or per-site table, or a master.cf "-o" setting for the
+# smtp client. Prints their names (one per line); nothing printed = none found.
+tls_overrides() {
+    local key v line val
+    for key in smtp_tls_policy_maps smtp_tls_per_site; do
+        v=$("$POSTCONF" -c "$POSTFIX_DIR" -h "$key" 2>/dev/null) || v=
+        [ -z "${v//[[:space:]]/}" ] || printf '%s\n' "$key"
+    done
+    # postconf -P: "service/type/parameter = value" for every master.cf -o setting
+    while IFS= read -r line; do
+        [[ $line == *' = '* ]] || continue
+        key=${line%% = *}; key=${key##*/}; val=${line#* = }
+        case $key in
+            smtp_tls_security_level)
+                case $val in dane-only|verify|secure|fingerprint) ;; *) printf 'master.cf:%s\n' "$key" ;; esac ;;
+            smtp_tls_policy_maps|smtp_tls_per_site) printf 'master.cf:%s\n' "$key" ;;
+        esac
+    done < <("$POSTCONF" -c "$POSTFIX_DIR" -P 2>/dev/null || :)
+}
+
+write_ca() {
+    local tmp
+    tmp=$(mktemp "$POSTFIX_DIR/.relay-ca.XXXXXX") || return 1
+    printf '%s\n' "$1" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    chmod 0644 "$tmp" && mv -f -- "$tmp" "$CAFILE" || { rm -f -- "$tmp"; return 1; }
+    relabel "$CAFILE"
+}
+
+apply_set() {
+    local addr=$1 relay=$2 port=$3 user=$4 has_pw=$5 mode=${6:-public} pin=${7:-} ca_pem=${8:-} f tmp
+    write_aliases "$addr" || return 1
+    if [ "$mode" = ca ] && [ -n "$ca_pem" ]; then write_ca "$ca_pem" || return 1; fi
+    if [ -z "$relay" ]; then
+        postfix_unset relayhost
+        apply_tls "" "" no public "" || return 1
+    elif [ -n "$user" ]; then
+        if [ -n "$has_pw" ]; then
+            tmp=$(mktemp "$POSTFIX_DIR/.sasl_passwd.XXXXXX") || return 1
+            printf '[%s]:%s %s:%s\n' "$relay" "$port" "$user" "$pw" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+            pw=
+            chmod 0600 "$tmp" && mv -f -- "$tmp" "$SASL" || { rm -f -- "$tmp"; return 1; }
+            relabel "$SASL"
+        fi
+        # P-I92: tighten any existing map files before postmap rewrites them.
+        for f in "$SASL" "$SASL.db" "$SASL.lmdb" "$SASL.cdb"; do
+            [ -e "$f" ] && { chown root:root "$f"; chmod 0600 "$f"; } || :
+        done
+        "$POSTMAP" "$SASL" >/dev/null 2>&1 || return 1
+        for f in "$SASL" "$SASL.db" "$SASL.lmdb" "$SASL.cdb"; do
+            [ -e "$f" ] && { chown root:root "$f"; chmod 0600 "$f"; relabel "$f"; } || :
+        done
+        postfix_set "relayhost = $(relay_url "$relay" "$port")" || return 1
+        apply_tls "$relay" "$port" yes "$mode" "$pin" || return 1
+    else
+        postfix_set "relayhost = $(relay_url "$relay" "$port")" || return 1
+        apply_tls "$relay" "$port" no "$mode" "$pin" || return 1
+    fi
+    write_state "$addr" "$relay" "$port" "$user" "$([ -n "$relay" ] && printf '%s' "$mode")" "$pin" || return 1
+    reload_postfix || return 1
+}
+
+cmd_set() {
+    need_root
+    read_input
+    # Parse the payload with parameter expansion only (no here-string: bash
+    # may stage those in a temp file).
+    local -A v=()
+    local rest=$INPUT line key
+    INPUT=
+    while [ -n "$rest" ]; do
+        line=${rest%%$'\n'*}
+        if [[ $rest == *$'\n'* ]]; then rest=${rest#*$'\n'}; else rest=; fi
+        [[ $line == *=* ]] || invalid input
+        key=${line%%=*}
+        case $key in address|relay|port|user|password|keep_password|tls_mode|tls_pin|tls_ca|keep_ca) ;; *) invalid input ;; esac
+        [ -z "${v[$key]+x}" ] || invalid input
+        v[$key]=${line#*=}
+    done
+    local addr=${v[address]-} relay=${v[relay]-} port=${v[port]-} user=${v[user]-}
+    local pw=${v[password]-} has_pw=${v[password]+x} keep=${v[keep_password]-}
+    local mode=${v[tls_mode]-public} pin=${v[tls_pin]-} ca_b64=${v[tls_ca]-} keepca=${v[keep_ca]-} ca_pem=""
+    local t_mode=${v[tls_mode]+x} t_pin=${v[tls_pin]+x} t_ca=${v[tls_ca]+x} t_keep=${v[keep_ca]+x}
+    unset 'v[password]' 'v[tls_ca]'
+    valid_address "$addr" || invalid address
+    if [ -z "$relay" ]; then
+        [ -z "$user" ] && [ -z "$has_pw" ] && [ -z "$keep" ] || invalid user
+        port=
+        # P-M9: no relay means direct delivery, so only an address on this machine.
+        is_local_address "$addr" || invalid relay
+        # No relay, no relay TLS settings (the public mode is applied by itself).
+        [ -z "$t_mode$t_pin$t_ca$t_keep" ] || invalid tls_mode
+        mode=public; pin=
+    else
+        valid_relay "$relay" || invalid relay
+        valid_port "$port" || invalid port
+        port=$((10#$port))
+        if [ -n "$user" ]; then
+            valid_user "$user" || invalid user
+            if [ -n "$has_pw" ]; then
+                [ -z "$keep" ] || invalid password
+                valid_password "$pw" || invalid password
+            else
+                [ "$keep" = yes ] || invalid password
+            fi
+        else
+            [ -z "$has_pw" ] && [ -z "$keep" ] || invalid user
+        fi
+        # P-H5: fixed mode list; every value is validated before it reaches postconf.
+        tls_mode_ok "$mode" || invalid tls_mode
+        case $mode in
+            public) [ -z "$t_pin" ] || invalid tls_pin
+                    [ -z "$t_ca$t_keep" ] || invalid tls_ca ;;
+            pin)    valid_pin "$pin" || invalid tls_pin
+                    pin=$(norm_pin "$pin")
+                    [ -z "$t_ca$t_keep" ] || invalid tls_ca ;;
+            ca)     [ -z "$t_pin" ] || invalid tls_pin
+                    if [ -n "$t_ca" ]; then
+                        [ -z "$t_keep" ] || invalid tls_ca
+                        ca_pem=$(decode_ca "$ca_b64") || invalid tls_ca
+                        valid_ca_pem "$ca_pem" || invalid tls_ca
+                    else
+                        [ "$keepca" = yes ] || invalid tls_ca
+                    fi ;;
+        esac
+        ca_b64=
+    fi
+
+    lock
+    # P-L43: refuse to proceed while a TLS override could weaken the relay.
+    [ -z "$(tls_overrides)" ] || { note "set refused: a Postfix TLS policy override is present"; fail_why policy; }
+    if [ -n "$relay" ] && [ -n "$user" ] && [ -z "$has_pw" ]; then
+        [ "$(state_get RELAY)" = "$relay" ] && [ "$(state_get PORT)" = "$port" ] \
+            && [ "$(state_get USER)" = "$user" ] && [ -e "$SASL" ] || invalid password
+    fi
+    if [ "$mode" = ca ] && [ -z "$ca_pem" ]; then # keep_ca: the installed file must be a good CA of the saved mode
+        [ "$(state_get TLS_MODE)" = ca ] && [ -f "$CAFILE" ] && valid_ca_pem "$(< "$CAFILE")" || invalid tls_ca
+    fi
+    install -d -m 0755 "$STATE_DIR" || fail
+    txn_begin || { rm -rf -- "$TXN"; fail; }
+    if apply_set "$addr" "$relay" "$port" "$user" "$has_pw" "$mode" "$pin" "$ca_pem"; then
+        pw=
+        txn_commit
+    else
+        pw=
+        txn_rollback || :
+        note "settings not saved (a step failed; previous settings restored)"
+        fail
+    fi
+    note "settings saved by uid ${PKEXEC_UID:-0} (relay: $([ -n "$relay" ] && echo yes || echo no), login: $([ -n "$user" ] && echo yes || echo no))"
+    say ok
+}
+
+# Map the reason Postfix logs in "status=deferred (REASON)" to tls | auth | other.
+# Only the parenthesised reason is looked at, never the relay name.
+classify_reason() {
+    local reason=${1#*status=}
+    reason=${reason#* }
+    reason=${reason,,}
+    case $reason in
+        # P-H5: a certificate that could not be verified is its own answer; it must
+        # never be read as "retry without verification".
+        *"not trusted"*|*"not verified"*|*"verification failed"*|*untrusted*|*fingerprint*|*"self-signed"*|*"self signed"*|*"certificate"*"mismatch"*|*"hostname"*"mismatch"*|*"peer certificate"*) printf cert ;;
+        *"tls is required"*|*"start tls"*|*"tls library"*|*"tls handshake"*|*handshake*|*"ssl routines"*|*certificate*) printf tls ;;
+        *sasl*|*"authentication failed"*|*"535 "*) printf auth ;;
+        *) printf other ;;
+    esac
+}
+
+cmd_test() {
+    need_root
+    local addr; addr=$(state_get ADDRESS)
+    valid_address "$addr" || fail
+    [ -z "$(tls_overrides)" ] || { note "test not run: a Postfix TLS policy override is present"; fail_why policy; }
+    local since host id qid cur fwd line status="" kind=other n u
+    since=$(date +%s)
+    host=$(hostname 2>/dev/null || echo localhost)
+    [[ $host =~ ^[A-Za-z0-9.-]{1,253}$ ]] || host=localhost
+    u=
+    if [ -r /proc/sys/kernel/random/uuid ]; then read -r u < /proc/sys/kernel/random/uuid || u=; fi
+    [[ $u =~ ^[0-9a-f-]{36}$ ]] || u="$RANDOM$RANDOM$RANDOM$RANDOM"
+    id="avalonos-email-alerts-test.$u@localhost"
+    printf 'To: root\nSubject: AvalonOS Email Alerts test\nMessage-ID: <%s>\n\nThis is a test message from AvalonOS Email Alerts on %s.\nAudit and system alerts for root are sent to this address.\n' \
+        "$id" "$host" | "$SENDMAIL" -i root >/dev/null 2>&1 || fail
+    for ((n = 0; n < TEST_WAIT; n += 2)); do
+        if [ -z "${qid:-}" ]; then
+            qid=$("$JOURNALCTL" -q --no-pager -o cat -u postfix.service --since "@$((since - 1))" 2>/dev/null \
+                | awk -v id="message-id=<$id>" 'index($0, id) { sub(/:.*/, "", $1); print $1; exit }')
+        fi
+        if [ -n "${qid:-}" ]; then
+            # The root alias makes local(8) log "status=sent (forwarded as NEWQID)"
+            # first; that is not delivery. Follow the forwarded copy to its result.
+            cur=$qid
+            while IFS= read -r line; do
+                case $line in
+                    "$cur: to="*"status=sent "*"(forwarded as "*)
+                        fwd=${line##*(forwarded as }; fwd=${fwd%%)*}
+                        if [[ $fwd =~ ^[0-9A-Za-z]{1,32}$ ]]; then cur=$fwd; else status=failed; break; fi ;;
+                    "$cur: to="*status=sent*) status=ok; break ;;
+                    "$cur: to="*status=bounced*|"$cur: to="*status=deferred*|"$cur: to="*status=expired*)
+                        status=failed; kind=$(classify_reason "$line"); break ;;
+                esac
+            done < <("$JOURNALCTL" -q --no-pager -o cat -u postfix.service --since "@$((since - 1))" 2>/dev/null)
+            [ -z "$status" ] || break
+        fi
+        sleep 2
+    done
+    if [ "$status" = failed ] && [[ ${cur:-} =~ ^[0-9A-Za-z]{1,32}$ ]]; then
+        # Do not leave a failed test message to be retried and delivered later.
+        "$POSTSUPER" -d "$cur" >/dev/null 2>&1 || :
+    fi
+    note "test email by uid ${PKEXEC_UID:-0}: ${status:-failed} ($kind)"
+    if [ "$status" = ok ]; then say ok; exit 0; fi
+    case $kind in cert) fail_why cert ;; tls) fail_why tls ;; auth) fail_why auth ;; *) fail ;; esac
+}
+
+# managed-tls: what main.cf should say about TLS/SASL for the relay this helper
+# manages (or for none, with --no-relay), from the validated state file.
+cmd_managed_tls() {
+    local relay="" port="" user="" login=no mode=public pin=""
+    if [ "${1:-}" != --no-relay ]; then
+        relay=$(state_get RELAY); port=$(state_get PORT); user=$(state_get USER)
+        if ! { valid_relay "$relay" && valid_port "$port"; }; then relay=; port=; fi
+        if [ -n "$relay" ] && valid_user "$user" && [ -e "$SASL" ]; then login=yes; fi
+        if [ -n "$relay" ]; then
+            # An unknown, damaged or incomplete saved mode falls back to public
+            # (still verified; never weaker).
+            mode=$(state_get TLS_MODE); tls_mode_ok "$mode" || mode=public
+            if [ "$mode" = pin ]; then pin=$(state_get TLS_PIN); valid_pin "$pin" || { mode=public; pin=; }; fi
+            if [ "$mode" = ca ] && [ ! -f "$CAFILE" ]; then mode=public; fi
+        fi
+    fi
+    tls_lines "$relay" "$port" "$login" "$mode" "$pin"
+}
+
+cmd_check_policy() {
+    local ov
+    ov=$(tls_overrides)
+    if [ -z "$ov" ]; then say ok; return 0; fi
+    say "override: ${ov//$'\n'/ }"
+    return 1
+}
+
+cmd_clear() {
+    need_root; lock
+    install -d -m 0755 "$STATE_DIR" || fail
+    txn_begin || { rm -rf -- "$TXN"; fail; }
+    if write_aliases "" && { postfix_unset relayhost; apply_tls "" "" no public ""; } && rm -f -- "$STATE" && reload_postfix; then
+        txn_commit
+    else
+        txn_rollback || :
+        note "clear failed (previous settings restored)"
+        fail
+    fi
+    note "settings cleared by uid ${PKEXEC_UID:-0}"
+    say ok
+}
+
+case "${1:-}" in
+    status) [ $# -eq 1 ] || fail; cmd_status ;;
+    managed-relay) [ $# -eq 1 ] || fail; cmd_managed_relay ;;
+    managed-tls) { [ $# -eq 1 ] || { [ $# -eq 2 ] && [ "$2" = --no-relay ]; }; } || fail; cmd_managed_tls "${2:-}" ;;
+    check-policy) [ $# -eq 1 ] || fail; cmd_check_policy ;;
+    set) [ $# -eq 1 ] || fail; cmd_set ;;
+    test) [ $# -eq 1 ] || fail; cmd_test ;;
+    clear) [ $# -eq 1 ] || fail; cmd_clear ;;
+    *) fail ;;
+esac

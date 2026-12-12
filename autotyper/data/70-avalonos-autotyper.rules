@@ -1,0 +1,3 @@
+# Create /dev/uinput even before the module is loaded. Do not grant seat
+# access: the inject service opens the device as root.
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput"

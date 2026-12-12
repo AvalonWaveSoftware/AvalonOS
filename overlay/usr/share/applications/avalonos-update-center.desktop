@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Update Center
+GenericName=Software Updates
+Comment=Review and install software updates
+Exec=/usr/bin/avalonos-update-center-launch
+Icon=system-software-update
+Terminal=false
+Categories=System;Settings;PackageManager;
+Keywords=updates;packages;software;upgrade;

@@ -1,0 +1,321 @@
+//! The worker owns the services, serializes daemon calls, and closes the
+//! session only after any in-flight call has returned.
+use std::{sync::mpsc::{self, Receiver, Sender}, thread::{self, JoinHandle}};
+use update_center::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, dnf5daemon::Dnf5DaemonBackend, flatpak::FlatpakCliBackend, restart};
+use super::{Preview, PreviewItem, Row};
+
+pub enum Command { Load, Info(String), Preview(Vec<String>), FullPreview, Commit, Cancel, Flatpak(Vec<String>), Close }
+pub enum Reply {
+    Progress(String, Option<f64>), Rpm(Vec<Row>, String), Flatpak(Vec<Row>), Restart(RestartStatus),
+    Loaded(String), Info(String), Preview(TransactionPreview), Finished(String),
+    RpmDone(Vec<Row>, String), FlatpakDone(Vec<Row>),
+}
+pub struct Worker { pub sender: Sender<Command>, pub receiver: Receiver<Reply>, thread: Option<JoinHandle<()>> }
+
+fn rpm_rows(items: Vec<UpdateItem>) -> Vec<Row> {
+    items.into_iter().map(|u| {
+        let security = u.is_security();
+        let kind = if security { format!("SECURITY {}", u.severity()) } else {
+            let mut kinds = Vec::new();
+            for a in &u.advisories { if !a.r#type.is_empty() && !kinds.contains(&a.r#type) { kinds.push(a.r#type.clone()); } }
+            kinds.join(", ")
+        };
+        Row { key: u.key(), cells: vec![u.name, u.installed_evr, u.available_evr, u.repo_id, kind], security }
+    }).collect()
+}
+fn flatpak_rows(items: Vec<FlatpakUpdate>) -> Vec<Row> {
+    items.into_iter().map(|u| Row { key: u.key(), cells: vec![u.name, u.branch, u.origin, u.installation, u.new_version], security: false }).collect()
+}
+fn failure(result: &TransactionResult) -> String {
+    failure_message(&result.message, &result.details)
+}
+fn failure_message(message: &str, details: &[String]) -> String {
+    let details = details.iter().filter(|d| !d.is_empty()).take(3).cloned().collect::<Vec<_>>();
+    if details.is_empty() { message.to_owned() } else { format!("{} — {}", message, details.join("; ")) }
+}
+pub fn display_preview(p: TransactionPreview) -> Preview {
+    Preview { items: p.items.into_iter().map(|i| PreviewItem { object_type: i.object_type, action: i.action, name: i.name, evr: i.evr, arch: i.arch }).collect(), needs_confirm: p.needs_confirm, beyond_selection: p.beyond_selection }
+}
+pub(crate) fn info_body(info: PackageInfo) -> String {
+    let advisories = info.advisories.iter().map(|a| format!("• {}{} {} {}", if a.r#type == "security" { "SECURITY " } else { "" }, a.advisory_id, a.severity, a.title)).collect::<Vec<_>>();
+    let mut changes = info.changelog.clone();
+    changes.sort_by(|a,b| b.timestamp.cmp(&a.timestamp));
+    let changes = changes.iter().map(|e| format!("{}  {}\n{}", date(e.timestamp), e.author, e.text)).collect::<Vec<_>>();
+    let heading = if info.changelog_source == "installed" { format!("Changelog of the INSTALLED version {} (newest first; the update's changelog is not in the downloaded repository metadata)", info.installed_evr) } else { "Changelog (newest first)".to_owned() };
+    format!("{}.{}\n{} → {}\nRepository: {}\n\n{}\nLicense: {}\nURL: {}\nDownload size: {} bytes\nInstall size: {} bytes\n\nAdvisories\n{}\n\nDescription\n{}\n\n{}\n{}", info.name, info.arch, info.installed_evr, info.available_evr, info.repo_id, info.summary, if info.license.is_empty() { "Unknown" } else { &info.license }, if info.url.is_empty() { "None" } else { &info.url }, info.download_size, info.install_size, if advisories.is_empty() { "None".into() } else { advisories.join("\n") }, info.description, heading, if changes.is_empty() { "None".into() } else { changes.join("\n\n") })
+}
+// GNU date uses the same local timezone convention as datetime.fromtimestamp.
+fn date(timestamp: i64) -> String {
+    if let Ok(out) = std::process::Command::new("/usr/bin/date").args(["-d", &format!("@{}", timestamp), "+%Y-%m-%d"]).output() {
+        if out.status.success() { return String::from_utf8_lossy(&out.stdout).trim().to_owned(); }
+    }
+    let days = timestamp.div_euclid(86400) + 719468;
+    let era = days.div_euclid(146097);
+    let doe = days - era * 146097;
+    let yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe/4 - yoe/100);
+    let mp = (5*doy + 2)/153;
+    let d = doy - (153*mp+2)/5+1;
+    let m = mp + if mp < 10 {3} else {-9};
+    format!("{:04}-{:02}-{:02}", y + if m <= 2 {1} else {0}, m, d)
+}
+impl Worker {
+    pub fn start(demo: bool) -> Result<Self, String> {
+        let rpm: Box<dyn Backend + Send> = if demo {
+            let mut backend = FakeBackend::new();
+            backend.delay = std::time::Duration::from_millis(200);
+            Box::new(backend)
+        } else {
+            Box::new(Dnf5DaemonBackend::new().map_err(|e| e.to_string())?)
+        };
+        let flatpak: Box<dyn FlatpakBackend + Send> = if demo { Box::new(FakeFlatpakBackend::new()) } else { Box::new(FlatpakCliBackend::new()) };
+        let (tx, commands) = mpsc::channel();
+        let (replies, rx) = mpsc::channel();
+        let handle = thread::spawn(move || run(rpm, flatpak, demo, commands, replies));
+        Ok(Self { sender: tx, receiver: rx, thread: Some(handle) })
+    }
+    #[cfg(test)]
+    pub fn with_fake(rpm: FakeBackend, flatpak: FakeFlatpakBackend) -> Self {
+        Self::with_flatpak(rpm, Box::new(flatpak))
+    }
+    #[cfg(test)]
+    pub fn with_flatpak(rpm: FakeBackend, flatpak: Box<dyn FlatpakBackend + Send>) -> Self {
+        let (sender, commands) = mpsc::channel();
+        let (replies, receiver) = mpsc::channel();
+        let thread = thread::spawn(move || run(Box::new(rpm), flatpak, true, commands, replies));
+        Self { sender, receiver, thread: Some(thread) }
+    }
+    pub fn close(&mut self) {
+        let _ = self.sender.send(Command::Close);
+        if let Some(handle) = self.thread.take() { let _ = handle.join(); }
+    }
+}
+impl Drop for Worker { fn drop(&mut self) { self.close(); } }
+fn run(rpm: Box<dyn Backend + Send>, flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>) {
+    let notify: Box<dyn Fn(&RestartStatus) + Send> = if demo {
+        Box::new(|_| {})
+    } else {
+        Box::new(restart::notify_reboot)
+    };
+    run_with_notifier(rpm, flatpak, demo, commands, replies, notify);
+}
+
+fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>, notify: Box<dyn Fn(&RestartStatus) + Send>) {
+    let progress_tx = replies.clone();
+    let mut progress = move |message: &str, fraction: Option<f64>| { let _ = progress_tx.send(Reply::Progress(message.to_owned(), fraction)); };
+    while let Ok(command) = commands.recv() {
+        if matches!(command, Command::Close) { break; }
+        let loading = matches!(&command, Command::Load);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match command {
+            Command::Close => {},
+            Command::Load => {
+                let mut problems = Vec::new();
+                match rpm.refresh(Some(&mut progress)).and_then(|()| rpm.list_updates()) {
+                    Ok(items) => { let err = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::Rpm(rpm_rows(items), err.clone())); if !err.is_empty() { problems.push(if err.contains("advisory data unavailable") { err } else { "advisory data unavailable".into() }); } },
+                    Err(e) => problems.push(e.to_string()),
+                }
+                match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::Flatpak(flatpak_rows(items))); }, Err(e) => problems.push(format!("Flatpak: {}", e)) }
+                let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() };
+                let _ = replies.send(Reply::Restart(status));
+                let _ = replies.send(Reply::Loaded(if problems.is_empty() { "Updates loaded.".into() } else { problems.join("; ") }));
+            }
+            Command::Info(key) => { let body = match rpm.package_info(&key) { Ok(i) => info_body(i), Err(e) => e.to_string() }; let _ = replies.send(Reply::Info(body)); }
+            Command::Preview(keys) => match rpm.preview_update(&keys) { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); } },
+            Command::FullPreview => match rpm.preview_full_update() { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); } },
+            Command::Cancel => { rpm.cancel_preview(); let _ = replies.send(Reply::Finished("Transaction cancelled.".into())); }
+            Command::Commit => match rpm.commit_preview(Some(&mut progress)) {
+                Ok(result) => {
+                    if result.ok { match rpm.list_updates() { Ok(items) => { let advisory = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::RpmDone(rpm_rows(items), advisory)); }, Err(error) => { let _ = replies.send(Reply::Finished(error.to_string())); return; } } let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() }; if status.reboot_required { notify(&status); } let _ = replies.send(Reply::Restart(status)); }
+                    let _ = replies.send(Reply::Finished(if result.ok { result.message.clone() } else { failure(&result) }));
+                }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); }
+            },
+            Command::Flatpak(keys) => match flatpak.update(&keys, Some(&mut progress)) {
+                Ok(result) => { if result.ok { match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::FlatpakDone(flatpak_rows(items))); }, Err(error) => { let _ = replies.send(Reply::Finished(error.to_string())); return; } } } let _ = replies.send(Reply::Finished(if result.ok { result.message.clone() } else { failure(&result) })); },
+                Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); }
+            },
+        }
+        }));
+        if let Err(payload) = outcome {
+            let detail = payload.downcast_ref::<String>().map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("backend worker panicked");
+            let message = format!("Unexpected error: {detail}");
+            let reply = if loading { Reply::Loaded(message) } else { Reply::Finished(message) };
+            let _ = replies.send(reply);
+        }
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { rpm.close(); }));
+    // Drop the backend before stopping helpers; its Drop may also close a session.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rpm)));
+    #[cfg(not(test))]
+    update_center::backend::stop_helper_daemons();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    fn next(worker: &Worker) -> Reply { worker.receiver.recv_timeout(Duration::from_secs(5)).expect("worker reply") }
+    fn load(worker: &Worker) -> (Vec<Row>, Vec<Row>, RestartStatus) {
+        worker.sender.send(Command::Load).unwrap();
+        let (mut rpm, mut flatpak, mut restart) = (None, None, None);
+        loop { match next(worker) {
+            Reply::Rpm(rows, _) => rpm = Some(rows), Reply::Flatpak(rows) => flatpak = Some(rows),
+            Reply::Restart(status) => restart = Some(status), Reply::Loaded(_) => break, _ => {}
+        }}
+        (rpm.unwrap(), flatpak.unwrap(), restart.unwrap())
+    }
+    #[test]
+    fn failure_details_are_limited_and_ignore_empty_entries() {
+        assert_eq!(failure_message("resolver failed", &["".into(), "first".into(), "second".into(), "third".into(), "fourth".into()]), "resolver failed — first; second; third");
+        assert_eq!(failure_message("Not authorized", &[]), "Not authorized");
+    }
+    fn configured(fake: FakeBackend) -> Worker {
+        let (sender, commands) = mpsc::channel();
+        let (replies, receiver) = mpsc::channel();
+        let thread = thread::spawn(move || run(Box::new(fake), Box::new(FakeFlatpakBackend::new()), true, commands, replies));
+        Worker { sender, receiver, thread: Some(thread) }
+    }
+    fn preview_and_commit(worker: &Worker, key: String) -> String {
+        worker.sender.send(Command::Preview(vec![key])).unwrap();
+        loop { if let Reply::Preview(preview) = next(worker) { assert!(preview.ok); break; } }
+        worker.sender.send(Command::Commit).unwrap();
+        loop { if let Reply::Finished(message) = next(worker) { return message; } }
+    }
+    #[test]
+    fn authorization_denial_and_failed_result_are_reported() {
+        let mut fake = FakeBackend::new();
+        fake.deny_auth = true;
+        let mut worker = configured(fake);
+        let (rows, _, _) = load(&worker);
+        assert!(preview_and_commit(&worker, rows[0].key.clone()).contains("Not authorized"));
+        worker.close();
+        let mut fake = FakeBackend::new();
+        fake.fail_with = Some("resolver failed".into());
+        let mut worker = configured(fake);
+        let (rows, _, _) = load(&worker);
+        let message = preview_and_commit(&worker, rows[0].key.clone());
+        assert!(message.contains("resolver failed"));
+        assert!(message.contains("fake resolver problem"));
+        worker.close();
+    }
+    #[test]
+    fn advisory_failure_keeps_rows_and_reports_unavailability() {
+        let mut fake = FakeBackend::new();
+        fake.fail_advisories = true;
+        let mut worker = configured(fake);
+        worker.sender.send(Command::Load).unwrap();
+        let (mut count, mut advisory, mut status) = (0, String::new(), String::new());
+        loop { match next(&worker) {
+            Reply::Rpm(rows, error) => { count = rows.len(); advisory = error; },
+            Reply::Loaded(message) => { status = message; break; }, _ => {}
+        } }
+        assert_eq!(count, 5);
+        assert!(advisory.contains("advisory data unavailable"));
+        assert!(status.contains("advisory data unavailable"));
+        worker.close();
+    }
+    #[test]
+    fn demo_load_selected_preview_cancel_then_commit() {
+        let mut worker = Worker::start(true).unwrap();
+        let (rows, flatpaks, restart) = load(&worker);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.iter().filter(|r| r.security).count(), 2);
+        assert!(rows.iter().filter(|r| r.security).all(|r| r.cells.last().unwrap().contains("SECURITY")));
+        assert_eq!(flatpaks.len(), 1);
+        assert!(flatpaks[0].cells.iter().any(|s| s == "Obsidian"));
+        assert!(restart.reboot_required);
+        let keys: Vec<_> = rows.iter().filter(|r| r.security).map(|r| r.key.clone()).collect();
+        worker.sender.send(Command::Preview(keys.clone())).unwrap();
+        loop { if let Reply::Preview(p) = next(&worker) { assert!(p.ok); assert_eq!(p.items.len(), 2); break; } }
+        worker.sender.send(Command::Cancel).unwrap();
+        loop { if let Reply::Finished(message) = next(&worker) { assert_eq!(message, "Transaction cancelled."); break; } }
+        worker.sender.send(Command::Preview(keys)).unwrap();
+        loop { if let Reply::Preview(p) = next(&worker) { assert!(p.ok); break; } }
+        worker.sender.send(Command::Commit).unwrap();
+        let mut remaining = None;
+        loop { match next(&worker) { Reply::RpmDone(rows, _) => remaining = Some(rows), Reply::Finished(message) => { assert!(message.contains("Upgraded 2")); break; }, _ => {} } }
+        assert_eq!(remaining.unwrap().len(), 3);
+        worker.close();
+    }
+    #[test]
+    fn demo_info_full_preview_and_flatpak() {
+        let mut worker = Worker::start(true).unwrap();
+        let (rows, flatpaks, _) = load(&worker);
+        worker.sender.send(Command::Info(rows[0].key.clone())).unwrap();
+        loop { if let Reply::Info(body) = next(&worker) { assert!(body.contains("Fix the thing")); break; } }
+        worker.sender.send(Command::FullPreview).unwrap();
+        loop { if let Reply::Preview(p) = next(&worker) { assert!(p.ok); break; } }
+        worker.sender.send(Command::Cancel).unwrap();
+        loop { if let Reply::Finished(_) = next(&worker) { break; } }
+        worker.sender.send(Command::Flatpak(vec![flatpaks[0].key.clone()])).unwrap();
+        let mut remaining = None;
+        loop { match next(&worker) { Reply::FlatpakDone(rows) => remaining = Some(rows), Reply::Finished(message) => { assert!(message.contains("Updated 1 Flatpak")); break; }, _ => {} } }
+        assert!(remaining.unwrap().is_empty());
+        worker.close();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Recording adapter for asserting worker calls and thread ownership.
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use update_center::backend::{Progress, Result};
+
+    #[derive(Default)]
+    pub struct Trace {
+        pub calls: Vec<(String, Vec<String>, std::thread::ThreadId)>,
+        pub closed: bool,
+    }
+    struct RecordingBackend {
+        inner: FakeBackend,
+        trace: Arc<Mutex<Trace>>,
+    }
+    impl RecordingBackend {
+        fn record(&self, name: &str, keys: &[String]) {
+            self.trace.lock().unwrap().calls.push((name.into(), keys.to_vec(), thread::current().id()));
+        }
+    }
+    impl Backend for RecordingBackend {
+        fn advisory_error(&self) -> &str { Backend::advisory_error(&self.inner) }
+        fn refresh(&mut self, p: Option<&mut Progress<'_>>) -> Result<()> { self.record("refresh", &[]); self.inner.refresh(p) }
+        fn list_updates(&mut self) -> Result<Vec<UpdateItem>> { self.record("list_updates", &[]); self.inner.list_updates() }
+        fn package_info(&mut self, key: &str) -> Result<PackageInfo> { self.record("package_info", &[key.into()]); self.inner.package_info(key) }
+        fn update_packages(&mut self, keys: &[String], p: Option<&mut Progress<'_>>) -> Result<TransactionResult> { self.record("update_packages", keys); self.inner.update_packages(keys, p) }
+        fn full_system_update(&mut self, p: Option<&mut Progress<'_>>) -> Result<TransactionResult> { self.record("full_system_update", &[]); self.inner.full_system_update(p) }
+        fn preview_update(&mut self, keys: &[String]) -> Result<TransactionPreview> { self.record("preview_update", keys); self.inner.preview_update(keys) }
+        fn preview_full_update(&mut self) -> Result<TransactionPreview> { self.record("preview_full_update", &[]); self.inner.preview_full_update() }
+        fn commit_preview(&mut self, p: Option<&mut Progress<'_>>) -> Result<TransactionResult> { self.record("commit_preview", &[]); self.inner.commit_preview(p) }
+        fn cancel_preview(&mut self) { self.record("cancel_preview", &[]); self.inner.cancel_preview(); }
+        fn close(&mut self) { self.record("close", &[]); self.inner.close(); self.trace.lock().unwrap().closed = true; }
+    }
+    struct RecordingFlatpak {
+        inner: FakeFlatpakBackend,
+        trace: Arc<Mutex<Trace>>,
+    }
+    impl FlatpakBackend for RecordingFlatpak {
+        fn list_updates(&mut self) -> Result<Vec<FlatpakUpdate>> {
+            self.trace.lock().unwrap().calls.push(("flatpak_list_updates".into(), vec![], thread::current().id()));
+            self.inner.list_updates()
+        }
+        fn update(&mut self, keys: &[String], progress: Option<&mut Progress<'_>>) -> Result<TransactionResult> {
+            self.trace.lock().unwrap().calls.push(("flatpak_update".into(), keys.to_vec(), thread::current().id()));
+            self.inner.update(keys, progress)
+        }
+    }
+    pub fn start(fake: FakeBackend) -> (Worker, Arc<Mutex<Trace>>) {
+        start_with_notifier(fake, Box::new(|_| {}))
+    }
+    pub fn start_with_notifier(fake: FakeBackend, notify: Box<dyn Fn(&RestartStatus) + Send>) -> (Worker, Arc<Mutex<Trace>>) {
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let rpm = RecordingBackend { inner: fake, trace: Arc::clone(&trace) };
+        let flatpak = RecordingFlatpak { inner: FakeFlatpakBackend::new(), trace: Arc::clone(&trace) };
+        let (sender, commands) = mpsc::channel();
+        let (replies, receiver) = mpsc::channel();
+        let thread = thread::spawn(move || run_with_notifier(Box::new(rpm), Box::new(flatpak), true, commands, replies, notify));
+        (Worker { sender, receiver, thread: Some(thread) }, trace)
+    }
+}

@@ -1,0 +1,10 @@
+<empty>	available	enter a username
+root	available	that name is reserved
+greeter	available	that name is reserved
+-rf	available	use a-z, 0-9, _ or - (start with a letter)
+Upper	available	use a-z, 0-9, _ or - (start with a letter)
+a b	available	use a-z, 0-9, _ or - (start with a letter)
+$(id)	available	use a-z, 0-9, _ or - (start with a letter)
+avalonqa	taken	that user already exists
+avalonqa	available	OK
+_user-9	available	OK

@@ -1,0 +1,9 @@
+#!/usr/bin/python3 -sP
+# AvalonOS Update Center (TUI). Normally opened through
+# /usr/bin/avalonos-update-center-launch (floating Alacritty window).
+import sys
+
+sys.path.insert(0, "/usr/share/avalonos-update-center")
+from avalonos_update_center.main import main  # noqa: E402
+
+sys.exit(main())

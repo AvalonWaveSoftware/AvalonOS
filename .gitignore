@@ -1,0 +1,21 @@
+# Build inputs/outputs: never commit images
+/cache/
+/build/
+/out/
+*.iso
+*.iso.sha256
+*.img
+*.part
+# Generated tarballs
+/packaging/*.tar
+# Rendered kickstarts carry a password hash (ADR 0017)
+/kickstart/*.local.ks
+ks.cfg
+# Test seeds carry a password hash
+avalonos-seed.conf
+# RPM build outputs
+/packaging/rpm/build/
+# Signed repo fetched by CI
+/build-in/
+# Rust build output (rust-port 0.3.0)
+/rust/target/

@@ -1,0 +1,21 @@
+[Unit]
+Description=AvalonOS auto typer
+BindsTo=niri.service
+PartOf=niri.service
+After=niri.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/avalonos-autotyper daemon
+Restart=on-failure
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t
+UMask=0077
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes

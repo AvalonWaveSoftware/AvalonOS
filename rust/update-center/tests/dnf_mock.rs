@@ -1,0 +1,243 @@
+//! Scripted conversations against a private bus, never the host system bus.
+use std::{fs, io::{BufRead, BufReader}, process::{Child, Command, Stdio}, thread, time::{Duration, Instant}};
+use update_center::{backend::{Backend, BackendError}, dnf5daemon::{Dnf5DaemonBackend, ALLOWED_OPTION_KEYS}};
+use zbus::blocking::connection::Builder;
+
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct Processes { bus: Child, service: Child, log: std::path::PathBuf, address: String, _lock: std::sync::MutexGuard<'static, ()> }
+impl Drop for Processes {
+    fn drop(&mut self) {
+        let _ = self.service.kill(); let _ = self.service.wait();
+        let _ = self.bus.kill(); let _ = self.bus.wait();
+        let _ = fs::remove_file(&self.log);
+    }
+}
+fn start(scenario: &str) -> (Dnf5DaemonBackend, Processes) {
+    let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bus = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address=1"]).stdout(Stdio::piped()).spawn().expect("private dbus-daemon");
+    let mut address = String::new();
+    BufReader::new(bus.stdout.take().unwrap()).read_line(&mut address).unwrap();
+    let address = address.trim();
+    let log = std::env::temp_dir().join(format!("uc-dnf-{}-{scenario}.jsonl", std::process::id()));
+    let _ = fs::remove_file(&log);
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/dnf_service.py");
+    let mut service = Command::new("python3").arg(script).arg(address).arg(&log).arg(scenario).stdout(Stdio::piped()).spawn().expect("fake daemon");
+    let mut ready = String::new();
+    BufReader::new(service.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    let processes = Processes { bus, service, log, address: address.to_owned(), _lock: lock };
+    assert_eq!(ready.trim(), "READY");
+    let client = Builder::address(address).unwrap().method_timeout(Duration::from_secs(5)).build().unwrap();
+    (Dnf5DaemonBackend::with_connection(client, None), processes)
+}
+fn calls(processes: &Processes) -> Vec<serde_json::Value> {
+    fs::read_to_string(&processes.log).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+fn has(calls: &[serde_json::Value], name: &str) -> bool { calls.iter().any(|call| call["method"] == name) }
+
+#[test]
+fn discovery_preview_commit_and_exact_wire_signatures() {
+    let (mut backend, processes) = start("normal");
+    backend.refresh(None).unwrap();
+    let updates = backend.list_updates().unwrap();
+    assert_eq!(updates.iter().map(|u| u.key()).collect::<Vec<_>>(), ["openssl-libs.x86_64", "vim-data.noarch"]);
+    assert_eq!(updates[0].installed_evr, "1:3.5.1-1.fc44");
+    assert_eq!(updates[0].available_evr, "1:3.5.1-3.fc44");
+    assert_eq!(updates[0].repo_id, "updates");
+    assert_eq!(updates[0].download_size, 2400000);
+    assert!(updates[0].is_security());
+    assert_eq!(updates[0].severity(), "Critical");
+    assert_eq!(updates[0].advisories[0].advisory_id, "FEDORA-2026-sec1");
+    assert!(!updates[1].is_security());
+    assert_eq!(updates[1].advisories[0].r#type, "bugfix");
+    assert_eq!(updates[1].advisories[0].severity, "");
+    let info = backend.package_info("openssl-libs.x86_64").unwrap();
+    assert_eq!(info.changelog_source, "installed");
+    assert_eq!(info.changelog[0].text, "- old");
+    assert_eq!(info.available_evr, "1:3.5.1-3.fc44");
+    assert_eq!(info.installed_evr, "1:3.5.1-1.fc44");
+    let info_calls = calls(&processes);
+    let filtered = info_calls.iter().filter(|c| c["method"] == "list" && c["interface"] == "org.rpm.dnf.v0.rpm.Rpm" && c["args"][0].get("patterns").is_some()).collect::<Vec<_>>();
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.iter().all(|c| c["args"][0]["patterns"] == serde_json::json!(["openssl-libs"]) && c["args"][0]["with_filenames"] == false));
+    assert!(backend.package_info("nosuch.x86_64").is_err());
+    assert!(backend.package_info("noarch").is_err());
+    let preview = backend.preview_update(&["vim-data.noarch".into(), "openssl-libs.x86_64".into()]).unwrap();
+    assert_eq!(preview.items.iter().map(|i| i.action.as_str()).collect::<Vec<_>>(), ["Upgrade", "Replaced"]);
+    assert!(!preview.needs_confirm);
+    assert!(!has(&calls(&processes), "do_transaction"));
+    let mut seen = Vec::new();
+    let result = backend.commit_preview(Some(&mut |message, fraction| seen.push((message.to_owned(), fraction)))).unwrap();
+    assert!(result.ok);
+    assert_eq!(result.upgraded, ["openssl-libs-1:3.5.1-3.fc44.x86_64"]);
+    assert!(seen.iter().any(|(m, f)| m == "Installing openssl-libs-1:3.5.1-3.fc44.x86_64" && *f == Some(0.5)));
+    assert!(seen.iter().all(|(m, _)| !m.contains("someone-else")));
+    backend.close(); backend.close();
+    let calls = calls(&processes);
+    for call in &calls {
+        let method = call["method"].as_str().unwrap();
+        let expected = match method { "open_session" | "list" | "resolve" | "do_transaction" => "a{sv}", "close_session" => "o", "clean_with_options" => "sa{sv}", "upgrade" => "asa{sv}", "read_all_repos" | "reset" | "get_transaction_problems_string" => "", "confirm_key" => "sb", _ => panic!("unexpected method {method}") };
+        assert_eq!(call["signature"], expected, "{method}");
+        for arg in call["args"].as_array().unwrap() { if let Some(options) = arg.as_object() { for key in options.keys() { assert!(ALLOWED_OPTION_KEYS.contains(&key.as_str()), "{method}: {key}"); } } }
+    }
+    let scopes: Vec<_> = calls.iter().filter(|c| c["method"] == "list" && c["interface"] == "org.rpm.dnf.v0.rpm.Rpm").take(2).map(|c| c["args"][0]["scope"].as_str().unwrap()).collect();
+    assert_eq!(scopes, ["upgrades", "upgradable"]);
+    let sequence: Vec<_> = calls.iter().filter_map(|c| c["method"].as_str()).filter(|m| ["upgrade", "resolve", "do_transaction"].contains(m)).collect();
+    assert_eq!(sequence, ["upgrade", "resolve", "do_transaction"]);
+    assert!(update_center::dnf5daemon::TIMEOUT_MS >= 60 * 60 * 1000);
+    let upgrade = calls.iter().find(|c| c["method"] == "upgrade").unwrap();
+    assert_eq!(upgrade["args"][0], serde_json::json!(["openssl-libs.x86_64", "vim-data.noarch"]));
+    let transaction = calls.iter().find(|c| c["method"] == "do_transaction").unwrap();
+    assert_eq!(transaction["args"][0], serde_json::json!({"interactive":true, "comment":"AvalonOS Update Center"}));
+    assert!(has(&calls, "close_session"));
+}
+
+#[test]
+fn failed_resolution_denial_and_advisory_failure() {
+    let (mut backend, process) = start("resolve_failure");
+    let result = backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap();
+    assert!(!result.ok); assert_eq!(result.details, ["nothing provides libfoo"]);
+    assert!(has(&calls(&process), "reset")); assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process);
+    let (mut backend, process) = start("denied");
+    assert!(matches!(backend.update_packages(&["openssl-libs.x86_64".into()], None), Err(BackendError::AuthorizationDenied(_))));
+    drop(backend); drop(process);
+    let (mut backend, process) = start("advisory_failure");
+    assert_eq!(backend.list_updates().unwrap().len(), 2);
+    assert!(backend.advisory_error.contains("advisory data unavailable"));
+    backend.close(); drop(process);
+}
+
+#[test]
+fn refresh_cache_failure_and_key_refusal() {
+    let (mut backend, process) = start("cache");
+    let mut messages = Vec::new();
+    backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
+    assert!(messages.iter().any(|m| m.contains("could not be expired") && m.contains("Cannot iterate")));
+    assert!(has(&calls(&process), "read_all_repos"));
+    drop(backend); drop(process);
+    let (mut backend, process) = start("key_request");
+    backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !has(&calls(&process), "confirm_key") && Instant::now() < deadline { thread::sleep(Duration::from_millis(10)); }
+    let calls = calls(&process);
+    let confirm = calls.iter().find(|c| c["method"] == "confirm_key").unwrap();
+    assert_eq!(confirm["args"], serde_json::json!(["ABCD1234", false]));
+    assert_eq!(backend.refused_keys, ["FPR"]);
+}
+
+#[test]
+fn invalid_specs_full_update_and_idempotent_close() {
+    let (mut backend, process) = start("normal");
+    for bad in ["../x.rpm", "http://evil/x.rpm", "/tmp/x.rpm", "*", "-x.y", "noarchsep", "a?.b"] {
+        assert!(backend.update_packages(&[bad.into()], None).is_err());
+    }
+    assert!(!has(&calls(&process), "upgrade"));
+    assert!(backend.full_system_update(None).unwrap().ok);
+    let calls = calls(&process);
+    let upgrade = calls.iter().find(|c| c["method"] == "upgrade").unwrap();
+    assert_eq!(upgrade["args"][0], serde_json::json!([]));
+    assert_eq!(calls.iter().filter(|c| c["method"] == "close_session").count(), 1);
+    backend.close(); backend.close();
+    assert_eq!(self::calls(&process).iter().filter(|c| c["method"] == "close_session").count(), 1);
+}
+
+#[test]
+fn close_stops_listener_before_reopening_session() {
+    let (mut backend, process) = start("normal");
+    let listener_count = || -> usize {
+        fs::read_dir("/proc/self/task").unwrap().filter_map(std::result::Result::ok)
+            .filter(|entry| fs::read_to_string(entry.path().join("comm")).map(|s| s.trim() == "uc-dnf-signals").unwrap_or(false)).count()
+    };
+    for _ in 0..3 {
+        assert_eq!(backend.list_updates().unwrap().len(), 2);
+        assert_eq!(listener_count(), 1);
+        backend.close();
+        assert_eq!(listener_count(), 0, "listener survived close_session");
+    }
+    let calls = calls(&process);
+    assert_eq!(calls.iter().filter(|c| c["method"] == "open_session").count(), 3);
+    assert_eq!(calls.iter().filter(|c| c["method"] == "close_session").count(), 3);
+}
+
+#[test]
+fn refresh_reopens_the_session_after_external_changes() {
+    let (mut backend, process) = start("normal");
+    assert_eq!(backend.list_updates().unwrap().len(), 2);
+    let connection = Builder::address(process.address.as_str()).unwrap().build().unwrap();
+    let control = zbus::blocking::Proxy::new(&connection, "org.rpm.dnf.v0", "/org/rpm/dnf/v0", "org.rpm.dnf.v0.TestControl").unwrap();
+    let _: () = control.call("AddOutside", &()).unwrap();
+    assert_eq!(backend.list_updates().unwrap().len(), 2);
+    backend.refresh(None).unwrap();
+    assert!(backend.list_updates().unwrap().iter().any(|u| u.key() == "outside.x86_64"));
+    let recorded = calls(&process);
+    assert_eq!(recorded.iter().filter(|c| c["method"] == "open_session").count(), 2);
+    assert_eq!(recorded.iter().filter(|c| c["method"] == "close_session").count(), 1);
+    assert!(recorded.iter().any(|c| c["method"] == "clean_with_options" && c["args"][0] == "expire-cache"));
+    backend.close();
+}
+
+#[test]
+fn changelog_fallback_obsolete_and_control_stripping() {
+    let (mut backend, process) = start("new_changelog");
+    let info = backend.package_info("openssl-libs.x86_64").unwrap();
+    assert_eq!(info.changelog_source, "available");
+    assert_eq!(info.changelog[0].text, "- CVE fix");
+    backend.close(); drop(process);
+    let (mut backend, process) = start("obsolete");
+    let preview = backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap();
+    assert!(preview.needs_confirm && preview.beyond_selection.contains(&"obsoleted old-1.i686".into()));
+    backend.close(); drop(process);
+    let (mut backend, process) = start("controls");
+    let names: Vec<_> = backend.list_updates().unwrap().into_iter().map(|u| u.name).collect();
+    assert!(names.iter().any(|n| n == "badpkg"));
+    assert!(names.iter().all(|n| !n.contains('\x1b')));
+    let mut messages = Vec::new();
+    backend.full_system_update(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
+    let cleaned = messages.iter().filter(|message| message.contains("before]0;titleafter")).count();
+    assert_eq!(cleaned, 3);
+    assert!(messages.iter().all(|message| !message.contains('\x1b') && !message.contains('\x07')));
+    backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
+    assert!(messages.iter().any(|message| message.contains("before]0;titleafter")));
+    backend.close(); drop(process);
+}
+
+#[test]
+fn missing_service_maps_to_unavailable() {
+    let (mut backend, mut process) = start("normal");
+    process.service.kill().unwrap();
+    process.service.wait().unwrap();
+    assert!(matches!(backend.list_updates(), Err(BackendError::Unavailable(_))));
+    drop(backend); drop(process);
+}
+
+#[test]
+fn progress_panic_waits_for_transaction_and_session_close_before_helper_stop() {
+    use update_center::helper_shutdown::{stop_with_bus, SystemdBus};
+
+    struct Stops { units: Vec<String> }
+    impl SystemdBus for Stops {
+        fn active(&mut self, _: &str, _: Instant) -> Result<bool, String> { Ok(true) }
+        fn stop(&mut self, unit: &str, _: Instant) -> Result<(), String> {
+            self.units.push(unit.to_owned());
+            Ok(())
+        }
+    }
+
+    let (mut backend, process) = start("panic_progress");
+    backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = backend.commit_preview(Some(&mut |message, _| {
+            if message.starts_with("Installing ") { panic!("synthetic progress callback panic"); }
+        }));
+    }));
+    assert!(panic.is_err());
+    let events = calls(&process);
+    let method = |name: &str| events.iter().position(|event| event["method"] == name).expect(name);
+    assert!(method("do_transaction") < method("transaction_finished"));
+    assert!(method("transaction_finished") < method("close_session"));
+    let mut systemd = Stops { units: Vec::new() };
+    let state = update_center::helper_shutdown::transaction_state();
+    let errors = stop_with_bus(&mut systemd, &state, Instant::now() + Duration::from_secs(3));
+    assert!(errors.is_empty());
+    assert_eq!(systemd.units, ["dnf5daemon-server.service", "flatpak-system-helper.service"]);
+}

@@ -1,0 +1,4 @@
+[05:17:28.078070]  -> xdg_surface#45.get_toplevel(new id xdg_toplevel#46)
+[05:17:28.078077]  -> xdg_toplevel#46.set_app_id("AvalonOS-net")
+[05:17:28.082969] xdg_toplevel#46.configure(0, 0, array[0])
+[05:17:28.082999]  -> xdg_surface#45.ack_configure(1)

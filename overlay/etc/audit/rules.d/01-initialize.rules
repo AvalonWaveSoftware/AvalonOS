@@ -1,0 +1,3 @@
+# Continue loading later rules if one fails (audit_rules_continue_loading).
+# Must stay first; augenrules concatenates in version sort order.
+-c

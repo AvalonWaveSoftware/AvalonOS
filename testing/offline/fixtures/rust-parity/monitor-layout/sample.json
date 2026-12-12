@@ -1,0 +1,54 @@
+{
+  "HDMI-A-1": {
+    "name": "HDMI-A-1",
+    "make": "Dell Inc.",
+    "model": "DELL U2720Q",
+    "serial": "ABC123",
+    "modes": [
+      {
+        "width": 3840,
+        "height": 2160,
+        "refresh_rate": 60000,
+        "is_preferred": true
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "refresh_rate": 59994,
+        "is_preferred": false
+      }
+    ],
+    "current_mode": 0,
+    "logical": {
+      "x": 1920,
+      "y": 0,
+      "width": 1920,
+      "height": 1080,
+      "scale": 2.0,
+      "transform": "Normal"
+    }
+  },
+  "eDP-1": {
+    "name": "eDP-1",
+    "make": "AU Optronics",
+    "model": "0x5A2D",
+    "serial": null,
+    "modes": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "refresh_rate": 60000,
+        "is_preferred": true
+      }
+    ],
+    "current_mode": 0,
+    "logical": {
+      "x": 0,
+      "y": 0,
+      "width": 1920,
+      "height": 1080,
+      "scale": 1.25,
+      "transform": "Flipped90"
+    }
+  }
+}

@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Exercise the demo in a PTY, including terminal restoration after SIGTERM."""
+import fcntl
+import os
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+from pathlib import Path
+import time
+
+
+def run(binary, stop):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 43, 137, 0, 0))
+    before = termios.tcgetattr(slave)
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, TERM="xterm-256color", AVALONOS_TEST_HOOKS="1",
+               AVALONOS_PALETTE_ENV=str(root / "overlay/usr/share/AvalonOS/palette.env"))
+    proc = subprocess.Popen([binary, "--demo"], stdin=slave, stdout=slave, stderr=slave,
+                            env=env, start_new_session=True)
+    output = bytearray()
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and b"kernel-core" not in output:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    output.extend(os.read(master, 65536))
+                except OSError:
+                    break
+            if proc.poll() is not None:
+                break
+        if not all(text in output for text in (b"AvalonOS Update Center", b"kernel-core")):
+            raise AssertionError("demo did not display the expected update list")
+        # The backend emits rows just before the load-finished notification.
+        time.sleep(0.5)
+        os.write(master, b" ")
+        time.sleep(0.2)
+        if stop == "active":
+            os.write(master, b"u")
+            # Demo preview resolution takes 0.2s, as in the Python reference.
+            time.sleep(0.6)
+            os.write(master, b"\r")
+            deadline = time.monotonic() + 8
+            # Ratatui may retain the initial "Up" from "Updates loaded." and
+            # emit only the changed suffix of "Upgrading" to the terminal.
+            while time.monotonic() < deadline and b"grading" not in output:
+                if select.select([master], [], [], 0.1)[0]:
+                    output.extend(os.read(master, 65536))
+            if b"grading" not in output:
+                raise AssertionError("transaction did not start")
+            os.kill(proc.pid, signal.SIGTERM)
+        elif stop != "normal":
+            os.kill(proc.pid, {"term": signal.SIGTERM, "int": signal.SIGINT, "hup": signal.SIGHUP}[stop])
+        else:
+            os.write(master, b"q")
+        proc.wait(timeout=8)
+        after = termios.tcgetattr(slave)
+        if before != after:
+            raise AssertionError("terminal attributes were not restored")
+        while select.select([master], [], [], 0)[0]:
+            try:
+                output.extend(os.read(master, 65536))
+            except OSError:
+                break
+        if b"\x1b[?1049l" not in output or b"\x1b[?25h" not in output:
+            raise AssertionError("alternate screen or cursor was not restored")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def main():
+    binary = sys.argv[1]
+    for mode in ("normal", "term", "int", "hup", "active"):
+        try:
+            run(binary, mode)
+        except (OSError, AssertionError, subprocess.TimeoutExpired) as exc:
+            print("FAIL {}: {}".format(mode, exc))
+            return 1
+        print("PASS " + mode)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

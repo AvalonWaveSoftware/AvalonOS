@@ -1,0 +1,18 @@
+/* AvalonOS system rofi defaults; rofi loads this before ~/.config/rofi/config.rasi;
+ * put personal overrides in your own config. */
+configuration {
+    show-icons: true;
+    icon-theme: "Candy";
+    font: "Noto Sans 11";
+    matching: "fuzzy";
+    sort: true;
+    sorting-method: "fzf";
+    case-sensitive: false;
+    sidebar-mode: true;
+    hover-select: false;
+    me-select-entry: "";
+    me-accept-entry: "MousePrimary";
+    kb-accept-entry: "Return,KP_Enter,Control+j,Control+m";
+}
+
+@theme "AvalonOS"

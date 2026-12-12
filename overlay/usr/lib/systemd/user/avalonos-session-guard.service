@@ -1,0 +1,13 @@
+[Unit]
+Description=Stop niri when its login session ends
+PartOf=niri.service
+BindsTo=niri.service
+After=niri.service
+
+[Service]
+ExecStart=/usr/libexec/avalonos/session-guard
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+Restart=no

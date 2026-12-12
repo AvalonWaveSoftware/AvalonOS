@@ -1,0 +1,13 @@
+[Unit]
+Description=Prepare /var/cache/akmods/tmp for CIS-safe akmods builds
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=akmods.service akmods@.service akmods-shutdown.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/avalonos/akmods-tmpdir-setup
+
+[Install]
+WantedBy=multi-user.target

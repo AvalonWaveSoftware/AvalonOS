@@ -1,0 +1,18 @@
+// AvalonOS Email Alerts: pkexec /usr/libexec/avalonos/email-alerts-helper
+// (action com.avalonwave.avalonos.email-alerts). Master Chief, Dec 6 2026:
+// "Admins only with a password prompt". Same model as the Update Center:
+// non-root + wheel on an active local session (P-I91): AUTH_ADMIN (password
+// every time, never cached); wheel over SSH or from an inactive/remote
+// session, and every other non-root user: NO. root: NOT_HANDLED (upstream default).
+polkit.addRule(function(action, subject) {
+    if (action.id !== "com.avalonwave.avalonos.email-alerts") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (subject.user === "root") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (subject.isInGroup("wheel") && subject.local && subject.active) {
+        return polkit.Result.AUTH_ADMIN;
+    }
+    return polkit.Result.NO;
+});

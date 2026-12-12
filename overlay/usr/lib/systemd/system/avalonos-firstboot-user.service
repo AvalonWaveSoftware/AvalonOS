@@ -1,0 +1,40 @@
+[Unit]
+Description=AvalonOS first-boot user setup
+DefaultDependencies=no
+After=local-fs.target systemd-user-sessions.service NetworkManager.service network-online.target
+Wants=network-online.target
+Before=greetd.service display-manager.service
+Conflicts=plymouth-quit-wait.service
+ConditionPathExists=!/var/lib/avalonos/user-ready
+# P-M2-011: do not give up tty1 after a start-limit burst. greetd is already
+# gated on ConditionPathExists=/var/lib/avalonos/user-ready (see
+# greetd.service.d/10-avalonos.conf), so the greeter cannot start with setup
+# unfinished. If this unit also hit StartLimitBurst, tty1 would go idle with
+# root possibly still locked and no daily user — no way to log in. Disable
+# the start limit so first-boot setup keeps coming back on tty1 until the
+# FLAG exists. RestartSec avoids a tight crash loop.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/bin/plymouth quit
+ExecStartPre=-/usr/bin/avalonos-console-setup
+ExecStart=/usr/bin/avalonos-make-user
+Environment=TERM=linux
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=no
+TimeoutStartSec=infinity
+# Ctrl-C/Ctrl-D are handled in avalonos-make-user; anything else that makes it
+# fail brings the user screen back instead of leaving tty1 dead.
+RestartPreventExitStatus=78
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target

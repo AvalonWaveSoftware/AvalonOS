@@ -1,0 +1,25 @@
+[package]
+name = "monitor-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Test-only parity driver (JSON in/out); NOT installed by the RPM.
+[[bin]]
+name = "monitor-layout-parity"
+path = "src/bin/monitor-layout-parity.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+nix.workspace = true
+tempfile.workspace = true
+regex.workspace = true
+[lib]
+name = "monitor_layout"
+path = "src/lib.rs"

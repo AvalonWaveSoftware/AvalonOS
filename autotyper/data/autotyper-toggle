@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+service=avalonos-autotyper.service
+case ${1:-} in
+    status)
+        if systemctl --user is-active --quiet "$service"; then
+            printf '%s\n' '{"text":"","tooltip":"auto typer (Ctrl+1)","class":"on"}'
+        else
+            printf '%s\n' '{"text":"","tooltip":"auto typer (Ctrl+1)","class":"off"}'
+        fi
+        ;;
+    toggle)
+        if systemctl --user is-active --quiet "$service"; then
+            systemctl --user stop "$service"
+        else
+            systemctl --user start "$service"
+        fi
+        pkill -RTMIN+10 waybar || true
+        ;;
+    *) echo "usage: $0 {status|toggle}" >&2; exit 2 ;;
+esac

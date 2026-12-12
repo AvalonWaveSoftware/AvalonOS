@@ -1,0 +1,106 @@
+{
+    "layer": "top",
+    "position": "top",
+    "height": 26,
+    "margin-top": 0,
+    "margin-left": 5,
+    "margin-right": 5,
+    "spacing": 6,
+    "modules-left": ["niri/workspaces", "niri/window"],
+    "modules-center": ["clock"],
+    "modules-right": [
+        "mpris",
+        "custom/btop",
+        "custom/brightness",
+        "pulseaudio",
+        "custom/net",
+        "custom/monitors",
+        "custom/nightlight",
+        "custom/autotyper",
+        "battery",
+        "tray"
+    ],
+    "niri/workspaces": {
+        "format": "{index}",
+        "disable-click": false
+    },
+    "niri/window": {
+        "format": "{}",
+        "max-length": 48,
+        "separate-outputs": true
+    },
+    "clock": {
+        "format": "{:%a %b %d  %H:%M}",
+        "tooltip-format": "{:%A %d %B %Y}"
+    },
+    "mpris": {
+        "format": "{player_icon} {title}",
+        "format-paused": "{status_icon} {title}",
+        "max-length": 28,
+        "player-icons": { "default": "" },
+        "status-icons": { "paused": "", "playing": "" }
+    },
+    "custom/btop": {
+        "format": "",
+        "tooltip-format": "btop",
+        "on-click": "/usr/bin/avalonos-btop"
+    },
+    "custom/net": {
+        "format": "",
+        "tooltip-format": "network",
+        "on-click": "/usr/bin/avalonos-toggle --app-id AvalonOS-net -- /usr/share/AvalonOS/net-menu"
+    },
+    "custom/monitors": {
+        "format": "",
+        "tooltip-format": "monitors",
+        "on-click": "/usr/bin/avalonos-toggle --app-id AvalonOS-mon -- /usr/share/AvalonOS/monitor-menu"
+    },
+    "custom/brightness": {
+        "format": " {}%",
+        "exec": "brightnessctl -m | awk -F, '{gsub(/%/,\"\",$4); print $4}'",
+        "interval": 1,
+        "tooltip": true,
+        "tooltip-format": "brightness",
+        "reverse-scrolling": true,
+        "on-scroll-up": "brightnessctl set 5%+",
+        "on-scroll-down": "brightnessctl set 5%-"
+    },
+    "pulseaudio": {
+        "format": "{icon} {volume}%",
+        "format-muted": " mute",
+        "format-icons": { "default": ["", "", ""] },
+        "on-click": "/usr/bin/avalonos-toggle --app-id pavucontrol-qt -- pavucontrol-qt",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+        "reverse-scrolling": true,
+        "on-scroll-up": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05+",
+        "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05-"
+    },
+    "battery": {
+        "format": "{icon} {capacity}%",
+        "format-charging": " {capacity}%",
+        "format-plugged": " {capacity}%",
+        "format-icons": ["", "", "", "", ""],
+        "states": { "warning": 20, "critical": 10 },
+        "tooltip": true
+    },
+    "tray": {
+        "spacing": 8
+    },
+    "custom/nightlight": {
+        "format": "",
+        "tooltip": true,
+        "return-type": "json",
+        "exec": "/usr/libexec/avalonos/nightlight-toggle status",
+        "interval": 5,
+        "signal": 9,
+        "on-click": "/usr/libexec/avalonos/nightlight-toggle toggle"
+    },
+    "custom/autotyper": {
+        "format": "{}",
+        "return-type": "json",
+        "exec": "/usr/libexec/avalonos/autotyper-toggle status",
+        "interval": 5,
+        "signal": 10,
+        "on-click": "/usr/libexec/avalonos/autotyper-toggle toggle"
+    }
+}

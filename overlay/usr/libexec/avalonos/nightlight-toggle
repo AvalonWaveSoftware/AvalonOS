@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+unit=avalonos-nightlight.service
+case ${1:-} in
+    status)
+        if systemctl --user is-active --quiet "$unit"; then
+            printf '%s\n' '{"text":"night light","tooltip":"Night light on","class":"on"}'
+        else
+            printf '%s\n' '{"text":"night light","tooltip":"Night light off","class":"off"}'
+        fi ;;
+    toggle)
+        if systemctl --user is-active --quiet "$unit"; then
+            systemctl --user disable --now "$unit"
+        else
+            systemctl --user enable --now "$unit"
+        fi
+        pkill -RTMIN+9 waybar || true ;;
+    *) echo 'Usage: nightlight-toggle {status|toggle}' >&2; exit 2 ;;
+esac

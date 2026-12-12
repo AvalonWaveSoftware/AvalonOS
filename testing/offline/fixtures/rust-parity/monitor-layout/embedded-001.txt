@@ -1,0 +1,3 @@
+profile docked {
+	output first enable
+}

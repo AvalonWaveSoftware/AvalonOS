@@ -1,0 +1,3 @@
+# Kernel module load/unload (no auid filter; matches SSG fedora remediations).
+-a always,exit -F arch=b32 -S init_module,finit_module,delete_module,query_module -F key=modules
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module,query_module -F key=modules

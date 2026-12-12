@@ -1,0 +1,196 @@
+#!/bin/sh
+# Toggle a single waybar popup: niri app-id close, else SIGTERM our recorded PID.
+usage() { echo 'usage: avalonos-toggle --app-id APP_ID [--name NAME] -- CMD [ARGS...]' >&2; exit 1; }
+app=
+name=
+separator=0
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --app-id) [ "$#" -ge 2 ] || usage; app=$2; shift 2 ;;
+        --name) [ "$#" -ge 2 ] || usage; name=$2; shift 2 ;;
+        --) separator=1; shift; break ;;
+        *) usage ;;
+    esac
+done
+[ "$separator" = 1 ] && [ -n "$app" ] && [ "$#" -gt 0 ] || usage
+[ -n "$name" ] || name=$(printf '%s' "$app" | tr -c 'A-Za-z0-9._-' '_')
+case $name in ''|*[!A-Za-z0-9._-]*) usage ;; esac
+[ -n "${XDG_RUNTIME_DIR:-}" ] || { echo 'avalonos-toggle: XDG_RUNTIME_DIR is required' >&2; exit 1; }
+lock=$XDG_RUNTIME_DIR/avalonos-toggle-$name.lock
+pidfile=$XDG_RUNTIME_DIR/avalonos-toggle-$name.pid
+niri=niri
+[ "${AVALONOS_TEST_HOOKS:-}" != 1 ] || niri=${AVALONOS_NIRI:-niri}
+
+# Process identity: Linux /proc starttime (jiffies), else macOS proc_pidinfo.
+# Never use ps (sandbox and one-second lstart are not unique).
+proc_key() {
+    python3 - "$1" <<'PY'
+import os, sys
+pid = int(sys.argv[1])
+if pid <= 0:
+    sys.exit(1)
+try:
+    os.kill(pid, 0)
+except ProcessLookupError:
+    sys.exit(1)
+except PermissionError:
+    pass
+except OSError:
+    sys.exit(1)
+try:
+    with open("/proc/%d/stat" % pid) as f:
+        st = f.read()
+    rest = st[st.rfind(")") + 2:].split()
+    # A zombie still has /proc and survives kill(pid, 0); do not treat it as ours
+    # (pid 1 in a container may not reap orphans promptly).
+    if rest[0] == "Z":
+        sys.exit(1)
+    key = "l:" + rest[19]
+    print(key)
+    sys.exit(0)
+except (OSError, IndexError):
+    pass
+# macOS: start time from proc_pidinfo(PROC_PIDTBSDINFO).
+try:
+    import ctypes, ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libSystem.B.dylib", use_errno=True)
+    # struct proc_bsdinfo is 136 bytes on Darwin arm64/x86_64; pbi_start_tvsec/usec
+    # sit at offset 112/120 (after 88-byte prefix + 24-byte comm/name).
+    PROC_PIDTBSDINFO, SIZE = 3, 256
+    buf = ctypes.create_string_buffer(SIZE)
+    n = libc.proc_pidinfo(ctypes.c_int(pid), ctypes.c_int(PROC_PIDTBSDINFO),
+                          ctypes.c_uint64(0), buf, ctypes.c_int(SIZE))
+    if n >= 136:
+        # pbi_start_tvsec/usec at 120/128 in struct proc_bsdinfo (Darwin 64-bit).
+        tv_sec = int.from_bytes(buf.raw[120:128], "little")
+        tv_usec = int.from_bytes(buf.raw[128:136], "little")
+        if tv_sec or tv_usec:
+            print("d:%d.%d" % (tv_sec, tv_usec))
+            sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+}
+
+ours() {
+    # $1=pid $2=saved key. 0 if this is still the process we recorded.
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    cur=$(proc_key "$1") || return 1
+    [ "$cur" = "$2" ]
+}
+
+term_ours() {
+    # SIGTERM only this recorded child, via pidfd so a reused PID cannot be hit
+    # after the starttime check (P-I35-011). Cap the wait so a stuck process
+    # cannot hold the lock.
+    pid=$1 key=$2
+    ours "$pid" "$key" || return 1
+    python3 - "$pid" "$key" <<'PY' || return 1
+import os, signal, sys
+pid = int(sys.argv[1])
+want = sys.argv[2]
+try:
+    fd = os.pidfd_open(pid)
+except (ProcessLookupError, PermissionError, OSError, AttributeError):
+    sys.exit(1)
+# Re-check starttime against the recorded key before signalling the pidfd.
+try:
+    with open("/proc/%d/stat" % pid) as f:
+        st = f.read()
+    rest = st[st.rfind(")") + 2:].split()
+    if rest[0] == "Z" or "l:" + rest[19] != want:
+        sys.exit(1)
+except (OSError, IndexError):
+    sys.exit(1)
+try:
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+except (ProcessLookupError, PermissionError, OSError, AttributeError):
+    sys.exit(1)
+sys.exit(0)
+PY
+    n=0
+    while ours "$pid" "$key"; do
+        n=$((n + 1))
+        [ "$n" -le 20 ] || break
+        sleep 0.1
+    done
+    if ours "$pid" "$key"; then
+        return 2
+    fi
+    return 0
+}
+
+# P-I35-011: flock on a file in XDG_RUNTIME_DIR. The kernel releases the lock
+# when this process exits, so a live owner cannot be reclaimed after 15s, and
+# there is no mkdir/rmdir race. The lock file itself may remain after exit.
+exec 9>>"$lock" || { echo 'avalonos-toggle: could not open the toggle lock' >&2; exit 1; }
+tries=0
+while ! flock -n 9; do
+    tries=$((tries + 1))
+    [ "$tries" -le 200 ] || { echo 'avalonos-toggle: could not acquire the toggle lock' >&2; exit 1; }
+    sleep 0.1
+done
+trap 'exec 9>&-' 0
+trap 'exit 1' HUP INT TERM
+
+read_pidfile() {
+    saved_pid=
+    saved_key=
+    [ -f "$pidfile" ] || return 1
+    IFS= read -r saved_pid < "$pidfile" || saved_pid=
+    case $saved_pid in ''|*[!0-9]*) saved_pid= ;; esac
+    saved_key=$(sed -n '2p' "$pidfile")
+    [ -n "$saved_pid" ] && [ "$saved_pid" -gt 0 ] && [ -n "$saved_key" ]
+}
+
+if [ -n "${NIRI_SOCKET:-}" ] && command -v "$niri" >/dev/null 2>&1; then
+    windows=$("$niri" msg --json windows 2>/dev/null) || windows=
+    ids=$(printf '%s' "$windows" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    if isinstance(data, list):
+        for w in data:
+            if isinstance(w, dict) and w.get("app_id") == sys.argv[1] and type(w.get("id")) is int and w["id"] >= 0:
+                print(w["id"])
+except (ValueError, TypeError):
+    pass
+' "$app" 2>/dev/null)
+    if [ -n "$ids" ]; then
+        for id in $ids; do
+            "$niri" msg action close-window --id "$id" >/dev/null 2>&1 || :
+        done
+        # Also end the child we started, if the record is still ours.
+        if read_pidfile; then
+            term_ours "$saved_pid" "$saved_key" || :
+        fi
+        if read_pidfile && ours "$saved_pid" "$saved_key"; then
+            : # still alive: keep the pidfile so the next click does not spawn another
+        else
+            rm -f "$pidfile"
+        fi
+        exit 0
+    fi
+fi
+
+if read_pidfile && ours "$saved_pid" "$saved_key"; then
+    term_ours "$saved_pid" "$saved_key" || :
+    if read_pidfile && ours "$saved_pid" "$saved_key"; then
+        exit 0
+    fi
+    rm -f "$pidfile"
+    exit 0
+fi
+rm -f "$pidfile"
+
+# Close the lock fd in the child so a long-lived popup does not hold the flock.
+"$@" >/dev/null 2>&1 9>&- &
+child=$!
+started=$(proc_key "$child") || started=
+if [ -z "$started" ]; then
+    echo 'avalonos-toggle: cannot identify child process' >&2
+    exit 1
+fi
+printf '%s\n%s\n' "$child" "$started" > "$pidfile" || { term_ours "$child" "$started" || :; exit 1; }
+exit 0

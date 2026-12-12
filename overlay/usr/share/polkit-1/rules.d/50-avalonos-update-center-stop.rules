@@ -1,0 +1,10 @@
+polkit.addRule(function(action, subject) {
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        (unit === "dnf5daemon-server.service" || unit === "flatpak-system-helper.service") &&
+        verb === "stop" && subject.local && subject.active && subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

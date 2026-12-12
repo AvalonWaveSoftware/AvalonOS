@@ -1,0 +1,22 @@
+[Unit]
+Description=Refresh generated audit rules for privileged programs
+# auditd starts before sysinit.target; default service dependencies would
+# order this service after basic.target and create an ordering cycle.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=local-fs.target
+# P-L21-011: run before auditd so a fresh rule file is loaded on this boot,
+# not only the next one. Before= is a no-op if auditd is not installed.
+Before=auditd.service
+ConditionPathExists=/usr/libexec/avalonos/avalonos-audit-refresh
+
+[Service]
+Type=oneshot
+# Bound the pre-auditd filesystem scan to five minutes.
+TimeoutStartSec=5min
+ExecStart=/usr/libexec/avalonos/avalonos-audit-refresh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

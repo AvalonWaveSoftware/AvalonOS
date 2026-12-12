@@ -1,0 +1,607 @@
+[
+  {
+    "fn": "nmcli_fields",
+    "args": [
+      "*:space\\: name\\\\end:WPA2:80"
+    ]
+  },
+  {
+    "fn": "nmcli_fields",
+    "args": [
+      "é:ends\\"
+    ]
+  },
+  {
+    "fn": "_valid_uuid",
+    "args": [
+      "12345678-1234-1234-1234-123456789abc"
+    ]
+  },
+  {
+    "fn": "_valid_uuid",
+    "args": [
+      "bad"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "é: \\"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "network name"
+    ]
+  },
+  {
+    "fn": "split_iwd_qualified_name",
+    "args": [
+      "name.with.dot.psk"
+    ]
+  },
+  {
+    "fn": "split_iwd_qualified_name",
+    "args": [
+      ".psk"
+    ]
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "\u001b[1mKnown networks\u001b[0m\n------\nName  Security\n------\n  Test                              psk\n",
+      "Test.psk"
+    ]
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "Known networks\n------\nName Security\n------\nInvalid utf-8 string!\n",
+      "Test.psk"
+    ]
+  },
+  {
+    "fn": "iwctl_list_status",
+    "args": [
+      "not a table",
+      "Test.psk"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "12345678"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "short"
+    ]
+  },
+  {
+    "fn": "_added_uuid",
+    "args": [
+      "Connection (12345678-1234-1234-1234-123456789abc) added"
+    ]
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      " -- "
+    ]
+  },
+  {
+    "fn": "needs_secrets",
+    "args": [
+      "Authentication failed"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "bad,value"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "[2001:db8::1]"
+    ]
+  },
+  {
+    "fn": "vpn_psk_strength_warning",
+    "args": [
+      "short"
+    ]
+  },
+  {
+    "fn": "_vpn_secret_ok",
+    "args": [
+      "bad\nvalue"
+    ]
+  },
+  {
+    "fn": "parse_vpn_data",
+    "args": [
+      "right=host, note=a,b, leftcert=nick"
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "XAUTHUSER": "user"
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      null
+    ]
+  },
+  {
+    "fn": "known_network_in_iwctl_list",
+    "args": [
+      "Known Networks\nName                              Security   Hidden    Last connected\n--------------------------------------------------------------------------------\nHomeNet                           psk        no        yesterday\n\\ColonSSID                        open       no        never\n",
+      "HomeNet.psk"
+    ]
+  },
+  {
+    "fn": "known_network_in_iwctl_list",
+    "args": [
+      "Known Networks\nName                              Security   Hidden    Last connected\n--------------------------------------------------------------------------------\nHomeNet                           psk        no        yesterday\n\\ColonSSID                        open       no        never\n",
+      "HomeNet.open"
+    ]
+  },
+  {
+    "fn": "known_network_in_iwctl_list",
+    "args": [
+      "Known Networks\nName                              Security   Hidden    Last connected\n--------------------------------------------------------------------------------\nHomeNet                           psk        no        yesterday\n\\ColonSSID                        open       no        never\n",
+      "Home.psk"
+    ]
+  },
+  {
+    "fn": "known_network_in_iwctl_list",
+    "args": [
+      "Known Networks\nName                              Security   Hidden    Last connected\n--------------------------------------------------------------------------------\nHomeNet                           psk        no        yesterday\n\\ColonSSID                        open       no        never\n",
+      "HomeNetX.psk"
+    ]
+  },
+  {
+    "fn": "known_network_in_iwctl_list",
+    "args": [
+      "Known Networks\nName                              Security   Hidden    Last connected\n--------------------------------------------------------------------------------\nHomeNet                           psk        no        yesterday\n\\ColonSSID                        open       no        never\n",
+      "\\ColonSSID.open"
+    ]
+  },
+  {
+    "fn": "known_network_in_iwctl_list",
+    "args": [
+      "Known Networks\nName                              Security   Hidden    Last connected\n--------------------------------------------------------------------------------\nHomeNet                           psk        no        yesterday\n\\ColonSSID                        open       no        never\n",
+      "missing.psk"
+    ]
+  },
+  {
+    "fn": "known_network_in_iwctl_list",
+    "args": [
+      "\u001b[1mKnown Networks\u001b[0m\n--------------------------------------------------------------------------------\n\u001b[1mName                              Security   Hidden    Last connected\u001b[0m\n--------------------------------------------------------------------------------\n\u001b[1mHomeNet\u001b[0m                           psk        no        yesterday\n",
+      "HomeNet.psk"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      ""
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "."
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "public network"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "QA:Colon:Net"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "QA\\Net"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "é"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "-h"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "你好"
+    ]
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      ""
+    ]
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "none"
+    ]
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "None"
+    ]
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "--"
+    ]
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      "WPA2"
+    ]
+  },
+  {
+    "fn": "is_open",
+    "args": [
+      " none "
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      ""
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "1234567"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "xxxxxxxx"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "éééééééé"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "1234567\n"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "1234567\r"
+    ]
+  },
+  {
+    "fn": "psk_acceptable",
+    "args": [
+      "1234567\u0000"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      ""
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "name"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "a,b"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "a=b"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "a\\b"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "a'b"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "a\"b"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "a\n"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "a"
+    ]
+  },
+  {
+    "fn": "_vpn_data_ok",
+    "args": [
+      "é"
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {}
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "leftcert": "nick",
+        "xauthuser": "name"
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "LEFTCERT": ""
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "xauthuser": "name"
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "leftusername": "name"
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      {
+        "right": "host"
+      }
+    ]
+  },
+  {
+    "fn": "vpn_auth_kind",
+    "args": [
+      null
+    ]
+  },
+  {
+    "fn": "parse_vpn_data",
+    "args": [
+      "right=host, leftcert=nick"
+    ]
+  },
+  {
+    "fn": "parse_vpn_data",
+    "args": [
+      "right=host, note=a,b, leftid=foo"
+    ]
+  },
+  {
+    "fn": "parse_vpn_data",
+    "args": [
+      "bad, =ignored, good = val"
+    ]
+  },
+  {
+    "fn": "parse_vpn_data",
+    "args": [
+      ""
+    ]
+  },
+  {
+    "fn": "_iwd_list_plain",
+    "args": [
+      "\u001b[1mKnown Networks\u001b[0m\n-----\nName                              Security\n-----\n  HomeNet                           psk\n"
+    ]
+  },
+  {
+    "fn": "_iwd_list_has_header",
+    "args": [
+      "\u001b[1mKnown Networks\u001b[0m\n-----\nName                              Security\n-----\n  HomeNet                           psk\n"
+    ]
+  },
+  {
+    "fn": "_iwd_list_data_rows",
+    "args": [
+      "\u001b[1mKnown Networks\u001b[0m\n-----\nName                              Security\n-----\n  HomeNet                           psk\n"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "ͅ"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "ͅ"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "ְ"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "ְ"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "²"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "²"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "Ⅷ"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "Ⅷ"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "四"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "四"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "é"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "é"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "١"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "١"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "Café"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "Café"
+    ]
+  },
+  {
+    "fn": "iwd_ssid_config_stem",
+    "args": [
+      "𝟡"
+    ]
+  },
+  {
+    "fn": "_vpn_gateway_ok",
+    "args": [
+      "𝟡"
+    ]
+  }
+]

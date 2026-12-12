@@ -1,0 +1,17 @@
+AvalonOS-SCAP-content (AvalonOS Workstation Level 2 SCAP benchmark)
+
+This work is derived from ComplianceAsCode/content (SCAP Security Guide),
+tag v0.1.83, commit 35eedbe1c53e13a7bf5359ebcc6fde74487ebf83,
+https://github.com/ComplianceAsCode/content
+Copyright (c) 2012-2017, Red Hat, Inc. and ComplianceAsCode contributors.
+Licensed under the BSD 3-Clause License; the full upstream license text is in
+LICENSE.upstream-BSD-3-Clause and must be kept with any redistribution.
+
+The rule selection follows the ComplianceAsCode mapping of the CIS Red Hat
+Enterprise Linux 10 Benchmark v1.0.1 (Level 2 - Workstation), built on the
+Fedora product. CIS and CIS Benchmarks are trademarks of the Center for
+Internet Security, Inc.; this benchmark is not endorsed by or affiliated
+with CIS. Red Hat and Red Hat Enterprise Linux are trademarks of Red Hat, Inc.
+
+AvalonWave-authored material is licensed under the Apache License 2.0
+(see LICENSE). The RPM License tag is Apache-2.0 AND BSD-3-Clause.

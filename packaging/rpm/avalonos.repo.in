@@ -1,0 +1,14 @@
+# AvalonOS package updates from GitHub Pages on the AvalonOS repository.
+# baseurl prefix is substituted at RPM build time from the spec macro
+# %{avalonos_repo_baseurl}. $releasever and $basearch stay as DNF variables
+# (on AvalonOS, $releasever is the Fedora release, e.g. 44).
+# Do not point TEST-signed builds at the production Pages tree.
+[avalonos]
+name=AvalonOS $releasever - $basearch
+baseurl=@AVALONOS_REPO_BASEURL@/$releasever/$basearch/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/@AVALONOS_KEY@
+sslverify=1
+skip_if_unavailable=1
