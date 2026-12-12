@@ -1,0 +1,7 @@
+# w1-scan-core
+
+Implemented effective dnf5 configuration scanning, a fixed-command bounded runner, release-policy parsing, snapshot retry, JSON-lines output and exit statuses. Added effective dump fixtures and unit coverage for unsafe values, policy mismatches, runner failure, redaction and unstable snapshots. Production uses `/` and tests inject a runner and root directory.
+
+CERT self-check: fixed absolute executable and arguments; cleared environment; bounded streams, policy and parser inputs; no shell; subprocess, parsing and policy errors fail closed; untrusted configuration values and runner errors are not printed; policy is opened with `O_NOFOLLOW` and checked as a regular file. Output write failures exit 2. Runtime paths do not use unwrap or expect. No writes to system configuration are performed.
+
+Gaps: static provenance inventory, source-file conflicts, and override-file attribution are assigned to the other job and are not implemented here. Consequently effective-only scans cannot detect those conditions. Cargo and rustc are unavailable on this machine, so compilation, unit tests, and real dnf5 integration could not be run. Filesystem tests use isolated standard-library temporary directories because the brief restricts edits to named files and the crate does not declare tempfile; migrate them to tempfile when the dependency can be added. Stream readers use detached threads on timeout; the child is killed and reaped, but an inherited pipe held by a descendant can keep a reader alive until that descendant closes it.

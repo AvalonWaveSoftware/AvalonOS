@@ -1,5 +1,13 @@
 //! Parsing and conservative policy checks for effective dnf5 configuration.
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub type Config = BTreeMap<String, String>;
 pub type Repos = BTreeMap<String, Config>;
@@ -65,8 +73,18 @@ fn flag(v: Option<&String>) -> Option<bool> {
 fn tokens(s: &str) -> BTreeSet<&str> { s.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|s| !s.is_empty()).collect() }
 fn https(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty() && !host.contains('@') && !host.contains('\\') && !host.chars().any(char::is_whitespace)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || authority.contains('\\') || authority.bytes().any(|c| c.is_ascii_control() || c.is_ascii_whitespace()) { return false; }
+    if let Some(ipv6) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = ipv6.split_once(']') else { return false };
+        return host.parse::<std::net::Ipv6Addr>().is_ok() && (suffix.is_empty() || valid_port(suffix));
+    }
+    let (host, port) = match authority.split_once(':') { Some((host, port)) => (host, Some(port)), None => (authority, None) };
+    !host.is_empty() && host.split('.').all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0))
+}
+fn valid_port(s: &str) -> bool {
+    s.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0))
 }
 fn key_path(s: &str) -> bool {
     let Some(name) = s.strip_prefix("file:///etc/pki/rpm-gpg/") else { return false };
@@ -84,7 +102,9 @@ pub fn check(main: &Config, repos: &Repos, inventory: &BTreeMap<String, bool>, p
         if flag(main.get(key)) != Some(wanted) { finding(&mut out, "main", "FAIL", key, if wanted {"1"} else {"0"}, "invalid or missing"); }
     }
     if main.get("tsflags").map(|v| tokens(v).iter().all(|t| *t == "nodocs")) != Some(true) { finding(&mut out, "main", "FAIL", "tsflags", "empty or nodocs", "invalid or missing"); }
+    finding(&mut out, "main", "OK", "localpkg_gpgcheck", "reported", match flag(main.get("localpkg_gpgcheck")) { Some(true) => "1", Some(false) => "0", None => "invalid or missing" });
     if main.get("proxy").is_some_and(|v| !v.is_empty() && v != "_none_") { finding(&mut out, "main", "WARN", "proxy", "unset", "[redacted]"); }
+    if !main.get("proxy").is_some_and(|v| !v.is_empty() && v != "_none_") { finding(&mut out, "main", "OK", "proxy", "unset", "unset"); }
     if repos.keys().ne(inventory.keys()) { finding(&mut out, "inventory", "FAIL", "ids", "matching inventories", "mismatch"); }
     for (id, repo) in repos {
         let enabled = flag(repo.get("enabled"));
@@ -94,8 +114,8 @@ pub fn check(main: &Config, repos: &Repos, inventory: &BTreeMap<String, bool>, p
         for key in ["baseurl", "metalink", "mirrorlist"] {
             match repo.get(key) { Some(v) if v.split_ascii_whitespace().all(https) => (), _ => finding(&mut out, id, "FAIL", key, "empty or HTTPS without credentials", "invalid or missing") }
         }
-        match repo.get("gpgkey") { Some(v) if !v.is_empty() && v.split_ascii_whitespace().all(key_path) => (), _ => finding(&mut out, id, "FAIL", "gpgkey", "local RPM key path", "invalid or missing") }
-        match flag(repo.get("repo_gpgcheck")) { Some(false) => finding(&mut out, id, "WARN", "repo_gpgcheck", "1", "0"), None => finding(&mut out, id, "FAIL", "repo_gpgcheck", "boolean", "invalid or missing"), _ => () }
+        match repo.get("gpgkey") { Some(v) if !v.trim().is_empty() && v.split_ascii_whitespace().all(key_path) => (), _ => finding(&mut out, id, "FAIL", "gpgkey", "local RPM key path", "invalid or missing") }
+        match flag(repo.get("repo_gpgcheck")) { Some(true) => finding(&mut out, id, "OK", "repo_gpgcheck", "1", "1"), Some(false) => finding(&mut out, id, "WARN", "repo_gpgcheck", "1", "0"), None => finding(&mut out, id, "FAIL", "repo_gpgcheck", "boolean", "invalid or missing") }
         let builtin = matches!(id.as_str(), "fedora" | "updates" | "avalonos") || id.starts_with("rpmfusion-");
         if builtin {
             for key in ["excludepkgs", "includepkgs"] { if repo.get(key).is_none_or(|v| !v.is_empty()) { finding(&mut out, id, "FAIL", key, "empty", "invalid or missing"); } }
@@ -110,19 +130,110 @@ pub fn check(main: &Config, repos: &Repos, inventory: &BTreeMap<String, bool>, p
     out
 }
 
-/// The command source is injectable so parsing and stability can be tested without dnf.
-pub trait Runner { fn run(&mut self, args: &[&str]) -> Result<String, String>; }
-pub fn stable_dumps<R: Runner, F: FnMut() -> Result<(), String>>(runner: &mut R, mut inventory: F) -> Result<(String, String, String), String> {
-    for _ in 0..2 {
-        let main = runner.run(&["--dump-main-config"])?;
-        let repos = runner.run(&["--dump-repo-config=*"])?;
-        let ids = runner.run(&["repo", "list", "--all", "--json"])?;
-        inventory()?;
-        let main_after = runner.run(&["--dump-main-config"])?;
-        let repos_after = runner.run(&["--dump-repo-config=*"])?;
-        if main == main_after && repos == repos_after { return Ok((main, repos, ids)); }
+const LIMIT: u64 = 8 * 1024 * 1024;
+const POLICY: &str = "usr/share/avalonos/dnf-policy.v1";
+
+/// An injectable command source. Implementations must return only successful stdout.
+pub trait Runner { fn run(&self, args: &[&str]) -> Result<String, String>; }
+
+pub struct DnfRunner;
+impl Runner for DnfRunner {
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        // The caller selects only these fixed command lines; never pass configuration to dnf.
+        if !matches!(args, ["--dump-main-config"] | ["--dump-repo-config=*"] | ["repo", "list", "--all", "--json"]) {
+            return Err("invalid command".into());
+        }
+        let mut child = Command::new("/usr/bin/dnf5").args(args).env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|_| "dnf spawn failed")?;
+        let stdout = child.stdout.take().ok_or("stdout unavailable")?;
+        let stderr = child.stderr.take().ok_or("stderr unavailable")?;
+        let (tx, rx) = mpsc::channel();
+        for (index, stream) in [(0, Box::new(stdout) as Box<dyn Read + Send>), (1, Box::new(stderr) as Box<dyn Read + Send>)] {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut data = Vec::new();
+                let result = stream.take(LIMIT + 1).read_to_end(&mut data)
+                    .map_err(|_| "stream read failed").and_then(|_| if data.len() as u64 > LIMIT { Err("stream limit") } else { Ok(data) });
+                let _ = tx.send((index, result));
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut streams: [Option<Vec<u8>>; 2] = [None, None];
+        let mut status = None;
+        let result = 'running: loop {
+            while let Ok((index, result)) = rx.try_recv() {
+                match result { Ok(data) => streams[index] = Some(data), Err(e) => break 'running Err(e) }
+            }
+            if status.is_none() {
+                match child.try_wait() { Ok(s) => status = s, Err(_) => break Err("dnf wait failed") }
+            }
+            if let Some(s) = status {
+                if !s.success() { break Err("dnf failed"); }
+                if streams.iter().all(Option::is_some) { break Ok(()); }
+            }
+            if Instant::now() >= deadline { break Err("dnf timeout or stream failure"); }
+            thread::sleep(Duration::from_millis(10));
+        };
+        if result.is_err() { let _ = child.kill(); let _ = child.wait(); }
+        result.map_err(str::to_owned)?;
+        String::from_utf8(streams[0].take().ok_or("missing stdout")?).map_err(|_| "invalid stdout encoding".into())
     }
-    Err("unstable configuration".into())
+}
+
+fn read_policy(root: &Path) -> Result<Repos, &'static str> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(root.join(POLICY)).map_err(|_| "policy unavailable")?;
+    if !file.metadata().map_err(|_| "policy metadata")?.is_file() { return Err("invalid policy file"); }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| "policy read failed")?;
+    if bytes.len() as u64 > LIMIT { return Err("policy limit"); }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid policy encoding")?;
+    let mut policy = Repos::new();
+    for (n, line) in text.lines().enumerate() {
+        if n >= MAX_LINES || line.len() > MAX_LINE { return Err("policy limit"); }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let (name, value) = line.split_once('=').ok_or("invalid policy")?;
+        let (id, key) = name.trim().rsplit_once('.').ok_or("invalid policy")?;
+        if !valid_id(id) || !matches!(key, "priority" | "cost" | "skip_if_unavailable") || value.trim().is_empty() { return Err("invalid policy"); }
+        if policy.entry(id.to_owned()).or_default().insert(key.to_owned(), value.trim().to_owned()).is_some() { return Err("duplicate policy"); }
+    }
+    Ok(policy)
+}
+
+#[derive(Debug)]
+pub struct Report { pub findings: Vec<Finding>, pub result: &'static str }
+impl Report {
+    fn from_findings(findings: Vec<Finding>) -> Self {
+        let result = if findings.iter().any(|f| f.severity == "FAIL") { "FAIL" } else if findings.iter().any(|f| f.severity == "WARN") { "WARN" } else { "OK" };
+        Self { findings, result }
+    }
+    pub fn exit_code(&self) -> i32 { match self.result { "OK" => 0, "WARN" => 1, _ => 2 } }
+}
+
+/// Read the effective configuration twice, retrying one changed snapshot.
+/// The root parameter is for filesystem fixtures; production uses `/`.
+pub fn scan_with(runner: &dyn Runner, root: &Path) -> Report {
+    let scan = || -> Result<Vec<Finding>, String> {
+        let policy = read_policy(root).map_err(str::to_owned)?;
+        for _ in 0..2 {
+            let main = runner.run(&["--dump-main-config"])?;
+            let repos = runner.run(&["--dump-repo-config=*"])?;
+            let ids = runner.run(&["repo", "list", "--all", "--json"])?;
+            let main_after = runner.run(&["--dump-main-config"])?;
+            let repos_after = runner.run(&["--dump-repo-config=*"])?;
+            if main == main_after && repos == repos_after {
+                return Ok(check(&parse_main(&main).map_err(str::to_owned)?, &parse_repos(&repos).map_err(str::to_owned)?, &parse_inventory(&ids).map_err(str::to_owned)?, &policy));
+            }
+        }
+        Err("unstable configuration".into())
+    };
+    match scan() {
+        Ok(findings) => Report::from_findings(findings),
+        Err(_) => { let mut findings = Vec::new(); finding(&mut findings, "scan", "FAIL", "scan", "successful stable scan and release policy", "unavailable or invalid"); Report::from_findings(findings) }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -157,7 +268,47 @@ mod tests {
         assert!(parse_repos(&(REPOS.to_owned() + REPOS)).is_err());
         assert!(parse_inventory("[{\"id\":\"x\",\"is_enabled\":1}]").is_err());
     }
-    struct Fake { calls: usize }
-    impl Runner for Fake { fn run(&mut self, args: &[&str]) -> Result<String, String> { self.calls += 1; Ok(if args[0] == "--dump-main-config" { MAIN } else if args[0] == "--dump-repo-config=*" { REPOS } else { IDS }.into()) } }
-    #[test] fn runner_is_injected_and_dumps_are_read_twice() { let mut fake = Fake { calls: 0 }; assert!(stable_dumps(&mut fake, || Ok(())).is_ok()); assert_eq!(fake.calls, 5); }
+    struct Fake { calls: std::cell::Cell<usize>, fail: bool }
+    impl Runner for Fake { fn run(&self, args: &[&str]) -> Result<String, String> { self.calls.set(self.calls.get() + 1); if self.fail { return Err("secret".into()); } Ok(if args[0] == "--dump-main-config" { MAIN } else if args[0] == "--dump-repo-config=*" { REPOS } else { IDS }.into()) } }
+    #[test] fn runner_is_injected_and_dumps_are_read_twice() {
+        let dir = std::env::temp_dir().join(format!("dnf-scan-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
+        std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        let fake = Fake { calls: std::cell::Cell::new(0), fail: false };
+        assert_eq!(scan_with(&fake, &dir).result, "OK"); assert_eq!(fake.calls.get(), 5);
+        let failed = Fake { calls: std::cell::Cell::new(0), fail: true };
+        let report = scan_with(&failed, &dir); assert_eq!(report.exit_code(), 2); assert!(!format!("{report:?}").contains("secret"));
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+    #[test] fn effective_value_fixtures_fail_closed() {
+        let (main, repos, ids, policy) = sample();
+        for (key, value) in [("tsflags", "noscripts,nodocs"), ("tsflags", "test,nodocs")] {
+            let mut changed = main.clone(); changed.insert(key.into(), value.into());
+            assert!(check(&changed, &repos, &ids, &policy).iter().any(|f| f.key == key && f.severity == "FAIL"));
+        }
+        // Both an override and a distro.repos.d source appear in the effective dump.
+        for fixture in [include_str!("../tests/fixtures/override-gpgcheck.txt"), include_str!("../tests/fixtures/distro-gpgcheck.txt"), include_str!("../tests/fixtures/http-baseurl.txt"), include_str!("../tests/fixtures/override-baseurl.txt")] {
+            let changed = parse_repos(fixture).expect("fixture");
+            assert!(check(&main, &changed, &ids, &policy).iter().any(|f| f.severity == "FAIL"));
+        }
+        let managed = parse_repos(include_str!("../tests/fixtures/missing-sslverify.txt")).expect("managed fixture");
+        let managed_ids = BTreeMap::from([("avalonos-sc-test".into(), true)]);
+        assert!(check(&main, &managed, &managed_ids, &policy).iter().any(|f| f.key == "sslverify" && f.severity == "FAIL"));
+        let mut changed = policy.clone(); changed.get_mut("fedora").expect("policy").insert("priority".into(), "50".into());
+        assert!(check(&main, &repos, &ids, &changed).iter().any(|f| f.key == "priority" && f.severity == "FAIL"));
+    }
+    struct Changing { calls: std::cell::Cell<usize>, always: bool }
+    impl Runner for Changing { fn run(&self, args: &[&str]) -> Result<String, String> {
+        let n = self.calls.get(); self.calls.set(n + 1);
+        let text = if args[0] == "--dump-main-config" { if n == 3 || (self.always && n == 8) { "gpgcheck=0" } else { MAIN } } else if args[0] == "--dump-repo-config=*" { REPOS } else { IDS }; Ok(text.into())
+    } }
+    #[test] fn retries_changed_dumps_and_rejects_persistent_change() {
+        let dir = std::env::temp_dir().join(format!("dnf-scan-retry-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
+        std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        let fake = Changing { calls: std::cell::Cell::new(0), always: false }; assert_eq!(scan_with(&fake, &dir).result, "OK"); assert_eq!(fake.calls.get(), 10);
+        let fake = Changing { calls: std::cell::Cell::new(0), always: true }; assert_eq!(scan_with(&fake, &dir).result, "FAIL"); assert_eq!(fake.calls.get(), 10);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
 }
