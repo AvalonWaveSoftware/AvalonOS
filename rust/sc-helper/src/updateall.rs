@@ -9,7 +9,7 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ITEMS: usize = 200;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
-struct Rpm { name: String, nevra: String, arch: String, repo: String, action: String }
+pub(crate) struct Rpm { pub(crate) name: String, nevra: String, arch: String, pub(crate) repo: String, pub(crate) action: String }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 struct Flatpak { #[serde(rename = "ref")] reference: String, remote: String, current_commit: String, new_commit: String, more_access: Vec<String> }
@@ -22,6 +22,17 @@ struct Empty {}
 
 fn token(s: &str, extra: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b) || extra.as_bytes().contains(&b)) && !s.starts_with('-')
+}
+fn size(s: &str) -> bool {
+    if s.len() > 64 || s.is_empty() { return false; }
+    let mut number = true; let mut digits = 0; let mut dots = 0;
+    for b in s.bytes() {
+        if number && b.is_ascii_digit() { digits += 1; }
+        else if number && b == b'.' { dots += 1; }
+        else if b.is_ascii_alphabetic() { number = false; }
+        else { return false; }
+    }
+    digits > 0 && dots <= 1
 }
 fn package(s: &str) -> bool { sc_helper::valid_names(&[s.to_owned()]) }
 fn repo(s: &str) -> bool { token(s, "", 255) }
@@ -41,25 +52,35 @@ fn dnf(items: &[&str]) -> Vec<String> {
     a.extend(args(items)); a
 }
 
-// DNF 5.4's transaction table contains five whitespace-separated fields per row.
-fn parse_rpm(text: &str) -> Result<Vec<Rpm>, CoreError> {
-    let mut section = ""; let mut rows = Vec::new(); let mut saw_summary = false; let mut in_transaction = false;
+// DNF 5.4 renders sizes as one or two fields and may include replacing sub-rows.
+pub(crate) fn parse_rpm(text: &str) -> Result<Vec<Rpm>, CoreError> {
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) { return Err(CoreError::Invalid("invalid control character")); }
+    let mut section = ""; let mut rows = Vec::new(); let mut saw_summary = false; let mut in_transaction = false; let mut can_replace = false;
     for line in text.lines() {
         let line = line.trim();
         if line == "Transaction Summary:" { saw_summary = true; break; }
         if let Some(title) = line.strip_suffix(':') {
-            let next = match title { "Upgrading" => "upgrade", "Installing" | "Installing dependencies" | "Installing weak dependencies" => "install", "Removing" | "Removing dependent packages" => "remove", "Downgrading" => "downgrade", "Reinstalling" => "reinstall", "Replacing" => "replace", _ => "" };
+            let next = match title { "Upgrading" => "upgrade", "Installing" | "Installing dependencies" | "Installing weak dependencies" => "install", "Removing" | "Removing dependent packages" | "Removing unused dependencies" => "remove", "Downgrading" => "downgrade", "Reinstalling" => "reinstall", "Replacing" => "replace", _ => "" };
             if next.is_empty() && (in_transaction || title.starts_with("Installing") || title.starts_with("Removing") || title.starts_with("Upgrading")) { return Err(CoreError::Invalid("unknown transaction section")); }
             if !next.is_empty() { in_transaction = true; }
-            section = next;
+            section = next; can_replace = false;
             continue;
         }
-        if section.is_empty() || line.is_empty() || line.starts_with("Package ") || line.bytes().all(|b| b == b'-' || b == b' ') { continue; }
+        if section.is_empty() {
+            if line.split_ascii_whitespace().next() == Some("replacing") { return Err(CoreError::Invalid("unexpected replacing row")); }
+            continue;
+        }
+        if line.is_empty() || line.starts_with("Package ") || line.bytes().all(|b| b == b'-' || b == b' ') { can_replace = false; continue; }
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        // The size can be rendered as a number and a separate unit.
-        if !(fields.len() == 5 || fields.len() == 6) { return Err(CoreError::Invalid("unrecognized transaction row")); }
-        let (name, arch, evr, source) = (fields[0], fields[1], fields[2], fields[3]);
-        if !package(name) || !token(arch, "", 64) || !token(evr, ":~^", 255) || !repo(source) { return Err(CoreError::Invalid("invalid transaction row")); }
+        let replacing = fields.first() == Some(&"replacing");
+        if replacing && (!can_replace || !["upgrade", "downgrade", "reinstall", "replace"].contains(&section)) { return Err(CoreError::Invalid("unexpected replacing row")); }
+        let offset = usize::from(replacing);
+        if !(fields.len() == 5 + offset || fields.len() == 6 + offset) { return Err(CoreError::Invalid("unrecognized transaction row")); }
+        let (name, arch, evr, source) = (fields[offset], fields[offset + 1], fields[offset + 2], fields[offset + 3]);
+        let source_valid = if replacing { source.strip_prefix('@').map_or_else(|| repo(source), repo) } else { repo(source) };
+        if !package(name) || !token(arch, "", 64) || !token(evr, ":~^", 255) || !source_valid || !size(fields[offset + 4]) || (fields.len() == 6 + offset && (fields[offset + 5].len() > 16 || !fields[offset + 5].bytes().all(|b| b.is_ascii_alphabetic()))) { return Err(CoreError::Invalid("invalid transaction row")); }
+        if replacing { can_replace = false; continue; }
+        can_replace = true;
         let nevra = format!("{name}-{evr}.{arch}");
         if !package(&nevra) { return Err(CoreError::Invalid("invalid nevra")); }
         rows.push(Rpm { name: name.into(), nevra, arch: arch.into(), repo: source.into(), action: section.into() });
@@ -210,6 +231,67 @@ mod tests {
         assert_eq!(p.len(), 2); assert_eq!(p[0].nevra, "bash-5.2.32-1.fc41.x86_64"); assert_eq!(p[0].repo, "updates");
         assert!(parse_rpm("Upgrading:\n bad row\nTransaction Summary:\n").is_err());
         assert!(parse_rpm("Error: failed").is_err());
+    }
+    #[test] fn real_dnf_54_replacing_rows_are_not_plan_items() {
+        let rows = parse_rpm(include_str!("../tests/fixtures/dnf5-5.4.9-upgrade-assumeno.txt")).unwrap();
+        let mut expected = [
+            ("curl", "curl-0:8.18.0-17.fc44.x86_64", "upgrade"),
+            ("dnf5", "dnf5-0:5.4.9.0-1.fc44.x86_64", "upgrade"),
+            ("dnf5-plugins", "dnf5-plugins-0:5.4.9.0-1.fc44.x86_64", "upgrade"),
+            ("fedora-release-common", "fedora-release-common-0:44-19.noarch", "upgrade"),
+            ("fedora-release-container", "fedora-release-container-0:44-19.noarch", "upgrade"),
+            ("fedora-release-identity-container", "fedora-release-identity-container-0:44-19.noarch", "upgrade"),
+            ("gnutls", "gnutls-0:3.8.14-1.fc44.x86_64", "upgrade"),
+            ("krb5-libs", "krb5-libs-0:1.22.3-1.fc44.x86_64", "upgrade"),
+            ("libcurl", "libcurl-0:8.18.0-17.fc44.x86_64", "upgrade"),
+            ("libdnf5", "libdnf5-0:5.4.9.0-1.fc44.x86_64", "upgrade"),
+            ("libdnf5-cli", "libdnf5-cli-0:5.4.9.0-1.fc44.x86_64", "upgrade"),
+            ("librepo", "librepo-0:1.22.1-1.fc44.x86_64", "upgrade"),
+            ("p11-kit", "p11-kit-0:0.26.6-1.fc44.x86_64", "upgrade"),
+            ("p11-kit-trust", "p11-kit-trust-0:0.26.6-1.fc44.x86_64", "upgrade"),
+            ("rpm-sequoia", "rpm-sequoia-0:1.10.3-2.fc44.x86_64", "upgrade"),
+            ("tpm2-tss", "tpm2-tss-0:4.1.7-1.fc44.x86_64", "upgrade"),
+            ("tzdata", "tzdata-0:2026f-1.fc44.noarch", "upgrade"),
+            ("vim-data", "vim-data-2:9.2.1302-3.fc44.noarch", "upgrade"),
+            ("vim-minimal", "vim-minimal-2:9.2.1302-3.fc44.x86_64", "upgrade"),
+            ("libdnf5-plugin-expired-pgp-keys", "libdnf5-plugin-expired-pgp-keys-0:5.4.9.0-1.fc44.x86_64", "install"),
+        ];
+        expected.sort();
+        assert_eq!(rows.len(), expected.len());
+        for ((name, nevra, action), row) in expected.iter().zip(&rows) {
+            assert_eq!((&row.name[..], &row.nevra[..], &row.action[..], &row.repo[..]), (*name, *nevra, *action, "updates"));
+        }
+    }
+    #[test] fn replacing_rows_are_strict() {
+        let good = "Upgrading:
+ pkg x86_64 1-1 updates 1 KiB
+ replacing pkg x86_64 0-1 @System 1 KiB
+Transaction Summary:
+";
+        assert_eq!(parse_rpm(good).unwrap().len(), 1);
+        assert_eq!(parse_rpm(&good.replace("1 KiB\nTransaction", "1KiB\nTransaction")).unwrap().len(), 1);
+        for bad in [
+            "Upgrading:
+ replacing pkg x86_64 0-1 repo 1 KiB
+Transaction Summary:
+".to_string(),
+            good.replace("Upgrading:", "Installing:"),
+            good.replace("@System 1 KiB", "@System 1 KiB extra"),
+            good.replace("replacing pkg", "replacing p$g"),
+            good.replace("@System", "@bad/repo"),
+            good.replace("replacing pkg", "replacing p\0kg"),
+            good.replace("replacing pkg", "replacing p\u{000b}kg"),
+            good.replace(" replacing pkg", "\n replacing pkg"),
+            good.replace("Transaction Summary:", "Mystery:
+Transaction Summary:"),
+        ] { assert!(parse_rpm(&bad).is_err(), "accepted {bad:?}"); }
+        for (title, action) in [("Installing dependencies", "install"), ("Installing weak dependencies", "install"), ("Removing dependent packages", "remove"), ("Removing unused dependencies", "remove")] {
+            let input = format!("{title}:\n pkg x86_64 1-1 updates 1 KiB\nTransaction Summary:\n");
+            assert_eq!(parse_rpm(&input).unwrap()[0].action, action);
+        }
+        for title in ["Downgrading", "Reinstalling", "Replacing"] {
+            assert_eq!(parse_rpm(&good.replace("Upgrading", title)).unwrap().len(), 1);
+        }
     }
     #[test] fn drift_stops_all_mutations() {
         let f = fake(false); let mut plan = resolve(&f).unwrap(); plan.rpm[0].nevra.push('x');

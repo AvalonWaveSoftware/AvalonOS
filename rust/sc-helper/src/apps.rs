@@ -1,3 +1,4 @@
+#[path = "updateall.rs"] mod updateall;
 use crate::core::{self, Runner};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -76,35 +77,25 @@ fn replacement_check(r: &dyn Runner, verb: &str, names: &[String], docs: bool) -
     a.extend(strings(&[verb, "--assumeno", "--"])); a.extend_from_slice(names);
     let out = dnf(r, &a)?; let output = text(&out.stdout)?;
     if !out.status.success() && !(out.status.code() == Some(1) && (output.contains("Operation aborted") || output.contains("Is this ok"))) { return Err(err("preview-failed", "Transaction preview failed")); }
-    let mut section = false; let mut saw_table = false;
-    for line in output.lines() {
-        let s = line.trim();
-        if s.starts_with("Installing:") || s.starts_with("Upgrading:") || s.starts_with("Installing dependencies:") || s.starts_with("Upgrading dependencies:") { section = true; saw_table = true; continue; }
-        if section && (s.is_empty() || s.starts_with("Transaction Summary") || s.starts_with("Removing:") || s.starts_with("Replacing:") || s.starts_with("Downgrading:")) { section = false; continue; }
-        if !section {
-            if s.starts_with("Installing") || s.starts_with("Upgrading") { return Err(err("preview-failed", "Unrecognized transaction section")); }
-            continue;
-        }
-        let fields: Vec<_> = s.split_whitespace().collect();
-        if fields.len() < 4 || !sc_helper::valid_names(&[fields[0].to_string()]) { return Err(err("preview-failed", "Unrecognized transaction preview")); }
-        let repo = fields[3];
-        if !repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b)) { return Err(err("preview-failed", "Unrecognized repository in preview")); }
+    let rows = updateall::parse_rpm(output).map_err(|_| err("preview-failed", "Unrecognized transaction preview"))?;
+    for row in rows.iter().filter(|row| row.action == "install" || row.action == "upgrade") {
+        let repo = row.repo.as_str();
+        let name = row.name.as_str();
         if repo.starts_with("avalonos-sc-") {
             // Refuse any already-installed package with this name, including one whose
             // original repository is no longer enabled.
-            let installed = call(r, core::RPM, strings(&["-q", "--qf", "%{NAME}\\n", "--", fields[0]]))?;
+            let installed = call(r, core::RPM, strings(&["-q", "--qf", "%{NAME}\\n", "--", name]))?;
             if installed.status.success() {
-                if text(&installed.stdout)?.lines().any(|line| line == fields[0]) { return Err(err("replaces-system-package", &format!("{} from {} would replace an installed package", fields[0], repo))); }
+                if text(&installed.stdout)?.lines().any(|line| line == name) { return Err(err("replaces-system-package", &format!("{} from {} would replace an installed package", name, repo))); }
                 return Err(err("preview-failed", "Unexpected installed package query output"));
             }
             if installed.status.code() != Some(1) || !text(&installed.stdout)?.contains("is not installed") { return Err(err("preview-failed", "Cannot check installed package")); }
-            let a = strings(&["repoquery", "--repo=fedora", "--repo=updates", "--repo=avalonos", "--qf", "%{name}\\n", "--", fields[0]]);
+            let a = strings(&["repoquery", "--repo=fedora", "--repo=updates", "--repo=avalonos", "--qf", "%{name}\\n", "--", name]);
             let result = dnf(r, &a)?;
             if !result.status.success() { return Err(err("preview-failed", "Cannot check system repositories")); }
-            if text(&result.stdout)?.lines().any(|line| line == fields[0]) { return Err(err("replaces-system-package", &format!("{} from {} would replace a system package", fields[0], repo))); }
+            if text(&result.stdout)?.lines().any(|line| line == name) { return Err(err("replaces-system-package", &format!("{} from {} would replace a system package", name, repo))); }
         }
     }
-    if !saw_table && !output.contains("Nothing to do") { return Err(err("preview-failed", "Unrecognized transaction preview")); }
     Ok(())
 }
 fn installed(r: &dyn Runner, names: &[String]) -> Result<Vec<String>, Error> {
@@ -192,7 +183,7 @@ mod tests {
                 if args.iter().any(|a| a == "--repo=fedora") { if self.replace { "demo\n".into() } else { String::new() } }
                 else if self.ambiguous { "demo\ndemo\n".into() } else { format!("{}\n", args.last().unwrap()) }
             } else if args.iter().any(|a| a == "--assumeno") {
-                if self.replace { "Installing:\n demo x86_64 1-1 avalonos-sc-test 10k\n\nTransaction Summary\nOperation aborted\n".into() } else { "Nothing to do\n".into() }
+                if self.replace { "Installing:\n demo x86_64 1-1 avalonos-sc-test 10k\n\nTransaction Summary:\nOperation aborted\n".into() } else { "Nothing to do\n".into() }
             } else { String::new() };
             Ok(std::process::Output { status: std::process::ExitStatus::from_raw(if transaction && self.transaction_failure == Some(false) { 1 << 8 } else { 0 }), stdout: output.into_bytes(), stderr: vec![] })
         }
@@ -206,6 +197,15 @@ mod tests {
     }
     fn undo_request(id: &str) -> Request {
         Request { names: vec![], kind: None, with_docs: None, history_id: Some(id.into()) }
+    }
+    #[test] fn real_upgrade_preview_accepts_replacing_rows() {
+        struct Preview;
+        impl Runner for Preview {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: include_str!("../tests/fixtures/dnf5-5.4.9-upgrade-assumeno.txt").as_bytes().to_vec(), stderr: vec![] })
+            }
+        }
+        assert!(replacement_check(&Preview, "upgrade", &["curl".into()], false).is_ok());
     }
     #[test] fn transaction_failures_are_recorded_and_cannot_be_undone() {
         for kind in ["rpm", "flatpak"] {
