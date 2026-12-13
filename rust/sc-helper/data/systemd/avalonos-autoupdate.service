@@ -6,6 +6,7 @@ StartLimitAction=none
 
 [Service]
 Type=oneshot
+UMask=0022
 ExecStart=/usr/libexec/avalonos/autoupdate-run
 SyslogIdentifier=avalonos-autoupdate
 Nice=19

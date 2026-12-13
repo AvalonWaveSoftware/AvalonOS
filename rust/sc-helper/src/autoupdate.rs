@@ -77,7 +77,8 @@ fn enabled(runner: &dyn Runner, unit: &'static str) -> Result<bool, CoreError> {
     let out = runner.run(core::SYSTEMCTL, &["is-enabled".into(), unit.into()], None, TIMEOUT)?;
     match (out.status.code(), out.stdout.as_slice()) {
         (Some(0), b"enabled\n") => Ok(true),
-        (Some(1), b"disabled\n" | b"not-found\n") => Ok(false),
+        (Some(1), b"disabled\n") => Ok(false),
+        (Some(1), b"masked\n") | (Some(4), b"not-found\n") if unit == STOCK => Ok(false),
         _ => Err(CoreError::Invalid("cannot determine timer state")),
     }
 }
@@ -87,7 +88,7 @@ fn timer(runner: &dyn Runner, on: bool) -> Result<(), CoreError> {
     if out.status.success() { Ok(()) } else { Err(CoreError::Invalid("timer operation failed")) }
 }
 fn last(root: &Path) -> Result<serde_json::Value, CoreError> {
-    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root.join("run/avalonos/autoupdate.status")) {
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(root.join("run/avalonos-autoupdate/status.json")) {
         Ok(file) => file, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(serde_json::Value::Null), Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
@@ -124,6 +125,28 @@ fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32) -> Result<s
     }
     Ok(serde_json::json!({"mode":desired.name()}))
 }
+fn reset(root: &Path, runner: &dyn Runner, uid: u32) -> Result<serde_json::Value, CoreError> {
+    let dir = directory(root)?;
+    let previous = match mode(&dir) {
+        Ok(m) => m.name(),
+        Err(CoreError::Invalid("tampered configuration")) => "tampered",
+        Err(e) => return Err(e),
+    };
+    let operation = (|| -> Result<(), CoreError> {
+        replace(&dir, Mode::Off)?;
+        timer(runner, false)?;
+        if enabled(runner, STOCK)? {
+            let out = runner.run(core::SYSTEMCTL, &["disable".into(), "--now".into(), STOCK.into()], None, TIMEOUT)?;
+            if !out.status.success() { return Err(CoreError::Invalid("stock timer operation failed")); }
+        }
+        if mode(&dir)? != Mode::Off || enabled(runner, TIMER)? || enabled(runner, STOCK)? { return Err(CoreError::Invalid("verification failed")); }
+        Ok(())
+    })();
+    let result = if operation.is_ok() { "ok" } else { "failed" };
+    core::history_append(root, &serde_json::json!({"verb":"autoupdate-reset", "uid":uid, "from":previous, "to":"off", "result":result}))?;
+    operation?;
+    Ok(serde_json::json!({"mode":"off"}))
+}
 fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32) -> Result<serde_json::Value, CoreError> {
     match verb {
         "autoupdate-state" => {
@@ -136,7 +159,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
             let desired = match req.mode.as_str() { "off" => Mode::Off, "security" => Mode::Security, "all" => Mode::All, _ => return Err(CoreError::Invalid("invalid mode")) };
             change(root, runner, desired, uid)
         },
-        "autoupdate-reset" => { let _: Empty = serde_json::from_value(request)?; change(root, runner, Mode::Off, uid) },
+        "autoupdate-reset" => { let _: Empty = serde_json::from_value(request)?; reset(root, runner, uid) },
         _ => Err(CoreError::Invalid("invalid verb")),
     }
 }
@@ -180,6 +203,17 @@ mod tests {
     fn set(root: &Path, fake: &Fake, value: &str) -> (i32, serde_json::Value) {
         dispatch(root, fake, "autoupdate-set", serde_json::json!({"mode":value}), 1000)
     }
+    #[test] fn stock_timer_masked_or_missing_is_disabled() {
+        struct Stock(i32, &'static [u8]);
+        impl Runner for Stock {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                Ok(Output { status: ExitStatus::from_raw(self.0 << 8), stdout: self.1.to_vec(), stderr: vec![] })
+            }
+        }
+        assert!(!enabled(&Stock(1, b"masked\n"), STOCK).unwrap());
+        assert!(!enabled(&Stock(4, b"not-found\n"), STOCK).unwrap());
+        assert!(enabled(&Stock(4, b"not-found\n"), TIMER).is_err());
+    }
     #[test] fn toggles_reset_and_history() {
         let root = root(); let fake = Fake::new();
         for value in ["security", "all", "off", "security"] {
@@ -203,6 +237,12 @@ mod tests {
         let (code, detail) = dispatch(root.path(), &fake, "autoupdate-state", serde_json::json!({}), 1);
         assert_eq!(code, core::EXIT_FAIL); assert_eq!(detail["message"], "tampered configuration");
         assert_eq!(set(root.path(), &fake, "off").0, core::EXIT_FAIL);
+        assert_eq!(dispatch(root.path(), &fake, "autoupdate-reset", serde_json::json!({}), 1).0, core::EXIT_OK);
+        fs::write(root.path().join(DIR).join(LINK), "tampered").unwrap();
+        assert_eq!(dispatch(root.path(), &fake, "autoupdate-reset", serde_json::json!({}), 1).0, core::EXIT_OK);
+        let history = fs::read_to_string(root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        assert!(history.contains("\"from\":\"tampered\""));
+        assert!(history.contains("\"verb\":\"autoupdate-reset\""));
     }
     #[test] fn failed_systemctl_rolls_back_and_records_failure() {
         let root = root(); let fake = Fake::new();
@@ -215,10 +255,11 @@ mod tests {
     }
     #[test] fn refuses_writable_directory_and_reads_status() {
         let root = root(); let fake = Fake::new();
-        fs::create_dir_all(root.path().join("run/avalonos")).unwrap();
-        fs::write(root.path().join("run/avalonos/autoupdate.status"), b"{\"result\":\"ok\"}").unwrap();
+        fs::create_dir_all(root.path().join("run/avalonos-autoupdate")).unwrap();
+        fs::write(root.path().join("run/avalonos-autoupdate/status.json"), b"{\"result\":\"ok\"}").unwrap();
         assert_eq!(dispatch(root.path(), &fake, "autoupdate-state", serde_json::json!({}), 1).1["last"]["result"], "ok");
         fs::set_permissions(root.path().join(DIR), fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(set(root.path(), &fake, "security").0, core::EXIT_FAIL);
+        assert_eq!(dispatch(root.path(), &fake, "autoupdate-reset", serde_json::json!({}), 1).0, core::EXIT_FAIL);
     }
 }

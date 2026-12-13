@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Notify about a pending restart or automatic update status; never restart."""
+from __future__ import annotations
 import json
 import os
 import stat
@@ -12,7 +13,7 @@ _MAX_STATUS_BYTES = 8192
 
 
 def _read_autoupdate_status(path: str, test_hooks: bool) -> dict | None:
-    """Safely read and strictly validate /run/avalonos/autoupdate.status."""
+    """Safely read and strictly validate /run/avalonos-autoupdate/status.json."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     if hasattr(os, "O_NONBLOCK"):
         flags |= os.O_NONBLOCK
@@ -65,12 +66,7 @@ def _read_autoupdate_status(path: str, test_hooks: bool) -> dict | None:
             return None
     if "time" in data:
         ts = data["time"]
-        if (
-            not isinstance(ts, str)
-            or not ts
-            or len(ts) > 128
-            or any(ord(ch) < 32 or ord(ch) > 126 for ch in ts)
-        ):
+        if isinstance(ts, bool) or not isinstance(ts, int) or not 0 <= ts <= 2**64 - 1:
             return None
     return data
 
@@ -99,7 +95,7 @@ def _show_action_notice(notify: str, launch: str, title: str, body: str) -> None
 
 def main():
     dnf, notify, launch = "/usr/bin/dnf5", "/usr/bin/notify-send", "/usr/bin/avalonos-update-center-launch"
-    autoupdate_status = "/run/avalonos/autoupdate.status"
+    autoupdate_status = "/run/avalonos-autoupdate/status.json"
     test_hooks = os.environ.get("AVALONOS_TEST_HOOKS") == "1"
     if test_hooks:
         dnf = os.environ.get("AVALONOS_DNF5") or dnf

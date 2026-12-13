@@ -78,6 +78,8 @@ for bin in sc-apps sc-docs sc-update-all sc-autoupdate autoupdate-run sc-source 
     boot-baseline hardening-verify hardening-recovery avalonos-polkit-agent avalonos-polkit-prompt; do
     install -Dpm 0755 "rust/target/rpm/$bin" "%{buildroot}%{_libexecdir}/avalonos/$bin"
 done
+install -d %{buildroot}%{_tmpfilesdir}
+printf 'd /run/avalonos-autoupdate 0755 root root -\n' > %{buildroot}%{_tmpfilesdir}/avalonos-autoupdate.conf
 install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.service %{buildroot}%{_unitdir}/avalonos-autoupdate.service
 install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.timer %{buildroot}%{_unitdir}/avalonos-autoupdate.timer
 install -Dpm 0644 rust/sc-helper/data/autoupdate/security.conf %{buildroot}%{_datadir}/avalonos/autoupdate/security.conf
@@ -129,6 +131,7 @@ cd rust
 %{_libexecdir}/avalonos/avalonos-polkit-prompt
 %{_unitdir}/avalonos-autoupdate.service
 %{_unitdir}/avalonos-autoupdate.timer
+%{_tmpfilesdir}/avalonos-autoupdate.conf
 %{_presetdir}/80-avalonos-autoupdate.preset
 %dir %{_datadir}/avalonos
 %dir %{_datadir}/avalonos/autoupdate

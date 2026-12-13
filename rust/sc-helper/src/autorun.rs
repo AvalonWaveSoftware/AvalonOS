@@ -1,11 +1,11 @@
 //! Unattended updates. The selected configuration and all competing overrides
 //! are checked before the shared repository policy gate is run.
 use crate::autoupdate::core::{self, CoreError, Runner};
-use nix::fcntl::{Flock, FlockArg, readlinkat, renameat};
+use nix::fcntl::{readlinkat, renameat};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,7 @@ const SHORT: Duration = Duration::from_secs(120);
 const LONG: Duration = Duration::from_secs(7200);
 const SECURITY_TEXT: &str = include_str!("../data/autoupdate/security.conf");
 const ALL_TEXT: &str = include_str!("../data/autoupdate/all.conf");
+const DIST_TEXT: &str = include_str!("../data/autoupdate/50-avalonos.conf");
 
 fn owner(root: &Path) -> u32 { if root == Path::new("/") { 0 } else { nix::unistd::geteuid().as_raw() } }
 fn dir(path: &Path, uid: u32) -> Result<File, CoreError> {
@@ -26,20 +27,17 @@ fn dir(path: &Path, uid: u32) -> Result<File, CoreError> {
     Ok(f)
 }
 fn runtime(root: &Path) -> Result<File, CoreError> {
-    let path = root.join("run/avalonos");
-    match fs::DirBuilder::new().mode(0o755).create(&path) {
-        Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (), Err(e) => return Err(e.into()),
+    let path = root.join("run/avalonos-autoupdate");
+    let created = match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => true, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false, Err(e) => return Err(e.into()),
+    };
+    if created {
+        let f = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
     dir(&path, owner(root))
 }
 fn at_path(dir: &File, name: &str) -> String { format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name) }
-fn lock(dir: &File, uid: u32) -> Result<Flock<File>, CoreError> {
-    let f = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(at_path(dir, "autoupdate.lock"))?;
-    let m = f.metadata()?;
-    if !m.is_file() || m.uid() != uid || m.nlink() != 1 || m.mode() & 0o7777 != 0o600 { return Err(CoreError::Invalid("unsafe lock")); }
-    Flock::lock(f, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| e.into())
-}
 fn read_file(path: &Path, uid: u32) -> Result<String, CoreError> {
     let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(path)?;
     let m = f.metadata()?;
@@ -49,14 +47,24 @@ fn read_file(path: &Path, uid: u32) -> Result<String, CoreError> {
     String::from_utf8(data).map_err(|_| CoreError::Invalid("invalid config encoding"))
 }
 fn overrides(text: &str) -> Result<(), CoreError> {
+    let mut section = "";
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
-        if line.starts_with('[') && line.ends_with(']') && line.len() > 2 { continue; }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len()-1];
+            if !matches!(section, "commands" | "emitters") { return Err(CoreError::Invalid("conflicting section")); }
+            continue;
+        }
         let (key, value) = line.split_once('=').ok_or(CoreError::Invalid("invalid config"))?;
-        let key = key.trim(); let value = value.trim();
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || value.chars().any(char::is_control) { return Err(CoreError::Invalid("invalid config")); }
-        if key.eq_ignore_ascii_case("reboot_command") || key.eq_ignore_ascii_case("upgrade_type") || key.eq_ignore_ascii_case("emit_via") || (key.eq_ignore_ascii_case("reboot") && value != "never") { return Err(CoreError::Invalid("conflicting config")); }
+        let (key, value) = (key.trim(), value.trim());
+        let safe = match (section, key) {
+            ("commands", "reboot") => value == "never",
+            ("commands", "apply_updates" | "download_updates") | ("emitters", "emit_no_updates") => matches!(value, "yes" | "no"),
+            ("commands", "network_online_timeout" | "random_sleep") => value.parse::<u32>().is_ok_and(|n| n <= 86400),
+            _ => false,
+        };
+        if !safe { return Err(CoreError::Invalid("conflicting config")); }
     }
     Ok(())
 }
@@ -82,9 +90,14 @@ fn config(root: &Path) -> Result<&'static str, CoreError> {
         let name = entry.file_name();
         let name = name.to_str().ok_or(CoreError::Invalid("invalid filename"))?;
         if name == LINK { continue; }
-        if !name.ends_with(".conf") { continue; }
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return Err(CoreError::Invalid("invalid filename")); }
         overrides(&read_file(Path::new(&at_path(&dropins, name)), uid)?)?;
+    }
+    let dist = dir(&root.join("usr/share/dnf5/dnf5-plugins/automatic.conf.d"), uid)?;
+    if read_file(Path::new(&at_path(&dist, "50-avalonos.conf")), uid)? != DIST_TEXT { return Err(CoreError::Invalid("modified distribution config")); }
+    for entry in fs::read_dir(format!("/proc/self/fd/{}", dist.as_raw_fd()))? {
+        let entry = entry?;
+        if entry.file_name() != "50-avalonos.conf" { return Err(CoreError::Invalid("unexpected distribution config")); }
     }
     Ok(mode)
 }
@@ -93,14 +106,15 @@ fn status(dir: &File, uid: u32, value: &serde_json::Value) -> Result<(), CoreErr
     for n in 0..100u32 {
         let name = format!(".autoupdate.status.{}.{n}", std::process::id());
         let path = at_path(dir, &name);
-        let mut f = match OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
+        let mut f = match OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
             Ok(f) => f, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(e.into()),
         };
         let result = (|| -> Result<(), CoreError> {
+            f.write_all(&data)?; f.write_all(b"\n")?; f.sync_all()?;
+            f.set_permissions(fs::Permissions::from_mode(0o644))?; f.sync_all()?;
             let m = f.metadata()?;
             if m.uid() != uid || m.mode() & 0o7777 != 0o644 || !m.is_file() || m.nlink() != 1 { return Err(CoreError::Invalid("unsafe status temp")); }
-            f.write_all(&data)?; f.write_all(b"\n")?; f.sync_all()?;
-            renameat(dir, name.as_str(), dir, "autoupdate.status")?; dir.sync_all()?; Ok(())
+            renameat(dir, name.as_str(), dir, "status.json")?; dir.sync_all()?; Ok(())
         })();
         if result.is_err() { let _ = fs::remove_file(path); }
         return result;
@@ -146,7 +160,7 @@ pub fn entry() -> i32 {
     if nix::unistd::geteuid().as_raw() != 0 || !(args.len() == 1 || manual) || (!manual && std::env::var_os("INVOCATION_ID").is_none_or(|v| v.is_empty())) { return early_refusal(); }
     let root = Path::new("/");
     let d = match runtime(root) { Ok(d) => d, Err(_) => return early_refusal() };
-    let _guard = match lock(&d, 0) { Ok(g) => g, Err(_) => return early_refusal() };
+    let _guard = match core::HelperLock::acquire(root) { Ok(g) => g, Err(_) => return early_refusal() };
     if run(root, &core::SystemRunner, &d) { 0 } else { 1 }
 }
 
@@ -168,15 +182,16 @@ mod tests {
     fn fake() -> Fake { Fake { calls: RefCell::new(vec![]), scan: 0, update: 0, verify: 0, reboot: 0 } }
     fn setup() -> tempfile::TempDir {
         let t = tempfile::tempdir().unwrap();
-        for p in ["etc/dnf/automatic.conf.d", "usr/share/avalonos/autoupdate", "run", "var/lib/avalonos"] { fs::create_dir_all(t.path().join(p)).unwrap(); }
+        for p in ["etc/dnf/automatic.conf.d", "usr/share/avalonos/autoupdate", "usr/share/dnf5/dnf5-plugins/automatic.conf.d", "run", "var/lib/avalonos"] { fs::create_dir_all(t.path().join(p)).unwrap(); }
         fs::write(t.path().join(SECURITY.trim_start_matches('/')), SECURITY_TEXT).unwrap();
         fs::write(t.path().join(ALL.trim_start_matches('/')), ALL_TEXT).unwrap();
+        fs::write(t.path().join("usr/share/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf"), DIST_TEXT).unwrap();
         symlink(SECURITY, t.path().join("etc/dnf/automatic.conf.d").join(LINK)).unwrap();
         t
     }
     fn execute(t: &tempfile::TempDir, f: &Fake) -> (bool, serde_json::Value) {
         let d = runtime(t.path()).unwrap(); let ok = run(t.path(), f, &d);
-        let s = fs::read(t.path().join("run/avalonos/autoupdate.status")).unwrap();
+        let s = fs::read(t.path().join("run/avalonos-autoupdate/status.json")).unwrap();
         (ok, serde_json::from_slice(&s).unwrap())
     }
     #[test] fn resolves_and_rejects_tampering() {
@@ -203,7 +218,7 @@ mod tests {
     #[test] fn success_records_reboot_and_history() {
         let t = setup(); let mut f = fake(); f.scan = 1; f.reboot = 1;
         let (ok, s) = execute(&t, &f); assert!(ok); assert_eq!(s["result"], "ok"); assert_eq!(s["reboot_pending"], true);
-        assert_eq!(fs::metadata(t.path().join("run/avalonos/autoupdate.status")).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(fs::metadata(t.path().join("run/avalonos-autoupdate/status.json")).unwrap().mode() & 0o777, 0o644);
         let h = fs::read_to_string(t.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&h).unwrap()["mode"], "security");
     }
     #[test] fn unknown_package_count_is_omitted() {
@@ -212,8 +227,24 @@ mod tests {
         let h = fs::read_to_string(t.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&h).unwrap().get("packages").is_none());
     }
-    #[test] fn lock_contention() {
-        let t = setup(); let d = runtime(t.path()).unwrap(); let first = lock(&d, owner(t.path())).unwrap();
-        assert!(lock(&d, owner(t.path())).is_err()); drop(first); assert!(lock(&d, owner(t.path())).is_ok());
+    #[test] fn readable_status_and_private_shared_lock_coexist() {
+        let t = setup();
+        fs::create_dir(t.path().join("run/avalonos")).unwrap();
+        fs::set_permissions(t.path().join("run/avalonos"), fs::Permissions::from_mode(0o700)).unwrap();
+        let _lock = core::HelperLock::acquire(t.path()).unwrap();
+        let d = runtime(t.path()).unwrap();
+        status(&d, owner(t.path()), &serde_json::json!({"result":"ok"})).unwrap();
+        assert_eq!(d.metadata().unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(fs::metadata(t.path().join("run/avalonos-autoupdate/status.json")).unwrap().mode() & 0o7777, 0o644);
+    }
+    #[test] fn strict_overrides_and_distribution() {
+        for text in ["[base]\nplugins=0", "[command]\nx=y", "[commands]\nunknown=yes", "[emitters]\nemit_via=email", "[commands]\nreboot=when-needed"] { assert!(overrides(text).is_err()); }
+        assert!(overrides("[commands]\nreboot=never\n[emitters]\nemit_no_updates=yes").is_ok());
+        let t = setup();
+        fs::write(t.path().join("usr/share/dnf5/dnf5-plugins/automatic.conf.d/extra.conf"), "[base]\nplugins=0").unwrap();
+        assert!(config(t.path()).is_err());
+        fs::remove_file(t.path().join("usr/share/dnf5/dnf5-plugins/automatic.conf.d/extra.conf")).unwrap();
+        fs::write(t.path().join("usr/share/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf"), "[base]\nplugins=0").unwrap();
+        assert!(config(t.path()).is_err());
     }
 }

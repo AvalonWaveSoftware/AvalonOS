@@ -136,8 +136,7 @@ fn sha256_hex(data: &[u8]) -> Option<String> {
 /// (`main`, `inventory`, `scan`, `provenance`) are not dump ids; `label` emits them.
 fn known_report_id(id: &str) -> bool {
     matches!(id, "fedora" | "updates" | "updates-testing" | "fedora-cisco-openh264" | "flathub")
-        || id.starts_with("rpmfusion-")
-        || id.starts_with("avalonos")
+        || matches!(id, "rpmfusion-free" | "rpmfusion-free-updates" | "rpmfusion-nonfree" | "rpmfusion-nonfree-updates" | "avalonos")
 }
 fn reported_id(id: &str) -> String {
     if known_report_id(id) { return id.to_owned(); }
@@ -668,11 +667,13 @@ mod tests {
         assert_eq!(sha256_hex(b"abc").as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         assert_eq!(sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").as_deref(), Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
         assert_eq!(reported_id("CANARY_INJECTED_72"), "unrecognized-3c79d66e4e2f");
-        for id in ["fedora", "updates", "updates-testing", "fedora-cisco-openh264", "flathub", "rpmfusion-free", "rpmfusion-free-updates", "rpmfusion-nonfree", "rpmfusion-nonfree-updates", "avalonos", "avalonos-sc-test"] {
+        for id in ["fedora", "updates", "updates-testing", "fedora-cisco-openh264", "flathub", "rpmfusion-free", "rpmfusion-free-updates", "rpmfusion-nonfree", "rpmfusion-nonfree-updates", "avalonos"] {
             assert_eq!(reported_id(id), id, "{id}");
         }
         assert!(reported_id("updates-testing-debuginfo").starts_with("unrecognized-"));
         assert!(reported_id("flathub-beta").starts_with("unrecognized-"));
+        assert!(reported_id("avalonos-CANARY_SECRET").starts_with("unrecognized-"));
+        assert!(reported_id("rpmfusion-CANARY_SECRET").starts_with("unrecognized-"));
         assert_ne!(reported_id("main"), "main");
         assert_ne!(reported_id("scan"), "scan");
     }

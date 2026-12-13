@@ -56,7 +56,7 @@ and `Persistent=true`) and `avalonos-autoupdate.service`, which runs
   `libdnf5` actions hook (`boot-baseline pre/post`) and are verified afterward
   with `/usr/libexec/avalonos/boot-baseline verify`. Every run logs a
   structured `AVALONOS_AUTOUPDATE` entry to the systemd journal, appends to
-  Software Center history, and updates `/run/avalonos/autoupdate.status` for
+  Software Center history, and updates `/run/avalonos-autoupdate/status.json` for
   user notifications.
 
 ## Undoing an automatic update

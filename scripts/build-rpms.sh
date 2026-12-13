@@ -64,7 +64,8 @@ rm -rf "$stage/avalonos-rs-0.4.5/rust/target"
     overlay/usr/share/AvalonOS/palette.env overlay/usr/share/AvalonOS/palette.css \
     overlay/etc/xdg/avalonos/waybar/style.css overlay/usr/bin/avalonos-update-center-launch \
     overlay/usr/share/polkit-1/rules.d \
-    overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec) \
+    overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec \
+    installer/updates/etc/anaconda.repos.d/avalonos-rpmfusion.repo kickstart/AvalonOS.ks) \
     | tar -C "$stage/avalonos-rs-0.4.5" -xf -
 tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner \
     --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.4.5 \

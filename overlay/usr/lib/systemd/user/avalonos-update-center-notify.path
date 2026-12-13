@@ -4,7 +4,7 @@ After=graphical-session.target
 PartOf=graphical-session.target
 
 [Path]
-PathChanged=/run/avalonos/autoupdate.status
+PathChanged=/run/avalonos-autoupdate/status.json
 Unit=avalonos-update-center-notify.service
 
 [Install]

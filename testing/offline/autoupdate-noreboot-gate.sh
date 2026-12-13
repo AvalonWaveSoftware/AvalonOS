@@ -227,8 +227,8 @@ for rel in (
 path_unit = root / "overlay/usr/lib/systemd/user/avalonos-update-center-notify.path"
 if path_unit.is_file():
     pt = path_unit.read_text(encoding="utf-8", errors="strict")
-    if "PathChanged=/run/avalonos/autoupdate.status" not in pt:
-        fail("avalonos-update-center-notify.path missing PathChanged=/run/avalonos/autoupdate.status")
+    if "PathChanged=/run/avalonos-autoupdate/status.json" not in pt:
+        fail("avalonos-update-center-notify.path missing PathChanged=/run/avalonos-autoupdate/status.json")
     if "Unit=avalonos-update-center-notify.service" not in pt:
         fail("avalonos-update-center-notify.path missing Unit=avalonos-update-center-notify.service")
 
