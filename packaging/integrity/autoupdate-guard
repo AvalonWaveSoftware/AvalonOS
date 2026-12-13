@@ -1,0 +1,229 @@
+#!/bin/bash -p
+# Refuse dnf5/dnf automatic transactions not launched by
+# /usr/libexec/avalonos/autoupdate-run.
+#
+# Invoked by libdnf5-plugin-actions at pre_transaction with raise_error=1 so a
+# nonzero exit aborts the transaction before any package change or
+# post_transaction boot-baseline refresh.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin
+export LC_ALL=C
+
+readonly AVALONOS_AUTOUPDATE_RUNNER='/usr/libexec/avalonos/autoupdate-run'
+readonly AVALONOS_GUARD_LOG_TAG='avalonos-autoupdate-guard'
+readonly AVALONOS_GUARD_LOG_PRI='authpriv.warning'
+
+autoupdate_guard_log() {
+    local msg="$1"
+    /usr/bin/logger -t "$AVALONOS_GUARD_LOG_TAG" -p "$AVALONOS_GUARD_LOG_PRI" -- "$msg" 2>/dev/null || true
+}
+
+# Read a NUL-separated /proc/<pid>/cmdline file once and classify it:
+#   0  - readable, non-empty, not an automatic invocation (allow)
+#   10 - automatic invocation via exact argv element "automatic"
+#   11 - automatic invocation via basename(argv0) matching *automatic*
+#   1  - unreadable, empty, malformed, or oversized (fail closed)
+autoupdate_guard_classify_cmdline() {
+    local cmdline_file="$1"
+    local -a argv=()
+    local tok=""
+    local read_rc=0
+    local max_args=65536
+    local count=0
+
+    if [[ -z "$cmdline_file" || ! -f "$cmdline_file" ]]; then
+        return 1
+    fi
+
+    if ! exec 3<"$cmdline_file" 2>/dev/null; then
+        return 1
+    fi
+
+    while true; do
+        tok=""
+        read_rc=0
+        IFS= read -r -d '' -u 3 tok 2>/dev/null || read_rc=$?
+        if (( read_rc == 0 )); then
+            count=$(( count + 1 ))
+            if (( count > max_args )); then
+                exec 3<&-
+                return 1
+            fi
+            argv+=("$tok")
+        else
+            if [[ -n "$tok" ]]; then
+                count=$(( count + 1 ))
+                if (( count > max_args )); then
+                    exec 3<&-
+                    return 1
+                fi
+                argv+=("$tok")
+            fi
+            break
+        fi
+    done
+    exec 3<&-
+
+    if (( ${#argv[@]} == 0 )) || [[ -z "${argv[0]}" ]]; then
+        return 1
+    fi
+
+    local argv0="${argv[0]}"
+    while [[ "$argv0" == */ && "$argv0" != "/" ]]; do
+        argv0="${argv0%/}"
+    done
+    local base0="${argv0##*/}"
+    if [[ "$base0" == *automatic* ]]; then
+        return 11
+    fi
+
+    local arg
+    for arg in "${argv[@]}"; do
+        if [[ "$arg" == "automatic" ]]; then
+            return 10
+        fi
+    done
+
+    return 0
+}
+
+# Parse PPid and Uid lines from a /proc/<pid>/status file in a single pass.
+# Sets OUT_GP_PID and OUT_DNF_STATUS_UID.
+autoupdate_guard_parse_status() {
+    local status_file="$1"
+    OUT_GP_PID=""
+    OUT_DNF_STATUS_UID="invalid"
+
+    local line="" gp_pid="" ruid="" euid="" suid="" fsuid=""
+    local line_count=0
+    local max_lines=512
+
+    if [[ -z "$status_file" || ! -f "$status_file" ]]; then
+        return 1
+    fi
+    if ! exec 3<"$status_file" 2>/dev/null; then
+        return 1
+    fi
+
+    while IFS= read -r -u 3 line || [[ -n "$line" ]]; do
+        line_count=$(( line_count + 1 ))
+        if (( line_count > max_lines )); then
+            exec 3<&-
+            return 1
+        fi
+        if [[ -z "$gp_pid" && "$line" =~ ^PPid:[[:space:]]+([1-9][0-9]*)[[:space:]]*$ ]]; then
+            gp_pid="${BASH_REMATCH[1]}"
+        elif [[ -z "$ruid" && "$line" =~ ^Uid:[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)[[:space:]]*$ ]]; then
+            ruid="${BASH_REMATCH[1]}"
+            euid="${BASH_REMATCH[2]}"
+            suid="${BASH_REMATCH[3]}"
+            fsuid="${BASH_REMATCH[4]}"
+        fi
+    done
+    exec 3<&-
+
+    if [[ -z "$gp_pid" ]]; then
+        return 1
+    fi
+
+    OUT_GP_PID="$gp_pid"
+    if [[ "$ruid" == "0" && "$euid" == "0" && "$suid" == "0" && "$fsuid" == "0" ]]; then
+        OUT_DNF_STATUS_UID="0"
+    fi
+    return 0
+}
+
+autoupdate_guard_decide_classified() {
+    local cls_rc="$1"
+    local gp_exe="$2"
+    local gp_uid="$3"
+    local dnf_uid="$4"
+
+    case "$cls_rc" in
+        0)
+            return 0
+            ;;
+        10|11)
+            ;;
+        *)
+            autoupdate_guard_log 'refused dnf automatic transaction: unreadable parent cmdline'
+            return 1
+            ;;
+    esac
+
+    if [[ "$gp_exe" == "$AVALONOS_AUTOUPDATE_RUNNER" ]] \
+        && [[ "$gp_uid" =~ ^[0-9]+$ && "$gp_uid" == "0" ]] \
+        && [[ "$dnf_uid" =~ ^[0-9]+$ && "$dnf_uid" == "0" ]]; then
+        return 0
+    fi
+
+    if (( cls_rc == 10 )); then
+        autoupdate_guard_log 'refused dnf automatic transaction (subcommand: automatic): caller is not /usr/libexec/avalonos/autoupdate-run'
+    else
+        autoupdate_guard_log 'refused dnf automatic transaction (argv0: automatic): caller is not /usr/libexec/avalonos/autoupdate-run'
+    fi
+    return 1
+}
+
+# Decide whether a dnf transaction should be allowed.
+# Args: (argv_file, gp_exe, gp_uid, dnf_uid)
+# Returns 0 to allow, 1 to deny (fail closed).
+autoupdate_guard_decide() {
+    if (( $# != 4 )); then
+        autoupdate_guard_log 'refused dnf automatic transaction: internal argument error'
+        return 1
+    fi
+
+    local cmdline_file="$1"
+    local gp_exe="$2"
+    local gp_uid="$3"
+    local dnf_uid="$4"
+
+    local cls_rc=0
+    autoupdate_guard_classify_cmdline "$cmdline_file" || cls_rc=$?
+    autoupdate_guard_decide_classified "$cls_rc" "$gp_exe" "$gp_uid" "$dnf_uid"
+}
+
+autoupdate_guard_main() {
+    local dnf_pid="${PPID:-}"
+    if [[ ! "$dnf_pid" =~ ^[1-9][0-9]*$ ]]; then
+        autoupdate_guard_log 'refused dnf automatic transaction: invalid parent pid'
+        return 1
+    fi
+
+    local cls_rc=0
+    autoupdate_guard_classify_cmdline "/proc/${dnf_pid}/cmdline" || cls_rc=$?
+    if (( cls_rc == 0 )); then
+        return 0
+    fi
+    if (( cls_rc != 10 && cls_rc != 11 )); then
+        autoupdate_guard_decide_classified "$cls_rc" "" "" ""
+        return 1
+    fi
+
+    local OUT_GP_PID=""
+    local OUT_DNF_STATUS_UID="invalid"
+    autoupdate_guard_parse_status "/proc/${dnf_pid}/status" || true
+
+    local dnf_stat_uid=""
+    dnf_stat_uid="$(/usr/bin/stat -c %u -- "/proc/${dnf_pid}" 2>/dev/null || true)"
+    local dnf_uid="invalid"
+    if [[ "$OUT_DNF_STATUS_UID" == "0" && "$dnf_stat_uid" == "0" ]]; then
+        dnf_uid="0"
+    fi
+
+    local gp_exe=""
+    local gp_uid=""
+    if [[ "$OUT_GP_PID" =~ ^[1-9][0-9]*$ ]]; then
+        gp_exe="$(/usr/bin/readlink -- "/proc/${OUT_GP_PID}/exe" 2>/dev/null || true)"
+        gp_uid="$(/usr/bin/stat -c %u -- "/proc/${OUT_GP_PID}" 2>/dev/null || true)"
+    fi
+
+    autoupdate_guard_decide_classified "$cls_rc" "$gp_exe" "$gp_uid" "$dnf_uid"
+}
+
+if [[ "${AVALONOS_GUARD_SOURCE_ONLY:-0}" == "1" && "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
+autoupdate_guard_main
