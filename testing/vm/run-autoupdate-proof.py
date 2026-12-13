@@ -53,6 +53,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import tempfile
 import subprocess
 import sys
@@ -66,7 +67,8 @@ QEMU_IMG = "/usr/bin/qemu-img"
 MKE2FS = "/usr/sbin/mke2fs"
 DEBUGFS = "/usr/sbin/debugfs"
 OPENSSL = "/usr/bin/openssl"
-REQUIRED_TOOLS = (QEMU_BIN, QEMU_IMG, MKE2FS, DEBUGFS, OPENSSL)
+SOCAT = "/usr/bin/socat"
+REQUIRED_TOOLS = (QEMU_BIN, QEMU_IMG, MKE2FS, DEBUGFS, OPENSSL, SOCAT)
 
 OVMF_PATHS = (
     ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
@@ -168,13 +170,13 @@ def run_cmd(args: list[str], *, check: bool = False, capture_output: bool = Fals
 
 def check_host_prereqs(kit: str, repo_dir: str) -> tuple[str, str] | None:
     """Validate KVM, fixed tools, OVMF, kit files, and repo-dir. Return (code, vars) or None."""
-    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
-        log("FAIL: /dev/kvm is not readable and writable by this user (never uses sudo)")
-        return None
     for tool in REQUIRED_TOOLS:
         if not (os.path.isfile(tool) and os.access(tool, os.X_OK)):
             log("FAIL: missing executable host tool: %s" % tool)
             return None
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        log("FAIL: /dev/kvm is not readable and writable by this user (never uses sudo)")
+        return None
     fw_pair = None
     for code, vars_ in OVMF_PATHS:
         if os.path.isfile(code) and os.path.isfile(vars_):
@@ -224,7 +226,7 @@ def make_repo_handler(root_dir: str, layout: str):
         def translate_path(self, path: str) -> str:
             parsed = urllib.parse.urlsplit(path).path
             decoded = urllib.parse.unquote(parsed)
-            if "\x00" in decoded:
+            if "\x00" in decoded or ".." in decoded.split("/"):
                 return os.path.join(real_root, ".__invalid__")
             norm = posixpath.normpath(decoded)
             if not norm.startswith("/AvalonOS/repo/"):
@@ -240,6 +242,60 @@ def make_repo_handler(root_dir: str, layout: str):
             if candidate != real_root and not candidate.startswith(real_root + os.sep):
                 return os.path.join(real_root, ".__invalid__")
             return candidate
+
+        def send_head(self):
+            path = self.translate_path(self.path)
+            try:
+                f = open(path, "rb")
+                size = os.fstat(f.fileno()).st_size
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    f.close()
+                    self.send_error(404)
+                    return None
+            except OSError:
+                self.send_error(404)
+                return None
+            start, end = 0, size - 1
+            value = self.headers.get("Range")
+            partial = False
+            if value and "," not in value:
+                match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", value)
+                if match and (match[1] or match[2]):
+                    if match[1]:
+                        start = int(match[1])
+                        end = min(int(match[2]), end) if match[2] else end
+                    else:
+                        count = int(match[2])
+                        start = max(size - count, 0) if count else size
+                    if start >= size or end < start:
+                        f.close()
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */%d" % size)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return None
+                    partial = True
+            length = end - start + 1
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-type", self.guess_type(path))
+            self.send_header("Content-Length", str(length))
+            self.send_header("Last-Modified", self.date_time_string(os.fstat(f.fileno()).st_mtime))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+            f.seek(start)
+            self.range_length = length
+            return f
+
+        def copyfile(self, source, outputfile):
+            remaining = self.range_length
+            while remaining:
+                block = source.read(min(65536, remaining))
+                if not block:
+                    break
+                outputfile.write(block)
+                remaining -= len(block)
 
         def log_message(self, format: str, *args) -> None:
             pass
@@ -262,15 +318,26 @@ class LocalRepoServer:
             allow_reuse_address = True
             daemon_threads = True
 
+            def process_request_thread(self, request, client_address):
+                try:
+                    request.settimeout(30)
+                    request.do_handshake()
+                except (OSError, ssl.SSLError) as exc:
+                    log("repository TLS handshake failed: %s" % type(exc).__name__)
+                    self.shutdown_request(request)
+                    return
+                super().process_request_thread(request, client_address)
+
         self.srv = Server(("127.0.0.1", port), handler)
         try:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_cert_chain(cert, key)
-            self.srv.socket = context.wrap_socket(self.srv.socket, server_side=True)
+            self.srv.socket = context.wrap_socket(self.srv.socket, server_side=True, do_handshake_on_connect=False)
         except Exception:
             self.srv.server_close()
             raise
+        self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
 
     def start(self) -> None:
@@ -372,7 +439,7 @@ class VM:
             "-smp", "2",
             "-device", "virtio-vga",
             "-display", "none",
-            "-netdev", "user,id=n0,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:18443",
+            "-netdev", "user,id=n0,guestfwd=tcp:10.0.2.100:443-cmd:/usr/bin/socat STDIO TCP:127.0.0.1:18443",
             "-device", "virtio-net-pci,netdev=n0",
             "-qmp", "unix:%s,server=on,wait=off" % self.qmp,
             "-serial", "file:%s" % self.ser,
@@ -556,6 +623,7 @@ def make_proof(path: str, out: str) -> None:
         "prep-a-existing.sh": wrap_guest_script(GUEST_PREP_SET_619_EXISTING, "PREP_A"),
         "prep-b.sh": wrap_guest_script(GUEST_PREP_REMOVE_738, "PREP_B"),
         "collect.sh": wrap_guest_script(GUEST_COLLECT, "COLLECT"),
+        "mode-pre.sh": wrap_guest_script("{\n" + build_mode_snapshot("before") + "} > \"$P/MODE_PRE.txt\" 2>&1\n", "MODE_PRE"),
         "mode-security.sh": wrap_guest_script(build_guest_mode_script("security"), "AUTOUPDATE"),
         "mode-all.sh": wrap_guest_script(build_guest_mode_script("all"), "AUTOUPDATE"),
     }
@@ -950,6 +1018,33 @@ umount "$P"
 """
 
 
+def build_mode_snapshot(phase: str) -> str:
+    if phase not in {"before", "after"}:
+        raise ValueError("invalid snapshot phase")
+    commands = [
+        ("link_" + phase, "readlink " + AUTOUPDATE_LINK),
+        *((name + "_" + phase, "systemctl is-enabled " + unit) for name, unit in (
+            ("avalon_timer", "avalonos-autoupdate.timer"),
+            ("dnf5_timer", "dnf5-automatic.timer"),
+            ("dnf_timer", "dnf-automatic.timer"))),
+        ("history_" + phase, "tail -n 100 " + SC_HISTORY_PATH),
+    ]
+    if phase == "before":
+        commands.append(("rpm_pre", "rpm -q dnf5-plugin-automatic systemd"))
+    else:
+        commands.extend([
+            ("timer_status", "systemctl status avalonos-autoupdate.timer --no-pager"),
+            ("mode_journal", "journalctl -b --no-pager -o short-iso -t sc-autoupdate -t pkexec -t polkitd -u polkit.service -u avalonos-autoupdate.timer -u avalonos-autoupdate.service | tail -200"),
+            *(("curl_" + suffix, "curl -v --max-time 20 -o /dev/null https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/repodata/" + filename + " 2>&1 | tail -40") for suffix, filename in (("asc", "repomd.xml.asc"), ("xml", "repomd.xml"))),
+        ])
+    output = []
+    for name, command in commands:
+        output.append("echo '=== SECTION: %s ==='\n" % name)
+        output.append("if (set -o pipefail; %s); then rc=0; else rc=$?; fi\n" % command)
+        output.append("echo 'snapshot_rc='\"$rc\"\n")
+    return "".join(output)
+
+
 def build_guest_mode_script(mode: str) -> str:
     """Build the guest script that triggers avalonos-autoupdate.service and records proof."""
     if mode not in AUTOUPDATE_TARGETS:
@@ -965,6 +1060,11 @@ def build_guest_mode_script(mode: str) -> str:
         "  if [ -f /tmp/pkexec-%s.rc ]; then echo \"pkexec_rc=$(cat /tmp/pkexec-%s.rc)\"; else echo \"pkexec_rc=-1\"; fi\n"
         "  echo \"=== SECTION: pkexec_out ===\"\n"
         "  cat /tmp/pkexec-%s.out 2>&1\n"
+        "  echo \"=== SECTION: pkexec_stderr ===\"\n"
+        "  cat /tmp/pkexec-%s.err 2>&1 || echo stderr_read_failed\n"
+        "  cat \"$P/MODE_PRE.txt\" || echo pre_snapshot_read_failed\n"
+        + build_mode_snapshot("after") +
+        "  if [ \"$(cat /tmp/pkexec-%s.rc 2>/dev/null)\" != 0 ]; then exit 0; fi\n"
         "  echo \"=== SECTION: boot_id_before ===\"\n"
         "  cat /proc/sys/kernel/random/boot_id\n"
         "  echo \"=== SECTION: uname_before ===\"\n"
@@ -1014,12 +1114,12 @@ def build_guest_mode_script(mode: str) -> str:
         "echo DONE-AUTOUPDATE > \"$P/AUTOUPDATE.done\"\n"
         "sync\n"
         "umount \"$P\"\n"
-    ) % (mode, mode, mode, mode, AUTOUPDATE_LINK, AUTOUPDATE_STATUS_PATH, SC_HISTORY_PATH)
+    ) % (mode, mode, mode, mode, mode, mode, AUTOUPDATE_LINK, AUTOUPDATE_STATUS_PATH, SC_HISTORY_PATH)
 
 
 def wrap_guest_script(body: str, marker: str) -> str:
     """Add durable lifecycle markers to the existing evidence-producing body."""
-    if marker not in {"COLLECT", "PREP_A", "PREP_B", "AUTOUPDATE", "TLS"}:
+    if marker not in {"COLLECT", "PREP_A", "PREP_B", "AUTOUPDATE", "TLS", "MODE_PRE"}:
         raise ValueError("invalid script marker")
     lines = body.strip().splitlines()
     lines = [line for line in lines if not (line.startswith("export PATH=") or
@@ -1027,7 +1127,7 @@ def wrap_guest_script(body: str, marker: str) -> str:
              line.startswith("mount -L AOSPROOF") or line.startswith("echo DONE-") or
              line in ("sync", 'umount "$P"', "/usr/bin/systemctl reboot", "/usr/bin/systemctl poweroff"))]
     body = "\n".join(lines).replace("/tmp/avalonos-vmproof-tls-result", '"$P/TLS.txt"')
-    evidence = {"COLLECT": "EVIDENCE", "PREP_A": "PREP_A", "PREP_B": "PREP_B", "AUTOUPDATE": "AUTOUPDATE", "TLS": "TLS"}[marker]
+    evidence = {"COLLECT": "EVIDENCE", "PREP_A": "PREP_A", "PREP_B": "PREP_B", "AUTOUPDATE": "AUTOUPDATE", "TLS": "TLS", "MODE_PRE": "MODE_PRE"}[marker]
     return ("#!/bin/bash\nset -u\nexport PATH=/usr/sbin:/usr/bin LC_ALL=C\n"
             "P=/mnt/aosproof\n"
             "printf 'STARTED\\n' > \"$P/%s.started\" || exit 1\n"
@@ -1184,7 +1284,31 @@ def evaluate_mode_evidence(mode: str, ev: str, got: bool, pkexec_shot_ok: bool,
         )
         history_ok = has_set and has_run
 
+    rollback_clean = True
+    if pkexec_rc is None:
+        rollback_clean = False
+    elif pkexec_rc != 0:
+        names = ("link", "avalon_timer", "dnf5_timer", "dnf_timer")
+        rollback_clean = all(sec.get(n + "_before") is not None and
+                             sec.get(n + "_before") == sec.get(n + "_after") for n in names)
+        before = sec.get("history_before", "").splitlines()
+        after = sec.get("history_after", "").splitlines()
+        before_rc = before.pop() if before else ""
+        after_rc = after.pop() if after else ""
+        # A missing history file before the call is an empty history.
+        if before_rc == "snapshot_rc=1" and len(before) == 1 and "No such file" in before[0]:
+            before = []
+        elif before_rc != "snapshot_rc=0":
+            rollback_clean = False
+        entries = parse_history_lines("\n".join(after)) if after_rc == "snapshot_rc=0" else None
+        rollback_clean = (rollback_clean and entries is not None and len(entries) >= 1
+                          and after[:-1] == before[-99:]
+                          and entries[-1].get("verb") == "autoupdate-set"
+                          and entries[-1].get("to") == mode
+                          and entries[-1].get("result") == "failed")
+
     return {
+        "rollback_clean": rollback_clean,
         "guest collected evidence": got,
         "pkexec prompt screendump": pkexec_shot_ok,
         "pkexec sc-autoupdate rc 0": pkexec_rc == 0,
@@ -1430,6 +1554,10 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
         # before the pkexec prompt screenshot.
         vt2_login(vm, user, pw, auth_sudo=False)
         screen(vm)
+        sudo_auth_vt(vm, pw)
+        pre_ok, pre_error = run_guest(vm, proof, "mode-pre.sh", "MODE_PRE.done", 300)
+        if not pre_ok:
+            raise RuntimeError("pre-call snapshot failed: " + pre_error)
         vm.line("clear")
         time.sleep(1)
 
@@ -1439,8 +1567,8 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
         #   stdin   = '{"mode":"security"}' or '{"mode":"all"}'
         pkexec_cmd = (
             "printf '%%s' '{\"mode\":\"%s\"}' | /usr/bin/pkexec %s autoupdate-set "
-            "> /tmp/pkexec-%s.out; echo $? > /tmp/pkexec-%s.rc"
-            % (mode, SC_AUTOUPDATE_BIN, mode, mode)
+            "> /tmp/pkexec-%s.out 2>/tmp/pkexec-%s.err; echo $? > /tmp/pkexec-%s.rc"
+            % (mode, SC_AUTOUPDATE_BIN, mode, mode, mode)
         )
         vm.line(pkexec_cmd)
         time.sleep(5)

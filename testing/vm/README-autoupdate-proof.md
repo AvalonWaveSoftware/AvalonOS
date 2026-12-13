@@ -18,6 +18,7 @@ The driver runs completely headless (`-display none`), never invokes `sudo` on t
   - `/usr/sbin/mke2fs`
   - `/usr/sbin/debugfs`
   - `/usr/bin/openssl`
+  - `/usr/bin/socat`
 - OVMF UEFI firmware installed in one of the standard Fedora paths (`/usr/share/OVMF/OVMF_CODE_4M.fd` or `/usr/share/edk2/ovmf/OVMF_CODE.fd`, with matching `OVMF_VARS*.fd`).
 - Python 3 (standard library only; no third-party packages).
 - Network access from the guest (via QEMU user-mode NAT) to the Fedora 44 repository for the PREP downgrade step (`kernel-core-6.19.10-300.fc44`).
@@ -40,7 +41,7 @@ By default `--kit` is the directory containing `run-autoupdate-proof.py`. It mus
 
 ## Local Repository Layout (`--repo-dir`)
 
-TEST and release builds use the same production HTTPS URL. The driver creates a two-day throwaway TEST CA and server certificate, then serves the local repository with TLS 1.2 or later on `127.0.0.1:18443`. QEMU guest forwarding maps `10.0.2.100:443` to that listener. During manual PREP, the guest installs the TEST CA into its trust anchors and adds a TEST-ONLY `/etc/hosts` entry for `avalonwavesoftware.github.io`; it probes the production HTTPS path with `curl` and records the return code in PREP evidence. These trust and hosts changes are only for the proof VM. The RPM repository URL and the DNF configuration scanner remain unchanged.
+TEST and release builds use the same production HTTPS URL. The driver creates a two-day throwaway TEST CA and server certificate, then serves the local repository with TLS 1.2 or later on `127.0.0.1:18443`. QEMU guest forwarding spawns `/usr/bin/socat STDIO TCP:127.0.0.1:18443` per connection from `10.0.2.100:443`. TLS handshakes run in request threads with a 30-second timeout. The read-only server supports HEAD and single byte ranges, including signatures. During manual PREP, the guest installs the TEST CA into its trust anchors and adds a TEST-ONLY `/etc/hosts` entry for `avalonwavesoftware.github.io`; it probes the production HTTPS path with `curl` and records the return code in PREP evidence. These trust and hosts changes are only for the proof VM. The RPM repository URL and the DNF configuration scanner remain unchanged.
 
 The private keys are generated under a mode 0700 `<out>/tls` directory with mode 0600 and removed after the server loads them. The public `tls/ca.pem` is retained as evidence. The output directory must not already contain `tls`.
 
@@ -88,6 +89,7 @@ Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `
      ```bash
      printf '%s' '{"mode":"security"}' | /usr/bin/pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set
      ```
+   - Before the call, a root proof-disk script records the link, all three timer enablement states and return codes, package query, and history tail. Afterward it records those states again, helper stderr, timer status, relevant journal entries and curl diagnostics for both metadata files. A failed set is checked for restored link and timer states and exactly one appended failed history record; the update service is not started on that failure.
    - Captures `pkexec-prompt-security.png` while `pkttyagent` is awaiting admin authentication, then enters the test password.
    - Runs a root guest script (via `sudo`) that records `boot_id`, `uname -r`, `rpm -q kernel-core`, `readlink /etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf`, `systemctl is-enabled avalonos-autoupdate.timer`, and `journalctl --list-boots` before; runs `systemctl start avalonos-autoupdate.service`; and records exit status, `journalctl -b -u avalonos-autoupdate --no-pager`, `boot_id` after, `last -x reboot shutdown | head`, `journalctl --list-boots` (full and `tail -3`), `dnf5 needs-restarting -r`, `/run/avalonos-autoupdate/status.json`, `tail -n 3 /var/lib/avalonos/software-center/history.jsonl`, `rpm -q kernel-core`, `boot-baseline verify`, `/run/avalonos/hardening.failed` absence, and any user-notifier journal lines.
    - Because QEMU runs with `-no-reboot` during this stage, any unexpected automatic reboot exits the VM immediately and fails the proof.
