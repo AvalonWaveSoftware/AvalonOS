@@ -153,6 +153,7 @@ def main():
         and status_data.get("reboot_pending") is True
     )
     notified_restart = False
+    restart_unknown = False
     try:
         result = subprocess.run([dnf, "-q", "--disablerepo=*", "needs-restarting", "--json"],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
@@ -160,7 +161,9 @@ def main():
         # compatible); anything else is an error. The JSON decides.
         if result.returncode in (0, 1):
             data = json.loads(result.stdout)
-            entries = data if isinstance(data, list) else [data]
+            if not isinstance(data, list):
+                raise ValueError("invalid restart data")
+            entries = data
             matches = [e for e in entries if isinstance(e, dict) and e.get("type") == "reboot" and e.get("reboot_required") is True]
             if matches:
                 packages = []
@@ -179,8 +182,12 @@ def main():
                     "Restart required",
                     summary + "; restart when convenient. AvalonOS never restarts automatically.",
                 )
+        else:
+            restart_unknown = True
     except (OSError, ValueError, TypeError):
-        pass
+        restart_unknown = True
+    if restart_unknown and not status_restart_pending:
+        _show_action_notice(notify, launch, "Restart status unknown", "Could not check whether a restart is required; open Update Center.")
     if status_restart_pending and not notified_restart:
         _show_action_notice(
             notify,

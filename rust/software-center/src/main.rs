@@ -79,19 +79,29 @@ fn dispatch(effect: Effect, app: &mut App, worker: &Worker) -> bool {
         Effect::CommitPreview => Command::Commit, Effect::CancelPreview => Command::Cancel,
         Effect::UpdateFlatpak(keys) => Command::Flatpak(keys), Effect::Quit => return true,
     };
-    if worker.sender.send(command).is_err() { app.busy = false; app.loading = false; app.set_status("Backend worker stopped."); }
+    if worker.sender.send(command).is_err() { app.busy = false; app.loading = false; app.fail_rpm("Backend worker stopped."); app.fail_flatpak("Backend worker stopped."); app.set_status("Backend worker stopped."); }
     false
 }
 fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
     match reply {
         Reply::Progress(message, progress) => { app.set_status(&message); app.progress = progress; },
         Reply::Rpm(rows, advisory) => { app.advisory_error = advisory; app.replace_rpm(rows); },
+        Reply::RpmError(error) => app.fail_rpm(&error),
         Reply::Flatpak(rows) => app.replace_flatpak(rows),
+        Reply::FlatpakError(error) => app.fail_flatpak(&error),
         Reply::Restart(status) => {
-            app.restart = if status.reboot_required { format!("Restart required: {}. AvalonOS never restarts automatically.", if status.reasons.is_empty() { "system updates".into() } else { status.reasons.join(", ") }) } else { String::new() };
+            app.restart = if !status.error.is_empty() { format!("Restart status unknown: {}", ui::clean(&status.error)) } else if status.reboot_required { format!("Restart required: {}. AvalonOS never restarts automatically.", if status.reasons.is_empty() { "system updates".into() } else { status.reasons.join(", ") }) } else { String::new() };
             if !status.error.is_empty() { app.set_status(&status.error); }
         },
-        Reply::Loaded(message) => { app.loading = false; app.progress = Some(0.0); app.set_status(if message == "Updates loaded." { theme_warning.as_deref().unwrap_or(&message) } else { &message }); },
+        Reply::Loaded(message) => {
+            app.loading = false;
+            app.progress = Some(0.0);
+            if app.rpm_state == ui::RpmState::Loading {
+                app.fail_rpm(if message.is_empty() || message == "Updates loaded." { "No RPM update state received." } else { &message });
+            }
+            if app.flatpak_state == ui::RpmState::Loading { app.fail_flatpak(if message.is_empty() || message == "Updates loaded." { "No Flatpak update state received." } else { &message }); }
+            app.set_status(if message == "Updates loaded." { theme_warning.as_deref().unwrap_or(&message) } else { &message });
+        },
         Reply::Info(body) => if matches!(app.screen, Screen::Info(_)) { app.screen = Screen::Info(body); },
         Reply::Preview(preview) => {
             if !preview.ok { app.busy = false; let details = preview.problems.iter().take(3).cloned().collect::<Vec<_>>(); app.set_status(&format!("Dependency resolution failed.{}", if details.is_empty() { String::new() } else { format!(" — {}", details.join("; ")) })); }
@@ -133,8 +143,13 @@ fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>, demo: bool) -> R
     app.loading = true;
     app.set_status(theme.warning.as_deref().unwrap_or("Ready"));
     worker.sender.send(Command::Load).map_err(|e| e.to_string())?;
+    let mut disconnected = false;
     loop {
-        while let Ok(reply) = worker.receiver.try_recv() { apply_reply(tabs.apply_update_effect_target(), reply, &theme.warning); }
+        loop { match worker.receiver.try_recv() {
+            Ok(reply) => apply_reply(tabs.apply_update_effect_target(), reply, &theme.warning),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => { if !disconnected { let app = tabs.apply_update_effect_target(); if !matches!(app.rpm_state, ui::RpmState::Failed(_)) { app.fail_rpm("Backend worker disconnected."); } app.fail_flatpak("Backend worker disconnected."); app.set_status("Backend worker disconnected."); app.loading = false; app.busy = false; disconnected = true; } break; }
+        } }
         tabs.poll();
         terminal.draw(|frame| tabs.render(frame)).map_err(|e| e.to_string())?;
         if signal_rx.try_recv().is_ok() { break; }
@@ -281,6 +296,21 @@ mod tests {
         assert!(matches!(mouse_action(&mut app, click(75, 25), 100, 30), Some(Event::Cancel)));
     }
 
+    #[test]
+    fn rpm_error_survives_progress_and_invalidates_prior_success() {
+        let mut app = App::default();
+        app.replace_rpm(vec![ui::Row { key: "pkg".into(), cells: vec![], security: false }]);
+        app.selected.insert("pkg".into());
+        apply_reply(&mut app, Reply::RpmError("failure\u{1b}\nmessage".into()), &None);
+        apply_reply(&mut app, Reply::Progress("later progress".into(), None), &None);
+        apply_reply(&mut app, Reply::Loaded("later completion".into()), &None);
+        assert!(app.rpm.is_empty() && app.selected.is_empty());
+        assert!(app.summary().contains("update state unknown"));
+        assert!(app.summary().contains("failure message"));
+        assert!(!app.summary().contains('\u{1b}'));
+        apply_reply(&mut app, Reply::Restart(software_center::backend::RestartStatus { error: "failed".into(), ..Default::default() }), &None);
+        assert!(app.restart.contains("Restart status unknown"));
+    }
     #[test]
     fn failure_and_loading_restore_idle_state() {
         let mut app = App::default();
@@ -559,12 +589,53 @@ mod extra_parity {
             if done { break; }
         }
         assert!(render(&app).contains("Unexpected error: boom"));
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
         worker.sender.send(Command::Info(app.rpm[0].key.clone())).unwrap();
         let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(reply, Reply::Info(_)));
         app.screen = Screen::Info(String::new());
         apply_reply(&mut app, reply, &None);
         assert!(render(&app).contains("Fix the thing"));
+        worker.close();
+    }
+
+    #[test]
+    fn rpm_panic_before_reply_marks_state_failed_and_never_zero() {
+        let mut fake = FakeBackend::new();
+        fake.panic_refresh = true;
+        let mut worker = Worker::with_fake(fake, software_center::fake::FakeFlatpakBackend::new());
+        let mut app = App { loading: true, ..App::default() };
+        worker.sender.send(Command::Load).unwrap();
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Loaded(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        assert!(app.rpm.is_empty());
+        assert!(matches!(app.rpm_state, ui::RpmState::Failed(_)));
+        let text = render(&app);
+        assert!(text.contains("Unexpected error: fake refresh panic"));
+        assert!(text.contains("update state unknown"));
+        assert!(!text.contains("0 updates"));
+        app.event(Event::Full);
+        assert!(!render(&app).contains("There are 0 pending updates"));
+        app.confirm_cancel = false;
+        assert_eq!(app.event(Event::Accept), Effect::None);
+        app.screen = Screen::Main;
+        app.replace_rpm(vec![ui::Row { key: "stale.x86_64".into(), cells: vec!["stale".into()], security: false }]);
+        app.selected.insert("stale.x86_64".into());
+        assert_eq!(app.event(Event::Refresh), Effect::Refresh);
+        worker.sender.send(Command::Load).unwrap();
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Loaded(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        assert!(app.rpm.is_empty() && app.selected.is_empty());
+        assert!(matches!(app.rpm_state, ui::RpmState::Failed(_)));
+        assert!(!render(&app).contains("0 updates"));
         worker.close();
     }
 

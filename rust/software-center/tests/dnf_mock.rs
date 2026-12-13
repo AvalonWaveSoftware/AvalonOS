@@ -110,10 +110,18 @@ fn failed_resolution_denial_and_advisory_failure() {
 #[test]
 fn refresh_cache_failure_and_key_refusal() {
     let (mut backend, process) = start("cache");
-    let mut messages = Vec::new();
-    backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
-    assert!(messages.iter().any(|m| m.contains("could not be expired") && m.contains("Cannot iterate")));
+    let error = backend.refresh(None).unwrap_err().to_string();
+    assert!(error.contains("could not be expired") && error.contains("Cannot iterate"));
+    assert!(!has(&calls(&process), "read_all_repos"));
+    assert!(has(&calls(&process), "close_session"));
+    drop(backend); drop(process);
+    let (mut backend, process) = start("absent_cache");
+    backend.refresh(None).unwrap();
     assert!(has(&calls(&process), "read_all_repos"));
+    drop(backend); drop(process);
+    let (mut backend, process) = start("unmatched");
+    let error = backend.list_updates().unwrap_err().to_string();
+    assert!(error.contains("incomplete update data"));
     drop(backend); drop(process);
     let (mut backend, process) = start("key_request");
     backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap();
@@ -196,8 +204,9 @@ fn changelog_fallback_obsolete_and_control_stripping() {
     let cleaned = messages.iter().filter(|message| message.contains("before]0;titleafter")).count();
     assert_eq!(cleaned, 3);
     assert!(messages.iter().all(|message| !message.contains('\x1b') && !message.contains('\x07')));
-    backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
-    assert!(messages.iter().any(|message| message.contains("before]0;titleafter")));
+    let error = backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap_err().to_string();
+    assert!(error.contains("before]0;titleafter"));
+    assert!(!error.contains('\x1b') && !error.contains('\x07'));
     backend.close(); drop(process);
 }
 

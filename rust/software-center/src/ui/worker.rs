@@ -6,7 +6,7 @@ use super::{Preview, PreviewItem, Row};
 
 pub enum Command { Load, Info(String), Preview(Vec<String>), FullPreview, Commit, Cancel, Flatpak(Vec<String>), Close }
 pub enum Reply {
-    Progress(String, Option<f64>), Rpm(Vec<Row>, String), Flatpak(Vec<Row>), Restart(RestartStatus),
+    Progress(String, Option<f64>), Rpm(Vec<Row>, String), RpmError(String), Flatpak(Vec<Row>), FlatpakError(String), Restart(RestartStatus),
     Loaded(String), Info(String), Preview(TransactionPreview), Finished(String),
     RpmDone(Vec<Row>, String), FlatpakDone(Vec<Row>),
 }
@@ -107,18 +107,22 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
     while let Ok(command) = commands.recv() {
         if matches!(command, Command::Close) { break; }
         let loading = matches!(&command, Command::Load);
+        let mut invalidate_flatpak_on_panic = matches!(&command, Command::Load | Command::Flatpak(_));
+        let mut restart_sent = false;
+        let mut invalidate_rpm_on_panic = matches!(&command, Command::Load | Command::Commit);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         match command {
             Command::Close => {},
             Command::Load => {
                 let mut problems = Vec::new();
                 match rpm.refresh(Some(&mut progress)).and_then(|()| rpm.list_updates()) {
-                    Ok(items) => { let err = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::Rpm(rpm_rows(items), err.clone())); if !err.is_empty() { problems.push(if err.contains("advisory data unavailable") { err } else { "advisory data unavailable".into() }); } },
-                    Err(e) => problems.push(e.to_string()),
+                    Ok(items) => { let err = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::Rpm(rpm_rows(items), err.clone())); invalidate_rpm_on_panic = false; if !err.is_empty() { problems.push(if err.contains("advisory data unavailable") { err } else { "advisory data unavailable".into() }); } },
+                    Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); invalidate_rpm_on_panic = false; problems.push(message); },
                 }
-                match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::Flatpak(flatpak_rows(items))); }, Err(e) => problems.push(format!("Flatpak: {}", e)) }
+                match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::Flatpak(flatpak_rows(items))); }, Err(e) => { let message = format!("Flatpak: {}", e); let _ = replies.send(Reply::FlatpakError(message.clone())); problems.push(message); } }
+                invalidate_flatpak_on_panic = false;
                 let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() };
-                let _ = replies.send(Reply::Restart(status));
+                let _ = replies.send(Reply::Restart(status)); restart_sent = true;
                 let _ = replies.send(Reply::Loaded(if problems.is_empty() { "Updates loaded.".into() } else { problems.join("; ") }));
             }
             Command::Info(key) => { let body = match rpm.package_info(&key) { Ok(i) => info_body(i), Err(e) => e.to_string() }; let _ = replies.send(Reply::Info(body)); }
@@ -127,13 +131,14 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
             Command::Cancel => { rpm.cancel_preview(); let _ = replies.send(Reply::Finished("Transaction cancelled.".into())); }
             Command::Commit => match rpm.commit_preview(Some(&mut progress)) {
                 Ok(result) => {
-                    if result.ok { match rpm.list_updates() { Ok(items) => { let advisory = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::RpmDone(rpm_rows(items), advisory)); }, Err(error) => { let _ = replies.send(Reply::Finished(error.to_string())); return; } } let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() }; if status.reboot_required { notify(&status); } let _ = replies.send(Reply::Restart(status)); }
-                    let _ = replies.send(Reply::Finished(if result.ok { result.message.clone() } else { failure(&result) }));
+                    let mut reload_error = None;
+                    if result.ok { match rpm.list_updates() { Ok(items) => { let advisory = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::RpmDone(rpm_rows(items), advisory)); invalidate_rpm_on_panic = false; }, Err(error) => { let message = error.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); invalidate_rpm_on_panic = false; reload_error = Some(message); } } let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() }; if status.reboot_required || !status.error.is_empty() { notify(&status); } let _ = replies.send(Reply::Restart(status)); }
+                    let _ = replies.send(Reply::Finished(if let Some(error) = reload_error { error } else if result.ok { result.message.clone() } else { failure(&result) }));
                 }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); }
             },
             Command::Flatpak(keys) => match flatpak.update(&keys, Some(&mut progress)) {
-                Ok(result) => { if result.ok { match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::FlatpakDone(flatpak_rows(items))); }, Err(error) => { let _ = replies.send(Reply::Finished(error.to_string())); return; } } } let _ = replies.send(Reply::Finished(if result.ok { result.message.clone() } else { failure(&result) })); },
-                Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); }
+                Ok(result) => { if !result.ok { let _ = replies.send(Reply::FlatpakError(failure(&result))); } if result.ok { match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::FlatpakDone(flatpak_rows(items))); }, Err(error) => { let message = error.to_string(); let _ = replies.send(Reply::FlatpakError(message.clone())); let _ = replies.send(Reply::Finished(message)); return; } } } let _ = replies.send(Reply::Finished(if result.ok { result.message.clone() } else { failure(&result) })); },
+                Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::FlatpakError(message.clone())); let _ = replies.send(Reply::Finished(message)); }
             },
         }
         }));
@@ -142,6 +147,9 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("backend worker panicked");
             let message = format!("Unexpected error: {detail}");
+            if invalidate_flatpak_on_panic { let _ = replies.send(Reply::FlatpakError(message.clone())); }
+            if loading && !restart_sent { let _ = replies.send(Reply::Restart(RestartStatus { error: "Restart check did not complete".into(), ..Default::default() })); }
+            if invalidate_rpm_on_panic { let _ = replies.send(Reply::RpmError(message.clone())); }
             let reply = if loading { Reply::Loaded(message) } else { Reply::Finished(message) };
             let _ = replies.send(reply);
         }
@@ -166,6 +174,93 @@ mod tests {
             Reply::Restart(status) => restart = Some(status), Reply::Loaded(_) => break, _ => {}
         }}
         (rpm.unwrap(), flatpak.unwrap(), restart.unwrap())
+    }
+    #[test]
+    fn rpm_load_failures_and_panic_send_typed_errors() {
+        for mode in 0..3 {
+            let mut fake = FakeBackend::new();
+            match mode { 0 => fake.fail_refresh_at = Some(1), 1 => fake.fail_list_at = Some(1), _ => fake.panic_refresh = true }
+            let mut worker = configured(fake);
+            worker.sender.send(Command::Load).unwrap();
+            let mut error = None;
+            loop { match next(&worker) { Reply::RpmError(e) => error = Some(e), Reply::Loaded(_) => break, _ => {} } }
+            assert!(error.unwrap().contains(if mode == 2 { "panic" } else { "failure" }));
+            worker.close();
+        }
+    }
+    #[test]
+    fn successful_load_then_refresh_failure_is_reported() {
+        let mut fake = FakeBackend::new(); fake.fail_refresh_at = Some(2);
+        let mut worker = configured(fake); let (rows, _, _) = load(&worker); assert!(!rows.is_empty());
+        worker.sender.send(Command::Load).unwrap();
+        let mut failed = false;
+        loop { match next(&worker) { Reply::RpmError(_) => failed = true, Reply::Loaded(_) => break, _ => {} } }
+        assert!(failed); worker.close();
+    }
+    #[test]
+    fn flatpak_panic_after_rpm_success_does_not_invalidate_rpm() {
+        struct PanicFlatpak;
+        impl FlatpakBackend for PanicFlatpak {
+            fn list_updates(&mut self) -> crate::backend::Result<Vec<FlatpakUpdate>> { panic!("boom"); }
+            fn update(&mut self, _: &[String], _: Option<&mut crate::backend::Progress<'_>>) -> crate::backend::Result<TransactionResult> { panic!("flatpak update boom"); }
+        }
+        let mut worker = Worker::with_flatpak(FakeBackend::new(), Box::new(PanicFlatpak));
+        worker.sender.send(Command::Load).unwrap();
+        let (mut rpm_count, mut rpm_error) = (None, None);
+        let loaded = loop { match next(&worker) {
+            Reply::Rpm(rows, _) => rpm_count = Some(rows.len()),
+            Reply::RpmError(e) => rpm_error = Some(e),
+            Reply::Loaded(m) => break m,
+            _ => {}
+        } };
+        assert_eq!(rpm_count, Some(5));
+        assert!(rpm_error.is_none());
+        assert!(loaded.contains("Unexpected error: boom"));
+        worker.sender.send(Command::Flatpak(vec!["system:app/x/x86_64/stable".into()])).unwrap();
+        let finished = loop { match next(&worker) {
+            Reply::RpmError(e) => rpm_error = Some(e),
+            Reply::Finished(m) => break m,
+            _ => {}
+        } };
+        assert!(rpm_error.is_none());
+        assert!(finished.contains("Unexpected error: flatpak update boom"));
+        worker.close();
+    }
+    #[test]
+    fn post_commit_notifier_panic_does_not_invalidate_rpm() {
+        let (mut worker, _) = super::test_support::start_with_notifier(
+            FakeBackend::new(),
+            Box::new(|_| panic!("notify boom")),
+        );
+        let (rows, _, _) = load(&worker);
+        worker.sender.send(Command::Preview(vec![rows[0].key.clone()])).unwrap();
+        loop { if let Reply::Preview(_) = next(&worker) { break; } }
+        worker.sender.send(Command::Commit).unwrap();
+        let (mut rpm_done, mut rpm_error) = (None, None);
+        let finished = loop { match next(&worker) {
+            Reply::RpmDone(rows, _) => rpm_done = Some(rows.len()),
+            Reply::RpmError(e) => rpm_error = Some(e),
+            Reply::Finished(m) => break m,
+            _ => {}
+        } };
+        assert_eq!(rpm_done, Some(4));
+        assert!(rpm_error.is_none());
+        assert!(finished.contains("Unexpected error: notify boom"));
+        worker.close();
+    }
+    #[test]
+    fn post_commit_list_failure_is_reported() {
+        let mut fake = FakeBackend::new(); fake.fail_list_at = Some(2);
+        let notified = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = notified.clone();
+        let (mut worker, _) = super::test_support::start_with_notifier(fake, Box::new(move |_| { seen.store(true, std::sync::atomic::Ordering::SeqCst); }));
+        let (rows, _, _) = load(&worker);
+        worker.sender.send(Command::Preview(vec![rows[0].key.clone()])).unwrap();
+        loop { if let Reply::Preview(_) = next(&worker) { break; } }
+        worker.sender.send(Command::Commit).unwrap();
+        let (mut failed, mut restarted) = (false, false);
+        loop { match next(&worker) { Reply::RpmError(_) => failed = true, Reply::Restart(status) => restarted = status.reboot_required, Reply::Finished(_) => break, _ => {} } }
+        assert!(failed && restarted && notified.load(std::sync::atomic::Ordering::SeqCst)); worker.close();
     }
     #[test]
     fn failure_details_are_limited_and_ignore_empty_entries() {

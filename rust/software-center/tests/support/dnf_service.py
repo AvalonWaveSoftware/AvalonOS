@@ -59,11 +59,12 @@ def row(data):
 
 available = [
  {'name':'openssl-libs','arch':'x86_64','evr':'1:3.5.1-3.fc44','repo_id':'updates','summary':'crypto','download_size':2400000},
- {'name':'vim-data','arch':'noarch','evr':'2:9.2.1302-3.fc44','repo_id':'updates','summary':'vim data','download_size':30000},
- {'name':'newthing','arch':'x86_64','evr':'1-1.fc44','repo_id':'updates','summary':'not installed','download_size':1}]
+ {'name':'vim-data','arch':'noarch','evr':'2:9.2.1302-3.fc44','repo_id':'updates','summary':'vim data','download_size':30000}]
 installed = [
  {'name':'openssl-libs','arch':'x86_64','evr':'1:3.5.1-1.fc44','changelogs':GLib.Variant('a(xss)', [(1700000000, 'Old <o@x> - 1:3.5.1-1', '- old')])},
  {'name':'vim-data','arch':'noarch','evr':'2:9.2.1302-2.fc44'}]
+if scenario == 'unmatched':
+    available.append({'name':'newthing','arch':'x86_64','evr':'1-1.fc44','repo_id':'updates','summary':'not installed','download_size':1})
 if scenario == 'new_changelog':
     available[0]['changelogs'] = GLib.Variant('a(xss)', [(1800000000, 'New <n@x> - 1:3.5.1-3', '- CVE fix')])
 if scenario == 'controls':
@@ -92,7 +93,15 @@ def call(connection, sender, path, interface, method, parameters, invocation):
     elif method == 'close_session':
         invocation.return_value(GLib.Variant('(b)', (True,)))
     elif method == 'clean_with_options':
-        invocation.return_value(GLib.Variant('(bs)', (scenario not in ('cache', 'controls'), 'Cannot iterate cache' if scenario == 'cache' else 'before\x1b]0;title\x07after' if scenario == 'controls' else '')))
+        if scenario == 'cache':
+            result = (False, 'Cannot iterate cache')
+        elif scenario == 'absent_cache':
+            result = (False, 'Cannot iterate the cache directory: \"/var/cache/dnf5daemon-server\".')
+        elif scenario == 'controls':
+            result = (False, 'before\x1b]0;title\x07after')
+        else:
+            result = (True, '')
+        invocation.return_value(GLib.Variant('(bs)', result))
     elif method == 'read_all_repos':
         invocation.return_value(GLib.Variant('(b)', (True,)))
     elif method == 'list':

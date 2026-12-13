@@ -33,7 +33,7 @@ impl FlatpakBackend for FlatpakCliBackend {
                 out.push(FlatpakUpdate { r#ref: clean(r), app_id: clean(app), name: clean(if name.is_empty() { raw_app } else { name }), branch: clean(f[3].trim()), origin: clean(f[4].trim()), installation: inst.into(), new_version: clean(f[5].trim()) });
             }
         }
-        if errors.len() == INSTALLATIONS.len() && out.is_empty() { return Err(BackendError::Error(format!("flatpak remote-ls failed: {}", errors.join("; ")))); }
+        if !errors.is_empty() { return Err(BackendError::Error(format!("flatpak remote-ls failed: {}", errors.join("; ")))); }
         out.sort_by(|a,b| (&a.app_id, &a.installation).cmp(&(&b.app_id, &b.installation))); Ok(out)
     }
     fn update(&mut self, keys: &[String], mut progress: Option<&mut Progress<'_>>) -> Result<TransactionResult> {

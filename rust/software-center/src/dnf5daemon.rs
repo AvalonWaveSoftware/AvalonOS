@@ -75,6 +75,86 @@ fn clean(value: &str, multiline: bool) -> String {
     if multiline { s } else { s.replace(['\n', '\t'], " ") }
 }
 
+// Fedora 44 dnf5daemon 5.4.8 diagnostic for the absent daemon cache.
+const ABSENT_CACHE: &str = "Cannot iterate the cache directory: \"/var/cache/dnf5daemon-server\".";
+// Only this exact daemon diagnostic is treated as a harmless absent cache.
+fn check_expiration(expired: bool, error: &str) -> Result<()> {
+    if expired || error == ABSENT_CACHE { return Ok(()); }
+    Err(BackendError::Error(clean(&format!("Repository metadata could not be expired: {error}"), true)))
+}
+fn required_fields(row: &Row) -> Result<(String, String, String)> {
+    let fields = (text(row, "name"), text(row, "arch"), text(row, "evr"));
+    if [&fields.0, &fields.1, &fields.2].iter().any(|s| s.trim().is_empty() || clean(s, false).trim().is_empty()) {
+        return Err(BackendError::Error("incomplete update data: missing name, arch, or evr".into()));
+    }
+    Ok(fields)
+}
+// RPM's version comparison: numeric segments compare by magnitude, alpha
+// segments lexically, with tilde and caret ordering as in rpmvercmp.
+fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    loop {
+        while i < a.len() && !a[i].is_ascii_alphanumeric() && a[i] != b'~' && a[i] != b'^' { i += 1; }
+        while j < b.len() && !b[j].is_ascii_alphanumeric() && b[j] != b'~' && b[j] != b'^' { j += 1; }
+        if a.get(i) == Some(&b'~') || b.get(j) == Some(&b'~') {
+            if a.get(i) != Some(&b'~') { return Ordering::Greater; }
+            if b.get(j) != Some(&b'~') { return Ordering::Less; }
+            i += 1; j += 1; continue;
+        }
+        if a.get(i) == Some(&b'^') || b.get(j) == Some(&b'^') {
+            if i == a.len() { return Ordering::Less; }
+            if j == b.len() { return Ordering::Greater; }
+            if a[i] != b'^' { return Ordering::Greater; }
+            if b[j] != b'^' { return Ordering::Less; }
+            i += 1; j += 1; continue;
+        }
+        if i == a.len() || j == b.len() { return (a.len() - i).cmp(&(b.len() - j)); }
+        let numeric = a[i].is_ascii_digit();
+        let (start_i, start_j) = (i, j);
+        while i < a.len() && if numeric { a[i].is_ascii_digit() } else { a[i].is_ascii_alphabetic() } { i += 1; }
+        while j < b.len() && if numeric { b[j].is_ascii_digit() } else { b[j].is_ascii_alphabetic() } { j += 1; }
+        if j == start_j { return if numeric { Ordering::Greater } else { Ordering::Less }; }
+        let (mut x, mut y) = (&a[start_i..i], &b[start_j..j]);
+        if numeric {
+            while x.first() == Some(&b'0') { x = &x[1..]; }
+            while y.first() == Some(&b'0') { y = &y[1..]; }
+            let cmp = x.len().cmp(&y.len()); if cmp != Ordering::Equal { return cmp; }
+        }
+        let cmp = x.cmp(y); if cmp != Ordering::Equal { return cmp; }
+    }
+}
+fn evrcmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parts(s: &str) -> (&str, &str, &str) {
+        let (epoch, vr) = s.split_once(':').unwrap_or(("0", s));
+        let (version, release) = vr.rsplit_once('-').unwrap_or((vr, ""));
+        (epoch, version, release)
+    }
+    let (ae, av, ar) = parts(a); let (be, bv, br) = parts(b);
+    rpmvercmp(ae, be).then_with(|| rpmvercmp(av, bv)).then_with(|| rpmvercmp(ar, br))
+}
+fn merge_updates(avail: Vec<Row>, inst: Vec<Row>, advisories: &HashMap<(String, String), Vec<Advisory>>) -> Result<Vec<UpdateItem>> {
+    if avail.is_empty() && !inst.is_empty() { return Err(BackendError::Error("incomplete update data: missing upgrades".into())); }
+    let mut installed: HashMap<(String, String), String> = HashMap::new();
+    for row in inst {
+        let (name, arch, evr) = required_fields(&row)?;
+        installed.entry((name, arch)).and_modify(|old| { if evrcmp(&evr, old).is_gt() { *old = evr.clone(); } }).or_insert(evr);
+    }
+    let mut items = Vec::new();
+    // Duplicate available keys are ambiguous; reject them instead of inflating counts.
+    let mut seen = std::collections::HashSet::new();
+    for p in avail {
+        let (name, arch, evr) = required_fields(&p)?;
+        let key = (name, arch);
+        if !seen.insert(key.clone()) { return Err(BackendError::Error("incomplete update data: duplicate upgrade".into())); }
+        let old = installed.get(&key).ok_or_else(|| BackendError::Error("incomplete update data: unmatched upgrade".into()))?;
+        items.push(UpdateItem { name: clean(&key.0, false), arch: clean(&key.1, false), installed_evr: clean(old, false), available_evr: clean(&evr, false), repo_id: clean(&text(&p, "repo_id"), false), summary: clean(&text(&p, "summary"), false), download_size: number(&p, "download_size"), advisories: advisories.get(&key).cloned().unwrap_or_default() });
+    }
+    items.sort_by(|a,b| (&a.name, &a.arch).cmp(&(&b.name, &b.arch)));
+    Ok(items)
+}
+
 fn advisory_failure(error: &BackendError) -> String {
     let message = error.to_string();
     if message.contains("advisory data unavailable") {
@@ -201,10 +281,10 @@ impl Dnf5DaemonBackend {
             let severity = if raw_severity.eq_ignore_ascii_case("none") { String::new() } else { let mut chars = raw_severity.to_lowercase().chars().collect::<Vec<_>>(); if let Some(first) = chars.first_mut() { *first = first.to_ascii_uppercase(); } chars.into_iter().collect() };
             let mut id = text(&row, "name"); if id.is_empty() { id = text(&row, "advisoryid"); }
             let advisory = Advisory { advisory_id: clean(&id, false), r#type: clean(&text(&row, "type"), false), severity: clean(&severity, false), title: clean(&text(&row, "title"), false) };
-            let collections: Vec<Row> = row.get("collections").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::try_from(v).ok()).unwrap_or_default();
+            let collections: Vec<Row> = row.get("collections").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::try_from(v).ok()).ok_or_else(|| BackendError::Error("advisory data unavailable: malformed collections".into()))?;
             for collection in collections {
-                let packages: Vec<Row> = collection.get("packages").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::try_from(v).ok()).unwrap_or_default();
-                for pkg in packages { let mut name = text(&pkg, "n"); if name.is_empty() { name = text(&pkg, "name"); } let mut arch = text(&pkg, "a"); if arch.is_empty() { arch = text(&pkg, "arch"); } let list = out.entry((name, arch)).or_default(); if !list.contains(&advisory) { list.push(advisory.clone()); } }
+                let packages: Vec<Row> = collection.get("packages").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::try_from(v).ok()).ok_or_else(|| BackendError::Error("advisory data unavailable: malformed packages".into()))?;
+                for pkg in packages { let mut name = text(&pkg, "n"); if name.is_empty() { name = text(&pkg, "name"); } let mut arch = text(&pkg, "a"); if arch.is_empty() { arch = text(&pkg, "arch"); } if name.trim().is_empty() || arch.trim().is_empty() { return Err(BackendError::Error("advisory data unavailable: malformed package".into())); } let list = out.entry((name, arch)).or_default(); if !list.contains(&advisory) { list.push(advisory.clone()); } }
             }
         }
         Ok(out)
@@ -243,26 +323,23 @@ impl Backend for Dnf5DaemonBackend {
         self.close();
         let path = self.open()?;
         if let Some(cb) = progress.as_deref_mut() { cb("Loading repositories", None); }
-        let proxy = self.proxy(path.as_str(), IFACE_BASE)?;
-        let (expired, error): (bool, String) = proxy.call("clean_with_options", &("expire-cache", options(&[("interactive", OptionValue::Bool(true))])?)).map_err(|e| map_error(&e.to_string()))?;
-        if !expired { if let Some(cb) = progress.as_deref_mut() { cb(&clean(&format!("Repository metadata could not be expired ({error}); loading repositories anyway"), true), None); } }
-        let ok: bool = proxy.call("read_all_repos", &()).map_err(|e| map_error(&e.to_string()))?;
-        if !ok { return Err(BackendError::Error("Some repositories could not be loaded.".into())); }
-        Ok(())
+        let result = (|| {
+            let proxy = self.proxy(path.as_str(), IFACE_BASE)?;
+            let (expired, error): (bool, String) = proxy.call("clean_with_options", &("expire-cache", options(&[("interactive", OptionValue::Bool(true))])?)).map_err(|e| map_error(&e.to_string()))?;
+            check_expiration(expired, &error)?;
+            let ok: bool = proxy.call("read_all_repos", &()).map_err(|e| map_error(&e.to_string()))?;
+            if !ok { return Err(BackendError::Error("Some repositories could not be loaded.".into())); }
+            Ok(())
+        })();
+        if result.is_err() { self.close(); }
+        result
     }
     fn list_updates(&mut self) -> Result<Vec<UpdateItem>> {
         let path = self.open()?;
         let avail = self.list(path.as_str(), &[("package_attrs", strings(&LIST_ATTRS)), ("scope", string("upgrades")), ("latest_limit", OptionValue::Int(1))])?;
         let inst = self.list(path.as_str(), &[("package_attrs", strings(&["name", "arch", "evr"])), ("scope", string("upgradable"))])?;
         let advisories = match self.advisories(path.as_str(), &[]) { Ok(a) => { self.advisory_error.clear(); a }, Err(error) => { self.advisory_error = advisory_failure(&error); HashMap::new() } };
-        let installed: HashMap<_, _> = inst.iter().map(|p| ((text(p, "name"), text(p, "arch")), text(p, "evr"))).collect();
-        let mut items = Vec::new();
-        for p in avail {
-            let key = (text(&p, "name"), text(&p, "arch"));
-            let Some(old) = installed.get(&key) else { continue; };
-            items.push(UpdateItem { name: clean(&key.0, false), arch: clean(&key.1, false), installed_evr: clean(old, false), available_evr: clean(&text(&p, "evr"), false), repo_id: clean(&text(&p, "repo_id"), false), summary: clean(&text(&p, "summary"), false), download_size: number(&p, "download_size"), advisories: advisories.get(&key).cloned().unwrap_or_default() });
-        }
-        items.sort_by(|a,b| (&a.name, &a.arch).cmp(&(&b.name, &b.arch))); Ok(items)
+        merge_updates(avail, inst, &advisories)
     }
     fn package_info(&mut self, key: &str) -> Result<PackageInfo> {
         let (name, arch) = key.rsplit_once('.').filter(|(n,_)| !n.is_empty()).ok_or_else(|| BackendError::Error(format!("Bad package key {key:?}")))?;
@@ -274,7 +351,7 @@ impl Backend for Dnf5DaemonBackend {
         let inst = self.list(path.as_str(), &args)?;
         let available = avail.iter().find(|p| text(p, "name") == name && text(p, "arch") == arch).ok_or_else(|| BackendError::Error(format!("No update available for {key}")))?;
         let installed = inst.iter().find(|p| text(p, "name") == name && text(p, "arch") == arch);
-        let advisories = self.advisories(path.as_str(), &[name.into()]).unwrap_or_default().remove(&(name.into(), arch.into())).unwrap_or_default();
+        let advisories = self.advisories(path.as_str(), &[name.into()]).map_err(|e| BackendError::Error(advisory_failure(&e)))?.remove(&(name.into(), arch.into())).unwrap_or_default();
         fn changes(p: &Row) -> Vec<ChangelogEntry> {
             let raw: Vec<(i64, String, String)> = p.get("changelogs").and_then(|v| {
                 v.try_clone().ok().and_then(|v| Vec::try_from(v).ok()).or_else(|| {
@@ -360,6 +437,32 @@ impl Drop for Dnf5DaemonBackend { fn drop(&mut self) { self.close(); } }
 mod tests {
     use super::*;
 
+    #[test]
+    fn incomplete_rows_and_cache_failure_are_errors() {
+        fn row(name: &str, arch: &str, evr: &str) -> Row {
+            [("name", name), ("arch", arch), ("evr", evr)].into_iter().map(|(k, v)| (k.to_owned(), OwnedValue::try_from(Value::from(v.to_owned())).unwrap())).collect()
+        }
+        assert!(merge_updates(vec![row("pkg", "x86_64", "2")], vec![], &HashMap::new()).unwrap_err().to_string().contains("incomplete update data"));
+        assert!(merge_updates(vec![row("pkg", "", "2")], vec![], &HashMap::new()).is_err());
+        assert!(merge_updates(vec![], vec![], &HashMap::new()).unwrap().is_empty());
+        assert!(merge_updates(vec![], vec![row("kernel-core", "x86_64", "1")], &HashMap::new()).is_err());
+        let kernels = vec![row("kernel-core", "x86_64", "6.9-1"), row("kernel-core", "x86_64", "6.10-2"), row("kernel-core", "x86_64", "6.10-1")];
+        let updates = merge_updates(vec![row("kernel-core", "x86_64", "6.11-1")], kernels, &HashMap::new()).unwrap();
+        assert_eq!(updates[0].installed_evr, "6.10-2");
+        assert!(merge_updates(vec![row("pkg", "x86_64", "2"), row("pkg", "x86_64", "2")], vec![row("pkg", "x86_64", "1")], &HashMap::new()).is_err());
+        assert!(required_fields(&row("\u{1b}", "x86_64", "1")).is_err());
+        let mut wrong = row("pkg", "x86_64", "1"); wrong.insert("evr".into(), OwnedValue::from(5u32)); assert!(required_fields(&wrong).is_err());
+        assert!(evrcmp("1:1-1", "0:99-9").is_gt());
+        assert!(evrcmp("1.0~rc1", "1.0").is_lt());
+        assert!(evrcmp("1.0^git", "1.0").is_gt());
+        assert!(check_expiration(false, "permission denied").is_err());
+        assert!(check_expiration(false, ABSENT_CACHE).is_ok());
+        assert!(check_expiration(false, &format!("{ABSENT_CACHE} Permission denied")).is_err());
+        assert!(check_expiration(false, "Cannot iterate the cache directory: \"/var/cache/other\".").is_err());
+        assert!(check_expiration(false, "").is_err());
+        assert!(check_expiration(false, "Cache directory does not exist").is_err());
+        assert!(check_expiration(false, "Cache directory does not exist: permission denied").is_err());
+    }
     #[test]
     fn advisory_failure_strips_controls_from_unprefixed_errors() {
         let error = BackendError::Error("bad\x1b]0;title\x07".into());

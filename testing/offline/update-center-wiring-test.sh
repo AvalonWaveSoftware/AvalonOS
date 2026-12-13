@@ -106,7 +106,14 @@ if [ ! -e "$T/launched" ]; then pass 'dismissed notification does not launch'; e
 printf '1' > "$T/dnf-rc"; rm -f "$T/notify-args" "$T/launched"; printf 'default\n' > "$T/action"; "$N"
 if [ -e "$T/notify-args" ] && [ -e "$T/launched" ]; then pass 'needs-restarting rc=1 still notifies'; else fail 'needs-restarting rc=1 still notifies'; fi
 printf '2' > "$T/dnf-rc"; rm -f "$T/notify-args"; "$N"
-if [ ! -e "$T/notify-args" ]; then pass 'needs-restarting error rc=2 does not notify'; else fail 'needs-restarting error rc=2 does not notify'; fi
+if [ -e "$T/notify-args" ] && grep -aq 'Restart status unknown' "$T/notify-args"; then pass 'needs-restarting error rc=2 notifies unknown'; else fail 'needs-restarting error rc=2 notifies unknown'; fi
+printf '1' > "$T/dnf-rc"; : > "$T/dnf-json"; rm -f "$T/notify-args"; "$N"
+if [ -e "$T/notify-args" ] && grep -aq 'Restart status unknown' "$T/notify-args"; then pass 'empty restart output notifies unknown'; else fail 'empty restart output notifies unknown'; fi
+printf '{}' > "$T/dnf-json"; rm -f "$T/notify-args"; "$N"
+if [ -e "$T/notify-args" ] && grep -aq 'Restart status unknown' "$T/notify-args"; then pass 'non-list restart output notifies unknown'; else fail 'non-list restart output notifies unknown'; fi
+printf '{"mode":"all","result":"ok","reboot_pending":true}' > "$T/status.json"
+rm -f "$T/notify-args"; : > "$T/action"; AVALONOS_AUTOUPDATE_STATUS="$T/status.json" "$N"
+if [ -e "$T/notify-args" ] && grep -aq 'Restart required' "$T/notify-args" && ! grep -aq 'Restart status unknown' "$T/notify-args"; then pass 'pending restart suppresses unknown notice'; else fail 'pending restart suppresses unknown notice'; fi
 rm -f "$T/dnf-rc"
 rm -f "$T/dnf-args"; AVALONOS_TEST_HOOKS=0 "$N"
 if [ ! -e "$T/dnf-args" ]; then pass 'production notification ignores hooks'; else fail 'production notification ignores hooks'; fi
