@@ -116,7 +116,7 @@ pub fn hash_file(path: &Path) -> io::Result<Entry> {
 pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
     use nix::fcntl::{openat, OFlag};
     use nix::sys::stat::Mode;
-    use nix::unistd::mkdirat;
+    use nix::sys::stat::mkdirat;
     let mut dir = OpenOptions::new().read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root)?;
     let components: Vec<_> = relative.components().collect();
