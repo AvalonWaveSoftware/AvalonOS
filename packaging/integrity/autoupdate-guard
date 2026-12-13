@@ -183,23 +183,6 @@ autoupdate_guard_encode_utf8() {
     return 0
 }
 
-# Check whether alias command path TOML_PATH[0..len-2] occurs in order in DNF_ARGV[1..].
-autoupdate_guard_path_matches_argv() {
-    local plen=$(( ${#TOML_PATH[@]} - 1 ))
-    if (( plen <= 0 )); then
-        return 1
-    fi
-    local arg_len=${#DNF_ARGV[@]}
-    local pi=0 ai=1
-    while (( pi < plen && ai < arg_len )); do
-        if [[ "${DNF_ARGV[ai]}" == "${TOML_PATH[pi]}" ]]; then
-            pi=$(( pi + 1 ))
-        fi
-        ai=$(( ai + 1 ))
-    done
-    (( pi == plen ))
-}
-
 autoupdate_guard_toml_skip_ws() {
     local re=$'^[ \t]+'
     local chunk=""
@@ -549,12 +532,7 @@ autoupdate_guard_toml_parse_value() {
         fi
         if (( is_attached == 1 )); then
             if [[ "$TOML_STR" == "automatic" ]]; then
-                if (( ${#TOML_PATH[@]} <= 1 )); then
-                    return 1
-                fi
-                if autoupdate_guard_path_matches_argv; then
-                    TOML_MATCHED=1
-                fi
+                TOML_MATCHED=1
             fi
         fi
         return 0
@@ -691,8 +669,8 @@ autoupdate_guard_toml_parse_value() {
 
 # Parse TOML_SRC as a DNF5 alias file.
 # Returns:
-#   0  - valid TOML, no alias matching DNF_ARGV points to "automatic"
-#   12 - alias matching DNF_ARGV points to "automatic"
+#   0  - valid TOML, no attached_command points to "automatic"
+#   12 - an attached_command points to "automatic"
 #   1  - TOML syntax or schema error (fail closed)
 autoupdate_guard_parse_toml() {
     TOML_POS=0
@@ -773,11 +751,12 @@ autoupdate_guard_parse_toml() {
 
 # Scan DNF5 alias directories (system, host, and XDG/HOME from dnf's environ).
 # Fails CLOSED (returns nonzero) on unreadable/oversized/malformed files or environ.
-# Returns 0 if all alias files parse cleanly and none match DNF_ARGV -> automatic.
+# Returns 0 if all alias files parse cleanly and none targets automatic.
 autoupdate_guard_scan_aliases() {
     local root="$1"
     local environ_file="${2:-}"
     local user_dir=""
+    ALIAS_ERROR_NAME="unknown"
 
     if [[ -n "$environ_file" ]]; then
         local OUT_XDG_CONFIG_HOME=""
@@ -817,6 +796,9 @@ autoupdate_guard_scan_aliases() {
 
     for (( di = 0; di < ${#dirs[@]}; di++ )); do
         dir="${dirs[di]}"
+        ALIAS_ERROR_NAME="${dir##*/}"
+        ALIAS_ERROR_NAME="${ALIAS_ERROR_NAME//[^a-zA-Z0-9._-]/_}"
+        ALIAS_ERROR_NAME="${ALIAS_ERROR_NAME:0:255}"
         if [[ ! -e "$dir" && ! -L "$dir" ]]; then
             continue
         fi
@@ -835,6 +817,9 @@ autoupdate_guard_scan_aliases() {
 
         for (( fi_idx = 0; fi_idx < ${#files[@]}; fi_idx++ )); do
             file="${files[fi_idx]}"
+            ALIAS_ERROR_NAME="${file##*/}"
+            ALIAS_ERROR_NAME="${ALIAS_ERROR_NAME//[^a-zA-Z0-9._-]/_}"
+            ALIAS_ERROR_NAME="${ALIAS_ERROR_NAME:0:255}"
             if [[ -d "$file" && ! -L "$file" ]]; then
                 continue
             fi
@@ -884,6 +869,15 @@ autoupdate_guard_classify() {
     local -a DNF_ARGV=()
     local cmd_rc=0
     autoupdate_guard_classify_cmdline "$cmdline_file" || cmd_rc=$?
+    if (( cmd_rc != 0 && cmd_rc != 10 && cmd_rc != 11 )); then
+        return "$cmd_rc"
+    fi
+
+    local alias_rc=0
+    autoupdate_guard_scan_aliases "$root" "$environ_file" || alias_rc=$?
+    if (( alias_rc != 0 )); then
+        return 12
+    fi
     if (( cmd_rc != 0 )); then
         return "$cmd_rc"
     fi
@@ -898,11 +892,6 @@ autoupdate_guard_classify() {
         return 14
     fi
 
-    local alias_rc=0
-    autoupdate_guard_scan_aliases "$root" "$environ_file" || alias_rc=$?
-    if (( alias_rc != 0 )); then
-        return 12
-    fi
     return 0
 }
 
@@ -976,7 +965,11 @@ autoupdate_guard_decide_classified() {
         return 0
     fi
 
-    autoupdate_guard_log 'refused dnf automatic transaction: caller is not /usr/libexec/avalonos/autoupdate-run'
+    if [[ "$cls_rc" == 12 ]]; then
+        autoupdate_guard_log "refusing dnf transaction: an alias targets the automatic command (${ALIAS_ERROR_NAME:-unknown}); remove it or run updates through AvalonOS"
+    else
+        autoupdate_guard_log 'refused dnf automatic transaction: caller is not /usr/libexec/avalonos/autoupdate-run'
+    fi
     return 1
 }
 

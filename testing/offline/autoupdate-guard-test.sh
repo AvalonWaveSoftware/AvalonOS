@@ -204,7 +204,12 @@ mkdir -p "$tmp/compat-root/usr/share/dnf5/aliases.d"
 cat > "$tmp/compat-root/usr/share/dnf5/aliases.d/compatibility.conf" <<'EOF'
 version = '1.0'
 
-# Shipped-style aliases with arrays, inline tables, booleans, comments
+# Fedora 44 compatibility alias documented by the dnf5 5.4.9 recheck.
+['group.ls']
+type = 'command'
+attached_command = 'group.list'
+
+# Additional parser fixtures with arrays, inline tables, booleans, comments
 ['distrosync']
 type = 'command'
 attached_command = 'distro-sync'
@@ -226,6 +231,14 @@ attached_command = 'upgrade' # automatic in comment must not trigger
 ['submatch']
 type = 'command'
 attached_command = 'automatic-helper'
+
+['dotted-target']
+type = 'command'
+attached_command = 'group.automatic'
+
+['spaced-target']
+type = 'command'
+attached_command = 'group automatic'
 EOF
 write_nul_list "$tmp/cmd-scheduled" /usr/bin/dnf5 --assumeyes scheduled --installupdates
 write_nul_list "$tmp/cmd-submatch" /usr/bin/dnf5 submatch
@@ -245,7 +258,7 @@ attached_command = 'automatic' # trailing comment
 EOF
     expect_deny "quoted alias ['scheduled'] in $alias_dir" "$tmp/cmd-scheduled" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
     expect_allow "quoted alias ['scheduled'] with runner in $alias_dir" "$tmp/cmd-scheduled" "$RUNNER" 0 0 "$DEFAULT_UA" "$tmp/aliases"
-    expect_allow "plain install unaffected by alias in $alias_dir" "$tmp/manual-install" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
+    expect_deny "plain install refused by alias in $alias_dir" "$tmp/manual-install" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
     rm "$tmp/aliases/$alias_dir/test.conf"
 done
 expect_allow "unmatched alias when dir empty" "$tmp/cmd-scheduled" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
@@ -261,6 +274,21 @@ EOF
 expect_deny 'double-quoted alias ["scheduled"]' "$tmp/cmd-scheduled" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
 rm "$tmp/aliases/etc/dnf/dnf5-aliases.d/double-quoted.conf"
 
+# Quoted dotted IDs previously bypassed argv matching, even for unrelated commands.
+for header in "['group.ls']" '["a.b"]' '[unquoted]'; do
+    printf "%s\ntype = 'command'\nattached_command = 'automatic'\n" "$header" > "$tmp/aliases/etc/dnf/dnf5-aliases.d/dotted-id.conf"
+    expect_deny "$header blocks plain install" "$tmp/manual-install" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
+    [[ "${LOG_MSGS[0]}" == 'refusing dnf transaction: an alias targets the automatic command (dotted-id.conf); remove it or run updates through AvalonOS' ]] || fail "alias refusal log"
+    expect_allow "$header permits trusted runner" "$tmp/manual-install" "$RUNNER" 0 0 "$DEFAULT_UA" "$tmp/aliases"
+done
+rm "$tmp/aliases/etc/dnf/dnf5-aliases.d/dotted-id.conf"
+
+# A hostile filename cannot inject control characters or paths into the log.
+printf "['x']\nattached_command = 'automatic'\n" > "$tmp/aliases/etc/dnf/dnf5-aliases.d/"$'bad\nname.conf'
+expect_deny "alias filename sanitized" "$tmp/manual-install" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
+[[ "${LOG_MSGS[0]}" == *'(bad_name.conf)'* ]] || fail "unsanitized alias filename"
+rm "$tmp/aliases/etc/dnf/dnf5-aliases.d/"$'bad\nname.conf'
+
 # Dotted alias [group.scheduled] and ['group'.'scheduled'].
 write_nul_list "$tmp/cmd-group-scheduled" /usr/bin/dnf5 --assumeyes group --quiet scheduled --installupdates
 write_nul_list "$tmp/cmd-group-list" /usr/bin/dnf5 group list
@@ -273,8 +301,8 @@ attached_command = 'automatic'
 EOF
 expect_deny "dotted alias [group.scheduled] matched" "$tmp/cmd-group-scheduled" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
 expect_allow "dotted alias [group.scheduled] with runner" "$tmp/cmd-group-scheduled" "$RUNNER" 0 0 "$DEFAULT_UA" "$tmp/aliases"
-expect_allow "dotted alias does not match group list" "$tmp/cmd-group-list" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
-expect_allow "dotted alias does not match bare scheduled" "$tmp/cmd-scheduled" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
+expect_deny "dotted alias also blocks group list" "$tmp/cmd-group-list" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
+expect_deny "dotted alias also blocks bare scheduled" "$tmp/cmd-scheduled" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/aliases"
 rm "$tmp/aliases/etc/dnf/dnf5-aliases.d/dotted.conf"
 
 cat > "$tmp/aliases/etc/dnf/dnf5-aliases.d/dotted-quoted.conf" <<'EOF'
@@ -345,7 +373,7 @@ EOF
 write_nul_list "$tmp/env-xdg" "PATH=/usr/bin" "HOME=$tmp/other-home" "XDG_CONFIG_HOME=$tmp/xdg-custom"
 expect_deny "XDG alias dir via environ fixture" "$tmp/cmd-scheduled" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/empty-root" "$tmp/env-xdg"
 expect_allow "XDG alias dir via environ fixture with runner" "$tmp/cmd-scheduled" "$RUNNER" 0 0 "$DEFAULT_UA" "$tmp/empty-root" "$tmp/env-xdg"
-expect_allow "XDG alias dir allows unrelated install" "$tmp/manual-install" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/empty-root" "$tmp/env-xdg"
+expect_deny "XDG alias dir blocks unrelated install" "$tmp/manual-install" /usr/bin/bash 0 0 "$DEFAULT_UA" "$tmp/empty-root" "$tmp/env-xdg"
 
 mkdir -p "$tmp/home-custom/.config/dnf5/aliases.d"
 cat > "$tmp/home-custom/.config/dnf5/aliases.d/home.conf" <<'EOF'
