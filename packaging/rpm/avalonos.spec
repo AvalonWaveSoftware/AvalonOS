@@ -305,6 +305,8 @@ Requires:       alacritty
 Requires:       flatpak
 Requires:       /usr/bin/notify-send
 Requires:       lxpolkit
+Requires(post): coreutils
+Requires(post): findutils
 
 %description software-center
 A terminal interface for the Software Center in a floating Alacritty
@@ -500,6 +502,42 @@ done
 
 %post software-center
 systemctl --global preset avalonos-polkit-agent.service >/dev/null 2>&1 || :
+# QA-045-M2 / m1l2: repair only /usr/lib/sysimage/libdnf5.
+# test ! -L, then cd -P and operate on '.' and relative names. A directory
+# entry swapped for a symlink after cd cannot redirect '.'. File modes are
+# one find -exec pass (no separate check-then-chmod). chown -h runs only
+# for names from 'find . -maxdepth 1 -type f' whose stat owner is not root.
+# Residual: this directory is root-only writable. An attacker who can race
+# a substitution here is already root. No recursion. Never fail the transaction.
+if test -d /usr/lib/sysimage/libdnf5 && test ! -L /usr/lib/sysimage/libdnf5; then
+    (
+        cd -P -- /usr/lib/sysimage/libdnf5 || {
+            echo "avalonos-software-center: failed to enter /usr/lib/sysimage/libdnf5" >&2
+            logger -t avalonos-software-center "failed to enter /usr/lib/sysimage/libdnf5" 2>/dev/null || :
+            exit 0
+        }
+        _own=$(stat -c '%u:%g' -- . 2>/dev/null || :)
+        if test "$_own" != "0:0"; then
+            chown -h root:root -- . 2>/dev/null || {
+                echo "avalonos-software-center: failed to chown /usr/lib/sysimage/libdnf5" >&2
+                logger -t avalonos-software-center "failed to chown /usr/lib/sysimage/libdnf5" 2>/dev/null || :
+            }
+        fi
+        chmod 0755 -- . 2>/dev/null || {
+            echo "avalonos-software-center: failed to chmod /usr/lib/sysimage/libdnf5" >&2
+            logger -t avalonos-software-center "failed to chmod /usr/lib/sysimage/libdnf5" 2>/dev/null || :
+        }
+        find -P . -xdev -maxdepth 1 -type f ! -perm 0644 -exec chmod 0644 -- {} + 2>/dev/null || {
+            echo "avalonos-software-center: failed to chmod files in /usr/lib/sysimage/libdnf5" >&2
+            logger -t avalonos-software-center "failed to chmod files in /usr/lib/sysimage/libdnf5" 2>/dev/null || :
+        }
+        find -P . -xdev -maxdepth 1 -type f -exec sh -c 'for _name do case $_name in ./*/*|.) continue ;; ./*) ;; *) continue ;; esac; _og=$(stat -c "%u:%g" -- "$_name" 2>/dev/null || :); if test "$_og" != "0:0"; then chown -h root:root -- "$_name" || exit 1; fi; done' sh {} + 2>/dev/null || {
+            echo "avalonos-software-center: failed to chown files in /usr/lib/sysimage/libdnf5" >&2
+            logger -t avalonos-software-center "failed to chown files in /usr/lib/sysimage/libdnf5" 2>/dev/null || :
+        }
+    ) || :
+fi
+:
 
 %post integrity
 # Apply the preset on both fresh installs and upgrades from before this package.

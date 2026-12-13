@@ -8,16 +8,25 @@ the background unless you turn it on.
 ## Choosing a mode
 
 Open the Software Center (Update Center), press `m` for **More**, and select
-**Settings**. Move to **Automatic updates** with `Up`/`Down` and press `Space`
-or `Enter` to cycle between the three states:
+**Settings**. Move between **Always install documentation** and **Automatic
+updates** with `Up`/`Down`, press `Space` or `Enter` to stage changes, and
+press `a` to apply all staged changes in one administrator authorization:
 
 - **Off** (default) — no automatic background updates.
 - **Security updates only** — installs security updates automatically.
 - **All updates** — installs all available system package updates automatically.
 
 Press `r` to restore defaults (both documentation and automatic updates set
-back to off). Changing or resetting the setting asks for the system password
-(administrator approval through polkit) and applies to the whole system.
+back to off). Opening Settings, applying staged changes, or resetting defaults
+asks for the system password (administrator approval through polkit) and applies
+to the whole system.
+
+> **Admin note (CLI authorization):** Running
+> `pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set` as `root` (for
+> example via `sudo`) is refused by design (`unauthorized`, logged with
+> `from=unknown`), because the helper requires the calling `PKEXEC_UID` to be a
+> member of `wheel`. Change the automatic-update mode from **Software Center >
+> More > Settings** or by invoking `pkexec` directly as a `wheel` user.
 
 The Settings screen also shows the last automatic run (time, result, and
 whether a restart is pending). If the automatic-update configuration is in an

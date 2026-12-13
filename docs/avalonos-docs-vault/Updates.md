@@ -29,13 +29,14 @@ built. Fedora and RPM Fusion repositories stay as they were; this
 file only adds AvalonOS's own packages.
 
 The same signed AvalonOS repo publishes `avalonos-scap-l2` SCAP content.
-New package versions are picked up by `sudo dnf upgrade` and the Update Center.
+New package versions are picked up by `sudo dnf upgrade --refresh` and the Update Center.
 
 ## Installing updates
 
 After the one first-boot upgrade, automatic background updates are **off by
 default**. Open the Update Center (Software Center) from the launcher for
-system and Flatpak updates, or run `sudo dnf upgrade` for system packages.
+system and Flatpak updates, or run `sudo dnf upgrade --refresh` for system
+packages so DNF refreshes repository metadata before upgrading.
 
 AvalonOS 0.4.5 adds an optional, user opt-in automatic update setting in
 **Software Center > More > Settings** (**Off**, **Security updates only**, or

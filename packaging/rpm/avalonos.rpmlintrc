@@ -98,3 +98,8 @@ addFilter(r"avalonos-integrity\.noarch: E: explicit-lib-dependency libdnf5-plugi
 # Updates must restore the hardened integrity hook and PAM stack; rpm -V and
 # hardening-verify detect local changes to these intentionally replaced configs.
 addFilter(r"avalonos-integrity\.noarch: W: conffile-without-noreplace-flag (/etc/dnf/libdnf5-plugins/actions\.d/avalonos-boot-baseline\.actions|/etc/dnf/libdnf5-plugins/actions\.d/00-avalonos-autoupdate-guard\.actions|/etc/pam\.d/avalonos-rebaseline)$")
+
+# QA-045-M2: software-center %post repairs /usr/lib/sysimage/libdnf5
+# (root:root, 0755 dir, 0644 top-level regular files) after earlier root dnf
+# runs under CIS umask 027; non-recursive and never follows symlinks.
+addFilter(r"avalonos-software-center\.noarch: W: dangerous-command-in-%post (chown|chmod)")

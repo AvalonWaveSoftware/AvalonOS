@@ -134,6 +134,18 @@ fn route_action(action: Action, tabs: &mut TabApp, worker: &Worker) -> bool {
     }
 }
 
+fn draw_frame<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    tabs: &TabApp,
+    force_redraw: bool,
+) -> Result<(), String> {
+    if force_redraw {
+        terminal.clear().map_err(|e| e.to_string())?;
+    }
+    terminal.draw(|frame| tabs.render(frame)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>, demo: bool) -> Result<(), String> {
     let _guard = TerminalGuard::enter().map_err(|e| e.to_string())?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).map_err(|e| e.to_string())?;
@@ -151,7 +163,8 @@ fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>, demo: bool) -> R
             Err(mpsc::TryRecvError::Disconnected) => { if !disconnected { let app = tabs.apply_update_effect_target(); if !matches!(app.rpm_state, ui::RpmState::Failed(_)) { app.fail_rpm("Backend worker disconnected."); } app.fail_flatpak("Backend worker disconnected."); app.set_status("Backend worker disconnected."); app.loading = false; app.busy = false; disconnected = true; } break; }
         } }
         tabs.poll();
-        terminal.draw(|frame| tabs.render(frame)).map_err(|e| e.to_string())?;
+        let force_redraw = software_center::helper_client::take_needs_full_redraw();
+        draw_frame(&mut terminal, &tabs, force_redraw)?;
         if signal_rx.try_recv().is_ok() { break; }
         if event::poll(Duration::from_millis(100)).map_err(|e| e.to_string())? {
             let action = match event::read().map_err(|e| e.to_string())? {
@@ -336,6 +349,38 @@ mod tests {
         apply_reply(&mut app, Reply::FlatpakDone(vec![]), &None);
         assert!(app.flatpak_selected.is_empty());
     }
+    #[test]
+    fn post_pkexec_redraw_flag_forces_full_repaint() {
+        use ratatui::backend::{Backend, TestBackend};
+        let tabs = demo_tabs();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+
+        draw_frame(&mut terminal, &tabs, false).unwrap();
+        let snapshot = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer();
+            (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+                .collect()
+        };
+        assert!(snapshot(&terminal).contains("AvalonOS Software Center"));
+
+        // Simulate LeaveAlternateScreen/EnterAlternateScreen wiping the visible screen
+        // while ratatui's previous-frame diff buffer still holds the old frame.
+        terminal.backend_mut().clear().unwrap();
+        assert!(snapshot(&terminal).trim().is_empty());
+
+        // Without force_redraw, ratatui's diff skips unchanged cells and leaves the screen blank.
+        draw_frame(&mut terminal, &tabs, false).unwrap();
+        assert!(snapshot(&terminal).trim().is_empty());
+
+        // Setting and consuming the post-pkexec draw-state flag forces terminal.clear() + full repaint.
+        software_center::helper_client::mark_needs_full_redraw();
+        let force = software_center::helper_client::take_needs_full_redraw();
+        assert!(force);
+        assert!(!software_center::helper_client::take_needs_full_redraw());
+        draw_frame(&mut terminal, &tabs, force).unwrap();
+        assert!(snapshot(&terminal).contains("AvalonOS Software Center"));
+    }
 }
 
 #[cfg(test)]
@@ -478,6 +523,9 @@ mod pilot_parity {
         h.finish();
         assert!(h.screen().contains("Not authorized"));
         assert!(!h.app.busy);
+        assert!(matches!(h.app.rpm_state, ui::RpmState::Loaded));
+        assert_eq!(h.app.rpm.len(), 5);
+        assert_eq!(h.app.selected.len(), 1);
         h.press(Event::Tab);
         assert!(h.screen().contains("Obsidian"));
         h.press(Event::Space);
@@ -521,6 +569,11 @@ mod pilot_parity {
         assert!(text.contains("Dependency resolution failed."));
         assert!(text.contains("fake resolver problem"));
         assert!(!h.app.busy);
+        assert!(matches!(h.app.rpm_state, ui::RpmState::Failed(_)));
+        assert!(h.app.selected.is_empty());
+        assert!(h.app.rpm.is_empty());
+        assert!(text.contains("update state unknown"));
+        assert!(!text.contains("5 updates"));
     }
 
     #[test]

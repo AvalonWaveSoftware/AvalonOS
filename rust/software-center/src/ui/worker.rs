@@ -130,11 +130,31 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
             Command::FullPreview => match rpm.preview_full_update() { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); } },
             Command::Cancel => { rpm.cancel_preview(); let _ = replies.send(Reply::Finished("Transaction cancelled.".into())); }
             Command::Commit => match rpm.commit_preview(Some(&mut progress)) {
-                Ok(result) => {
+                Ok(result) if result.ok => {
                     let mut reload_error = None;
-                    if result.ok { match rpm.list_updates() { Ok(items) => { let advisory = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::RpmDone(rpm_rows(items), advisory)); invalidate_rpm_on_panic = false; }, Err(error) => { let message = error.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); invalidate_rpm_on_panic = false; reload_error = Some(message); } } let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() }; if status.reboot_required || !status.error.is_empty() { notify(&status); } let _ = replies.send(Reply::Restart(status)); }
-                    let _ = replies.send(Reply::Finished(if let Some(error) = reload_error { error } else if result.ok { result.message.clone() } else { failure(&result) }));
-                }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); }
+                    match rpm.list_updates() {
+                        Ok(items) => { let advisory = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::RpmDone(rpm_rows(items), advisory)); invalidate_rpm_on_panic = false; }
+                        Err(error) => { let message = error.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); invalidate_rpm_on_panic = false; reload_error = Some(message); }
+                    }
+                    let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() };
+                    if status.reboot_required || !status.error.is_empty() { notify(&status); }
+                    let _ = replies.send(Reply::Restart(status));
+                    let _ = replies.send(Reply::Finished(if let Some(error) = reload_error { error } else { result.message.clone() }));
+                }
+                Ok(result) => {
+                    let message = failure(&result);
+                    let _ = replies.send(Reply::RpmError(message.clone()));
+                    invalidate_rpm_on_panic = false;
+                    let _ = replies.send(Reply::Finished(message));
+                }
+                // Confirmed pre-transaction denial: the commit did not start, so Loaded rows stay valid.
+                Err(crate::backend::BackendError::AuthorizationDenied(message)) => { let _ = replies.send(Reply::Finished(message)); }
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = replies.send(Reply::RpmError(message.clone()));
+                    invalidate_rpm_on_panic = false;
+                    let _ = replies.send(Reply::Finished(message));
+                }
             },
             Command::Flatpak(keys) => match flatpak.update(&keys, Some(&mut progress)) {
                 Ok(result) => { if !result.ok { let _ = replies.send(Reply::FlatpakError(failure(&result))); } if result.ok { match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::FlatpakDone(flatpak_rows(items))); }, Err(error) => { let message = error.to_string(); let _ = replies.send(Reply::FlatpakError(message.clone())); let _ = replies.send(Reply::Finished(message)); return; } } } let _ = replies.send(Reply::Finished(if result.ok { result.message.clone() } else { failure(&result) })); },
@@ -273,11 +293,12 @@ mod tests {
         let thread = thread::spawn(move || run(Box::new(fake), Box::new(FakeFlatpakBackend::new()), true, commands, replies));
         Worker { sender, receiver, thread: Some(thread) }
     }
-    fn preview_and_commit(worker: &Worker, key: String) -> String {
+    fn preview_and_commit(worker: &Worker, key: String) -> (String, bool) {
         worker.sender.send(Command::Preview(vec![key])).unwrap();
         loop { if let Reply::Preview(preview) = next(worker) { assert!(preview.ok); break; } }
         worker.sender.send(Command::Commit).unwrap();
-        loop { if let Reply::Finished(message) = next(worker) { return message; } }
+        let mut saw_rpm_error = false;
+        loop { match next(worker) { Reply::RpmError(_) => saw_rpm_error = true, Reply::Finished(message) => return (message, saw_rpm_error), _ => {} } }
     }
     #[test]
     fn authorization_denial_and_failed_result_are_reported() {
@@ -285,15 +306,33 @@ mod tests {
         fake.deny_auth = true;
         let mut worker = configured(fake);
         let (rows, _, _) = load(&worker);
-        assert!(preview_and_commit(&worker, rows[0].key.clone()).contains("Not authorized"));
+        let (message, saw_rpm_error) = preview_and_commit(&worker, rows[0].key.clone());
+        assert!(message.contains("Not authorized"));
+        assert!(!saw_rpm_error);
         worker.close();
         let mut fake = FakeBackend::new();
         fake.fail_with = Some("resolver failed".into());
         let mut worker = configured(fake);
         let (rows, _, _) = load(&worker);
-        let message = preview_and_commit(&worker, rows[0].key.clone());
+        let (message, saw_rpm_error) = preview_and_commit(&worker, rows[0].key.clone());
         assert!(message.contains("resolver failed"));
         assert!(message.contains("fake resolver problem"));
+        assert!(saw_rpm_error);
+        worker.close();
+    }
+    #[test]
+    fn commit_without_preview_marks_rpm_unknown() {
+        let mut worker = configured(FakeBackend::new());
+        let _ = load(&worker);
+        worker.sender.send(Command::Commit).unwrap();
+        let mut saw_rpm_error = false;
+        let finished = loop { match next(&worker) {
+            Reply::RpmError(message) => { assert!(message.contains("No pending preview")); saw_rpm_error = true; }
+            Reply::Finished(message) => break message,
+            _ => {}
+        } };
+        assert!(saw_rpm_error);
+        assert!(finished.contains("No pending preview"));
         worker.close();
     }
     #[test]

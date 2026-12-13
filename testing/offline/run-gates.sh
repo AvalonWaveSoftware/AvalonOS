@@ -112,6 +112,8 @@ run_gate autotyper-static-test.sh "$root/testing/offline/autotyper-static-test.s
 run_gate autoupdate-noreboot-gate.sh "$root/testing/offline/autoupdate-noreboot-gate.sh"
 run_gate autoupdate-guard-test.sh "$root/testing/offline/autoupdate-guard-test.sh"
 run_gate nvim-lsp-prep-checksum-test.sh "$root/testing/offline/nvim-lsp-prep-checksum-test.sh"
+run_gate dnf5-sysimage-umask-gate.sh "$root/testing/offline/dnf5-sysimage-umask-gate.sh"
+run_gate 'dnf5-sysimage-umask-gate.sh --negative-control' "$root/testing/offline/dnf5-sysimage-umask-gate.sh" --negative-control
 run_gate screen-record-toggle-test.sh "$root/testing/offline/screen-record-toggle-test.sh"
 # QA H-1: avalonos-rs must Require libglvnd-gles (GTK4 menus dlopen libGLESv2).
 run_gate rs-runtime-deps-gate.sh "$root/testing/offline/rs-runtime-deps-gate.sh" --repo "$repo"
