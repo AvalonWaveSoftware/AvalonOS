@@ -1284,6 +1284,56 @@ def build_mode_snapshot(phase: str) -> str:
     return "".join(output)
 
 
+def build_diagnostic_sections(*, mode: bool) -> str:
+    """Collect diagnostic evidence only; return codes do not affect proof verdicts."""
+    shared = r'''  echo "=== SECTION: avc ==="
+  ausearch -m AVC,USER_AVC,SELINUX_ERR -ts recent -i 2>&1
+  echo "ausearch_rc=$?"
+  journalctl -b --no-pager -o short-iso _TRANSPORT=audit 2>&1 | grep -i -E 'avc|denied' | tail -100
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo "audit_journal_rc=${diagnostic_rc[0]} grep_rc=${diagnostic_rc[1]} tail_rc=${diagnostic_rc[2]}"
+  echo "=== SECTION: dnf_history ==="
+  dnf5 history list 2>&1 | head -20
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo "history_list_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
+  dnf5 history info last 2>&1 | tail -200
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo "history_info_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
+'''
+    if not mode:
+        return shared
+    return r'''  echo "=== SECTION: service_journal_verbose ==="
+  journalctl -b --no-pager -o short-iso -u avalonos-autoupdate.service 2>&1 | tail -400
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo "service_journal_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
+''' + shared + r'''  echo "=== SECTION: getenforce ==="
+  getenforce 2>&1
+  echo "getenforce_rc=$?"
+  echo "=== SECTION: dnf5_log ==="
+  tail -300 /var/log/dnf5.log 2>&1
+  echo "dnf5_log_rc=$?"
+  echo "=== SECTION: boot_files ==="
+  ls -la /boot /boot/loader/entries 2>&1
+  echo "boot_files_rc=$?"
+  echo "=== SECTION: kernel_install ==="
+  journalctl -b --no-pager -o short-iso -t kernel-install -t dracut 2>&1 | tail -100
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo "kernel_install_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
+  echo "=== SECTION: baseline_state ==="
+  ls -la /var/lib/avalonos 2>&1
+  echo "baseline_ls_rc=$?"
+  for diagnostic_file in /var/lib/avalonos/boot-baseline.alarm /var/lib/avalonos/boot-baseline.unreconciled; do
+    if [ -e "$diagnostic_file" ] || [ -L "$diagnostic_file" ]; then
+      echo "file=$diagnostic_file"
+      cat -- "$diagnostic_file" 2>&1
+      echo "baseline_file_rc=$?"
+    else
+      echo "file=$diagnostic_file absent"
+    fi
+  done
+'''
+
+
 def build_guest_mode_script(mode: str) -> str:
     """Build the guest script that triggers avalonos-autoupdate.service and records proof."""
     if mode not in AUTOUPDATE_TARGETS:
@@ -1319,6 +1369,7 @@ def build_guest_mode_script(mode: str) -> str:
         "  echo \"=== SECTION: service_start ===\"\n"
         "  systemctl start avalonos-autoupdate.service 2>&1\n"
         "  echo \"service_rc=$?\"\n"
+        + build_diagnostic_sections(mode=True) +
         "  echo \"=== SECTION: journal_autoupdate ===\"\n"
         "  journalctl -b -u avalonos-autoupdate --no-pager 2>&1\n"
         "  echo \"=== SECTION: boot_id_after ===\"\n"
@@ -2431,6 +2482,7 @@ def build_guest_updateall_script() -> str:
         "  echo\n"
         "  echo \"=== SECTION: journal ===\"\n"
         "  journalctl -b --no-pager -o short-iso -t sc-autoupdate -t sc-update-all -t pkexec -t polkitd 2>&1 | tail -n 100 || true\n"
+        + build_diagnostic_sections(mode=False) +
         "  echo \"=== SECTION: boot_id_after ===\"\n"
         "  cat /proc/sys/kernel/random/boot_id\n"
         "  echo \"=== SECTION: last_x ===\"\n"

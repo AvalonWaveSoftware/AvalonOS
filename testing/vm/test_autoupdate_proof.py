@@ -44,6 +44,45 @@ class ProofTests(unittest.TestCase):
             self.assertNotIn('systemctl reboot', script)
             self.assertNotIn('systemctl poweroff', script)
 
+    def test_diagnostic_sections_and_return_codes(self):
+        shared = {"avc", "dnf_history"}
+        mode_only = {"service_journal_verbose", "getenforce", "dnf5_log",
+                     "boot_files", "kernel_install", "baseline_state"}
+        for mode in ("security", "all"):
+            script = proof.build_guest_mode_script(mode)
+            names = set(re.findall(r"=== SECTION: ([a-z0-9_]+) ===", script))
+            self.assertTrue((shared | mode_only) <= names)
+            self.assertLess(script.index("=== SECTION: service_start ==="),
+                            script.index("=== SECTION: service_journal_verbose ==="))
+        collector = proof.build_guest_updateall_script()
+        self.assertTrue(shared <= set(re.findall(r"=== SECTION: ([a-z0-9_]+) ===", collector)))
+        # Stub producers so nonzero results and no audit matches are exercised offline.
+        stubs = """journalctl() { return 4; }
+ausearch() { echo '<no matches>'; return 1; }
+dnf5() { return 7; }
+getenforce() { return 3; }
+ls() { return 2; }
+tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
+"""
+        diagnostics = proof.build_diagnostic_sections(mode=True).replace(
+            "/var/lib/avalonos", "/nonexistent-avalonos-diagnostic-test")
+        result = subprocess.run(["/bin/bash"], input=stubs + diagnostics,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sections = proof.parse_sections(result.stdout)
+        self.assertTrue((shared | mode_only) <= sections.keys())
+        self.assertIn("ausearch_rc=1", sections["avc"])
+        self.assertIn("audit_journal_rc=4 grep_rc=1 tail_rc=0", sections["avc"])
+        self.assertIn("history_list_rc=7 head_rc=0", sections["dnf_history"])
+        self.assertIn("history_info_rc=7 tail_rc=0", sections["dnf_history"])
+        self.assertIn("service_journal_rc=4 tail_rc=0", sections["service_journal_verbose"])
+        self.assertIn("getenforce_rc=3", sections["getenforce"])
+        self.assertIn("kernel_install_rc=4 tail_rc=0", sections["kernel_install"])
+        self.assertEqual(proof.evaluate_mode_evidence("all", "", True, True, 0),
+                         proof.evaluate_mode_evidence("all", result.stdout, True, True, 0))
+        self.assertEqual(proof.evaluate_updateall_evidence("", True, True, True),
+                         proof.evaluate_updateall_evidence(result.stdout, True, True, True))
+
     def test_exit_trap_records_failure_and_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             script = proof.wrap_guest_script('exit 7', 'PREP_A').replace('P=/mnt/aosproof', 'P=' + temp).replace('sync || rc=1', ':')
