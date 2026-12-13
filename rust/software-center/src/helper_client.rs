@@ -9,12 +9,13 @@ const LIMIT: usize = 1024 * 1024;
 const LINES: usize = 10_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Copy, Debug)]
-pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource }
+pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource, AutoUpdate }
 impl Wrapper {
     fn path(self) -> &'static str { match self {
         Self::Apps => "/usr/libexec/avalonos/sc-apps", Self::Docs => "/usr/libexec/avalonos/sc-docs",
         Self::UpdateAll => "/usr/libexec/avalonos/sc-update-all", Self::Source => "/usr/libexec/avalonos/sc-source",
         Self::CoreSource => "/usr/libexec/avalonos/sc-core-source",
+        Self::AutoUpdate => "/usr/libexec/avalonos/sc-autoupdate",
     } }
     fn accepts(self, verb: &str) -> bool { match self {
         Self::Apps => ["install", "remove", "update", "undo"].contains(&verb),
@@ -22,6 +23,7 @@ impl Wrapper {
         Self::UpdateAll => ["update-all", "update-all-plan"].contains(&verb),
         Self::Source => ["repo-list", "repo-add", "repo-edit", "repo-remove", "repo-enable", "repo-disable", "repo-undo", "remote-list", "remote-add", "remote-remove", "flathub-readd"].contains(&verb),
         Self::CoreSource => ["core-on", "core-off"].contains(&verb),
+        Self::AutoUpdate => ["autoupdate-state", "autoupdate-set", "autoupdate-reset"].contains(&verb),
     } }
 }
 #[cfg(test)]
@@ -62,7 +64,8 @@ mod verb_tests {
             include_str!("ui/docs_dialog.rs"), include_str!("ui/settings.rs"),
             include_str!("ui/update_all.rs"), sources];
         for (name, wrapper) in [("CoreSource", Wrapper::CoreSource), ("Source", Wrapper::Source),
-            ("Apps", Wrapper::Apps), ("Docs", Wrapper::Docs), ("UpdateAll", Wrapper::UpdateAll)] {
+            ("Apps", Wrapper::Apps), ("Docs", Wrapper::Docs), ("UpdateAll", Wrapper::UpdateAll),
+            ("AutoUpdate", Wrapper::AutoUpdate)] {
             let mut count = 0;
             for file in files {
                 for verb in literals(file, name) {
@@ -74,6 +77,10 @@ mod verb_tests {
         }
         assert_eq!(literals(sources, "CoreSource"), ["core-off", "core-on"]);
         assert!(!literals(sources, "Source").is_empty());
+        let mut autoupdate = literals(include_str!("ui/settings.rs"), "AutoUpdate");
+        autoupdate.sort();
+        autoupdate.dedup();
+        assert_eq!(autoupdate, ["autoupdate-reset", "autoupdate-set", "autoupdate-state"]);
     }
 
     #[test]
@@ -88,6 +95,17 @@ mod verb_tests {
         for verb in ["core-on", "core-off"] { assert!(Wrapper::CoreSource.accepts(verb)); }
         for verb in ["", "core-source-enable", "core-source-disable", "core", "core-ON", "core-on ", "repo-enable"] {
             assert!(!Wrapper::CoreSource.accepts(verb), "unexpectedly accepted {verb}");
+        }
+    }
+
+    #[test]
+    fn autoupdate_accepts_only_current_verbs() {
+        assert_eq!(Wrapper::AutoUpdate.path(), "/usr/libexec/avalonos/sc-autoupdate");
+        for verb in ["autoupdate-state", "autoupdate-set", "autoupdate-reset"] {
+            assert!(Wrapper::AutoUpdate.accepts(verb));
+        }
+        for verb in ["", "autoupdate", "autoupdate-run", "autoupdate-STATE", "autoupdate-set ", "docs-state", "reboot"] {
+            assert!(!Wrapper::AutoUpdate.accepts(verb), "unexpectedly accepted {verb}");
         }
     }
 }
