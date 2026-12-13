@@ -2,6 +2,7 @@
 //! separate privileged wrappers authorize and execute mutating transactions.
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
+pub mod autoupdate;
 mod confusables;
 mod readonly;
 

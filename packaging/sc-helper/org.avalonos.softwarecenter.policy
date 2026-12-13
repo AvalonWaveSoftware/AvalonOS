@@ -51,4 +51,14 @@
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/avalonos/sc-core-source</annotate>
   </action>
+  <action id="org.avalonos.softwarecenter.autoupdate">
+    <description>Turn automatic updates on or off (all updates or security updates only). AvalonOS never restarts automatically.</description>
+    <message>Turn automatic updates on or off (all updates or security updates only). AvalonOS never restarts automatically.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/avalonos/sc-autoupdate</annotate>
+  </action>
 </policyconfig>
