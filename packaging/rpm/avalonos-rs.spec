@@ -32,10 +32,13 @@ BuildRequires:  dbus-daemon
 BuildRequires:  python3-gobject-base
 # %%check only: update-center sanitize_rich tests compare against rich.text.Text.
 BuildRequires:  python3-rich
+BuildRequires:  systemd-rpm-macros
 # GTK4 loads libGLESv2 at run time through libepoxy (dlopen), so rpm cannot
 # generate this dependency; without it avalonos-net-menu and
 # avalonos-monitor-menu abort at launch on a system with weak deps off.
 Requires:       libglvnd-gles%{?_isa}
+Requires:       dnf5-plugin-automatic
+%{?systemd_requires}
 
 %description
 Rust programs used by AvalonOS desktop tools, first boot and Update Center.
@@ -71,10 +74,33 @@ install -Dpm 0755 rust/target/rpm/avalonos-net-menu %{buildroot}%{_libexecdir}/a
 install -Dpm 0755 rust/target/rpm/avalonos-make-user %{buildroot}%{_bindir}/avalonos-make-user
 install -Dpm 0755 rust/target/rpm/avalonos-software-center %{buildroot}%{_bindir}/avalonos-software-center
 ln -s avalonos-software-center %{buildroot}%{_bindir}/avalonos-update-center
-for bin in sc-apps sc-docs sc-update-all sc-source sc-core-source dnf-config-scan \
+for bin in sc-apps sc-docs sc-update-all sc-autoupdate autoupdate-run sc-source sc-core-source dnf-config-scan \
     boot-baseline hardening-verify hardening-recovery avalonos-polkit-agent avalonos-polkit-prompt; do
     install -Dpm 0755 "rust/target/rpm/$bin" "%{buildroot}%{_libexecdir}/avalonos/$bin"
 done
+install -Dpm 0644 packaging/sc-helper/systemd/avalonos-autoupdate.service %{buildroot}%{_unitdir}/avalonos-autoupdate.service
+install -Dpm 0644 packaging/sc-helper/systemd/avalonos-autoupdate.timer %{buildroot}%{_unitdir}/avalonos-autoupdate.timer
+install -Dpm 0644 packaging/sc-helper/autoupdate/security.conf %{buildroot}%{_datadir}/avalonos/autoupdate/security.conf
+install -Dpm 0644 packaging/sc-helper/autoupdate/all.conf %{buildroot}%{_datadir}/avalonos/autoupdate/all.conf
+install -Dpm 0644 packaging/sc-helper/autoupdate/50-avalonos.conf %{buildroot}%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
+install -d %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d
+: > %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
+install -d %{buildroot}%{_presetdir}
+cat > %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset <<'EOF'
+disable avalonos-autoupdate.timer
+disable dnf5-automatic.timer
+disable dnf-automatic.timer
+EOF
+chmod 0644 %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset
+
+%post
+%systemd_post avalonos-autoupdate.timer
+
+%preun
+%systemd_preun avalonos-autoupdate.timer
+
+%postun
+%systemd_postun avalonos-autoupdate.timer
 
 %check
 cd rust
@@ -91,6 +117,8 @@ cd rust
 %{_libexecdir}/avalonos/sc-apps
 %{_libexecdir}/avalonos/sc-docs
 %{_libexecdir}/avalonos/sc-update-all
+%{_libexecdir}/avalonos/sc-autoupdate
+%{_libexecdir}/avalonos/autoupdate-run
 %{_libexecdir}/avalonos/sc-source
 %{_libexecdir}/avalonos/sc-core-source
 %{_libexecdir}/avalonos/dnf-config-scan
@@ -99,6 +127,15 @@ cd rust
 %{_libexecdir}/avalonos/hardening-recovery
 %{_libexecdir}/avalonos/avalonos-polkit-agent
 %{_libexecdir}/avalonos/avalonos-polkit-prompt
+%{_unitdir}/avalonos-autoupdate.service
+%{_unitdir}/avalonos-autoupdate.timer
+%{_presetdir}/80-avalonos-autoupdate.preset
+%dir %{_datadir}/avalonos
+%dir %{_datadir}/avalonos/autoupdate
+%{_datadir}/avalonos/autoupdate/security.conf
+%{_datadir}/avalonos/autoupdate/all.conf
+%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
+%ghost %{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
 
 %changelog
 * Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1

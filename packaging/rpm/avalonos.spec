@@ -505,11 +505,20 @@ systemctl preset avalonos-hardening-verify.service avalonos-boot-baseline-init.s
 
 %posttrans integrity
 # Schedule migration only; the boot service establishes trust after the scan.
-if [ -e /var/lib/avalonos/user-ready ] && [ ! -e /var/lib/avalonos/hardening.ok ] && \
-   [ ! -e /var/lib/avalonos/boot-baseline.v1 ]; then
+if [ -f /var/lib/avalonos/user-ready ] && [ ! -L /var/lib/avalonos/user-ready ] && \
+   [ ! -e /var/lib/avalonos/hardening.ok ] && [ ! -L /var/lib/avalonos/hardening.ok ] && \
+   [ ! -e /var/lib/avalonos/boot-baseline.v1 ] && [ ! -L /var/lib/avalonos/boot-baseline.v1 ]; then
+    _expected_owner="0:0"
+    if [ -n "${TEST_STATE:-}" ] && [ "$(id -u)" -ne 0 ]; then
+        _expected_owner="$(id -u):$(id -g)"
+    fi
+    _dir_stat="$(LC_ALL=C stat -c '%u:%g %a' /var/lib/avalonos 2>/dev/null || true)"
     if [ -d /var/lib/avalonos ] && [ ! -L /var/lib/avalonos ] && \
-       [ ! -L /var/lib/avalonos/integrity-migrate ]; then
-        ( umask 077 && : > /var/lib/avalonos/integrity-migrate ) || \
+       { [ "$_dir_stat" = "$_expected_owner 700" ] || [ "$_dir_stat" = "$_expected_owner 755" ]; } && \
+       [ ! -e /var/lib/avalonos/integrity-migrate ] && \
+       [ ! -L /var/lib/avalonos/integrity-migrate ] && \
+       [ ! -p /var/lib/avalonos/integrity-migrate ]; then
+        ( umask 077 && set -C && : > /var/lib/avalonos/integrity-migrate ) || \
             echo "avalonos-integrity: failed to create migration stamp" >&2
     else
         echo "avalonos-integrity: unsafe migration stamp or state directory" >&2
@@ -950,8 +959,10 @@ fi
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/update-center-notify
 %{_userunitdir}/avalonos-update-center-notify.service
+%{_userunitdir}/avalonos-update-center-notify.path
 %dir %{_userunitdir}/niri.service.wants
 %{_userunitdir}/niri.service.wants/avalonos-update-center-notify.service
+%{_userunitdir}/niri.service.wants/avalonos-update-center-notify.path
 %{_datadir}/applications/avalonos-update-center.desktop
 %{_datadir}/polkit-1/rules.d/50-avalonos-update-center.rules
 %{_datadir}/polkit-1/rules.d/50-avalonos-update-center-stop.rules

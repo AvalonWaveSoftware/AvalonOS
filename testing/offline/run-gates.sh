@@ -103,6 +103,7 @@ run_gate nightlight-migrate-test.sh "$root/testing/offline/nightlight-migrate-te
 run_gate firstboot-timezone-test.py python3 "$root/testing/offline/firstboot-timezone-test.py"
 run_gate chrony-nist-test.sh "$root/testing/offline/chrony-nist-test.sh"
 run_gate autotyper-static-test.sh "$root/testing/offline/autotyper-static-test.sh"
+run_gate autoupdate-noreboot-gate.sh "$root/testing/offline/autoupdate-noreboot-gate.sh"
 run_gate screen-record-toggle-test.sh "$root/testing/offline/screen-record-toggle-test.sh"
 # QA H-1: avalonos-rs must Require libglvnd-gles (GTK4 menus dlopen libGLESv2).
 run_gate rs-runtime-deps-gate.sh "$root/testing/offline/rs-runtime-deps-gate.sh" --repo "$repo"
