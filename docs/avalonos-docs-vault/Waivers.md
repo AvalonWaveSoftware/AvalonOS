@@ -28,4 +28,4 @@ On Master Chief's 2026-12-02 order, these 16 banner rules are also deselected in
 - `file_permissions_etc_issue_net`
 - `file_permissions_etc_motd`
 
-See [[Hardening]] and [[Scan]].
+See [Hardening](Hardening.md) and [Scan](Scan.md).

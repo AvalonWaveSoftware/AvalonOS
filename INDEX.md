@@ -13,7 +13,7 @@ AvalonOS source repository for the daily user.
 | `docs/configs.md` | overlay file map |
 | `docs/iso.md` | netinst remaster, install-time signature checks, kickstart, QA test builds |
 | `docs/dnf-repo.md` | GitHub Pages DNF repo layout, baseurl, signing (no publish) |
-| `docs/avalonos-docs-vault/` | Obsidian vault packaged at `/usr/share/avalonos/docs` |
+| `docs/avalonos-docs-vault/` | Admin Reference Manual (Obsidian vault) packaged at `/usr/share/avalonos/docs` |
 | `docs/RELEASE-NOTES.md` | source notes for v0.2.0 (do not use to edit published v0.1.1, v0.1.0-7 or v0.1.0-8 notes; 0.1.1 and 0.1.0-9 are kept as history) |
 | `kickstart/AvalonOS.ks` | kickstart **template** (placeholders, no credentials) |
 | `kickstart/packages.inc` | ISO package list |

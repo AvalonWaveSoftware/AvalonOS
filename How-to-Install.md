@@ -133,7 +133,7 @@ network route is up, first boot adds Flathub and installs Obsidian
 There is no browser until the network is up and Zen installs. Links wait
 for Zen. The ISO does not contain Flathub content.
 
-First-boot user creation also copies the AvalonOS-Docs Obsidian vault
+First-boot user creation also copies the Admin Reference Manual (the AvalonOS-Docs Obsidian vault)
 from `/usr/share/avalonos/docs` to `~/AvalonOS-Docs` (it will not
 overwrite that folder if it already exists). Open that folder in
 Obsidian to read the install guide, network, monitor, updates, and GPU

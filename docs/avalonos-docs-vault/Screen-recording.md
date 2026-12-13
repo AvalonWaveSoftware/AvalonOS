@@ -22,4 +22,4 @@ packages, installed with the desktop tools).
   passwords or private data on screen. Check the region before you share a
   recording.
 
-See also [[Auto-typer]] for the Ctrl+1 shortcut and [[Monitors]] for Super+P.
+See also [Auto-typer](Auto-typer.md) for the Ctrl+1 shortcut and [Monitors](Monitors.md) for Super+P.

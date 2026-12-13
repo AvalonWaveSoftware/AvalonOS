@@ -113,7 +113,7 @@ has a Postfix TLS override ..." and Save to say "Not saved: ...".
 | `/etc/avalonos/email-alerts.conf` | address, relay, port and username (no password) |
 
 The changes are made by `/usr/libexec/avalonos/email-alerts-helper`,
-run as root through `pkexec`. See also [[Hardening]] and [[Network]].
+run as root through `pkexec`. See also [Hardening](Hardening.md) and [Network](Network.md).
 
 ## Troubleshooting
 

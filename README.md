@@ -350,12 +350,58 @@ If root has already put `/var/lib/avalonos/hardening.ok` in a mode other than `0
 
 </details>
 
+## Admin Reference Manual
+
+The Admin Reference Manual is the admin reference for AvalonOS. The same
+pages are copied to `~/AvalonOS-Docs` on an installed system, where the
+copy opens as an Obsidian vault starting at Welcome. Browse the
+[docs/avalonos-docs-vault/](docs/avalonos-docs-vault/) folder or start at
+[Welcome.md](docs/avalonos-docs-vault/Welcome.md).
+
+**Overview**
+
+- [Welcome.md](docs/avalonos-docs-vault/Welcome.md) — documentation vault and its notes
+
+**Install and first boot**
+
+- [Install.md](docs/avalonos-docs-vault/Install.md) — install guide
+- [First-boot.md](docs/avalonos-docs-vault/First-boot.md) — first-boot setup
+- [Root-account.md](docs/avalonos-docs-vault/Root-account.md) — root password choices and scan results
+- [Partitions.md](docs/avalonos-docs-vault/Partitions.md) — disk layout and mount options
+- [Resizing-partitions.md](docs/avalonos-docs-vault/Resizing-partitions.md) — resizing or merging partitions
+- [CIS-first-scan.md](docs/avalonos-docs-vault/CIS-first-scan.md) — first-login scan and report
+
+**Updates**
+
+- [Updates.md](docs/avalonos-docs-vault/Updates.md) — installing updates and the DNF repository
+
+**Desktop**
+
+- [Monitors.md](docs/avalonos-docs-vault/Monitors.md) — monitor menu and kanshi profiles
+- [Night-light-and-time.md](docs/avalonos-docs-vault/Night-light-and-time.md) — night light and time settings
+- [Screen-recording.md](docs/avalonos-docs-vault/Screen-recording.md) — recording a screen region
+- [Auto-typer.md](docs/avalonos-docs-vault/Auto-typer.md) — typing copied text
+
+**Network and hardware**
+
+- [Network.md](docs/avalonos-docs-vault/Network.md) — Wi-Fi and IPsec connections
+- [Email-Alerts.md](docs/avalonos-docs-vault/Email-Alerts.md) — alert address and relay settings
+- [Bluetooth.md](docs/avalonos-docs-vault/Bluetooth.md) — Bluetooth policy and enabling it
+- [GPU.md](docs/avalonos-docs-vault/GPU.md) — GPU selection, software rendering, and NVIDIA
+
+**Security and hardening**
+
+- [Hardening.md](docs/avalonos-docs-vault/Hardening.md) — AvalonOS hardening settings
+- [Scan.md](docs/avalonos-docs-vault/Scan.md) — running a scan and reviewing its report
+- [Waivers.md](docs/avalonos-docs-vault/Waivers.md) — waived and deselected rules
+- [Boot-integrity-recovery.md](docs/avalonos-docs-vault/Boot-integrity-recovery.md) — boot integrity verification and recovery
+
 ## Help
 
 - [GitHub Issues](https://github.com/AvalonWaveSoftware/AvalonOS/issues)
 - [AvalonWave Software](https://avalonwavesoftware.com)
 
-On an installed system, user documentation is also copied to
+On an installed system, the Admin Reference Manual is also copied to
 `~/AvalonOS-Docs`. It is an Obsidian vault; start at `Welcome`.
 
 ## Contributing
@@ -372,7 +418,7 @@ AvalonOS is licensed under the [Apache License 2.0](LICENSE).
 
 - [How-to-Install.md](How-to-Install.md) — USB install, first login, troubleshooting
 - [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md) — release notes
-- [docs/avalonos-docs-vault/](docs/avalonos-docs-vault/) — the user docs vault, including
+- [docs/avalonos-docs-vault/](docs/avalonos-docs-vault/) — the Admin Reference Manual, including
   [Root-account.md](docs/avalonos-docs-vault/Root-account.md) and
   [Resizing-partitions.md](docs/avalonos-docs-vault/Resizing-partitions.md)
 - [Boot-integrity-recovery.md](docs/avalonos-docs-vault/Boot-integrity-recovery.md) — what the login-screen integrity check needs, and recovery

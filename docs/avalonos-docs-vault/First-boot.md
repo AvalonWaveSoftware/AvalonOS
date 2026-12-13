@@ -13,11 +13,11 @@ Every field is checked before anything is changed. If a field is wrong, the wind
 - The GRUB password and a root password, if you set one, must meet the shipped password-quality policy. `minlen` is read from `/etc/security/pwquality.conf` and `pwquality.conf.d` (currently 14 in `50-avalonos.conf`), not hard-coded in the first-boot program.
 - The daily-user password must be at least 8 characters.
 
-Then the daily user is created, root is set or locked, and the GRUB password is written to `/boot/grub2/user.cfg`. Root ends up either locked or with the password you entered; it is never left with an empty password. See [[Root-account]] for what each choice means in the hardening scan.
+Then the daily user is created, root is set or locked, and the GRUB password is written to `/boot/grub2/user.cfg`. Root ends up either locked or with the password you entered; it is never left with an empty password. See [Root-account](Root-account.md) for what each choice means in the hardening scan.
 
 If setup stops part-way (for example the GRUB step fails), the completion marker is not written and the window comes back. A daily user that was already created is kept and shown as already created; you only fill in the root and GRUB fields again. If a root password was set and the GRUB step then fails, the root password is kept.
 
-During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [[Updates]]). The Software Center's launcher entry is still named "Update Center". See [[Updates]] and [[Install]].
+During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [Updates](Updates.md)). The Software Center's launcher entry is still named "Update Center". See [Updates](Updates.md) and [Install](Install.md).
 
 When a network route is up, first boot installs Obsidian and the default browser Zen from Flathub. Login works offline, but there is no browser until the network is up and Zen installs. Links wait for Zen.
 

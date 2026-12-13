@@ -1,6 +1,6 @@
 # Resizing or merging partitions
 
-The installed layout is in [[Partitions]]: `/boot` (ext4) and, on UEFI, `/boot/efi` (vfat) are plain GPT partitions; everything else is an ext4 logical volume in the `avalonos` LVM volume group (`root`, `var`, `var_tmp`, `var_log`, `var_log_audit`, `home`). `/tmp` is a tmpfs, not a partition. This page does not cover `/boot` or `/boot/efi`.
+The installed layout is in [Partitions](Partitions.md): `/boot` (ext4) and, on UEFI, `/boot/efi` (vfat) are plain GPT partitions; everything else is an ext4 logical volume in the `avalonos` LVM volume group (`root`, `var`, `var_tmp`, `var_log`, `var_log_audit`, `home`). `/tmp` is a tmpfs, not a partition. This page does not cover `/boot` or `/boot/efi`.
 
 ## Growing a volume (keeps compliance)
 
@@ -9,7 +9,7 @@ Grow an ext4 volume online from free space in the volume group, for example `sud
 ## Merging a volume into root (breaks compliance)
 
 > [!WARNING]
-> Merging any separate CIS volume into `/` (or removing the `/tmp` tmpfs) fails the CIS Workstation L2 partition and mount-option checks. The first-boot compliance report (`~/AvalonOS-CIS-report.html`) and every later [[Scan]] will flag it. The shipped tailored profile checks these rules:
+> Merging any separate CIS volume into `/` (or removing the `/tmp` tmpfs) fails the CIS Workstation L2 partition and mount-option checks. The first-boot compliance report (`~/AvalonOS-CIS-report.html`) and every later [Scan](Scan.md) will flag it. The shipped tailored profile checks these rules:
 >
 > - `partition_for_home`, `partition_for_var`, `partition_for_var_tmp`, `partition_for_var_log`, `partition_for_var_log_audit`, `partition_for_tmp`, `partition_for_dev_shm`
 > - `mount_option_home_nodev`, `mount_option_home_nosuid`, `mount_option_var_nodev`, `mount_option_var_nosuid`, `mount_option_var_tmp_nodev`, `mount_option_var_tmp_nosuid`, `mount_option_var_tmp_noexec`, `mount_option_var_log_nodev`, `mount_option_var_log_nosuid`, `mount_option_var_log_noexec`, `mount_option_var_log_audit_nodev`, `mount_option_var_log_audit_nosuid`, `mount_option_var_log_audit_noexec`, `mount_option_tmp_nodev`, `mount_option_tmp_nosuid`, `mount_option_tmp_noexec`, `mount_option_dev_shm_nodev`, `mount_option_dev_shm_nosuid`, `mount_option_dev_shm_noexec`
@@ -29,4 +29,4 @@ Grow an ext4 volume online from free space in the volume group, for example `sud
 
 ## If boot drops into emergency mode
 
-A line left in `/etc/fstab` for a deleted volume stops the boot in emergency mode. Remove that line and reboot: from the emergency shell (`vi /etc/fstab`, then `systemctl daemon-reload` and `reboot`), or from the USB rescue shell (steps 2–3, then edit `/mnt/root/etc/fstab`). If root is locked (see [[Root-account]]), the emergency shell will not open; use the USB rescue shell.
+A line left in `/etc/fstab` for a deleted volume stops the boot in emergency mode. Remove that line and reboot: from the emergency shell (`vi /etc/fstab`, then `systemctl daemon-reload` and `reboot`), or from the USB rescue shell (steps 2–3, then edit `/mnt/root/etc/fstab`). If root is locked (see [Root-account](Root-account.md)), the emergency shell will not open; use the USB rescue shell.

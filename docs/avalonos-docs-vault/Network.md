@@ -1,9 +1,9 @@
 # Network
 
 The waybar network icon opens the AvalonOS network menu. It covers
-Wi-Fi and IPsec VPN connections. Bluetooth is disabled by policy; see [[Bluetooth]] for details and
+Wi-Fi and IPsec VPN connections. Bluetooth is disabled by policy; see [Bluetooth](Bluetooth.md) for details and
 unmasking steps. **Email Alerts** in the same menu sets where alert
-emails go; see [[Email-Alerts]].
+emails go; see [Email-Alerts](Email-Alerts.md).
 
 ## Wi-Fi
 

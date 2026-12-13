@@ -105,8 +105,8 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 
 On the first boot a text screen on tty1 asks for a **username and password**
 for the daily account, then a root password and a GRUB password (no default
-account exists; admin via `sudo` still works). See [[First-boot]] for what
-happens if a prompt is skipped or fails. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [[Updates]]). The Software Center's launcher entry is still named "Update Center". See [[Updates]].
+account exists; admin via `sudo` still works). See [First-boot](First-boot.md) for what
+happens if a prompt is skipped or fails. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [Updates](Updates.md)). The Software Center's launcher entry is still named "Update Center". See [Updates](Updates.md).
 
 The installer image includes the Fedora `flatpak` package only. When a
 network route is up, first boot adds Flathub and installs Obsidian
@@ -129,7 +129,7 @@ off; see step 3); the first boot may take a little longer.
 
 The tested path is 0.3.2 to 0.4.0. If root has put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600` before upgrading. A wrong-mode marker can lock you out, and online recovery does not repair it. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
 
-Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed. See [[Updates]] and [[Boot-integrity-recovery]].
+Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed. See [Updates](Updates.md) and [Boot-integrity-recovery](Boot-integrity-recovery.md).
 
 ## Monitors
 

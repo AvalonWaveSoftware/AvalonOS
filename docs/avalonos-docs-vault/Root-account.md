@@ -1,16 +1,16 @@
 # Root account
 
-First boot asks for an optional root password in the same window where you create your daily user and set the GRUB password (see [[First-boot]]). What you choose there decides how the shipped CIS Workstation L2 scan (see [[Scan]]) reports root.
+First boot asks for an optional root password in the same window where you create your daily user and set the GRUB password (see [First-boot](First-boot.md)). What you choose there decides how the shipped CIS Workstation L2 scan (see [Scan](Scan.md)) reports root.
 
 ## Leave the root field empty: root stays locked
 
 If you leave both root fields empty, root stays locked (`passwd -S root` shows `L`). You administer the machine with `sudo` from your daily user.
 
-This is your choice, and it is not compliant with one rule in the shipped L2 scan. Root locked **fails** `xccdf_org.ssgproject.content_rule_ensure_root_password_configured` (CIS 5.4.2.4, titled "Ensure Authentication Required for Single User Mode" in the datastream). The check requires a password hash for root in `/etc/shadow`, and a locked root has none. AvalonOS does not exclude this rule from the tailored profile, so the scan shows it as `fail`. It is not one of the four [[Waivers]].
+This is your choice, and it is not compliant with one rule in the shipped L2 scan. Root locked **fails** `xccdf_org.ssgproject.content_rule_ensure_root_password_configured` (CIS 5.4.2.4, titled "Ensure Authentication Required for Single User Mode" in the datastream). The check requires a password hash for root in `/etc/shadow`, and a locked root has none. AvalonOS does not exclude this rule from the tailored profile, so the scan shows it as `fail`. It is not one of the four [Waivers](Waivers.md).
 
 ## Set a root password: root is unlocked
 
-If you enter a root password (it must meet the shipped password-quality policy, see [[Hardening]]), root is unlocked with that password (`passwd -S root` shows `P`) and `ensure_root_password_configured` **passes**.
+If you enter a root password (it must meet the shipped password-quality policy, see [Hardening](Hardening.md)), root is unlocked with that password (`passwd -S root` shows `P`) and `ensure_root_password_configured` **passes**.
 
 ## In both cases
 

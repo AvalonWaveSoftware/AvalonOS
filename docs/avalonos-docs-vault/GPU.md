@@ -15,7 +15,7 @@ Boot on.
 If you already installed with Secure Boot on, the log
 `/var/log/avalonos-hw.log` will say "Secure Boot is on" (or "Secure
 Boot state unreadable", which is treated the same). Turn Secure Boot
-off, boot AvalonOS, and follow the steps in [[Install]].
+off, boot AvalonOS, and follow the steps in [Install](Install.md).
 
 ## Software rendering
 
