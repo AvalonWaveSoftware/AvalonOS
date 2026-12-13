@@ -28,12 +28,27 @@ if [[ ${AVALONOS_TEST_KEY_FILE+x} ]]; then
     AV_KEY_FILE=$(realpath -e -- "$AVALONOS_TEST_KEY_FILE") || { echo "avalonos-keys: invalid test key path" >&2; exit 2; }
     case "$AV_KEY_FILE" in "$av_root"|"$av_root"/*) echo "avalonos-keys: test key must be outside the repo" >&2; exit 2;; esac
     [[ -f $AV_KEY_FILE ]] || { echo "avalonos-keys: test key must be a regular file" >&2; exit 2; }
-    grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----$' "$AV_KEY_FILE" && ! grep -q '^-----BEGIN PGP PRIVATE KEY BLOCK-----$' "$AV_KEY_FILE" || { echo "avalonos-keys: expected an armored public key" >&2; exit 2; }
-    av_gpg_home=$(mktemp -d) || { echo "avalonos-keys: cannot create temporary key home" >&2; exit 2; }
-    if ! av_key_info=$(gpg --batch --homedir "$av_gpg_home" --show-keys --with-colons "$AV_KEY_FILE" 2>/dev/null); then
-        rm -rf -- "$av_gpg_home"; echo "avalonos-keys: cannot read test key" >&2; exit 2
-    fi
-    rm -rf -- "$av_gpg_home"
+    av_cr=$'\r'
+    grep -Eq "^-----BEGIN PGP PUBLIC KEY BLOCK-----${av_cr}?$" "$AV_KEY_FILE" \
+        || { echo "avalonos-keys: expected an armored public key" >&2; exit 2; }
+    av_priv_rc=0
+    grep -Eq "^-----BEGIN PGP PRIVATE KEY BLOCK-----${av_cr}?$" "$AV_KEY_FILE" || av_priv_rc=$?
+    [[ $av_priv_rc == 1 ]] || { echo "avalonos-keys: expected an armored public key" >&2; exit 2; }
+    av_key_info=$(
+        av_gpg_home=$(mktemp -d) || exit 3
+        trap 'rm -rf -- "$av_gpg_home"' EXIT
+        trap 'exit 1' HUP INT TERM
+        chmod -- 700 "$av_gpg_home" || exit 3
+        gpg --batch --homedir "$av_gpg_home" --show-keys --with-colons "$AV_KEY_FILE" 2>/dev/null
+    ) || {
+        av_rc=$?
+        if [[ $av_rc == 3 ]]; then
+            echo "avalonos-keys: cannot create temporary key home" >&2
+        else
+            echo "avalonos-keys: cannot read test key" >&2
+        fi
+        exit 2
+    }
     av_fpr=$(printf '%s\n' "$av_key_info" | awk -F: '$1=="pub" {n++; primary=1; next} $1=="sub" {primary=0} $1=="fpr" && primary {print tolower($10); primary=0} END {if (n != 1) exit 1}') || { echo "avalonos-keys: expected exactly one primary key" >&2; exit 2; }
     [[ $av_fpr =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ && $av_fpr != "$AV_PROD_PIN" ]] || { echo "avalonos-keys: invalid or production fingerprint" >&2; exit 2; }
     printf '%s\n' "$av_key_info" | awk -F: '$1=="uid" && index($10,"TEST-ONLY") {found=1} END {exit !found}' || { echo "avalonos-keys: test key needs a TEST-ONLY uid" >&2; exit 2; }
