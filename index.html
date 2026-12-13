@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AvalonOS signed package repository</title>
+  <style>
+    :root {
+      --bg: #0b1526;
+      --surface: #122038;
+      --text: #e8eef7;
+      --muted: #b5c3d8;
+      --accent: #7b61ff;
+      --link: #b3a4ff;
+      --border: #223556;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 2.5rem 1.25rem;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.6;
+    }
+
+    .wrap {
+      max-width: 44rem;
+      margin: 0 auto;
+    }
+
+    header {
+      padding-bottom: 1.25rem;
+      margin-bottom: 1.75rem;
+      border-bottom: 2px solid var(--accent);
+    }
+
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.85rem;
+      line-height: 1.2;
+    }
+
+    .tagline {
+      margin: 0;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    section {
+      margin-bottom: 1.5rem;
+    }
+
+    h2 {
+      margin: 0 0 0.5rem;
+      font-size: 1.1rem;
+      color: var(--text);
+    }
+
+    p {
+      margin: 0 0 0.75rem;
+    }
+
+    dl {
+      margin: 0;
+      padding: 1rem 1.15rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    dt {
+      font-weight: 600;
+      margin-top: 0.75rem;
+    }
+
+    dt:first-child {
+      margin-top: 0;
+    }
+
+    dd {
+      margin: 0.25rem 0 0;
+      color: var(--muted);
+    }
+
+    a {
+      color: var(--link);
+      text-decoration: underline;
+      text-decoration-color: var(--accent);
+      text-underline-offset: 0.18em;
+    }
+
+    a:hover,
+    a:focus-visible {
+      color: var(--text);
+    }
+
+    a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    code,
+    pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+
+    code {
+      background: var(--surface);
+      padding: 0.12em 0.35em;
+      border-radius: 4px;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    pre {
+      margin: 0.5rem 0 0.75rem;
+      padding: 0.85rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow-x: auto;
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+    }
+
+    .notice {
+      padding: 0.9rem 1.1rem;
+      background: var(--surface);
+      border-left: 4px solid var(--accent);
+      border-radius: 4px;
+    }
+
+    .notice p:last-child {
+      margin-bottom: 0;
+    }
+
+    footer {
+      margin-top: 2.25rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>AvalonOS signed package repository</h1>
+      <p class="tagline">Practical security, on by default.</p>
+    </header>
+
+    <main>
+      <p>This site hosts the signed DNF repository that installed AvalonOS systems update from.</p>
+
+      <section aria-labelledby="repo-heading">
+        <h2 id="repo-heading">Repository details</h2>
+        <dl>
+          <dt>Repository path</dt>
+          <dd><code>repo/44/x86_64/</code></dd>
+
+          <dt>Signing key</dt>
+          <dd>
+            <a href="RPM-GPG-KEY-avalonos">RPM-GPG-KEY-avalonos</a><br>
+            Fingerprint: <code>F0AA82E5FEB779364658A18D96508B1357FDAB48</code><br>
+            Check the fingerprint before importing.
+          </dd>
+
+          <dt>Current release</dt>
+          <dd>
+            <a href="https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0">v0.4.0</a>
+            (<a href="https://github.com/AvalonWaveSoftware/AvalonOS#readme">README</a>)
+          </dd>
+        </dl>
+      </section>
+
+      <section aria-labelledby="update-heading">
+        <h2 id="update-heading">Updating an installed system</h2>
+        <pre><code>sudo dnf upgrade --refresh</code></pre>
+        <div class="notice">
+          <p>Software Center 'Update all' refuses on stock installs (scanner warning treated as an error). Update with <code>sudo dnf upgrade --refresh</code> until the fix ships.</p>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <a href="https://avalonwavesoftware.com">AvalonWave Software</a>
+    </footer>
+  </div>
+</body>
+</html>
