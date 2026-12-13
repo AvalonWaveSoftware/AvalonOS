@@ -1,16 +1,39 @@
 #!/usr/bin/env bash
-# Run on Linux with Podman: sudo bash testing/systemd/alias-is-enabled-test.sh
+# Real-systemd check of the sc-helper alias parser fixtures (rootless Podman, no sudo).
+# Optional: AOS_RPM_DIR=<dir with avalonos-rs RPM> also runs the real sc-autoupdate helper
+# end to end against real systemd (set security, then off) inside the container.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+image="localhost/avalonos-alias-test:1"
 name="avalonos-alias-test-$$"
 tmpdir=$(mktemp -d)
+chmod 0700 "$tmpdir"
 cleanup() { podman rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$tmpdir"; }
 trap cleanup EXIT
-podman run -d --name "$name" --systemd=always fedora:44 /sbin/init >/dev/null
-podman exec "$name" dnf -y install dnf5-plugin-automatic
+printf '%s\n' 'FROM registry.fedoraproject.org/fedora:44' \
+  'RUN dnf -y -q install systemd dnf5-plugin-automatic && dnf clean all' \
+  'CMD ["/sbin/init"]' > "$tmpdir/Containerfile"
+podman build -q -t "$image" "$tmpdir" >/dev/null
+podman run -d --name "$name" --systemd=always "$image" >/dev/null
+for _ in $(seq 1 30); do
+  state=$(podman exec "$name" systemctl is-system-running 2>/dev/null || true)
+  case "$state" in running|degraded) break ;; esac
+  sleep 1
+done
 # Command substitution strips trailing newlines, so capture bytes in files and compare.
-podman exec "$name" systemctl is-enabled dnf-automatic.timer > "$tmpdir/alias"
-printf 'alias\n' | cmp -s - "$tmpdir/alias"
+rc=0; podman exec "$name" systemctl is-enabled dnf-automatic.timer > "$tmpdir/alias" || rc=$?
+[ "$rc" -eq 0 ] || { echo "is-enabled rc=$rc" >&2; exit 1; }
+printf 'alias\n' | cmp -s - "$tmpdir/alias" || { echo 'is-enabled output differs from fixture' >&2; exit 1; }
 podman exec "$name" systemctl show -p Id --value dnf-automatic.timer > "$tmpdir/target"
-printf 'dnf5-automatic.timer\n' | cmp -s - "$tmpdir/target"
+printf 'dnf5-automatic.timer\n' | cmp -s - "$tmpdir/target" || { echo 'alias target differs from fixture' >&2; exit 1; }
 printf '%s\n' 'Real systemd outputs match the sc-helper alias parser fixtures.'
+if [ -n "${AOS_RPM_DIR:-}" ]; then
+  podman cp "$AOS_RPM_DIR" "$name:/tmp/aosrpm"
+  podman exec "$name" bash -c 'dnf -y -q install --nogpgcheck /tmp/aosrpm/avalonos-rs-[0-9]*.x86_64.rpm >/dev/null'
+  for mode in security off; do
+    out=$(podman exec "$name" bash -c "printf '{\"mode\":\"$mode\"}' | /usr/libexec/avalonos/sc-autoupdate autoupdate-set")
+    printf '%s\n' "$out"
+    printf '%s' "$out" | grep -q '"ok":true' || { echo "helper set $mode failed" >&2; exit 1; }
+  done
+  printf '%s\n' 'Real sc-autoupdate set security/off succeeded against real systemd.'
+fi
