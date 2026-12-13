@@ -205,6 +205,14 @@ for rel in SIBLING_FILES:
         else:
             missing_siblings.append(rel)
 
+# The distribution fallback must put each setting in the section dnf reads.
+dist = root / "rust/sc-helper/data/autoupdate/50-avalonos.conf"
+if dist.is_file():
+    lines = [line.strip().lower() for line in dist.read_text(encoding="utf-8").splitlines()
+             if line.strip() and not line.strip().startswith(("#", ";"))]
+    if lines != ["[commands]", "reboot=never", "[emitters]", "emit_via=stdio"]:
+        fail("distribution automatic config must contain the exact fallback settings in their sections")
+
 # Scan configs
 for rel, exp in (
     ("rust/sc-helper/data/autoupdate/security.conf", {"upgrade_type": "security", "reboot": "never"}),
@@ -224,8 +232,8 @@ for rel in STOCK_DROPINS:
         txt = p.read_text(encoding="utf-8", errors="strict")
         scan_forbidden(rel, txt, "unit")
         lines = [line.strip() for line in txt.splitlines() if line.strip() and not line.strip().startswith(("#", ";"))]
-        if lines != ["[Service]", "ExecStart=", "ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit"]:
-            fail(f"{rel}: expected Service section, ExecStart reset, and exact stock-unit command")
+        if lines != ["[Service]", "ExecStart=", "ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit", "TimeoutStartSec=7500"]:
+            fail(f"{rel}: expected Service section, ExecStart reset, exact stock-unit command, and 7500 second timeout")
 
 # Scan units
 for rel in (
@@ -400,10 +408,10 @@ EOF
 
     cat > "$dst/rust/sc-helper/data/autoupdate/50-avalonos.conf" <<'EOF'
 [commands]
-reboot = never
+reboot=never
 
 [emitters]
-emit_via = stdio
+emit_via=stdio
 EOF
 
     cat > "$dst/rust/sc-helper/data/systemd/avalonos-autoupdate.service" <<'EOF'
@@ -436,6 +444,7 @@ EOF
 [Service]
 ExecStart=
 ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit
+TimeoutStartSec=7500
 EOF
     done
 
@@ -491,8 +500,12 @@ echo "ok    self-test valid fixture accepted"
 for unit in dnf5-automatic dnf-automatic; do
     expect_bad_fixture "missing-$unit-dropin" bash -c 'rm "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "missing-$unit-reset" bash -c 'printf "[Service]\nExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+    expect_bad_fixture "missing-$unit-timeout" bash -c 'sed -i.bak "/TimeoutStartSec=/d" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+    expect_bad_fixture "short-$unit-timeout" bash -c 'sed -i.bak "s/7500/90/" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "wrong-$unit-command" bash -c 'printf "[Service]\nExecStart=\nExecStart=/usr/bin/dnf5 automatic\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
 done
+expect_bad_fixture "distribution-wrong-section" bash -c 'sed -i.bak "s/\[commands\]/[wrong]/" "$1/rust/sc-helper/data/autoupdate/50-avalonos.conf"' _
+expect_bad_fixture "distribution-missing-emitter" bash -c 'sed -i.bak "/emit_via=/d" "$1/rust/sc-helper/data/autoupdate/50-avalonos.conf"' _
 expect_bad_fixture "reboot-when-changed" bash -c 'sed -i.bak "s/reboot = never/reboot = when-changed/" "$1/rust/sc-helper/data/autoupdate/security.conf"' _
 expect_bad_fixture "security-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = security/upgrade_type = default/" "$1/rust/sc-helper/data/autoupdate/security.conf"' _
 expect_bad_fixture "all-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = default/upgrade_type = security/" "$1/rust/sc-helper/data/autoupdate/all.conf"' _
