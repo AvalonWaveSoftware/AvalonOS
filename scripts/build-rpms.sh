@@ -14,6 +14,7 @@
 # testing/testseed in Source0 and build avalonos-testseed (rpmbuild --with
 # testseed). Release builds contain no test-seed code at all.
 set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -eq 2 ] || { echo "usage: $0 TOPDIR REPODIR" >&2; exit 2; }
 TOP="$1"; REPO="$2"
@@ -24,8 +25,15 @@ SPEC="$ROOT/packaging/rpm/avalonos.spec"
 VER="$(awk '/^Version:/ {print $2; exit}' "$SPEC")"
 TEST_BUILD="${AVALONOS_TEST_BUILD:-0}"
 case "$TEST_BUILD" in
-    0) WITH=(--without testseed); TESTSRC=() ;;
+    0) WITH=(--without testseed); TESTSRC=()
+       if [[ ${AVALONOS_TEST_REPO_BASEURL+x} ]]; then
+           echo "build-rpms: AVALONOS_TEST_REPO_BASEURL is forbidden for release builds" >&2; exit 2
+       fi ;;
     1) WITH=(--with testseed); TESTSRC=(testing/testseed)
+       TEST_REPO_BASEURL="${AVALONOS_TEST_REPO_BASEURL-http://10.0.2.2:18080/repo}"
+       if [[ ! $TEST_REPO_BASEURL =~ ^http://(10\.0\.2\.2|127\.0\.0\.1)(:[0-9]{1,5})?/[A-Za-z0-9/_.-]*$ ]]; then
+           echo "build-rpms: invalid AVALONOS_TEST_REPO_BASEURL" >&2; exit 2
+       fi
        echo "build-rpms: AVALONOS_TEST_BUILD=1: QA TEST BUILD (avalonos-testseed included); never release this repo" >&2 ;;
     *) echo "build-rpms: AVALONOS_TEST_BUILD must be 0 or 1" >&2; exit 2 ;;
 esac
@@ -106,10 +114,22 @@ cp -p "$ROOT/packaging/rpm/nvim-parsers.sha256" "$TOP/SOURCES/"
 for s in "${SPECS[@]}"; do
     cp "$ROOT/packaging/rpm/$s" "$TOP/SPECS/"
 done
+# The spec's unconditional global would override the command-line macro. Remove
+# it only from the staged TEST spec; the release spec remains byte-for-byte intact.
+if [ "$TEST_BUILD" = 1 ]; then
+    [ "$(grep -c '^%global avalonos_repo_baseurl ' "$TOP/SPECS/avalonos.spec")" -eq 1 ] \
+        || { echo "build-rpms: unexpected avalonos repo macro" >&2; exit 1; }
+    sed '/^%global avalonos_repo_baseurl /d' "$TOP/SPECS/avalonos.spec" > "$TOP/SPECS/avalonos.spec.test"
+    mv "$TOP/SPECS/avalonos.spec.test" "$TOP/SPECS/avalonos.spec"
+fi
 # SRPMs record the mtimes of the spec and sources: pin them too.
 touch -h -d "@$EPOCH" "$TOP"/SOURCES/* "$TOP"/SPECS/*
 for s in "${SPECS[@]}"; do
-    rpmbuild -ba "$TOP/SPECS/$s" "${WITH[@]}" \
+    REPO_DEFINE=()
+    if [ "$TEST_BUILD" = 1 ] && [ "$s" = avalonos.spec ]; then
+        REPO_DEFINE=(--define "avalonos_repo_baseurl $TEST_REPO_BASEURL")
+    fi
+    rpmbuild -ba "$TOP/SPECS/$s" "${WITH[@]}" ${REPO_DEFINE[@]+"${REPO_DEFINE[@]}"} \
         --define "_topdir $TOP" \
         --define "use_source_date_epoch_as_buildtime 1" \
         --define "clamp_mtime_to_source_date_epoch 1" \

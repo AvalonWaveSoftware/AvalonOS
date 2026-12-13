@@ -26,7 +26,13 @@ desktop-file-utils rpmlint`.
 
 `AVALONOS_TEST_BUILD` (default `0`) selects a release build. `1` builds a QA
 test ISO instead; see "Test builds (QA only)" below. CI release jobs pin it
-to `0`.
+to `0`. TEST RPM builds use `http://10.0.2.2:18080/repo` by default
+(the VM kit's QEMU user-network host address). Override it with
+`AVALONOS_TEST_REPO_BASEURL` only for TEST builds: it must be HTTP on
+`10.0.2.2` or `127.0.0.1`, with an optional 1–5 digit port and a path
+containing only letters, digits, `/`, `_`, `.`, or `-`. Release builds refuse
+this variable even when it is empty. The current DNF configuration scanner
+requires HTTPS, so it refuses this HTTP test repository for guarded updates.
 
 Pipeline (`scripts/build-iso.sh`):
 

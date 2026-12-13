@@ -90,5 +90,66 @@ else
     echo "SKIP  dnf not installed (INI and gpg field checks still ran)"
 fi
 
+# Exercise the actual build-script validation before any staging or network access.
+awk '/^ROOT="/ { print "ROOT=\"$TEST_SOURCE_ROOT\""; next }
+     /^# Source0 carries only/ { print "exit 0"; exit } { print }' \
+    "$ROOT/scripts/build-rpms.sh" > "$T/validate-build.sh"
+export TEST_SOURCE_ROOT="$ROOT"
+for value in 'http://10.0.2.2:18080/repo' 'http://127.0.0.1/path' 'http://127.0.0.1:1/'; do
+    if AVALONOS_TEST_BUILD=1 AVALONOS_TEST_REPO_BASEURL="$value" bash "$T/validate-build.sh" "$T/top" "$T/repo" >/dev/null 2>&1; then
+        ok "test URL accepted"
+    else
+        nok "valid test URL rejected"
+    fi
+done
+if env -u AVALONOS_TEST_REPO_BASEURL AVALONOS_TEST_BUILD=1 bash "$T/validate-build.sh" "$T/top" "$T/repo" >/dev/null 2>&1; then
+    ok "default test URL accepted"
+else
+    nok "default test URL rejected"
+fi
+for value in '' 'https://10.0.2.2/repo' 'http://10.0.2.3/repo' 'http://127.0.0.1:123456/repo' 'http://127.0.0.1/repo?x=1' 'http://127.0.0.1/repo%20x'; do
+    if AVALONOS_TEST_BUILD=1 AVALONOS_TEST_REPO_BASEURL="$value" bash "$T/validate-build.sh" "$T/top" "$T/repo" >/dev/null 2>&1; then
+        nok "invalid test URL accepted"
+    else
+        ok "invalid test URL refused"
+    fi
+done
+for value in '' 'http://127.0.0.1/repo'; do
+    if AVALONOS_TEST_BUILD=0 AVALONOS_TEST_REPO_BASEURL="$value" bash "$T/validate-build.sh" "$T/top" "$T/repo" >/dev/null 2>&1; then
+        nok "release override accepted"
+    else
+        ok "release override refused"
+    fi
+done
+
+# Exercise the real staged-spec rewrite and rpmbuild argument selection without
+# building RPMs or contacting the network.
+mkdir -p "$T/top/SPECS"
+cp "$SPEC" "$T/top/SPECS/avalonos.spec"
+awk '/^# The spec.s unconditional global/ { copying=1 }
+     /^# SRPMs record/ { copying=0 } copying { print }' "$ROOT/scripts/build-rpms.sh" > "$T/stage.sh"
+awk '/^for s in "\$\{SPECS\[@\]\}"; do/ { block++; if (block == 2) copying=1 }
+     copying { print; if ($0 == "done") exit }' "$ROOT/scripts/build-rpms.sh" > "$T/build-loop.sh"
+if (
+    TOP="$T/top"; TEST_BUILD=1; TEST_REPO_BASEURL='http://10.0.2.2:18080/repo'
+    SPECS=(avalonos.spec other.spec); WITH=(--with testseed)
+    . "$T/stage.sh"
+    rpmbuild() { printf '%s\n' 'CALL' "$@" >> "$T/args"; }
+    . "$T/build-loop.sh"
+    ! grep -q '^%global avalonos_repo_baseurl ' "$TOP/SPECS/avalonos.spec"
+) && python3 - "$T/args" <<'PYTEST'
+from pathlib import Path
+import sys
+calls = Path(sys.argv[1]).read_text().split('CALL\n')[1:]
+assert len(calls) == 2
+assert '--define\navalonos_repo_baseurl http://10.0.2.2:18080/repo\n' in calls[0]
+assert 'avalonos_repo_baseurl' not in calls[1]
+PYTEST
+then
+    ok "test spec and rpmbuild URL definition"
+else
+    nok "test spec or rpmbuild URL definition"
+fi
+
 echo "avalonos-repo-test: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]
