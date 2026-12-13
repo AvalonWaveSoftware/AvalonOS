@@ -153,6 +153,7 @@ cd rust
 - Log failing automatic-update runner steps and bounded sanitized child
   output to the journal and standard error, and record the failing step in
   history and status.
+- Allow SELinux RPM scriptlet transitions during automatic updates.
 - Software Center opt-in automatic updates: Off, Security only, or All;
   polkit auth_admin authorization and no automatic reboots.
 - Accept validated dnf5 replacing rows in Software Center transaction previews.
