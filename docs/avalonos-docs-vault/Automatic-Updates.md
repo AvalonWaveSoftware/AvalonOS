@@ -84,3 +84,9 @@ If the boot-integrity login gate appears on the next boot, review the reported
 changes and use `hardening-recovery` (either the interactive tty1 recovery
 prompt or `sudo /usr/libexec/avalonos/hardening-recovery rebaseline`). See
 [[Boot-integrity-recovery]] for the full recovery procedure.
+
+The privileged helper checks both stock timer names directly. If the compatibility
+name is an alias, it accepts only a strictly validated target of
+`dnf5-automatic.timer`, which it also checks and disables directly. Unknown
+timer states and alias targets fail closed; helper failures are logged to the
+journal and standard error with a fixed step and reason.

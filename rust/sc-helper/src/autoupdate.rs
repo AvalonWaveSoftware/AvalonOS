@@ -78,6 +78,18 @@ fn replace(dir: &File, desired: Mode) -> Result<(), CoreError> {
 fn enabled(runner: &dyn Runner, unit: &'static str) -> Result<bool, CoreError> {
     let out = runner.run(core::SYSTEMCTL, &["is-enabled".into(), unit.into()], None, TIMEOUT)?;
     match (out.status.code(), out.stdout.as_slice()) {
+        (Some(0), b"alias\n") if unit == STOCK_COMPAT => {
+            let target = runner.run(core::SYSTEMCTL, &["show".into(), "-p".into(), "Id".into(), "--value".into(), unit.into()], None, TIMEOUT)
+                .map_err(|_| CoreError::Invalid("alias resolution failed"))?;
+            let bytes = target.stdout.as_slice();
+            if !target.status.success() || bytes.len() < 2 || bytes.len() > 257 || !bytes.ends_with(b"\n")
+                || !bytes[..bytes.len()-1].iter().all(|b| b.is_ascii_alphanumeric() || b"@._:-".contains(b))
+                || !bytes[..bytes.len()-1].ends_with(b".timer") || &bytes[..bytes.len()-1] != STOCK.as_bytes() {
+                return Err(CoreError::Invalid("alias resolution failed"));
+            }
+            // STOCK is checked directly in every STOCK_TIMERS traversal, regardless of order.
+            Ok(false)
+        },
         (Some(0), b"enabled\n") => Ok(true),
         (Some(1), b"disabled\n") => Ok(false),
         (Some(1), b"masked\n") | (Some(4), b"not-found\n") if STOCK_TIMERS.contains(&unit) => Ok(false),
@@ -109,77 +121,141 @@ fn last(root: &Path) -> Result<serde_json::Value, CoreError> {
     if data.len() > 65536 { return Err(CoreError::Invalid("status too large")); }
     serde_json::from_slice(&data).map_err(|_| CoreError::Invalid("invalid status"))
 }
-fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32) -> Result<serde_json::Value, CoreError> {
-    let dir = directory(root)?;
-    let previous = mode(&dir)?;
-    let old_timer = enabled(runner, TIMER)?;
+// Only fixed labels and validated Mode names enter this diagnostic.
+struct FailureContext { step: &'static str, from: &'static str, to: &'static str, rollback: &'static str }
+impl FailureContext {
+    fn new() -> Self { Self { step: "read-mode", from: "unknown", to: "unknown", rollback: "failed" } }
+    fn mark<T>(&mut self, step: &'static str, result: Result<T, CoreError>) -> Result<T, CoreError> {
+        self.step = step;
+        result.map_err(|e| { if matches!(e, CoreError::Invalid("alias resolution failed")) { self.step = "alias-resolve"; } e })
+    }
+}
+trait LogSink { fn log(&self, message: &str); }
+struct SystemLog;
+impl LogSink for SystemLog {
+    fn log(&self, message: &str) {
+        eprintln!("{message}");
+        // Native journal protocol over the local datagram socket; no shell or unsafe FFI.
+        if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
+            let entry = format!("SYSLOG_IDENTIFIER=sc-autoupdate\nPRIORITY=3\nMESSAGE={message}");
+            let _ = socket.send_to(entry.as_bytes(), "/run/systemd/journal/socket");
+        }
+    }
+}
+fn report(sink: &dyn LogSink, verb: &'static str, ctx: &FailureContext, reason: &'static str) {
+    sink.log(&format!("sc-autoupdate: {verb} failed step={} reason={reason} from={} to={} rollback={}", ctx.step, ctx.from, ctx.to, ctx.rollback));
+}
+/// Report failures before request dispatch without including untrusted input.
+pub fn entry_failure(step: &'static str, reason: &'static str) {
+    let ctx = FailureContext { step, ..FailureContext::new() };
+    report(&SystemLog, "autoupdate-set", &ctx, reason);
+}
+fn restore(dir: &File, runner: &dyn Runner, previous: Mode, old_timer: bool) -> bool {
+    let link_result = replace(dir, previous);
+    let timer_result = timer(runner, old_timer);
+    let verified = mode(dir).map(|m| m == previous).unwrap_or(false) && enabled(runner, TIMER).map(|e| e == old_timer).unwrap_or(false);
+    link_result.is_ok() && timer_result.is_ok() && verified
+}
+fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut FailureContext, sink: &dyn LogSink) -> Result<serde_json::Value, CoreError> {
+    ctx.to = desired.name();
+    let dir = ctx.mark("directory", directory(root))?;
+    let previous = ctx.mark("read-mode", mode(&dir))?;
+    ctx.from = previous.name();
+    let old_timer = ctx.mark("timer-state", enabled(runner, TIMER))?;
     let operation = (|| {
-        disable_stock(runner)?;
-        replace(&dir, desired)?;
-        timer(runner, desired != Mode::Off)?;
-        if mode(&dir)? != desired || enabled(runner, TIMER)? != (desired != Mode::Off) { return Err(CoreError::Invalid("verification failed")); }
+        ctx.mark("disable-stock", disable_stock(runner))?;
+        ctx.mark("replace-link", replace(&dir, desired))?;
+        ctx.mark("timer-enable", timer(runner, desired != Mode::Off))?;
+        let current = ctx.mark("verify", mode(&dir))?;
+        let active = ctx.mark("verify", enabled(runner, TIMER))?;
+        if current != desired || active != (desired != Mode::Off) { return Err(CoreError::Invalid("verification failed")); }
         Ok(())
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
-    let rollback = if operation.is_err() {
-        let link_result = replace(&dir, previous);
-        let timer_result = timer(runner, old_timer);
-        let verified = mode(&dir).map(|m| m == previous).unwrap_or(false) && enabled(runner, TIMER).map(|e| e == old_timer).unwrap_or(false);
-        link_result.is_ok() && timer_result.is_ok() && verified
-    } else { true };
-    let history = core::history_append(root, &serde_json::json!({"verb":"autoupdate-set","uid":uid,"from":previous.name(),"to":desired.name(),"result":result}));
-    if operation.is_err() { return Err(CoreError::Invalid(if rollback { "operation failed; previous state restored" } else { "operation failed; rollback failed" })); }
-    if history.is_err() {
-        let link_result = replace(&dir, previous);
-        let timer_result = timer(runner, old_timer);
-        let verified = mode(&dir).map(|m| m == previous).unwrap_or(false) && enabled(runner, TIMER).map(|e| e == old_timer).unwrap_or(false);
-        return Err(CoreError::Invalid(if link_result.is_ok() && timer_result.is_ok() && verified { "history failed; previous state restored" } else { "history failed; rollback failed" }));
+    let rollback = if operation.is_err() { restore(&dir, runner, previous, old_timer) } else { true };
+    ctx.rollback = if rollback { "restored" } else { "failed" };
+    if operation.is_err() {
+        report(sink, "autoupdate-set", ctx, "operation-failed");
+        if !rollback { ctx.step = "rollback"; report(sink, "autoupdate-set", ctx, "rollback-failed"); }
     }
+    let history = core::history_append(root, &serde_json::json!({"verb":"autoupdate-set","uid":uid,"from":previous.name(),"to":desired.name(),"result":result}));
+    if history.is_err() {
+        if operation.is_ok() { ctx.rollback = if restore(&dir, runner, previous, old_timer) { "restored" } else { "failed" }; }
+        ctx.step = "history";
+        report(sink, "autoupdate-set", ctx, "history-failed");
+        if ctx.rollback == "failed" { ctx.step = "rollback"; report(sink, "autoupdate-set", ctx, "rollback-failed"); }
+        return Err(CoreError::Invalid(if ctx.rollback == "restored" { "history failed; previous state restored" } else { "history failed; rollback failed" }));
+    }
+    if operation.is_err() { return Err(CoreError::Invalid(if rollback { "operation failed; previous state restored" } else { "operation failed; rollback failed" })); }
     Ok(serde_json::json!({"mode":desired.name()}))
 }
-fn reset(root: &Path, runner: &dyn Runner, uid: u32) -> Result<serde_json::Value, CoreError> {
-    let dir = directory(root)?;
-    let previous = match mode(&dir) {
-        Ok(m) => m.name(),
+fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext, sink: &dyn LogSink) -> Result<serde_json::Value, CoreError> {
+    ctx.to = "off";
+    let dir = ctx.mark("directory", directory(root))?;
+    let previous = match ctx.mark("read-mode", mode(&dir)) {
+        Ok(m) => { ctx.from = m.name(); m.name() },
         Err(CoreError::Invalid("tampered configuration")) => "tampered",
         Err(e) => return Err(e),
     };
     let operation = (|| -> Result<(), CoreError> {
-        replace(&dir, Mode::Off)?;
-        timer(runner, false)?;
-        disable_stock(runner)?;
-        if mode(&dir)? != Mode::Off || enabled(runner, TIMER)? || enabled(runner, STOCK)? || enabled(runner, STOCK_COMPAT)? { return Err(CoreError::Invalid("verification failed")); }
+        ctx.mark("replace-link", replace(&dir, Mode::Off))?;
+        ctx.mark("timer-enable", timer(runner, false))?;
+        ctx.mark("disable-stock", disable_stock(runner))?;
+        let current = ctx.mark("verify", mode(&dir))?;
+        let own = ctx.mark("verify", enabled(runner, TIMER))?;
+        let stock = ctx.mark("verify", enabled(runner, STOCK))?;
+        let compat = ctx.mark("verify", enabled(runner, STOCK_COMPAT))?;
+        if current != Mode::Off || own || stock || compat { return Err(CoreError::Invalid("verification failed")); }
         Ok(())
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
-    core::history_append(root, &serde_json::json!({"verb":"autoupdate-reset", "uid":uid, "from":previous, "to":"off", "result":result}))?;
+    if operation.is_err() { report(sink, "autoupdate-reset", ctx, "operation-failed"); }
+    if core::history_append(root, &serde_json::json!({"verb":"autoupdate-reset", "uid":uid, "from":previous, "to":"off", "result":result})).is_err() {
+        ctx.step = "history"; report(sink, "autoupdate-reset", ctx, "history-failed");
+        return Err(CoreError::HistoryFailed);
+    }
     operation?;
     Ok(serde_json::json!({"mode":"off"}))
 }
-fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32) -> Result<serde_json::Value, CoreError> {
+fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32, ctx: &mut FailureContext, sink: &dyn LogSink) -> Result<serde_json::Value, CoreError> {
     match verb {
         "autoupdate-state" => {
             let _: Empty = serde_json::from_value(request)?;
-            let current = mode(&directory(root)?)?;
-            Ok(serde_json::json!({"mode":current.name(), "timer_enabled":enabled(runner, TIMER)?, "stock_timer_enabled":enabled(runner, STOCK)? | enabled(runner, STOCK_COMPAT)?, "last":last(root)?}))
+            let dir = ctx.mark("directory", directory(root))?;
+            let current = ctx.mark("read-mode", mode(&dir))?; ctx.from = current.name(); ctx.to = current.name();
+            let own = ctx.mark("timer-state", enabled(runner, TIMER))?;
+            let stock = ctx.mark("timer-state", enabled(runner, STOCK))?;
+            let compat = ctx.mark("timer-state", enabled(runner, STOCK_COMPAT))?;
+            let last = ctx.mark("read-mode", last(root))?;
+            Ok(serde_json::json!({"mode":current.name(), "timer_enabled":own, "stock_timer_enabled":stock | compat, "last":last}))
         },
         "autoupdate-set" => {
             let req: Set = serde_json::from_value(request)?;
             let desired = match req.mode.as_str() { "off" => Mode::Off, "security" => Mode::Security, "all" => Mode::All, _ => return Err(CoreError::Invalid("invalid mode")) };
-            change(root, runner, desired, uid)
+            change(root, runner, desired, uid, ctx, sink)
         },
-        "autoupdate-reset" => { let _: Empty = serde_json::from_value(request)?; reset(root, runner, uid) },
+        "autoupdate-reset" => { let _: Empty = serde_json::from_value(request)?; reset(root, runner, uid, ctx, sink) },
         _ => Err(CoreError::Invalid("invalid verb")),
     }
 }
-pub fn dispatch(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32) -> (i32, serde_json::Value) {
-    match perform(root, runner, verb, request, uid) {
+fn dispatch_with_sink(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32, sink: &dyn LogSink) -> (i32, serde_json::Value) {
+    let mut ctx = FailureContext::new();
+    let result = perform(root, runner, verb, request, uid, &mut ctx, sink);
+    // Operation and history failures have already been recorded with their rollback outcome.
+    if result.is_err() && !matches!(&result, Err(CoreError::Invalid("operation failed; previous state restored" | "operation failed; rollback failed" | "history failed; previous state restored" | "history failed; rollback failed")) | Err(CoreError::HistoryFailed)) {
+        let label = match verb { "autoupdate-state" => "autoupdate-state", "autoupdate-reset" => "autoupdate-reset", _ => "autoupdate-set" };
+        report(sink, label, &ctx, "operation-failed");
+    }
+    match result {
         Ok(detail) => (core::EXIT_OK, detail),
         Err(CoreError::Json(_) | CoreError::Invalid("invalid mode") | CoreError::Invalid("invalid verb")) => (core::EXIT_INVALID, serde_json::json!({"message":"Invalid request"})),
         Err(CoreError::HistoryFailed) => (core::EXIT_FAIL, serde_json::json!({"code":"history-failed","message":"Operation completed but history could not be saved"})),
         Err(CoreError::Invalid(message)) => (core::EXIT_FAIL, serde_json::json!({"message":message})),
         Err(_) => (core::EXIT_FAIL, serde_json::json!({"message":"Operation failed"})),
     }
+}
+pub fn dispatch(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32) -> (i32, serde_json::Value) {
+    dispatch_with_sink(root, runner, verb, request, uid, &SystemLog)
 }
 
 #[cfg(test)]
@@ -211,6 +287,66 @@ mod tests {
     }
     fn set(root: &Path, fake: &Fake, value: &str) -> (i32, serde_json::Value) {
         dispatch(root, fake, "autoupdate-set", serde_json::json!({"mode":value}), 1000)
+    }
+    struct Alias { target: Vec<u8>, status: i32, unit: &'static str }
+    impl Runner for Alias {
+        fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+            assert_eq!(program, core::SYSTEMCTL); assert_eq!(timeout, TIMEOUT);
+            if args[0] == "is-enabled" {
+                assert_eq!(args[1], self.unit);
+                Ok(Output { status: ExitStatus::from_raw(0), stdout: b"alias\n".to_vec(), stderr: vec![] })
+            } else {
+                assert_eq!(args, &["show", "-p", "Id", "--value", self.unit]);
+                Ok(Output { status: ExitStatus::from_raw(self.status << 8), stdout: self.target.clone(), stderr: vec![] })
+            }
+        }
+    }
+    #[test] fn alias_target_is_strictly_checked() {
+        let fixture = |target: Vec<u8>, status| Alias { target, status, unit: STOCK_COMPAT };
+        assert!(!enabled(&fixture(b"dnf5-automatic.timer\n".to_vec(), 0), STOCK_COMPAT).unwrap());
+        for target in [b"other.timer\n".to_vec(), b"dnf5-automatic.timer\nextra\n".to_vec(), b"dnf5-automatic.timer".to_vec(), b"dnf5-automatic.timer\0\n".to_vec(), vec![b'a'; 258], vec![0xff, b'\n']] {
+            assert!(enabled(&fixture(target, 0), STOCK_COMPAT).is_err());
+        }
+        assert!(enabled(&fixture(b"dnf5-automatic.timer\n".to_vec(), 1), STOCK_COMPAT).is_err());
+        let recursive = Alias { target: b"dnf5-automatic.timer\n".to_vec(), status: 0, unit: STOCK };
+        assert!(enabled(&recursive, STOCK).is_err());
+        let own = Alias { target: b"dnf5-automatic.timer\n".to_vec(), status: 0, unit: TIMER };
+        assert!(enabled(&own, TIMER).is_err());
+        struct Timeout;
+        impl Runner for Timeout {
+            fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                if args[0] == "show" { return Err(CoreError::Invalid("timeout")); }
+                Ok(Output { status: ExitStatus::from_raw(0), stdout: b"alias\n".to_vec(), stderr: vec![] })
+            }
+        }
+        assert!(enabled(&Timeout, STOCK_COMPAT).is_err());
+    }
+    #[test] fn disable_stock_checks_target_and_does_not_disable_alias() {
+        struct StockAlias { target_enabled: Cell<bool>, target_checks: Cell<u32> }
+        impl Runner for StockAlias {
+            fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                let (code, output): (i32, &[u8]) = match args[0].as_str() {
+                    "is-enabled" if args[1] == STOCK => { self.target_checks.set(self.target_checks.get() + 1); if self.target_enabled.get() { (0, b"enabled\n") } else { (1, b"disabled\n") } },
+                    "is-enabled" if args[1] == STOCK_COMPAT => (0, b"alias\n"),
+                    "show" => (0, b"dnf5-automatic.timer\n"),
+                    "disable" if args[2] == STOCK => { self.target_enabled.set(false); (0, b"") },
+                    _ => return Err(CoreError::Invalid("unexpected command")),
+                };
+                Ok(Output { status: ExitStatus::from_raw(code << 8), stdout: output.to_vec(), stderr: vec![] })
+            }
+        }
+        let fake = StockAlias { target_enabled: Cell::new(true), target_checks: Cell::new(0) };
+        assert!(disable_stock(&fake).is_ok());
+        assert!(!fake.target_enabled.get()); assert_eq!(fake.target_checks.get(), 2);
+    }
+    #[test] fn failure_log_contains_step_and_rollback() {
+        use std::cell::RefCell;
+        struct Capture(RefCell<Vec<String>>);
+        impl LogSink for Capture { fn log(&self, message: &str) { self.0.borrow_mut().push(message.to_string()); } }
+        let root = root(); let fake = Fake::new(); let sink = Capture(RefCell::new(Vec::new()));
+        fake.fail_next.set(true);
+        assert_eq!(dispatch_with_sink(root.path(), &fake, "autoupdate-set", serde_json::json!({"mode":"security"}), 1, &sink).0, core::EXIT_FAIL);
+        assert!(sink.0.borrow().iter().any(|m| m.contains("step=timer-enable") && m.contains("from=off to=security rollback=restored")));
     }
     #[test] fn stock_timer_masked_or_missing_is_disabled() {
         struct Stock(i32, &'static [u8]);
