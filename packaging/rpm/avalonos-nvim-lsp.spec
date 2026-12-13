@@ -16,8 +16,8 @@
 %global lspdir            %{_libexecdir}/avalonos/lsp
 
 Name:           avalonos-nvim-lsp
-Version:        0.1.0
-Release:        2%{?dist}
+Version:        0.4.5
+Release:        1%{?dist}
 Summary:        Pinned language servers (lua-language-server, marksman) for AvalonOS Neovim
 License:        MIT
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS

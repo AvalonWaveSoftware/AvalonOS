@@ -45,11 +45,11 @@ root = pathlib.Path(sys.argv[1])
 strict = sys.argv[2] == "1"
 
 SIBLING_FILES = [
-    "packaging/sc-helper/autoupdate/security.conf",
-    "packaging/sc-helper/autoupdate/all.conf",
-    "packaging/sc-helper/autoupdate/50-avalonos.conf",
-    "packaging/sc-helper/systemd/avalonos-autoupdate.service",
-    "packaging/sc-helper/systemd/avalonos-autoupdate.timer",
+    "rust/sc-helper/data/autoupdate/security.conf",
+    "rust/sc-helper/data/autoupdate/all.conf",
+    "rust/sc-helper/data/autoupdate/50-avalonos.conf",
+    "rust/sc-helper/data/systemd/avalonos-autoupdate.service",
+    "rust/sc-helper/data/systemd/avalonos-autoupdate.timer",
     "rust/sc-helper/src/bin/sc-autoupdate.rs",
     "rust/sc-helper/src/bin/autoupdate-run.rs",
 ]
@@ -202,9 +202,9 @@ for rel in SIBLING_FILES:
 
 # Scan configs
 for rel, exp in (
-    ("packaging/sc-helper/autoupdate/security.conf", {"upgrade_type": "security", "reboot": "never"}),
-    ("packaging/sc-helper/autoupdate/all.conf", {"upgrade_type": "default", "reboot": "never"}),
-    ("packaging/sc-helper/autoupdate/50-avalonos.conf", {"reboot": "never", "emit_via": "stdio"}),
+    ("rust/sc-helper/data/autoupdate/security.conf", {"upgrade_type": "security", "reboot": "never"}),
+    ("rust/sc-helper/data/autoupdate/all.conf", {"upgrade_type": "default", "reboot": "never"}),
+    ("rust/sc-helper/data/autoupdate/50-avalonos.conf", {"reboot": "never", "emit_via": "stdio"}),
 ):
     p = root / rel
     if p.is_file():
@@ -214,8 +214,8 @@ for rel, exp in (
 
 # Scan units
 for rel in (
-    "packaging/sc-helper/systemd/avalonos-autoupdate.service",
-    "packaging/sc-helper/systemd/avalonos-autoupdate.timer",
+    "rust/sc-helper/data/systemd/avalonos-autoupdate.service",
+    "rust/sc-helper/data/systemd/avalonos-autoupdate.timer",
     "overlay/usr/lib/systemd/user/avalonos-update-center-notify.path",
     "overlay/usr/lib/systemd/user/avalonos-update-center-notify.service",
 ):
@@ -345,14 +345,14 @@ trap 'rm -rf "$tmp"' EXIT
 make_good_tree() {
     local dst="$1"
     mkdir -p \
-        "$dst/packaging/sc-helper/autoupdate" \
-        "$dst/packaging/sc-helper/systemd" \
+        "$dst/rust/sc-helper/data/autoupdate" \
+        "$dst/rust/sc-helper/data/systemd" \
         "$dst/rust/sc-helper/src/bin" \
         "$dst/overlay/usr/lib/systemd/user" \
         "$dst/overlay/usr/libexec/avalonos" \
         "$dst/packaging/rpm"
 
-    cat > "$dst/packaging/sc-helper/autoupdate/security.conf" <<'EOF'
+    cat > "$dst/rust/sc-helper/data/autoupdate/security.conf" <<'EOF'
 [commands]
 apply_updates = yes
 download_updates = yes
@@ -366,7 +366,7 @@ emit_via = stdio
 emit_no_updates = yes
 EOF
 
-    cat > "$dst/packaging/sc-helper/autoupdate/all.conf" <<'EOF'
+    cat > "$dst/rust/sc-helper/data/autoupdate/all.conf" <<'EOF'
 [commands]
 apply_updates = yes
 download_updates = yes
@@ -380,7 +380,7 @@ emit_via = stdio
 emit_no_updates = yes
 EOF
 
-    cat > "$dst/packaging/sc-helper/autoupdate/50-avalonos.conf" <<'EOF'
+    cat > "$dst/rust/sc-helper/data/autoupdate/50-avalonos.conf" <<'EOF'
 [commands]
 reboot = never
 
@@ -388,7 +388,7 @@ reboot = never
 emit_via = stdio
 EOF
 
-    cat > "$dst/packaging/sc-helper/systemd/avalonos-autoupdate.service" <<'EOF'
+    cat > "$dst/rust/sc-helper/data/systemd/avalonos-autoupdate.service" <<'EOF'
 [Unit]
 Description=AvalonOS automatic updates
 
@@ -399,7 +399,7 @@ SyslogIdentifier=avalonos-autoupdate
 Nice=19
 EOF
 
-    cat > "$dst/packaging/sc-helper/systemd/avalonos-autoupdate.timer" <<'EOF'
+    cat > "$dst/rust/sc-helper/data/systemd/avalonos-autoupdate.timer" <<'EOF'
 [Unit]
 Description=AvalonOS automatic update timer
 
@@ -461,17 +461,17 @@ make_good_tree "$tmp/good"
 run_check "$tmp/good" 1 >/dev/null
 echo "ok    self-test valid fixture accepted"
 
-expect_bad_fixture "reboot-when-changed" bash -c 'sed -i.bak "s/reboot = never/reboot = when-changed/" "$1/packaging/sc-helper/autoupdate/security.conf"' _
-expect_bad_fixture "security-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = security/upgrade_type = default/" "$1/packaging/sc-helper/autoupdate/security.conf"' _
-expect_bad_fixture "all-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = default/upgrade_type = security/" "$1/packaging/sc-helper/autoupdate/all.conf"' _
-expect_bad_fixture "reboot-command-in-conf" bash -c 'printf "reboot_command = /sbin/reboot\n" >> "$1/packaging/sc-helper/autoupdate/50-avalonos.conf"' _
-expect_bad_fixture "unit-success-action" bash -c 'printf "SuccessAction=reboot\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
-expect_bad_fixture "unit-failure-action" bash -c 'printf "FailureAction=poweroff\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
-expect_bad_fixture "unit-on-failure" bash -c 'printf "OnFailure=reboot.target\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
-expect_bad_fixture "unit-on-success" bash -c 'printf "OnSuccess=reboot.target\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
-expect_bad_fixture "unit-exec-start-post" bash -c 'printf "ExecStartPost=/usr/sbin/reboot\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
-expect_bad_fixture "unit-start-limit-action" bash -c 'printf "StartLimitAction=reboot\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
-expect_bad_fixture "timer-job-timeout-action" bash -c 'printf "JobTimeoutAction=poweroff\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.timer"' _
+expect_bad_fixture "reboot-when-changed" bash -c 'sed -i.bak "s/reboot = never/reboot = when-changed/" "$1/rust/sc-helper/data/autoupdate/security.conf"' _
+expect_bad_fixture "security-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = security/upgrade_type = default/" "$1/rust/sc-helper/data/autoupdate/security.conf"' _
+expect_bad_fixture "all-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = default/upgrade_type = security/" "$1/rust/sc-helper/data/autoupdate/all.conf"' _
+expect_bad_fixture "reboot-command-in-conf" bash -c 'printf "reboot_command = /sbin/reboot\n" >> "$1/rust/sc-helper/data/autoupdate/50-avalonos.conf"' _
+expect_bad_fixture "unit-success-action" bash -c 'printf "SuccessAction=reboot\n" >> "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _
+expect_bad_fixture "unit-failure-action" bash -c 'printf "FailureAction=poweroff\n" >> "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _
+expect_bad_fixture "unit-on-failure" bash -c 'printf "OnFailure=reboot.target\n" >> "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _
+expect_bad_fixture "unit-on-success" bash -c 'printf "OnSuccess=reboot.target\n" >> "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _
+expect_bad_fixture "unit-exec-start-post" bash -c 'printf "ExecStartPost=/usr/sbin/reboot\n" >> "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _
+expect_bad_fixture "unit-start-limit-action" bash -c 'printf "StartLimitAction=reboot\n" >> "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _
+expect_bad_fixture "timer-job-timeout-action" bash -c 'printf "JobTimeoutAction=poweroff\n" >> "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.timer"' _
 expect_bad_fixture "spec-percent-config" bash -c 'sed -i.bak "s|%{_datadir}/avalonos/autoupdate/security.conf|%config %{_datadir}/avalonos/autoupdate/security.conf|" "$1/packaging/rpm/avalonos-rs.spec"' _
 expect_bad_fixture "spec-post-systemctl-reboot" bash -c 'sed -i.bak "s|%systemd_post avalonos-autoupdate.timer|%systemd_post avalonos-autoupdate.timer\nsystemctl reboot|" "$1/packaging/rpm/avalonos-rs.spec"' _
 expect_bad_fixture "spec-postun-with-restart" bash -c 'sed -i.bak "s|%systemd_postun avalonos-autoupdate.timer|%systemd_postun_with_restart avalonos-autoupdate.timer|" "$1/packaging/rpm/avalonos-rs.spec"' _

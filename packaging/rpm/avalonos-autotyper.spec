@@ -1,5 +1,5 @@
 Name:           avalonos-autotyper
-Version:        0.4.0
+Version:        0.4.5
 Release:        1%{?dist}
 Summary:        AvalonOS clipboard auto typer
 License:        Apache-2.0 AND (MIT OR Apache-2.0) AND (Apache-2.0 OR MIT)

@@ -1,11 +1,11 @@
 # Fedora 44 rust/cargo 1.100.0; use the packaged registry, never a vendor tree.
 Name:           avalonos-rs
-Version:        0.4.0
+Version:        0.4.5
 Release:        1%{?dist}
 Summary:        AvalonOS Rust desktop and first-boot programs
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
 License:        Apache-2.0 AND MIT AND (Apache-2.0 WITH LLVM-exception) AND BSL-1.0 AND Unicode-3.0 AND Unicode-DFS-2016 AND (MIT OR Unlicense) AND Zlib
-Source0:        avalonos-rs-0.4.0.tar.gz
+Source0:        avalonos-rs-%{version}.tar.gz
 # The product and its Fedora build are currently targeted at x86_64.
 ExclusiveArch:  x86_64
 # Reproducible binaries (QA I-1): rustc puts the absolute build directory into
@@ -78,11 +78,11 @@ for bin in sc-apps sc-docs sc-update-all sc-autoupdate autoupdate-run sc-source 
     boot-baseline hardening-verify hardening-recovery avalonos-polkit-agent avalonos-polkit-prompt; do
     install -Dpm 0755 "rust/target/rpm/$bin" "%{buildroot}%{_libexecdir}/avalonos/$bin"
 done
-install -Dpm 0644 packaging/sc-helper/systemd/avalonos-autoupdate.service %{buildroot}%{_unitdir}/avalonos-autoupdate.service
-install -Dpm 0644 packaging/sc-helper/systemd/avalonos-autoupdate.timer %{buildroot}%{_unitdir}/avalonos-autoupdate.timer
-install -Dpm 0644 packaging/sc-helper/autoupdate/security.conf %{buildroot}%{_datadir}/avalonos/autoupdate/security.conf
-install -Dpm 0644 packaging/sc-helper/autoupdate/all.conf %{buildroot}%{_datadir}/avalonos/autoupdate/all.conf
-install -Dpm 0644 packaging/sc-helper/autoupdate/50-avalonos.conf %{buildroot}%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.service %{buildroot}%{_unitdir}/avalonos-autoupdate.service
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.timer %{buildroot}%{_unitdir}/avalonos-autoupdate.timer
+install -Dpm 0644 rust/sc-helper/data/autoupdate/security.conf %{buildroot}%{_datadir}/avalonos/autoupdate/security.conf
+install -Dpm 0644 rust/sc-helper/data/autoupdate/all.conf %{buildroot}%{_datadir}/avalonos/autoupdate/all.conf
+install -Dpm 0644 rust/sc-helper/data/autoupdate/50-avalonos.conf %{buildroot}%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
 install -d %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d
 : > %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
 install -d %{buildroot}%{_presetdir}

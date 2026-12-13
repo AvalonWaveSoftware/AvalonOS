@@ -1,6 +1,6 @@
 Name:           avalonos-scap-l2
-Version:        0.1.0
-Release:        3%{?dist}
+Version:        0.4.5
+Release:        1%{?dist}
 Summary:        AvalonOS Workstation Level 2 SCAP content
 
 License:        Apache-2.0 AND BSD-3-Clause

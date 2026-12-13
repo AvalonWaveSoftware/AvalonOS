@@ -15,8 +15,8 @@ const ALL: &str = "/usr/share/avalonos/autoupdate/all.conf";
 const LIMIT: u64 = 65536;
 const SHORT: Duration = Duration::from_secs(120);
 const LONG: Duration = Duration::from_secs(7200);
-const SECURITY_TEXT: &str = include_str!("../../../packaging/sc-helper/autoupdate/security.conf");
-const ALL_TEXT: &str = include_str!("../../../packaging/sc-helper/autoupdate/all.conf");
+const SECURITY_TEXT: &str = include_str!("../data/autoupdate/security.conf");
+const ALL_TEXT: &str = include_str!("../data/autoupdate/all.conf");
 
 fn owner(root: &Path) -> u32 { if root == Path::new("/") { 0 } else { nix::unistd::geteuid().as_raw() } }
 fn dir(path: &Path, uid: u32) -> Result<File, CoreError> {

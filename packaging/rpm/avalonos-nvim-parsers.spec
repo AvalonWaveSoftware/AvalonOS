@@ -17,8 +17,8 @@
 %global commit_vimdoc     23daa416c1ff5d15f59a1aa648f031d6e3ee15c5
 
 Name:           avalonos-nvim-parsers
-Version:        0.1.0
-Release:        4%{?dist}
+Version:        0.4.5
+Release:        1%{?dist}
 Summary:        Tree-sitter parsers for the AvalonOS Neovim setup
 # bash, c, cpp, json, lua, markdown, markdown_inline, python, vim: MIT;
 # query, vimdoc: Apache-2.0
