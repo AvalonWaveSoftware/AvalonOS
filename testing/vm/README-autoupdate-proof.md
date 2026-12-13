@@ -95,6 +95,12 @@ Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `
 4. **`prep_all` (manual setup, not part of the automatic proof)**: With `6.19.10-300.fc44` still installed, sets it as the default kernel with `grubby`, manually reboots, confirms `6.19.10-300.fc44` is running, removes `kernel*-7.3.8-200.fc44*`, verifies `boot-baseline verify` rc `0`, and powers off.
 5. **`mode_all` + `post_reboot_all`**: Repeats step 3 with `{"mode":"all"}` (proving `security -> all` also requires polkit admin authentication, saving `pkexec-prompt-all.png`, `evidence-autoupdate-all.txt`, `evidence-post-all.txt`, and `greeter-post-all.png`).
 
+## Script delivery and diagnostics
+
+Before each VM boot, the host formats the AOSPROOF ext4 image and uses `debugfs` to put the TLS setup, both PREP variants, PREP removal, both mode scripts, and collection script on it. The TLS script includes the public TEST CA. VT2 receives only the login, authentication, mount, and short script invocation commands; the guest mounts by label with synchronous writes. TLS setup produces `TLS.txt` on the proof disk. Each script writes a `*.started` marker and an `EXIT` trap records a `*.done` marker with its exit code; the existing structured evidence is checked separately. The explicit PREP reboot, PREP poweroff, and post-update manual reboot are sent by the driver after successful checks.
+
+The driver captures numbered `screen-<tag>-<n>.png` images after login and script invocation, at five-minute intervals during script waits, and on timeouts or detected failures while the VM is available. A missing STARTED marker fails with `guest script never started` after at most 300 seconds. A missing completion marker, malformed marker, or nonzero script exit also fails the step. Inspect the corresponding serial log and latest screen to distinguish login, mount, authentication, and script failures. A VM that exits before a screenshot can be captured may have no final screenshot.
+
 ## Output Artifacts (`--out`)
 
 - `tls/ca.pem`: Public TEST CA certificate used by the proof VM.
@@ -103,5 +109,6 @@ Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `
 - `evidence-fresh.txt`, `evidence-prep-*.txt`, `evidence-autoupdate-{security,all}.txt`, `evidence-post-{security,all}.txt`: Structured guest output plus per-check `PASS`/`FAIL` summary.
 - `greeter-fresh.png`, `greeter-post-security.png`, `greeter-post-all.png`: VT1 greeter screenshots.
 - `pkexec-prompt-security.png`, `pkexec-prompt-all.png`: VT2 screenshots of the polkit `pkttyagent` admin authentication prompt prior to password entry.
+- `screen-<tag>-<n>.png`: Numbered VT diagnostics during script steps.
 - `serial-*.log`, `qemu-*.out`: Serial and QEMU diagnostic logs per boot stage.
 - `*.qcow2`: Deleted automatically at the end of the run unless `--keep-disks` is passed.

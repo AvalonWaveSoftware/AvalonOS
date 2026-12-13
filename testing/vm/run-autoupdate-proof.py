@@ -347,22 +347,6 @@ def make_tls_server(repo_dir: str, out: str) -> LocalRepoServer:
             os.umask(old_umask)
 
 
-def setup_guest_tls(vm: "VM", out: str) -> None:
-    with open(os.path.join(out, "tls", "ca.pem"), encoding="ascii") as fh:
-        pem = fh.read(16385)
-    if len(pem) > 16384 or not re.fullmatch(r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n", pem):
-        raise ValueError("invalid generated CA certificate")
-    script = ("cat > /tmp/avalonos-vmproof-ca.pem <<'EOFCA'\n" + pem + "EOFCA\n"
-              "rc=0\n"
-              "sudo cp /tmp/avalonos-vmproof-ca.pem /etc/pki/ca-trust/source/anchors/avalonos-vmproof-test-ca.pem && sudo update-ca-trust || rc=$?\n"
-              "if [ $rc -eq 0 ]; then echo '10.0.2.100 avalonwavesoftware.github.io' | sudo tee -a /etc/hosts >/dev/null || rc=$?; fi\n"
-              "echo TEST-ONLY VM CA and hosts changes > /tmp/avalonos-vmproof-tls-result\n"
-              "echo setup_rc=$rc >> /tmp/avalonos-vmproof-tls-result\n"
-              "if [ $rc -eq 0 ]; then curl --noproxy '*' -fsS https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/repodata/repomd.xml -o /dev/null; echo curl_rc=$? >> /tmp/avalonos-vmproof-tls-result; else echo curl_rc=99 >> /tmp/avalonos-vmproof-tls-result; fi\n")
-    send_script(vm, "/tmp/avalonos-vmproof-tls.sh", script)
-    vm.line("bash /tmp/avalonos-vmproof-tls.sh")
-
-
 class VM:
     """Headless UEFI KVM virtual machine driven via QMP."""
 
@@ -555,55 +539,112 @@ class VM:
         self.line(secret_text, secret=True)
 
 
-def make_proof(path: str) -> None:
-    """Create a fresh 64 MiB ext4 scratch disk labeled AOSPROOF (ERR33-C)."""
+def make_proof(path: str, out: str) -> None:
+    """Create and populate the unmounted ext4 proof image before QEMU starts."""
     if os.path.exists(path):
         os.unlink(path)
     with open(path, "wb") as fh:
         fh.truncate(64 * 1024 * 1024)
     run_cmd([MKE2FS, "-q", "-t", "ext4", "-L", "AOSPROOF", path], check=True)
+    with open(os.path.join(out, "tls", "ca.pem"), encoding="ascii") as fh:
+        pem = fh.read(16385)
+    if len(pem) > 16384 or not re.fullmatch(r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n", pem):
+        raise ValueError("invalid generated CA certificate")
+    scripts = {
+        "tls.sh": guest_tls_script(pem),
+        "prep-a-install.sh": wrap_guest_script(GUEST_PREP_SET_619_INSTALL, "PREP_A"),
+        "prep-a-existing.sh": wrap_guest_script(GUEST_PREP_SET_619_EXISTING, "PREP_A"),
+        "prep-b.sh": wrap_guest_script(GUEST_PREP_REMOVE_738, "PREP_B"),
+        "collect.sh": wrap_guest_script(GUEST_COLLECT, "COLLECT"),
+        "mode-security.sh": wrap_guest_script(build_guest_mode_script("security"), "AUTOUPDATE"),
+        "mode-all.sh": wrap_guest_script(build_guest_mode_script("all"), "AUTOUPDATE"),
+    }
+    with tempfile.TemporaryDirectory(prefix="vmproof-") as tmp:
+        for name, body in scripts.items():
+            source = os.path.join(tmp, name)
+            with open(source, "w", encoding="ascii") as fh:
+                fh.write(body)
+            # The debugfs command language does not safely quote arbitrary paths.
+            if not re.fullmatch(r"[A-Za-z0-9_./-]+", source):
+                raise ValueError("unsafe temporary path for debugfs")
+            proc = run_cmd([DEBUGFS, "-w", "-R", "write %s /%s" % (source, name), path],
+                           capture_output=True, text=True, check=True)
+            if not re.fullmatch(r"Allocated inode: [0-9]+\n", proc.stdout) or not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr):
+                raise RuntimeError("debugfs failed to write proof script")
 
 
 def read_proof(path: str, name: str) -> str | None:
-    """Read a named file from the AOSPROOF ext4 image via debugfs (STR02-C, ERR33-C)."""
+    """Read only a size-checked regular file from the proof image."""
     if not PROOF_NAME_RE.fullmatch(name):
-        raise ValueError("invalid proof disk filename: %r" % (name,))
-    proc = run_cmd([DEBUGFS, "-R", "cat /%s" % name, path], capture_output=True, text=True)
-    if proc.returncode != 0 or "File not found" in proc.stderr:
+        raise ValueError("invalid proof disk filename")
+    stat = run_cmd([DEBUGFS, "-R", "stat /%s" % name, path], capture_output=True, text=True, check=True)
+    if "File not found by ext2_lookup" in stat.stderr:
         return None
-    if len(proc.stdout.encode("utf-8", errors="replace")) > MAX_EVIDENCE_BYTES:
-        raise ValueError("proof file %s exceeded size limit" % name)
+    match = re.search(r"Type: regular.*?Size: ([0-9]+)", stat.stdout, re.S)
+    if not match or int(match.group(1)) > MAX_EVIDENCE_BYTES:
+        raise ValueError("invalid or oversized proof file %s" % name)
+    proc = run_cmd([DEBUGFS, "-R", "cat /%s" % name, path], capture_output=True, text=True, check=True)
+    if not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr):
+        raise RuntimeError("debugfs failed to read proof file")
+    if len(proc.stdout.encode("utf-8")) > MAX_EVIDENCE_BYTES:
+        raise ValueError("proof file exceeded size limit")
     return proc.stdout
 
 
+def screen(vm: VM) -> None:
+    """Save numbered diagnostics without masking an existing failure."""
+    vm.screen_number = getattr(vm, "screen_number", 0) + 1
+    try:
+        if vm.alive() and not vm.shot(os.path.join(vm.out, "screen-%s-%d.png" % (vm.tag, vm.screen_number))):
+            log("screenshot failed for %s" % vm.tag)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log("screenshot failed for %s: %s" % (vm.tag, type(exc).__name__))
+
+
 def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]:
-    """Poll the proof disk for marker while verifying the VM stays alive."""
+    if not re.fullmatch(r"[A-Z_]+\.done", marker):
+        raise ValueError("invalid marker")
+    started = marker[:-5] + ".started"
+    start_deadline = time.monotonic() + 300
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if read_proof(proof, marker) is not None:
+    next_shot = time.monotonic() + 300
+    seen = False
+    while True:
+        now = time.monotonic()
+        if not seen:
+            seen = read_proof(proof, started) == "STARTED\n"
+        done = read_proof(proof, marker)
+        if done is not None:
+            if not seen or not re.fullmatch(r"rc=[0-9]{1,3}\n", done):
+                screen(vm)
+                return False, "invalid script markers"
+            if done != "rc=0\n":
+                screen(vm)
+                return False, "guest script failed (" + done.strip() + ")"
             return True, ""
         if not vm.alive():
-            # Check once more in case the guest wrote marker right before exiting.
-            if read_proof(proof, marker) is not None:
-                return True, ""
-            return False, "VM exited unexpectedly before writing %s (rc=%s)" % (marker, vm.p.returncode if vm.p else "?")
-        time.sleep(10)
-    return False, "timed out after %ds waiting for %s" % (timeout, marker)
+            screen(vm)
+            return False, "VM exited unexpectedly before writing %s" % marker
+        if not seen and now >= start_deadline:
+            screen(vm)
+            return False, "guest script never started"
+        if now >= deadline:
+            screen(vm)
+            return False, "timed out after %ds waiting for %s" % (timeout, marker)
+        if now >= next_shot:
+            screen(vm)
+            next_shot = now + 300
+        time.sleep(5)
 
 
-def send_script(vm: VM, path: str, body: str) -> None:
-    """Write an ASCII shell script into the guest via heredoc (STR02-C)."""
-    if not ABS_PATH_RE.fullmatch(path):
-        raise ValueError("invalid guest script path: %r" % (path,))
-    lines = body.strip().splitlines()
-    for idx, ln in enumerate(lines, 1):
-        if ln == "EOFS":
-            raise ValueError("guest script line %d collides with heredoc delimiter" % idx)
-        validate_typeable(ln, "guest script %s line %d" % (path, idx), is_secret=False)
-    vm.line("cat > %s <<'EOFS'" % path)
-    for ln in lines:
-        vm.line(ln)
-    vm.line("EOFS")
+def run_guest(vm: VM, proof: str, script: str, marker: str, timeout: int) -> tuple[bool, str]:
+    if not re.fullmatch(r"[a-z0-9-]+\.sh", script):
+        raise ValueError("invalid guest script name")
+    vm.line("sudo mkdir -p /mnt/aosproof")
+    vm.line("sudo mount -o sync -L AOSPROOF /mnt/aosproof 2>/dev/null || sudo mount -o sync /dev/disk/by-label/AOSPROOF /mnt/aosproof")
+    vm.line("sudo bash /mnt/aosproof/%s" % script)
+    screen(vm)
+    return wait_done(vm, proof, marker, timeout)
 
 
 def firstboot_tui(vm: VM, user: str, pw: str, tz: bool = True) -> None:
@@ -976,6 +1017,39 @@ def build_guest_mode_script(mode: str) -> str:
     ) % (mode, mode, mode, mode, AUTOUPDATE_LINK, AUTOUPDATE_STATUS_PATH, SC_HISTORY_PATH)
 
 
+def wrap_guest_script(body: str, marker: str) -> str:
+    """Add durable lifecycle markers to the existing evidence-producing body."""
+    if marker not in {"COLLECT", "PREP_A", "PREP_B", "AUTOUPDATE", "TLS"}:
+        raise ValueError("invalid script marker")
+    lines = body.strip().splitlines()
+    lines = [line for line in lines if not (line.startswith("export PATH=") or
+             line.startswith("export LC_ALL=") or line.startswith("P=/mnt/aosproof;") or
+             line.startswith("mount -L AOSPROOF") or line.startswith("echo DONE-") or
+             line in ("sync", 'umount "$P"', "/usr/bin/systemctl reboot", "/usr/bin/systemctl poweroff"))]
+    body = "\n".join(lines).replace("/tmp/avalonos-vmproof-tls-result", '"$P/TLS.txt"')
+    evidence = {"COLLECT": "EVIDENCE", "PREP_A": "PREP_A", "PREP_B": "PREP_B", "AUTOUPDATE": "AUTOUPDATE", "TLS": "TLS"}[marker]
+    return ("#!/bin/bash\nset -u\nexport PATH=/usr/sbin:/usr/bin LC_ALL=C\n"
+            "P=/mnt/aosproof\n"
+            "printf 'STARTED\\n' > \"$P/%s.started\" || exit 1\n"
+            "finish() { rc=$?; trap - EXIT; touch \"$P/%s.txt\" || rc=1; printf 'rc=%%s\\n' \"$rc\" > \"$P/%s.done\" || rc=1; sync || rc=1; exit \"$rc\"; }\n"
+            "trap finish EXIT\n%s\n") % (marker, evidence, marker, body)
+
+
+def guest_tls_script(pem: str) -> str:
+    body = ("{\n"
+            "echo 'TEST-ONLY VM CA and hosts changes'\n"
+            "cat > /etc/pki/ca-trust/source/anchors/avalonos-vmproof-test-ca.pem <<'EOFCA'\n"
+            + pem + "EOFCA\n"
+            "rc=$?\n"
+            "if [ \"$rc\" -eq 0 ]; then update-ca-trust || rc=$?; fi\n"
+            "if [ \"$rc\" -eq 0 ]; then echo '10.0.2.100 avalonwavesoftware.github.io' >> /etc/hosts || rc=$?; fi\n"
+            "echo setup_rc=$rc\n"
+            "if [ \"$rc\" -eq 0 ]; then curl --noproxy '*' -fsS https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/repodata/repomd.xml -o /dev/null; rc=$?; fi\n"
+            "echo curl_rc=$rc\n"
+            "} > \"$P/TLS.txt\" 2>&1\nexit \"$rc\"\n")
+    return wrap_guest_script(body, "TLS")
+
+
 # ---------------------------------------------------------------------------
 # Proof evaluation helpers (pure functions, unit-testable offline)
 # ---------------------------------------------------------------------------
@@ -1172,7 +1246,7 @@ def step_install(name: str, fw_pair: tuple[str, str], kit: str, out: str,
         "-append", cmdline,
         "-no-reboot",
     ]
-    make_proof(proof)
+    make_proof(proof, out)
     vm = VM(name, fw_pair, disk, out, "install", extra, proof, kit, mem_mb)
     log("%s: installing from iso/f (timeout %ds)" % (name, timeout))
     vm.start()
@@ -1202,7 +1276,7 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
                         out: str, tag: str, user: str, pw: str, proof: str,
                         mem_mb: int, boot_wait: int, *, first_boot: bool = True,
                         expect_kernel_vr: str | None = None) -> dict:
-    make_proof(proof)
+    make_proof(proof, out)
     vm = VM(name, fw_pair, disk, out, tag, [], proof, kit, mem_mb)
     vm.start()
     log("%s: booting (%s); waiting %ds" % (name, tag, boot_wait))
@@ -1213,15 +1287,16 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
             firstboot_tui(vm, user, pw, tz=True)
             vm.shot(os.path.join(out, "screen-%s-greeter-after-firstboot.png" % tag))
         vt2_login(vm, user, pw, auth_sudo=True)
-        send_script(vm, "/tmp/collect.sh", GUEST_COLLECT)
-        vm.line("sudo bash /tmp/collect.sh")
-        got, err_msg = wait_done(vm, proof, "COLLECT.done", 300)
+        screen(vm)
+        got, err_msg = run_guest(vm, proof, "collect.sh", "COLLECT.done", 300)
         vm.combo("ctrl", "alt", "f1")
         time.sleep(6)
         shot_ok = vm.shot(os.path.join(out, "greeter-%s.png" % tag))
-        vm.powerdown(90)
         ev = read_proof(proof, "EVIDENCE.txt") or ""
         checks = evaluate_boot_evidence(ev, got, shot_ok, expect_kernel_vr=expect_kernel_vr)
+        if not all(checks.values()):
+            screen(vm)
+        vm.powerdown(90)
         note = ("FAIL: %s" % err_msg) if (not got and err_msg) else ""
         write_evidence_file(os.path.join(out, "evidence-%s.txt" % tag), ev, checks, note=note)
         ok = all(checks.values())
@@ -1229,6 +1304,9 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         if not ok and err_msg:
             res["error"] = err_msg
         return res
+    except Exception:
+        screen(vm)
+        raise
     finally:
         vm.stop()
 
@@ -1239,18 +1317,32 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
     """Manual setup step (not part of the automatic proof): boot into 6.19 and remove 7.3.8."""
     # Boot A: install 6.19 (if requested), set default to 6.19, manual reboot.
     tag_a = "prep-%s-set619" % label
-    make_proof(proof)
+    make_proof(proof, out)
     vm_a = VM(name, fw_pair, disk, out, tag_a, ["-no-reboot"], proof, kit, mem_mb)
     vm_a.start()
     log("%s: PREP (%s) boot A; waiting %ds" % (name, label, boot_wait))
     time.sleep(boot_wait)
     try:
         vt2_login(vm_a, user, pw, auth_sudo=True)
-        setup_guest_tls(vm_a, out)
-        script_a = GUEST_PREP_SET_619_INSTALL if install_619 else GUEST_PREP_SET_619_EXISTING
-        send_script(vm_a, "/tmp/prep-a.sh", script_a)
-        vm_a.line("sudo bash /tmp/prep-a.sh")
-        rc_a = vm_a.wait_exit(1800 if install_619 else 600)
+        screen(vm_a)
+        got_tls, err_a = run_guest(vm_a, proof, "tls.sh", "TLS.done", 300)
+        got_a = False
+        rc_a = None
+        if got_tls:
+            # The proof disk is already mounted by the TLS step.
+            script_a = "prep-a-install.sh" if install_619 else "prep-a-existing.sh"
+            vm_a.line("sudo bash /mnt/aosproof/%s" % script_a)
+            screen(vm_a)
+            got_a, err_a = wait_done(vm_a, proof, "PREP_A.done", 1800 if install_619 else 600)
+        if got_a and all(evaluate_prep_a(read_proof(proof, "PREP_A.txt") or "", 0).values()):
+            sudo_auth_vt(vm_a, pw)
+            vm_a.line("sudo systemctl reboot")
+            rc_a = vm_a.wait_exit(300)
+        if not got_a or rc_a != 0:
+            screen(vm_a)
+    except Exception:
+        screen(vm_a)
+        raise
     finally:
         vm_a.stop()
     ev_a = read_proof(proof, "PREP_A.txt") or ""
@@ -1259,28 +1351,37 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         os.path.join(out, "evidence-%s.txt" % tag_a),
         ev_a,
         checks_a,
-        note="NOTE: PREP manual setup (not part of automatic proof)",
+        note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + err_a) if err_a else ""),
     )
     if not all(checks_a.values()):
         return {
             "status": "FAIL",
             "note": "manual setup (not part of automatic proof)",
-            "error": "PREP boot A failed (see evidence-%s.txt)" % tag_a,
+            "error": err_a or "PREP boot A failed (see evidence-%s.txt)" % tag_a,
             "checks": checks_a,
         }
 
     # Boot B: verify running 6.19, remove non-running 7.3.8, verify baseline rc=0, poweroff.
     tag_b = "prep-%s-remove738" % label
-    make_proof(proof)
+    make_proof(proof, out)
     vm_b = VM(name, fw_pair, disk, out, tag_b, ["-no-reboot"], proof, kit, mem_mb)
     vm_b.start()
     log("%s: PREP (%s) boot B; waiting %ds" % (name, label, boot_wait))
     time.sleep(boot_wait)
     try:
         vt2_login(vm_b, user, pw, auth_sudo=True)
-        send_script(vm_b, "/tmp/prep-b.sh", GUEST_PREP_REMOVE_738)
-        vm_b.line("sudo bash /tmp/prep-b.sh")
-        rc_b = vm_b.wait_exit(900)
+        screen(vm_b)
+        got_b, err_b = run_guest(vm_b, proof, "prep-b.sh", "PREP_B.done", 900)
+        rc_b = None
+        if got_b and all(evaluate_prep_b(read_proof(proof, "PREP_B.txt") or "", 0).values()):
+            sudo_auth_vt(vm_b, pw)
+            vm_b.line("sudo systemctl poweroff")
+            rc_b = vm_b.wait_exit(300)
+        if not got_b or rc_b != 0:
+            screen(vm_b)
+    except Exception:
+        screen(vm_b)
+        raise
     finally:
         vm_b.stop()
     ev_b = read_proof(proof, "PREP_B.txt") or ""
@@ -1289,7 +1390,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         os.path.join(out, "evidence-%s.txt" % tag_b),
         ev_b,
         checks_b,
-        note="NOTE: PREP manual setup (not part of automatic proof)",
+        note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + err_b) if err_b else ""),
     )
     combined = {}
     for k, v in checks_a.items():
@@ -1303,7 +1404,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         "checks": combined,
     }
     if not ok:
-        res["error"] = "PREP boot B failed (see evidence-%s.txt)" % tag_b
+        res["error"] = err_b or "PREP boot B failed (see evidence-%s.txt)" % tag_b
     return res
 
 
@@ -1312,7 +1413,7 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
                          mem_mb: int, boot_wait: int) -> dict:
     """Enable mode through polkit (admin auth), run avalonos-autoupdate.service, prove no auto-reboot, then manually reboot."""
     tag = "autoupdate-%s" % mode
-    make_proof(proof)
+    make_proof(proof, out)
     # -no-reboot guarantees any unexpected automatic reboot exits QEMU early
     # (caught by wait_done) AND lets our manual 'sudo systemctl reboot' exit
     # cleanly so post-reboot boot_and_check can acquire disk.qcow2 safely.
@@ -1328,6 +1429,7 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
         # Log in on VT2 without priming sudo yet so the VT2 screen stays clean
         # before the pkexec prompt screenshot.
         vt2_login(vm, user, pw, auth_sudo=False)
+        screen(vm)
         vm.line("clear")
         time.sleep(1)
 
@@ -1351,12 +1453,9 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
 
         # Now authenticate sudo (echo disabled) and run the unattended service proof script.
         sudo_auth_vt(vm, pw)
-        guest_script = build_guest_mode_script(mode)
-        send_script(vm, "/tmp/autoupdate-%s.sh" % mode, guest_script)
-        vm.line("sudo bash /tmp/autoupdate-%s.sh" % mode)
-
-        got, err_msg = wait_done(vm, proof, "AUTOUPDATE.done", 1800)
-        if got and vm.alive():
+        got, err_msg = run_guest(vm, proof, "mode-%s.sh" % mode, "AUTOUPDATE.done", 1800)
+        preliminary = evaluate_mode_evidence(mode, read_proof(proof, "AUTOUPDATE.txt") or "", got, pkexec_shot_ok, 0)
+        if got and all(preliminary.values()) and vm.alive():
             # Manual reboot typed by the driver (refresh sudo first in case the
             # update took longer than the 15-minute sudo timestamp_timeout).
             log("%s: mode '%s' unattended check finished; issuing manual reboot" % (name, mode))
@@ -1365,6 +1464,11 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
             reboot_exit_rc = vm.wait_exit(300)
             if reboot_exit_rc is None:
                 err_msg = "timed out waiting for manual reboot to exit VM"
+        if not got or reboot_exit_rc != 0:
+            screen(vm)
+    except Exception:
+        screen(vm)
+        raise
     finally:
         vm.stop()
 
