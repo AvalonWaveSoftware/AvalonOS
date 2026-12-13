@@ -5,15 +5,23 @@ the integrity and hardening packages with RPM. If a recovery file has changed,
 reinstall the integrity packages from trusted media before proceeding.
 Configuration failures can be repaired once and checked again.
 
+## Before you upgrade
+
+A 0.3.2 system with a `hardening.ok` in the wrong mode can lock you out after upgrading, and online recovery does not repair it. Before upgrading, remove or `chmod 0600` `/var/lib/avalonos/hardening.ok`, or use ISO rescue. The ISO-rescue route has not been tested end to end.
+
 ## Upgrading from 0.3.x
 
-An upgrade with a ready user but no hardening marker or boot baseline schedules
-an integrity migration for the next boot, before login. It scans repository
-configuration, initializes the boot baseline, and writes the hardening marker
-only after both steps succeed. Under SP 800-193, this protects against blindly
-trusting a tampered repository configuration; verification continues on every
-boot to detect changes. If migration fails, hardening recovery takes over: repair
-the reported problem and use its rebaseline path to recover.
+The tested upgrade path is 0.3.2 to 0.4.0. On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning (scanner exit 1). An upgrade migration runs before verification and records the current boot files if no baseline exists. Verification continues on every boot to detect changes. If migration fails, hardening recovery takes over: repair the reported problem and use its rebaseline path to recover.
+
+Before the greeter starts, `hardening-verify` checks for a root-owned, mode `0600`, non-empty `/var/lib/avalonos/hardening.ok`, a clean `rpm -V`, `dnf-config-scan` exiting 0 or 1 (warning), and a successful `boot-baseline verify`.
+
+## If recovery wrote a baseline but the scan then failed
+
+Recovery can write the boot baseline before the repository scan finishes. A scan that then fails leaves a baseline and no marker, and the next boot refuses `boot-baseline init`. Run:
+
+```sh
+sudo /usr/libexec/avalonos/hardening-recovery rebaseline
+```
 
 ## Recovery paths
 
@@ -57,8 +65,7 @@ inside that chroot, run:
 ```
 
 The same RPM check, existing baseline, review and `REBASELINE` confirmation are
-required. The ISO-rescue chroot route is untested end to end; QA must test it
-once on the target ISO and installed system.
+required. The ISO-rescue chroot route has not been tested end to end.
 
 Boot-file tampering is detected at the next boot before the greeter, not before
 an attacker-selected boot entry can run. Root can use a rescue shell, and the

@@ -48,9 +48,15 @@ move, and numbered workspaces, plus i3-style tabbed stacking.
 - **Menus that do one job.** The network menu handles Wi-Fi, IPsec VPN
   and saved connections. The monitor menu (Super+P) sets a display's
   mode, scale, rotation and position and saves the layout as a kanshi
-  profile. The Update Center is a terminal interface for system and
-  Flatpak updates, opened from the launcher. All three, and the
-  first-boot setup form, are written in Rust.
+  profile. The network and monitor menus and the first-boot setup form
+  are written in Rust.
+- **Software Center.** The terminal UI has Browse, Search, Installed,
+  Categories, Updates, and Sources tabs for RPM and Flatpak software.
+  Five privileged helpers each require an administrator polkit check.
+  It shows a banner when a restart is needed and keeps an action history.
+  Open it from the launcher, where the entry is named "Update Center".
+- **Boot and hardening integrity.** The greeter (login screen) stays down
+  until the hardening and boot-integrity check passes.
 - **Email Alerts.** An admin-only page in the Waybar network menu
   sends alerts to one address. You can set a mail relay, with an
   optional login, and send a test email. Relays use TLS with a
@@ -154,10 +160,12 @@ full list.
   </tr>
 </table>
 
+<!-- Screenshot pending: Software Center (0.4.0). -->
+
 <p align="center">
-  <img src="docs/screenshots/0.3.2/update-center.png" alt="The AvalonOS Update Center in a terminal window titled Alacritty, with System and Flatpak tabs, an empty package list, 0 updates and key hints along the bottom." width="820">
+  <img src="docs/screenshots/0.4.0/greeter.png" alt="The AvalonOS 0.4.0 login screen: a green box titled Authenticate into avalonos with AvalonOS and a Username field, and key hints for Reset, Change command, Choose session and Power along the bottom." width="820">
   <br>
-  <sub>The Update Center. Space selects, u updates, q quits.</sub>
+  <sub>The login screen. In 0.4.0 it appears only after the hardening and boot-integrity check passes.</sub>
 </p>
 
 <p align="center">
@@ -166,18 +174,38 @@ full list.
   <sub>Night light on. The moon button in the top bar is green.</sub>
 </p>
 
+## What's new in 0.4.0
+
+- The Software Center replaces the Update Center, with tabs for RPM and Flatpak software.
+- The greeter waits for the hardening and boot-integrity check to pass.
+- Fresh installs and upgrades from 0.3.2 reach the login screen on UEFI and BIOS.
+- Upgrade migration records the current boot files when no baseline exists yet.
+- A repository policy check (`dnf-config-scan`) rejects repositories the policy does not list. A warning still lets the system reach the login screen.
+- The installer accepts repository scan warnings before and after its install-time upgrade.
+- The package transaction removes a leftover CIS banner from older installs.
+
+See the [0.4.0 release notes](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0) for details.
+
+## Known issues
+
+Software Center 'Update all' refuses on stock installs (scanner warning treated as an error). Update with `sudo dnf upgrade --refresh` until the fix ships.
+
+If you upgrade from 0.3.2, read [Upgrading from 0.3.2](#upgrading-from-032) first.
+
+See the [full known-issues list](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0).
+
 ## Get it
 
 > [!WARNING]
 > **Internet connection required.** The AvalonOS ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs, so you need a working internet connection during installation. A wired Ethernet connection is the most reliable option.
 
-The current release is **[v0.3.2](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.3.2)**.
+The current release is **[v0.4.0](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0)**.
 
 Download these two files into the same directory:
 
-- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.2/AvalonOS-netinst-x86_64.iso)
+- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.0/AvalonOS-netinst-x86_64.iso)
   (about **1.2** GB)
-- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.3.2/AvalonOS-netinst-x86_64.iso.sha256)
+- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.0/AvalonOS-netinst-x86_64.iso.sha256)
 
 Then verify the ISO:
 
@@ -188,23 +216,41 @@ sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
 The expected SHA-256 is:
 
 ```text
-3483d87dd41e297e6eb9eb025c814f9b12eed753f9769bd9c65ebaa2cceb1d3d
+81254e347a2df2b7d22a1faef67184093b43d5c7d832d33b415d8b908d30544f
 ```
 
 A checksum downloaded with the ISO detects corruption. It does not by
 itself prove who published the file. The release also includes
 `SHA256SUMS` and the public key `RPM-GPG-KEY-avalonos` (fingerprint
 `F0AA82E5FEB779364658A18D96508B1357FDAB48`). Check that fingerprint
-before importing the key.
+before importing the key. With the release assets in the same directory,
+you can verify the checksums and RPM signatures:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+rpmkeys --import RPM-GPG-KEY-avalonos && rpm -K avalonos-*.rpm
+```
 
 The image is a remaster of the Fedora 44 Everything netinst ISO. How to
 write it to a USB stick (BIOS and UEFI), first login, and
 troubleshooting are in [How-to-Install.md](How-to-Install.md).
 
-Updates are installed through the Update Center (or `sudo dnf upgrade`);
-see [Updates.md](docs/avalonos-docs-vault/Updates.md). At the end of
-first boot, AvalonOS runs one package upgrade and reboots. There is no
-recurring automatic update service.
+Updates come from the Software Center, whose launcher entry is named
+"Update Center", or from `sudo dnf upgrade`; see
+[Updates.md](docs/avalonos-docs-vault/Updates.md). During installation
+AvalonOS tries to install current updates before its single reboot. There
+is no recurring automatic update service. The Software Center restart
+banner is a notification only; it never restarts the machine. See
+[Known issues](#known-issues) for Software Center 'Update all'.
+
+### Upgrading from 0.3.2
+
+Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. The tested path is 0.3.2 to 0.4.0.
+
+On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed.
+
+If root has already put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, fix that file before the upgrade: remove it, or run `chmod 0600` on it. Online `hardening-recovery` leaves a wrong-mode marker in place. If the login screen does not appear after the upgrade, see
+[Boot-integrity-recovery.md](docs/avalonos-docs-vault/Boot-integrity-recovery.md).
 
 ### Before you install
 
@@ -256,6 +302,14 @@ recurring automatic update service.
   explains what to grow and what to avoid.
 - Bluetooth is off by policy. See
   [Bluetooth.md](docs/avalonos-docs-vault/Bluetooth.md).
+
+**Integrity**
+
+- `hardening-verify` requires a root-owned, mode `0600`, non-empty `/var/lib/avalonos/hardening.ok`, a clean `rpm -V`, a repository scan result of 0 or 1, and a successful `boot-baseline verify`.
+- No GRUB rescue entry ships.
+- `hardening-recovery rebaseline` asks for an administrator. The ISO-rescue recovery route is untested. See
+  [Boot-integrity-recovery.md](docs/avalonos-docs-vault/Boot-integrity-recovery.md).
+- The DNF repository policy check rejects unlisted repositories and repository settings that do not match the policy.
 
 **The auto typer**
 
@@ -321,6 +375,7 @@ AvalonOS is licensed under the [Apache License 2.0](LICENSE).
 - [docs/avalonos-docs-vault/](docs/avalonos-docs-vault/) — the user docs vault, including
   [Root-account.md](docs/avalonos-docs-vault/Root-account.md) and
   [Resizing-partitions.md](docs/avalonos-docs-vault/Resizing-partitions.md)
+- [Boot-integrity-recovery.md](docs/avalonos-docs-vault/Boot-integrity-recovery.md) — what the login-screen integrity check needs, and recovery
 - [docs/iso.md](docs/iso.md) — installer ISO, signature checks, and rebuilds
 - [docs/decisions/](docs/decisions/) — design decisions (including niri and the first-boot Flathub exception for Obsidian and Zen)
 - [docs/hardware.md](docs/hardware.md) — reference laptop used in development, not a minimum-spec list

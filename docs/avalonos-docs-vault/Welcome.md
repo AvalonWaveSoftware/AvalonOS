@@ -23,11 +23,12 @@ login works but there is no browser until the network is up and Zen installs.
 - [[Network]] — Wi-Fi and IPsec (libreswan)
 - [[Email-Alerts]] — where alert emails go (address, relay, test email)
 - [[Monitors]] — monitor menu and kanshi profiles
-- [[Updates]] — installing updates and the DNF repository
+- [[Updates]] — installing updates, the Software Center, and the DNF repository
 - [[GPU]] — GPU selection, software rendering, and NVIDIA Secure Boot
+- [[Boot-integrity-recovery]] — boot integrity checks and recovery
 - [[Hardening]] — the AvalonOS hardening standard
 - [[Partitions]] — disk layout and mount options
-- [[Resizing-partitions]] — resizing or merging partitions, and what it does to compliance
+- [[Resizing-partitions]] — resizing or merging partitions, and what it does to the hardening scan
 - [[First-boot]] — first-boot passwords
 - [[Root-account]] — root locked or set, and what the scan reports
 - [[Bluetooth]] — policy and enabling Bluetooth

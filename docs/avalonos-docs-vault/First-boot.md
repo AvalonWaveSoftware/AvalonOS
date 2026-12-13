@@ -17,7 +17,7 @@ Then the daily user is created, root is set or locked, and the GRUB password is 
 
 If setup stops part-way (for example the GRUB step fails), the completion marker is not written and the window comes back. A daily user that was already created is kept and shown as already created; you only fill in the root and GRUB fields again. If a root password was set and the GRUB step then fails, the root password is kept.
 
-After setup, AvalonOS waits up to 90 seconds for the network and runs `dnf upgrade` once. The upgrade needs a network and may fail without one; setup then reboots and tuigreet shows the login screen. This is the only automatic update. Afterwards, use the Update Center. See [[Updates]] and [[Install]].
+During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [[Updates]]). The Software Center's launcher entry is still named "Update Center". See [[Updates]] and [[Install]].
 
 When a network route is up, first boot installs Obsidian and the default browser Zen from Flathub. Login works offline, but there is no browser until the network is up and Zen installs. Links wait for Zen.
 

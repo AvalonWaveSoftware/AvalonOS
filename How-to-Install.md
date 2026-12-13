@@ -1,5 +1,7 @@
 # How to install AvalonOS
 
+Current release: v0.4.0. Expected ISO SHA-256: `81254e347a2df2b7d22a1faef67184093b43d5c7d832d33b415d8b908d30544f`.
+
 > Rewritten in October 2026 from `docs/iso.md`; the original page was not
 > on the ISO.
 
@@ -122,7 +124,7 @@ password**. This replaces the earlier "root stays locked" outcome when those
 prompts succeed (Master Chief, 2026-11-29). Admin via `sudo` still works.
 If a prompt is skipped or fails, root stays locked, GRUB is left without a
 password file, and the screen returns at the next boot. No password is
-stored on the ISO. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; use the Update Center to retry.
+stored on the ISO. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [Known issue](#known-issue)). The Software Center's launcher entry is still named "Update Center".
 
 The installer image includes the Fedora `flatpak` package only. When a
 network route is up, first boot adds Flathub and installs Obsidian
@@ -141,6 +143,18 @@ Machines with an NVIDIA GPU build `akmod-nvidia` during install (Secure Boot
 off; see step 3); the first boot may take a little longer.
 
 
+## Upgrading from 0.3.2 to 0.4.0
+
+The tested path is 0.3.2 to 0.4.0. Before upgrading, if root has put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600`. A wrong-mode marker can lock you out after upgrading, and online `hardening-recovery` does not repair it. Stock 0.3.2 does not write that file. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
+
+Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning (scanner exit 1). The greeter appears after `hardening-verify` and `boot-baseline verify` succeed.
+
+`avalonos-update-center` is replaced by `avalonos-software-center`. Later updates come from the Software Center or `sudo dnf upgrade`.
+
+## Known issue
+
+Software Center 'Update all' refuses on stock installs (scanner warning treated as an error). Update with `sudo dnf upgrade --refresh` until the fix ships.
+
 ## Monitors
 
 AvalonOS 0.1.1 starts kanshi with the niri session so monitor layouts can
@@ -158,6 +172,8 @@ Changes are temporary until saved. Do not also enable Fedora's
 `output { }` blocks for layouts kanshi should own.
 
 ## Troubleshooting
+
+- If the login screen does not appear and tty1 lists integrity reasons, see the [boot integrity recovery guide](docs/avalonos-docs-vault/Boot-integrity-recovery.md). If recovery wrote a boot baseline and the repository scan then failed, run `sudo /usr/libexec/avalonos/hardening-recovery rebaseline`.
 
 - The install cannot download packages, or Anaconda stops because there
   is no network: you need an internet connection to install AvalonOS.

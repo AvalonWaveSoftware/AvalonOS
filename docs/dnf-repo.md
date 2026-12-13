@@ -37,4 +37,4 @@ never enables Pages or pushes changes. TEST builds must not be published to the
 production Pages URL.
 
 The same signed AvalonOS repo publishes `avalonos-scap-l2` SCAP content.
-New package versions are picked up by `sudo dnf upgrade` and the Update Center.
+New package versions are picked up by `sudo dnf upgrade` and the Software Center.

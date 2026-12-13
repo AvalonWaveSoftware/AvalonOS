@@ -19,11 +19,11 @@ AvalonOS source repository for the daily user.
 | `kickstart/packages.inc` | ISO package list |
 | `packaging/README.md` | golden tarball |
 
-Install ISO: GitHub Releases of the AvalonOS repository
-(`AvalonOS-netinst-x86_64.iso` + `.sha256`), once a `v*` tag has been
-released (none yet as of 2026-11-14). The repository is being made
-public after a secret scan; package updates will use GitHub Pages on
-this repository (see `docs/dnf-repo.md`).
+Install ISO from GitHub Releases of the AvalonOS repository
+(`AvalonOS-netinst-x86_64.iso` + `.sha256`). The current release is
+[v0.4.0](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0).
+Installed systems update from the signed DNF repository at
+https://avalonwavesoftware.github.io/AvalonOS/ (see `docs/dnf-repo.md`).
 
 Rebuild from the git tree: `scripts/build-iso.sh` (see README, ISO).
 

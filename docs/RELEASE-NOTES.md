@@ -1,3 +1,46 @@
+# AvalonOS 0.4.0
+
+AvalonOS is a minimal desktop based on Fedora 44 with a Wayland desktop built around niri, hardened to a tailored CIS Level 2 Workstation profile. The installer is a remaster of the Fedora 44 Everything netinst image and needs a network connection while it installs. This release adds the Software Center and holds the greeter until a hardening and boot-integrity check passes.
+
+## What changed since 0.3.2
+
+- **Software Center (`avalonos-software-center`):** Replaces `avalonos-update-center`. The terminal UI has Browse, Search, Installed, Categories, Updates, and Sources tabs for RPM and Flatpak software. Five privileged helpers (`sc-apps`, `sc-core-source`, `sc-docs`, `sc-source`, `sc-update-all`) each require an administrator polkit check (`auth_admin`). The center shows a banner when a restart is needed and keeps an action history.
+- **Boot and hardening integrity (`avalonos-integrity`):** Adds `hardening-verify`, `boot-baseline`, `hardening-recovery`, `avalonos-hardening-verify.service`, and `avalonos-integrity-migrate.service`. The greeter stays down until `hardening-verify` confirms a root-owned, mode `0600`, non-empty `/var/lib/avalonos/hardening.ok`, a clean `rpm -V`, `dnf-config-scan` exiting 0 or 1 (warning), and a successful `boot-baseline verify`. `hardening-recovery rebaseline` asks for an administrator. `boot-baseline init` refuses to run when a baseline or a baseline log is already present.
+- **Login on install and on upgrade from 0.3.2:** The 0.4.0-e candidate stopped before the greeter on a fresh install (`QA-C2`) and on an upgrade from 0.3.2 (`QA-C1`). `dnf-config-scan` now accepts the `dnf5` header (`======== Main configuration: ========`) and unset options written as bare keys. A `/var/lib/avalonos` directory that 0.3.2 left at mode `0755` is repaired to `0700` when it is a real directory owned by root. The open does not follow a symlink. The installer writes the marker with `hardening-verify --write-marker`, and the gate accepts that non-empty file. The marker text starts with `avalonos-hardening v1`.
+- **Upgrade migration:** On upgrade, a post-transaction stamp and `avalonos-integrity-migrate.service` run before `hardening-verify`. The migration accepts a repository-policy warning (scanner exit 1). When no baseline exists yet, a successful migration records the current boot files and then consumes the stamp. `hardening-recovery` can enroll an upgraded system that has no baseline yet. Replacing an existing baseline by planting a stamp takes root or offline write access to `/var/lib/avalonos`, and `rpm -V` still runs.
+- **DNF configuration and repository policy (`avalonos-dnf-config`, `dnf-config-scan`):** Ships managed DNF performance defaults and enforces repository policy at runtime. `dnf-config-scan --diagnose` reports the failing step and a reason class. Configuration values stay out of that report. `fedora-cisco-openh264` is allowed only when the repo id, the Fedora-shipped metalink and gpgkey, `gpgcheck=1`, `sslverify=1`, an empty `baseurl`, and the pinned priority, cost, and `skip_if_unavailable` all match. A look-alike id, the real id with any of those fields changed, or a repository the policy does not list is rejected. `repo_gpgcheck=0` on the approved repo is a warning (scanner exit 1). A stock install reports a warning and still reaches the greeter. Exit 2 or higher fails the check. RPM Fusion policy data uses `skip_if_unavailable=1` when the option is unset, matching the effective `dnf5` default, and the scanner still requires an exact match. An unreachable RPM Fusion mirror can be skipped at runtime. The install-time package upgrade sets `skip_if_unavailable=0`.
+- **Installer scan result:** Preflight and the check after the install-time upgrade accept scanner exit 0 and exit 1. Exit 2 or higher, exit 127, or a signal aborts the install script, so a warning still reaches the initramfs rebuild (`dracut`), `aide --init`, and `hardening-verify --write-marker`.
+- **Packaging:** Drops the unused Python dependencies `python3-textual`, `rich`, `dasbus`, and `gobject-base`. The package transaction removes a leftover CIS banner from older installs. `email-alerts-helper` stays up when a reader closes the pipe (`SIGPIPE`).
+
+## Known issues
+
+- Software Center 'Update all' refuses on stock installs (scanner warning treated as an error). Update with `sudo dnf upgrade --refresh` until the fix ships.
+- **P-H3 (owner-accepted, carried from 0.3.1):** a keyboard plugged in *while* the auto typer is typing is not covered by the modifier check. Don't plug in or switch keyboards during a Ctrl+1 run.
+- **Wrong-mode hardening marker (QA-M1, same as P-M13a, Medium):** A 0.3.2 system that already has a `hardening.ok` with the wrong mode (for example `0644`, only possible by manual root action) is locked out after upgrading, and online recovery does not repair it. Stock 0.3.2 does not write that file. Workaround: before upgrading, remove or `chmod 0600` `/var/lib/avalonos/hardening.ok`, or use ISO rescue.
+- **P-M13b (Medium):** The migration stamp's owner and mode are unchecked.
+- **P-M13c (Medium):** Recovery can write the boot baseline before the repository scan finishes. A scan that then fails leaves a baseline and no marker, and the next boot refuses `boot-baseline init`. Run `hardening-recovery rebaseline`.
+- **P-L57 (Low):** The upgrade stamp is written with a normal shell redirect, so a symlink can be followed and the state directory's owner and mode go unchecked. Writing it takes root access to that directory.
+- **P-L58 (Low):** Writing the hardening marker skips a new check that the state directory is private, and it skips the boot-baseline lock. The caller prepares the directory first, and `hardening-verify` rejects a bad marker.
+- **P-L59 (Low):** The private state directory check ignores group or world write permission on parent directories, and it does not keep that directory open for the writes that follow.
+- **P-L60 (Low):** The RPM signing script skips an owner check on the passphrase file and the key directory, follows symlinks on those paths, and leaves the passphrase path unquoted in an rpm macro.
+- **P-L61 (Low):** Test only, and not shipped on a release system. The install-upgrade test pulls a Fedora 44 container image by a moving tag, turns SELinux labels off for that run, and skips a comma check on the work-directory path.
+- **P-L62 (Low):** Test only, runs as root, and not shipped on a release system. The Software Center polkit test leaves `PATH` and `LC_ALL` unchanged, follows a symlink when it checks a helper path, and deletes the test user without waiting for its processes to exit.
+- **Test seed (Low):** The test-only `avalonos-testseed` package is broken. It tries to load the user-creation program as a Python module, but that program is a Rust binary, so the seeded user is never created and the normal first-boot screen appears. Release systems do not install this package.
+- **`serde_json` advisories:** Ignores for `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659` stay in place until review by 2027-01-11, along with yanked `serde`, `serde_core`, and `serde_derive` 1.0.229. Unmaintained `zvariant`, `zbus_names`, and `lru` stay ignored as before.
+- **P-L54 (Low, accepted):** A user in the `wheel` group can stop `dnf5daemon-server` and `flatpak-system-helper` without a password.
+- **P-L51 (Low, accepted):** Software Center actions rotated into `history.1.jsonl` cannot be undone.
+- **QA-L1 (Low):** `dnf-config-scan` repeats repository-section ids taken from the `dnf5` dump in its findings, in normal output and in `--diagnose`. Configuration values stay out of the report. The diagnose line itself is only a step and a reason.
+
+## Upgrading
+
+`sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. The tested path is 0.3.2 to 0.4.0.
+
+On a normal 0.3.2 system the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning (scanner exit 1). The greeter appears after `hardening-verify` and `boot-baseline verify` succeed.
+
+If root has already put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, fix that file before the upgrade. See Known issues. Online `hardening-recovery` leaves a wrong-mode marker in place. The ISO-rescue recovery route is untested.
+
+`avalonos-update-center` is replaced by `avalonos-software-center`. Later updates come from the Software Center or `sudo dnf upgrade` (see Known issues for 'Update all').
+
 # AvalonOS 0.3.2 (draft, unreleased)
 
 - **Update Center:** documented and regression-tested the existing limited, password-free helper shutdown rule (P-L54); behavior is unchanged.
