@@ -9,11 +9,18 @@ Flow (single UEFI VM, disk under --out):
   1. fresh_install + fresh_boot:
      Install from <kit>/iso/f and run boot_and_check(first_boot=True), saving
      evidence-fresh.txt and greeter-fresh.png.
-  2. prep_security (manual setup, documented as setup, not part of automatic proof):
+  2. update_all (throwaway copy of the fresh-booted disk):
+     Copy the fresh-booted disk to <out>/update-all-fresh.qcow2 (deleted in
+     finally), boot headless with the same guestfwd/TLS, verify dnf-config-scan
+     warning (rc=1; or test-only WARN fixture flagged plainly if stock is rc=0),
+     run pkexec /usr/libexec/avalonos/sc-update-all update-all-plan (remediating
+     empty plan with a test-only downgrade if needed) and update-all with
+     polkit prompt + final screendumps, verify history, baseline, and no reboot.
+  3. prep_security (manual setup, documented as setup, not part of automatic proof):
      Boot, VT2 login as qa, install kernel 6.19.10-300.fc44 from Fedora repo,
      set default with grubby, manually reboot, verify uname is 6.19, remove
      non-running kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
-  3. mode_security + post_reboot_security:
+  4. mode_security + post_reboot_security:
      Boot, VT2 login as qa, enable mode 'security' via polkit
      (pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set with JSON stdin),
      screenshot the pkttyagent prompt before entering the test password,
@@ -22,14 +29,14 @@ Flow (single UEFI VM, disk under --out):
      with NO automatic reboot (boot_id unchanged, list-boots unchanged,
      needs-restarting rc=1, status.json reboot_pending=true, baseline rc=0),
      then perform a manual reboot and run boot_and_check(first_boot=False).
-  4. prep_all (manual setup before 'all' mode):
+  5. prep_all (manual setup before 'all' mode):
      Set default back to already-installed 6.19, manually reboot, verify 6.19,
      remove kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
-  5. mode_all + post_reboot_all:
+  6. mode_all + post_reboot_all:
      Boot, VT2 login as qa, change mode security -> all via polkit (admin auth
      prompt screenshot), run avalonos-autoupdate.service, run the same no-reboot
      and integrity checks, manually reboot, run boot_and_check(first_boot=False).
-  6. Write RESULT.json, delete *.qcow2 disks unless --keep-disks, and write
+  7. Write RESULT.json, delete *.qcow2 disks unless --keep-disks, and write
      SHA256SUMS over the output directory.
 
 Exit codes:
@@ -94,6 +101,22 @@ AUTOUPDATE_TARGETS = {
 AUTOUPDATE_STATUS_PATH = "/run/avalonos-autoupdate/status.json"
 SC_HISTORY_PATH = "/var/lib/avalonos/software-center/history.jsonl"
 SC_AUTOUPDATE_BIN = "/usr/libexec/avalonos/sc-autoupdate"
+SC_UPDATE_ALL_BIN = "/usr/libexec/avalonos/sc-update-all"
+DNF_CONFIG_SCAN_BIN = "/usr/libexec/avalonos/dnf-config-scan"
+UPDATEALL_WARN_FIXTURE_PATH = "/etc/dnf/repos.override.d/99-avalonos-proof-warn.repo"
+UPDATEALL_FIXTURE_HEADER = "TEST-ONLY fixture: forced WARN finding"
+
+ALL_STEP_NAMES = (
+    "fresh_install",
+    "fresh_boot",
+    "update_all",
+    "prep_security",
+    "mode_security",
+    "post_reboot_security",
+    "prep_all",
+    "mode_all",
+    "post_reboot_all",
+)
 
 # Strict parsing patterns (STR02-C).
 SECTION_RE = re.compile(r"^=== SECTION: ([a-z0-9_]+) ===$")
@@ -626,6 +649,13 @@ def make_proof(path: str, out: str) -> None:
         "mode-pre.sh": wrap_guest_script("{\n" + build_mode_snapshot("before") + "} > \"$P/MODE_PRE.txt\" 2>&1\n", "MODE_PRE"),
         "mode-security.sh": wrap_guest_script(build_guest_mode_script("security"), "AUTOUPDATE"),
         "mode-all.sh": wrap_guest_script(build_guest_mode_script("all"), "AUTOUPDATE"),
+        "updateall-pre.sh": wrap_guest_script(build_guest_updateall_pre_script(), "UA_PRE"),
+        "updateall-plan.sh": wrap_guest_script(build_guest_updateall_plan_script(), "UA_PLAN"),
+        "updateall-remediate.sh": wrap_guest_script(build_guest_updateall_remediate_script(), "UA_REMED"),
+        "updateall-replan.sh": wrap_guest_script(build_guest_updateall_plan_script(), "UA_REPLAN"),
+        "updateall-prep-apply.sh": wrap_guest_script(build_guest_updateall_prepare_apply_script(), "UA_PREP_APPLY"),
+        "updateall-apply.sh": wrap_guest_script(build_guest_updateall_apply_script(), "UA_APPLY"),
+        "updateall-collect.sh": wrap_guest_script(build_guest_updateall_script(), "UPDATE_ALL"),
     }
     with tempfile.TemporaryDirectory(prefix="vmproof-") as tmp:
         for name, body in scripts.items():
@@ -713,6 +743,41 @@ def run_guest(vm: VM, proof: str, script: str, marker: str, timeout: int) -> tup
     vm.line("sudo bash /mnt/aosproof/%s" % script)
     screen(vm)
     return wait_done(vm, proof, marker, timeout)
+
+
+def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str, pw: str,
+                     timeout: int, *, prompt_png: str | None = None) -> tuple[bool, str, bool]:
+    """Run a non-root guest script invoking pkexec on VT2, capture the polkit prompt, and wait for completion."""
+    if not re.fullmatch(r"[a-z0-9-]+\.sh", script):
+        raise ValueError("invalid guest script name")
+    if not re.fullmatch(r"[A-Z_]+\.done", marker):
+        raise ValueError("invalid marker")
+    started = marker[:-5] + ".started"
+    vm.line("clear")
+    time.sleep(1)
+    vm.line("bash /mnt/aosproof/%s" % script)
+    start_deadline = time.monotonic() + 60
+    while time.monotonic() < start_deadline:
+        if read_proof(proof, started) == "STARTED\n":
+            break
+        if not vm.alive():
+            screen(vm)
+            return False, "VM exited unexpectedly before starting %s" % script, False
+        time.sleep(1)
+    else:
+        screen(vm)
+        return False, "guest script never started", False
+    time.sleep(5)
+    prompt_shot_ok = False
+    if prompt_png is not None:
+        prompt_shot_ok = vm.shot(prompt_png)
+    else:
+        screen(vm)
+    # Only type the password if pkexec is still awaiting authentication (MSC41-C).
+    if read_proof(proof, marker) is None and vm.alive():
+        vm.line_secret(pw)
+    got, err_msg = wait_done(vm, proof, marker, timeout)
+    return got, err_msg, prompt_shot_ok
 
 
 def firstboot_tui(vm: VM, user: str, pw: str, tz: bool = True) -> None:
@@ -1117,9 +1182,312 @@ def build_guest_mode_script(mode: str) -> str:
     ) % (mode, mode, mode, mode, mode, mode, AUTOUPDATE_LINK, AUTOUPDATE_STATUS_PATH, SC_HISTORY_PATH)
 
 
+def build_guest_updateall_pre_script() -> str:
+    """Build the guest pre-check script that records initial boot state and stock scan."""
+    return (
+        "export PATH=/usr/sbin:/usr/bin\n"
+        "export LC_ALL=C\n"
+        "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "chown root:qa \"$P\"\n"
+        "chmod 1775 \"$P\"\n"
+        "{\n"
+        "  cat /proc/sys/kernel/random/boot_id > \"$P/UA_BOOT_BEFORE.txt\"\n"
+        "  journalctl --list-boots --no-pager > \"$P/UA_LIST_BOOTS_BEFORE.txt\" 2>&1\n"
+        "  \"" + DNF_CONFIG_SCAN_BIN + "\" --diagnose > \"$P/UA_STOCK_SCAN.out\" 2>&1\n"
+        "  stock_rc=$?\n"
+        "  printf 'scan_rc=%s\\n' \"$stock_rc\" > \"$P/UA_STOCK_SCAN.rc\"\n"
+        "  printf 'none\\n' > \"$P/UA_REMEDIATION.txt\"\n"
+        "  printf 'none\\n' > \"$P/UA_FIXTURE.txt\"\n"
+        "  boot_before=$(cat \"$P/UA_BOOT_BEFORE.txt\")\n"
+        "  printf 'boot_before=%s\\n' \"$boot_before\"\n"
+        "  printf 'initial_stock_scan_rc=%s\\n' \"$stock_rc\"\n"
+        "} > \"$P/UA_PRE.txt\" 2>&1\n"
+    )
+
+
+def build_guest_updateall_plan_script() -> str:
+    """Build the non-root guest script that invokes pkexec sc-update-all update-all-plan."""
+    return (
+        "export PATH=/usr/sbin:/usr/bin\n"
+        "export LC_ALL=C\n"
+        "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "printf '{}' | /usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" update-all-plan "
+        "> \"$P/UA_PLAN.out\" 2> \"$P/UA_PLAN.err\"\n"
+        "plan_rc=$?\n"
+        "printf 'plan_rc=%s\\n' \"$plan_rc\" > \"$P/UA_PLAN.rc\"\n"
+    )
+
+
+def build_guest_updateall_remediate_script() -> str:
+    """Build the test-only root script that makes one harmless update available when the plan is empty."""
+    return (
+        "export PATH=/usr/sbin:/usr/bin\n"
+        "export LC_ALL=C\n"
+        "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "{\n"
+        "  /usr/bin/python3 - \"$P/UA_REMEDIATION.txt\" <<'PYEOF'\n"
+        "import fnmatch\n"
+        "import subprocess\n"
+        "import sys\n"
+        "\n"
+        "out_path = sys.argv[1]\n"
+        "env = {\"PATH\": \"/usr/sbin:/usr/bin\", \"LC_ALL\": \"C\"}\n"
+        "preferred = [\n"
+        "    \"tzdata\", \"nano\", \"less\", \"file\", \"which\", \"diffutils\",\n"
+        "    \"sed\", \"grep\", \"gzip\", \"tar\", \"curl\", \"vim-minimal\",\n"
+        "    \"tree\", \"man-db\", \"words\", \"bc\", \"ed\", \"hostname\", \"findutils\",\n"
+        "]\n"
+        "excluded = (\n"
+        "    \"kernel*\", \"avalonos*\", \"systemd*\", \"glibc*\", \"dnf*\", \"libdnf*\",\n"
+        "    \"rpm*\", \"polkit*\", \"sudo*\", \"pam*\", \"grub*\", \"shim*\", \"selinux*\",\n"
+        "    \"openssl*\", \"bash\", \"coreutils*\", \"filesystem\", \"setup\", \"flatpak*\",\n"
+        "    \"greetd*\", \"python3*\", \"dbus*\", \"util-linux*\", \"shadow-utils*\",\n"
+        "    \"authselect*\", \"openssh*\", \"NetworkManager*\", \"ca-certificates*\",\n"
+        ")\n"
+        "\n"
+        "def run(argv, timeout=300):\n"
+        "    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout, check=False)\n"
+        "\n"
+        "def installed_nevra(pkg):\n"
+        "    p = run([\"/usr/bin/rpm\", \"-q\", \"--\", pkg], timeout=30)\n"
+        "    if p.returncode != 0:\n"
+        "        return None\n"
+        "    lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]\n"
+        "    return lines[0] if len(lines) == 1 else None\n"
+        "\n"
+        "def try_downgrade(pkg):\n"
+        "    before = installed_nevra(pkg)\n"
+        "    if not before:\n"
+        "        return None\n"
+        "    p = run([\n"
+        "        \"/usr/bin/dnf5\", \"-y\",\n"
+        "        \"--setopt=skip_if_unavailable=0\",\n"
+        "        \"--setopt=sslverify=1\",\n"
+        "        \"downgrade\", \"--\", pkg,\n"
+        "    ], timeout=300)\n"
+        "    if p.returncode != 0:\n"
+        "        return None\n"
+        "    after = installed_nevra(pkg)\n"
+        "    if after and after != before:\n"
+        "        return \"TEST-ONLY empty-plan remediation: downgraded %s from %s to %s\" % (pkg, before, after)\n"
+        "    return None\n"
+        "\n"
+        "def build_fallback_candidates():\n"
+        "    inst = run([\"/usr/bin/dnf5\", \"repoquery\", \"--installed\", \"--queryformat=%{name}\\t%{from_repo}\\n\"], timeout=120)\n"
+        "    if inst.returncode != 0:\n"
+        "        return []\n"
+        "    from_updates = set()\n"
+        "    for ln in inst.stdout.splitlines():\n"
+        "        parts = ln.strip().split(\"\\t\")\n"
+        "        if len(parts) == 2 and parts[1] == \"updates\":\n"
+        "            from_updates.add(parts[0])\n"
+        "    if not from_updates:\n"
+        "        return []\n"
+        "    avail = run([\"/usr/bin/dnf5\", \"repoquery\", \"--available\", \"--repo=fedora\", \"--queryformat=%{name}\\n\"], timeout=120)\n"
+        "    if avail.returncode != 0:\n"
+        "        return []\n"
+        "    in_fedora = {ln.strip() for ln in avail.stdout.splitlines() if ln.strip()}\n"
+        "    cands = sorted(from_updates & in_fedora)\n"
+        "    safe = [c for c in cands if c not in preferred and not any(fnmatch.fnmatch(c, pat) for pat in excluded)]\n"
+        "    return safe[:10]\n"
+        "\n"
+        "result = None\n"
+        "for pkg in preferred:\n"
+        "    result = try_downgrade(pkg)\n"
+        "    if result:\n"
+        "        break\n"
+        "\n"
+        "if not result:\n"
+        "    for pkg in build_fallback_candidates():\n"
+        "        result = try_downgrade(pkg)\n"
+        "        if result:\n"
+        "            break\n"
+        "\n"
+        "msg = result or \"FAILED: no downgradable package found in configured repos\"\n"
+        "with open(out_path, \"w\", encoding=\"utf-8\") as fh:\n"
+        "    fh.write(msg + \"\\n\")\n"
+        "print(msg)\n"
+        "PYEOF\n"
+        "} > \"$P/UA_REMED.txt\" 2>&1\n"
+    )
+
+
+def build_guest_updateall_prepare_apply_script() -> str:
+    """Build the root script that validates the plan, extracts the request JSON, and applies a WARN fixture only if needed."""
+    return (
+        "export PATH=/usr/sbin:/usr/bin\n"
+        "export LC_ALL=C\n"
+        "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "{\n"
+        "  /usr/bin/python3 - \"$P/UA_PLAN.out\" \"$P/UA_PLAN_REQ.json\" \"$P/UA_PLAN_PKGS.txt\" <<'PYEOF'\n"
+        "import json, sys\n"
+        "src, dst_req, dst_pkgs = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "try:\n"
+        "    with open(src, 'r', encoding='utf-8') as fh:\n"
+        "        raw = fh.read(65537)\n"
+        "    if len(raw.encode('utf-8')) > 65536:\n"
+        "        raise ValueError('plan_json exceeded 65536 bytes')\n"
+        "    obj = json.loads(raw)\n"
+        "    if not (isinstance(obj, dict) and obj.get('type') == 'result' and obj.get('ok') is True and obj.get('code') == 'ok'):\n"
+        "        raise ValueError('plan result not ok')\n"
+        "    detail = obj.get('detail')\n"
+        "    if not (isinstance(detail, dict) and isinstance(detail.get('rpm'), list) and isinstance(detail.get('flatpak'), list)):\n"
+        "        raise ValueError('invalid plan detail')\n"
+        "    if not (detail['rpm'] or detail['flatpak']):\n"
+        "        raise ValueError('empty plan')\n"
+        "    with open(dst_req, 'w', encoding='utf-8') as out:\n"
+        "        json.dump(detail, out, separators=(',', ':'))\n"
+        "    lines = []\n"
+        "    for item in detail['rpm']:\n"
+        "        if isinstance(item, dict):\n"
+        "            lines.append('rpm %s %s %s' % (item.get('action', ''), item.get('nevra', ''), item.get('repo', '')))\n"
+        "    for item in detail['flatpak']:\n"
+        "        if isinstance(item, dict):\n"
+        "            lines.append('flatpak %s %s' % (item.get('ref', ''), item.get('remote', '')))\n"
+        "    with open(dst_pkgs, 'w', encoding='utf-8') as out:\n"
+        "        out.write('\\n'.join(lines) + '\\n')\n"
+        "except Exception as exc:\n"
+        "    with open(dst_pkgs, 'w', encoding='utf-8') as out:\n"
+        "        out.write('plan_extract_error: %s\\n' % type(exc).__name__)\n"
+        "    sys.exit(1)\n"
+        "PYEOF\n"
+        "  extract_rc=$?\n"
+        "  printf 'extract_rc=%s\\n' \"$extract_rc\" > \"$P/UA_PLAN_EXTRACT.rc\"\n"
+        "  if [ \"$extract_rc\" -eq 0 ]; then\n"
+        "    chown qa:qa \"$P/UA_PLAN_REQ.json\"\n"
+        "    chmod 0644 \"$P/UA_PLAN_REQ.json\"\n"
+        "  fi\n"
+        "  \"" + DNF_CONFIG_SCAN_BIN + "\" --diagnose > \"$P/UA_STOCK_SCAN.out\" 2>&1\n"
+        "  stock_rc=$?\n"
+        "  printf 'scan_rc=%s\\n' \"$stock_rc\" > \"$P/UA_STOCK_SCAN.rc\"\n"
+        "  FIXTURE_FILE=\"" + UPDATEALL_WARN_FIXTURE_PATH + "\"\n"
+        "  if [ \"$stock_rc\" -eq 1 ]; then\n"
+        "    printf 'none\\n' > \"$P/UA_FIXTURE.txt\"\n"
+        "    cp \"$P/UA_STOCK_SCAN.out\" \"$P/UA_SCAN.out\"\n"
+        "    printf 'scan_rc=%s\\n' \"$stock_rc\" > \"$P/UA_SCAN.rc\"\n"
+        "  elif [ \"$stock_rc\" -eq 0 ]; then\n"
+        "    mkdir -p -m 0755 /etc/dnf/repos.override.d\n"
+        "    printf '[avalonos-proof-warn-fixture]\\nenabled=0\\n' > \"$FIXTURE_FILE\"\n"
+        "    chown root:root \"$FIXTURE_FILE\"\n"
+        "    chmod 0644 \"$FIXTURE_FILE\"\n"
+        "    printf '%s\\n' \"" + UPDATEALL_FIXTURE_HEADER + "\" > \"$P/UA_FIXTURE.txt\"\n"
+        "    \"" + DNF_CONFIG_SCAN_BIN + "\" --diagnose > \"$P/UA_SCAN.out\" 2>&1\n"
+        "    scan_rc=$?\n"
+        "    printf 'scan_rc=%s\\n' \"$scan_rc\" > \"$P/UA_SCAN.rc\"\n"
+        "  else\n"
+        "    printf 'none\\n' > \"$P/UA_FIXTURE.txt\"\n"
+        "    cp \"$P/UA_STOCK_SCAN.out\" \"$P/UA_SCAN.out\"\n"
+        "    printf 'scan_rc=%s\\n' \"$stock_rc\" > \"$P/UA_SCAN.rc\"\n"
+        "  fi\n"
+        "  printf 'extract_rc=%s stock_rc=%s\\n' \"$extract_rc\" \"$stock_rc\"\n"
+        "} > \"$P/UA_PREP_APPLY.txt\" 2>&1\n"
+    )
+
+
+def build_guest_updateall_apply_script() -> str:
+    """Build the non-root guest script that invokes pkexec sc-update-all update-all."""
+    return (
+        "export PATH=/usr/sbin:/usr/bin\n"
+        "export LC_ALL=C\n"
+        "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "if [ -f \"$P/UA_PLAN_REQ.json\" ]; then\n"
+        "  /usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" update-all "
+        "< \"$P/UA_PLAN_REQ.json\" > \"$P/UA_APPLY.out\" 2> \"$P/UA_APPLY.err\"\n"
+        "  update_rc=$?\n"
+        "else\n"
+        "  printf 'missing UA_PLAN_REQ.json\\n' > \"$P/UA_APPLY.err\"\n"
+        "  update_rc=2\n"
+        "fi\n"
+        "printf 'update_rc=%s\\n' \"$update_rc\" > \"$P/UA_APPLY.rc\"\n"
+    )
+
+
+def build_guest_updateall_script() -> str:
+    """Build the guest script that removes any WARN fixture and collects Update all evidence."""
+    return (
+        "export PATH=/usr/sbin:/usr/bin\n"
+        "export LC_ALL=C\n"
+        "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "FIXTURE_FILE=\"" + UPDATEALL_WARN_FIXTURE_PATH + "\"\n"
+        "rm -f \"$FIXTURE_FILE\"\n"
+        "{\n"
+        "  echo \"=== SECTION: boot_id_before ===\"\n"
+        "  if [ -f \"$P/UA_BOOT_BEFORE.txt\" ]; then cat \"$P/UA_BOOT_BEFORE.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: list_boots_before ===\"\n"
+        "  if [ -f \"$P/UA_LIST_BOOTS_BEFORE.txt\" ]; then cat \"$P/UA_LIST_BOOTS_BEFORE.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: vm_tls ===\"\n"
+        "  if [ -f \"$P/TLS.txt\" ]; then cat \"$P/TLS.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: remediation ===\"\n"
+        "  if [ -f \"$P/UA_REMEDIATION.txt\" ]; then cat \"$P/UA_REMEDIATION.txt\"; echo; else echo \"none\"; fi\n"
+        "  echo \"=== SECTION: stock_dnf_config_scan ===\"\n"
+        "  if [ -f \"$P/UA_STOCK_SCAN.rc\" ]; then cat \"$P/UA_STOCK_SCAN.rc\"; echo; else echo \"scan_rc=-1\"; fi\n"
+        "  if [ -f \"$P/UA_STOCK_SCAN.out\" ]; then tail -n 30 \"$P/UA_STOCK_SCAN.out\"; echo; fi\n"
+        "  echo \"=== SECTION: fixture ===\"\n"
+        "  if [ -f \"$P/UA_FIXTURE.txt\" ]; then cat \"$P/UA_FIXTURE.txt\"; echo; else echo \"none\"; fi\n"
+        "  echo \"=== SECTION: dnf_config_scan ===\"\n"
+        "  if [ -f \"$P/UA_SCAN.rc\" ]; then cat \"$P/UA_SCAN.rc\"; echo; else echo \"scan_rc=-1\"; fi\n"
+        "  if [ -f \"$P/UA_SCAN.out\" ]; then tail -n 30 \"$P/UA_SCAN.out\"; echo; fi\n"
+        "  echo \"=== SECTION: plan_rc ===\"\n"
+        "  if [ -f \"$P/UA_PLAN.rc\" ]; then cat \"$P/UA_PLAN.rc\"; echo; else echo \"plan_rc=-1\"; fi\n"
+        "  echo \"=== SECTION: plan_json ===\"\n"
+        "  if [ -f \"$P/UA_PLAN.out\" ]; then cat \"$P/UA_PLAN.out\"; echo; fi\n"
+        "  echo \"=== SECTION: plan_stderr ===\"\n"
+        "  if [ -f \"$P/UA_PLAN.err\" ]; then cat \"$P/UA_PLAN.err\"; echo; fi\n"
+        "  echo \"=== SECTION: plan_packages ===\"\n"
+        "  if [ -f \"$P/UA_PLAN_PKGS.txt\" ]; then cat \"$P/UA_PLAN_PKGS.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: update_rc ===\"\n"
+        "  if [ -f \"$P/UA_APPLY.rc\" ]; then cat \"$P/UA_APPLY.rc\"; echo; else echo \"update_rc=-1\"; fi\n"
+        "  echo \"=== SECTION: update_json ===\"\n"
+        "  if [ -f \"$P/UA_APPLY.out\" ]; then cat \"$P/UA_APPLY.out\"; echo; fi\n"
+        "  echo \"=== SECTION: update_stderr ===\"\n"
+        "  if [ -f \"$P/UA_APPLY.err\" ]; then cat \"$P/UA_APPLY.err\"; echo; fi\n"
+        "  echo \"=== SECTION: history_tail ===\"\n"
+        "  tail -n 5 \"" + SC_HISTORY_PATH + "\" 2>&1 || true\n"
+        "  echo\n"
+        "  echo \"=== SECTION: journal ===\"\n"
+        "  journalctl -b --no-pager -o short-iso -t sc-autoupdate -t sc-update-all -t pkexec -t polkitd 2>&1 | tail -n 100 || true\n"
+        "  echo \"=== SECTION: boot_id_after ===\"\n"
+        "  cat /proc/sys/kernel/random/boot_id\n"
+        "  echo \"=== SECTION: last_x ===\"\n"
+        "  last -x 2>&1 | head -n 20 || true\n"
+        "  echo \"=== SECTION: list_boots_after ===\"\n"
+        "  journalctl --list-boots --no-pager 2>&1\n"
+        "  echo \"=== SECTION: needs_restarting ===\"\n"
+        "  /usr/bin/dnf5 needs-restarting -r 2>&1\n"
+        "  echo \"nr_rc=$?\"\n"
+        "  echo \"=== SECTION: boot_baseline ===\"\n"
+        "  /usr/libexec/avalonos/boot-baseline verify 2>&1\n"
+        "  echo \"baseline_rc=$?\"\n"
+        "} > \"$P/UPDATE_ALL.txt\" 2>&1\n"
+        "clear || true\n"
+        "printf '=== Update all final state ===\\n'\n"
+        "if [ -f \"$P/UA_SCAN.rc\" ]; then cat \"$P/UA_SCAN.rc\"; fi\n"
+        "if [ -f \"$P/UA_PLAN.rc\" ]; then cat \"$P/UA_PLAN.rc\"; fi\n"
+        "if [ -f \"$P/UA_APPLY.rc\" ]; then cat \"$P/UA_APPLY.rc\"; fi\n"
+        "if [ -f \"$P/UA_APPLY.out\" ]; then tail -n 2 \"$P/UA_APPLY.out\"; fi\n"
+        "printf 'boot_id_after: '\n"
+        "cat /proc/sys/kernel/random/boot_id\n"
+    )
+
+
 def wrap_guest_script(body: str, marker: str) -> str:
     """Add durable lifecycle markers to the existing evidence-producing body."""
-    if marker not in {"COLLECT", "PREP_A", "PREP_B", "AUTOUPDATE", "TLS", "MODE_PRE"}:
+    evidence_map = {
+        "COLLECT": "EVIDENCE",
+        "PREP_A": "PREP_A",
+        "PREP_B": "PREP_B",
+        "AUTOUPDATE": "AUTOUPDATE",
+        "TLS": "TLS",
+        "MODE_PRE": "MODE_PRE",
+        "UA_PRE": "UA_PRE",
+        "UA_PLAN": "UA_PLAN",
+        "UA_REMED": "UA_REMED",
+        "UA_REPLAN": "UA_REPLAN",
+        "UA_PREP_APPLY": "UA_PREP_APPLY",
+        "UA_APPLY": "UA_APPLY",
+        "UPDATE_ALL": "UPDATE_ALL",
+    }
+    if marker not in evidence_map:
         raise ValueError("invalid script marker")
     lines = body.strip().splitlines()
     lines = [line for line in lines if not (line.startswith("export PATH=") or
@@ -1127,7 +1495,7 @@ def wrap_guest_script(body: str, marker: str) -> str:
              line.startswith("mount -L AOSPROOF") or line.startswith("echo DONE-") or
              line in ("sync", 'umount "$P"', "/usr/bin/systemctl reboot", "/usr/bin/systemctl poweroff"))]
     body = "\n".join(lines).replace("/tmp/avalonos-vmproof-tls-result", '"$P/TLS.txt"')
-    evidence = {"COLLECT": "EVIDENCE", "PREP_A": "PREP_A", "PREP_B": "PREP_B", "AUTOUPDATE": "AUTOUPDATE", "TLS": "TLS", "MODE_PRE": "MODE_PRE"}[marker]
+    evidence = evidence_map[marker]
     return ("#!/bin/bash\nset -u\nexport PATH=/usr/sbin:/usr/bin LC_ALL=C\n"
             "P=/mnt/aosproof\n"
             "printf 'STARTED\\n' > \"$P/%s.started\" || exit 1\n"
@@ -1153,6 +1521,21 @@ def guest_tls_script(pem: str) -> str:
 # ---------------------------------------------------------------------------
 # Proof evaluation helpers (pure functions, unit-testable offline)
 # ---------------------------------------------------------------------------
+
+def is_empty_updateall_plan(plan_rc_text: str, plan_out_text: str) -> bool:
+    """Return True only when update-all-plan exited 0 with a valid ok JSON plan having 0 items."""
+    if parse_rc(plan_rc_text, "plan_rc") != 0:
+        return False
+    plan = parse_json_object(plan_out_text)
+    if not (plan is not None and plan.get("type") == "result"
+            and plan.get("ok") is True and plan.get("code") == "ok"):
+        return False
+    detail = plan.get("detail")
+    if not (isinstance(detail, dict) and isinstance(detail.get("rpm"), list)
+            and isinstance(detail.get("flatpak"), list)):
+        return False
+    return not (detail["rpm"] or detail["flatpak"])
+
 
 def evaluate_updateall_evidence(ev: str, got: bool, prompt_shot: bool,
                                 final_shot: bool) -> dict[str, bool]:
@@ -1481,6 +1864,146 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         vm.stop()
 
 
+def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
+                    out: str, user: str, pw: str, proof: str,
+                    mem_mb: int, boot_wait: int) -> dict:
+    """Prove Software Center 'Update all' on a throwaway copy of the fresh-booted disk."""
+    tag = "update-all"
+    copy_disk = os.path.join(out, "update-all-fresh.qcow2")
+    src_vars = os.path.join(out, "%s-VARS.fd" % name)
+    copy_vm_name = "update-all"
+    copy_vars = os.path.join(out, "%s-VARS.fd" % copy_vm_name)
+
+    if os.path.exists(copy_disk):
+        os.unlink(copy_disk)
+    if os.path.exists(copy_vars):
+        os.unlink(copy_vars)
+
+    prompt_shot_ok = False
+    final_shot_ok = False
+    got = False
+    err_msg = ""
+    vm: VM | None = None
+    try:
+        log("%s: copying fresh disk to throwaway %s" % (name, os.path.basename(copy_disk)))
+        run_cmd([QEMU_IMG, "convert", "-O", "qcow2", disk, copy_disk], check=True)
+        if os.path.isfile(src_vars):
+            shutil.copyfile(src_vars, copy_vars)
+
+        make_proof(proof, out)
+        # -no-reboot guarantees any unexpected automatic reboot exits QEMU early.
+        vm = VM(copy_vm_name, fw_pair, copy_disk, out, tag, ["-no-reboot"], proof, kit, mem_mb)
+        vm.start()
+        log("%s: booting throwaway copy (%s); waiting %ds" % (name, tag, boot_wait))
+        time.sleep(boot_wait)
+
+        vt2_login(vm, user, pw, auth_sudo=True)
+        screen(vm)
+
+        got_tls, err_tls = run_guest(vm, proof, "tls.sh", "TLS.done", 300)
+        if not got_tls:
+            err_msg = "TLS setup failed: " + err_tls
+        else:
+            sudo_auth_vt(vm, pw)
+            vm.line("sudo bash /mnt/aosproof/updateall-pre.sh")
+            screen(vm)
+            got_pre, err_pre = wait_done(vm, proof, "UA_PRE.done", 300)
+            if not got_pre:
+                err_msg = "update-all pre-check failed: " + err_pre
+            else:
+                got_plan, err_plan, _ = run_guest_pkexec(
+                    vm, proof, "updateall-plan.sh", "UA_PLAN.done", pw, 900,
+                    prompt_png=os.path.join(out, "pkexec-prompt-update-all-plan.png"),
+                )
+                if not got_plan:
+                    err_msg = "update-all-plan failed: " + err_plan
+                else:
+                    plan_rc_text = read_proof(proof, "UA_PLAN.rc") or ""
+                    plan_out_text = read_proof(proof, "UA_PLAN.out") or ""
+                    if is_empty_updateall_plan(plan_rc_text, plan_out_text):
+                        log("%s: update-all plan is empty; creating test-only available update and re-planning" % name)
+                        sudo_auth_vt(vm, pw)
+                        vm.line("sudo bash /mnt/aosproof/updateall-remediate.sh")
+                        screen(vm)
+                        got_rem, err_rem = wait_done(vm, proof, "UA_REMED.done", 600)
+                        if not got_rem:
+                            err_msg = "empty-plan remediation failed: " + err_rem
+                        else:
+                            got_replan, err_replan, _ = run_guest_pkexec(
+                                vm, proof, "updateall-replan.sh", "UA_REPLAN.done", pw, 900,
+                            )
+                            if not got_replan:
+                                err_msg = "update-all re-plan failed: " + err_replan
+
+                if not err_msg:
+                    sudo_auth_vt(vm, pw)
+                    vm.line("sudo bash /mnt/aosproof/updateall-prep-apply.sh")
+                    screen(vm)
+                    got_prep, err_prep = wait_done(vm, proof, "UA_PREP_APPLY.done", 300)
+                    if not got_prep:
+                        err_msg = "update-all prepare-apply failed: " + err_prep
+                    else:
+                        extract_rc = parse_rc(read_proof(proof, "UA_PLAN_EXTRACT.rc") or "", "extract_rc")
+                        if extract_rc == 0:
+                            got_apply, err_apply, prompt_shot_ok = run_guest_pkexec(
+                                vm, proof, "updateall-apply.sh", "UA_APPLY.done", pw, 1800,
+                                prompt_png=os.path.join(out, "pkexec-prompt-update-all.png"),
+                            )
+                            if not got_apply:
+                                err_msg = "update-all apply failed: " + err_apply
+                        else:
+                            err_msg = "update-all plan was invalid or empty (extract_rc=%s)" % extract_rc
+
+            if vm.alive():
+                sudo_auth_vt(vm, pw)
+                vm.line("sudo bash /mnt/aosproof/updateall-collect.sh")
+                screen(vm)
+                got, err_col = wait_done(vm, proof, "UPDATE_ALL.done", 300)
+                if not got and not err_msg:
+                    err_msg = "update-all evidence collection failed: " + err_col
+                if vm.alive():
+                    time.sleep(2)
+                    final_shot_ok = vm.shot(os.path.join(out, "final-update-all.png"))
+        if vm.alive():
+            vm.powerdown(90)
+    except Exception:
+        if vm is not None:
+            screen(vm)
+        raise
+    finally:
+        if vm is not None:
+            vm.stop()
+        for temp_path in (copy_disk, copy_vars):
+            try:
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+            except OSError as exc:
+                log("WARNING: failed to remove throwaway %s: %s" % (os.path.basename(temp_path), type(exc).__name__))
+
+    ev = read_proof(proof, "UPDATE_ALL.txt") or ""
+    checks = evaluate_updateall_evidence(ev, got, prompt_shot_ok, final_shot_ok)
+    sec = parse_sections(ev)
+    notes: list[str] = []
+    if sec.get("fixture", "").strip() == UPDATEALL_FIXTURE_HEADER:
+        notes.append(UPDATEALL_FIXTURE_HEADER)
+    remediation_val = sec.get("remediation", "").strip()
+    if remediation_val and remediation_val != "none":
+        notes.append(remediation_val)
+    if err_msg:
+        notes.append("FAIL: %s" % err_msg)
+    write_evidence_file(
+        os.path.join(out, "evidence-update-all.txt"),
+        ev,
+        checks,
+        note="\n".join(notes),
+    )
+    ok = all(checks.values()) and not err_msg
+    res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
+    if not ok and err_msg:
+        res["error"] = err_msg
+    return res
+
+
 def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                         out: str, label: str, user: str, pw: str, proof: str,
                         mem_mb: int, boot_wait: int, *, install_619: bool) -> dict:
@@ -1787,16 +2310,7 @@ def main(argv: list[str] | None = None) -> int:
     user = "qa"
     proof = os.path.join(out, "proof.img")
     steps: dict[str, dict] = {}
-    all_step_names = (
-        "fresh_install",
-        "fresh_boot",
-        "prep_security",
-        "mode_security",
-        "post_reboot_security",
-        "prep_all",
-        "mode_all",
-        "post_reboot_all",
-    )
+    all_step_names = ALL_STEP_NAMES
 
     try:
         disk, res = step_install(vm_name, fw_pair, kit, out, args.install_timeout, proof, mem_mb)
@@ -1810,6 +2324,19 @@ def main(argv: list[str] | None = None) -> int:
             )
             steps["fresh_boot"] = res
             log("fresh_boot: %s" % res["status"], pw)
+
+        if disk is not None and steps.get("fresh_boot", {}).get("status") == "PASS":
+            try:
+                res = step_update_all(
+                    vm_name, fw_pair, disk, kit, out, user, pw, proof,
+                    mem_mb, boot_wait,
+                )
+            except Exception as exc:
+                safe_err = mask_secret("exception: %r" % (exc,), pw)
+                log("update_all: FAIL (%s)" % safe_err, pw)
+                res = {"status": "FAIL", "error": safe_err, "checks": {}}
+            steps["update_all"] = res
+            log("update_all: %s" % res["status"], pw)
 
         if disk is not None and steps.get("fresh_boot", {}).get("status") == "PASS":
             res = step_prep_downgrade(
