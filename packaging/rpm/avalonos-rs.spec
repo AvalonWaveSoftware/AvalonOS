@@ -82,6 +82,8 @@ install -d %{buildroot}%{_tmpfilesdir}
 printf 'd /run/avalonos-autoupdate 0755 root root -\n' > %{buildroot}%{_tmpfilesdir}/avalonos-autoupdate.conf
 install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.service %{buildroot}%{_unitdir}/avalonos-autoupdate.service
 install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.timer %{buildroot}%{_unitdir}/avalonos-autoupdate.timer
+install -Dpm 0644 rust/sc-helper/data/systemd/dnf5-automatic.service.d/50-avalonos.conf %{buildroot}%{_unitdir}/dnf5-automatic.service.d/50-avalonos.conf
+install -Dpm 0644 rust/sc-helper/data/systemd/dnf-automatic.service.d/50-avalonos.conf %{buildroot}%{_unitdir}/dnf-automatic.service.d/50-avalonos.conf
 install -Dpm 0644 rust/sc-helper/data/autoupdate/security.conf %{buildroot}%{_datadir}/avalonos/autoupdate/security.conf
 install -Dpm 0644 rust/sc-helper/data/autoupdate/all.conf %{buildroot}%{_datadir}/avalonos/autoupdate/all.conf
 install -Dpm 0644 rust/sc-helper/data/autoupdate/50-avalonos.conf %{buildroot}%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
@@ -131,6 +133,10 @@ cd rust
 %{_libexecdir}/avalonos/avalonos-polkit-prompt
 %{_unitdir}/avalonos-autoupdate.service
 %{_unitdir}/avalonos-autoupdate.timer
+%dir %{_unitdir}/dnf5-automatic.service.d
+%{_unitdir}/dnf5-automatic.service.d/50-avalonos.conf
+%dir %{_unitdir}/dnf-automatic.service.d
+%{_unitdir}/dnf-automatic.service.d/50-avalonos.conf
 %{_tmpfilesdir}/avalonos-autoupdate.conf
 %{_presetdir}/80-avalonos-autoupdate.preset
 %dir %{_datadir}/avalonos

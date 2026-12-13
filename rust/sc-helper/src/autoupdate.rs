@@ -19,6 +19,8 @@ const SECURITY: &str = "/usr/share/avalonos/autoupdate/security.conf";
 const ALL: &str = "/usr/share/avalonos/autoupdate/all.conf";
 const TIMER: &str = "avalonos-autoupdate.timer";
 const STOCK: &str = "dnf5-automatic.timer";
+const STOCK_COMPAT: &str = "dnf-automatic.timer";
+const STOCK_TIMERS: [&str; 2] = [STOCK, STOCK_COMPAT];
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +80,7 @@ fn enabled(runner: &dyn Runner, unit: &'static str) -> Result<bool, CoreError> {
     match (out.status.code(), out.stdout.as_slice()) {
         (Some(0), b"enabled\n") => Ok(true),
         (Some(1), b"disabled\n") => Ok(false),
-        (Some(1), b"masked\n") | (Some(4), b"not-found\n") if unit == STOCK => Ok(false),
+        (Some(1), b"masked\n") | (Some(4), b"not-found\n") if STOCK_TIMERS.contains(&unit) => Ok(false),
         _ => Err(CoreError::Invalid("cannot determine timer state")),
     }
 }
@@ -86,6 +88,15 @@ fn timer(runner: &dyn Runner, on: bool) -> Result<(), CoreError> {
     let action = if on { "enable" } else { "disable" };
     let out = runner.run(core::SYSTEMCTL, &[action.into(), "--now".into(), TIMER.into()], None, TIMEOUT)?;
     if out.status.success() { Ok(()) } else { Err(CoreError::Invalid("timer operation failed")) }
+}
+fn disable_stock(runner: &dyn Runner) -> Result<(), CoreError> {
+    for unit in STOCK_TIMERS {
+        if enabled(runner, unit)? {
+            let out = runner.run(core::SYSTEMCTL, &["disable".into(), "--now".into(), unit.into()], None, TIMEOUT)?;
+            if !out.status.success() || enabled(runner, unit)? { return Err(CoreError::Invalid("stock timer operation failed")); }
+        }
+    }
+    Ok(())
 }
 fn last(root: &Path) -> Result<serde_json::Value, CoreError> {
     let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(root.join("run/avalonos-autoupdate/status.json")) {
@@ -103,6 +114,7 @@ fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32) -> Result<s
     let previous = mode(&dir)?;
     let old_timer = enabled(runner, TIMER)?;
     let operation = (|| {
+        disable_stock(runner)?;
         replace(&dir, desired)?;
         timer(runner, desired != Mode::Off)?;
         if mode(&dir)? != desired || enabled(runner, TIMER)? != (desired != Mode::Off) { return Err(CoreError::Invalid("verification failed")); }
@@ -135,11 +147,8 @@ fn reset(root: &Path, runner: &dyn Runner, uid: u32) -> Result<serde_json::Value
     let operation = (|| -> Result<(), CoreError> {
         replace(&dir, Mode::Off)?;
         timer(runner, false)?;
-        if enabled(runner, STOCK)? {
-            let out = runner.run(core::SYSTEMCTL, &["disable".into(), "--now".into(), STOCK.into()], None, TIMEOUT)?;
-            if !out.status.success() { return Err(CoreError::Invalid("stock timer operation failed")); }
-        }
-        if mode(&dir)? != Mode::Off || enabled(runner, TIMER)? || enabled(runner, STOCK)? { return Err(CoreError::Invalid("verification failed")); }
+        disable_stock(runner)?;
+        if mode(&dir)? != Mode::Off || enabled(runner, TIMER)? || enabled(runner, STOCK)? || enabled(runner, STOCK_COMPAT)? { return Err(CoreError::Invalid("verification failed")); }
         Ok(())
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
@@ -152,7 +161,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
         "autoupdate-state" => {
             let _: Empty = serde_json::from_value(request)?;
             let current = mode(&directory(root)?)?;
-            Ok(serde_json::json!({"mode":current.name(), "timer_enabled":enabled(runner, TIMER)?, "stock_timer_enabled":enabled(runner, STOCK)?, "last":last(root)?}))
+            Ok(serde_json::json!({"mode":current.name(), "timer_enabled":enabled(runner, TIMER)?, "stock_timer_enabled":enabled(runner, STOCK)? | enabled(runner, STOCK_COMPAT)?, "last":last(root)?}))
         },
         "autoupdate-set" => {
             let req: Set = serde_json::from_value(request)?;
@@ -182,15 +191,15 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{ExitStatus, Output};
 
-    struct Fake { on: Cell<bool>, fail_next: Cell<bool> }
-    impl Fake { fn new() -> Self { Self { on: Cell::new(false), fail_next: Cell::new(false) } } }
+    struct Fake { on: Cell<bool>, stock: Cell<bool>, compat: Cell<bool>, fail_next: Cell<bool> }
+    impl Fake { fn new() -> Self { Self { on: Cell::new(false), stock: Cell::new(false), compat: Cell::new(false), fail_next: Cell::new(false) } } }
     impl Runner for Fake {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
             assert_eq!(program, core::SYSTEMCTL);
             let (code, stdout) = if args[0] == "is-enabled" {
-                if args[1] == TIMER && self.on.get() { (0, b"enabled\n".to_vec()) } else { (1, b"disabled\n".to_vec()) }
+                if match args[1].as_str() { TIMER => self.on.get(), STOCK => self.stock.get(), STOCK_COMPAT => self.compat.get(), _ => false } { (0, b"enabled\n".to_vec()) } else { (1, b"disabled\n".to_vec()) }
             } else if self.fail_next.replace(false) { (1, vec![]) }
-            else { self.on.set(args[0] == "enable"); (0, vec![]) };
+            else { match args[2].as_str() { TIMER => self.on.set(args[0] == "enable"), STOCK => self.stock.set(args[0] == "enable"), STOCK_COMPAT => self.compat.set(args[0] == "enable"), _ => unreachable!() }; (0, vec![]) };
             Ok(Output { status: ExitStatus::from_raw(code << 8), stdout, stderr: vec![] })
         }
     }
@@ -213,6 +222,17 @@ mod tests {
         assert!(!enabled(&Stock(1, b"masked\n"), STOCK).unwrap());
         assert!(!enabled(&Stock(4, b"not-found\n"), STOCK).unwrap());
         assert!(enabled(&Stock(4, b"not-found\n"), TIMER).is_err());
+    }
+    #[test] fn set_and_reset_disable_both_stock_timers() {
+        let root = root(); let fake = Fake::new();
+        for verb in ["autoupdate-set", "autoupdate-reset"] {
+            fake.stock.set(true); fake.compat.set(true);
+            let state = dispatch(root.path(), &fake, "autoupdate-state", serde_json::json!({}), 1);
+            assert_eq!(state.1["stock_timer_enabled"], true);
+            let request = if verb == "autoupdate-set" { serde_json::json!({"mode":"security"}) } else { serde_json::json!({}) };
+            assert_eq!(dispatch(root.path(), &fake, verb, request, 1).0, core::EXIT_OK);
+            assert!(!fake.stock.get() && !fake.compat.get());
+        }
     }
     #[test] fn toggles_reset_and_history() {
         let root = root(); let fake = Fake::new();

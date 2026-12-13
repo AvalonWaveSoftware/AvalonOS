@@ -121,7 +121,7 @@ fn status(dir: &File, uid: u32, value: &serde_json::Value) -> Result<(), CoreErr
     }
     Err(CoreError::Invalid("status temp exhaustion"))
 }
-fn run(root: &Path, runner: &dyn Runner, dir: &File) -> bool {
+fn run(root: &Path, runner: &dyn Runner, dir: &File, stock: bool) -> bool {
     let mut mode = "off"; let mut result = "refused"; let mut reboot_pending = false;
     if let Ok(selected) = config(root) {
         mode = selected;
@@ -141,27 +141,37 @@ fn run(root: &Path, runner: &dyn Runner, dir: &File) -> bool {
         }
     }
     // The automatic emitter does not guarantee a parseable transaction table.
-    let entry = serde_json::json!({"verb":"autoupdate", "mode":mode, "result":result, "reboot_pending":reboot_pending});
+    let mut entry = serde_json::json!({"verb":"autoupdate", "mode":mode, "result":result, "reboot_pending":reboot_pending});
+    if stock && mode == "off" { entry["reason"] = "stock-unit".into(); }
     let logged = core::history_append(root, &entry).is_ok();
     if !logged { result = "failed"; }
     let time = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|v| v.as_secs());
     let saved = match time { Some(time) => { let mut s = entry.clone(); s["result"] = result.into(); s["time"] = time.into(); status(dir, owner(root), &s).is_ok() }, None => false };
     if !saved { result = "failed"; }
-    let journal = writeln!(io::stdout().lock(), "AVALONOS_AUTOUPDATE result={result} mode={mode} reboot_pending={reboot_pending}").is_ok();
+    let reason = if stock && mode == "off" && result == "refused" { " reason=stock-unit" } else { "" };
+    let journal = writeln!(io::stdout().lock(), "AVALONOS_AUTOUPDATE result={result}{reason} mode={mode} reboot_pending={reboot_pending}").is_ok();
     result == "ok" && logged && saved && journal
 }
 fn early_refusal() -> i32 {
     let _ = writeln!(io::stdout().lock(), "AVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false");
     1
 }
+fn parse_args(args: &[std::ffi::OsString]) -> Option<(bool, bool)> {
+    match args {
+        [_] => Some((false, false)),
+        [_, arg] if arg == "--manual-test" => Some((true, false)),
+        [_, arg] if arg == "--stock-unit" => Some((false, true)),
+        _ => None,
+    }
+}
 pub fn entry() -> i32 {
     let args: Vec<_> = std::env::args_os().collect();
-    let manual = args.len() == 2 && args[1] == "--manual-test";
-    if nix::unistd::geteuid().as_raw() != 0 || !(args.len() == 1 || manual) || (!manual && std::env::var_os("INVOCATION_ID").is_none_or(|v| v.is_empty())) { return early_refusal(); }
+    let (manual, stock) = match parse_args(&args) { Some(args) => args, None => return early_refusal() };
+    if nix::unistd::geteuid().as_raw() != 0 || (!manual && std::env::var_os("INVOCATION_ID").is_none_or(|v| v.is_empty())) { return early_refusal(); }
     let root = Path::new("/");
     let d = match runtime(root) { Ok(d) => d, Err(_) => return early_refusal() };
     let _guard = match core::HelperLock::acquire(root) { Ok(g) => g, Err(_) => return early_refusal() };
-    if run(root, &core::SystemRunner, &d) { 0 } else { 1 }
+    if run(root, &core::SystemRunner, &d, stock) { 0 } else { 1 }
 }
 
 #[cfg(test)]
@@ -190,9 +200,26 @@ mod tests {
         t
     }
     fn execute(t: &tempfile::TempDir, f: &Fake) -> (bool, serde_json::Value) {
-        let d = runtime(t.path()).unwrap(); let ok = run(t.path(), f, &d);
+        let d = runtime(t.path()).unwrap(); let ok = run(t.path(), f, &d, false);
         let s = fs::read(t.path().join("run/avalonos-autoupdate/status.json")).unwrap();
         (ok, serde_json::from_slice(&s).unwrap())
+    }
+    #[test] fn stock_unit_and_strict_arguments() {
+        let args = |v: &[&str]| v.iter().map(|s| std::ffi::OsString::from(*s)).collect::<Vec<_>>();
+        assert_eq!(parse_args(&args(&["runner", "--stock-unit"])), Some((false, true)));
+        assert_eq!(parse_args(&args(&["runner"])), Some((false, false)));
+        assert_eq!(parse_args(&args(&["runner", "--manual-test"])), Some((true, false)));
+        for bad in [&["runner", "--bad"][..], &["runner", "--stock-unit", "--manual-test"][..]] { assert!(parse_args(&args(bad)).is_none()); }
+        let t = setup(); let f = fake(); let d = runtime(t.path()).unwrap();
+        fs::remove_file(t.path().join("etc/dnf/automatic.conf.d").join(LINK)).unwrap();
+        assert!(!run(t.path(), &f, &d, true));
+        let status: serde_json::Value = serde_json::from_slice(&fs::read(t.path().join("run/avalonos-autoupdate/status.json")).unwrap()).unwrap();
+        assert_eq!(status["result"], "refused"); assert_eq!(status["reason"], "stock-unit"); assert!(f.calls.borrow().is_empty());
+        let history = fs::read_to_string(t.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&history).unwrap()["reason"], "stock-unit");
+        symlink(SECURITY, t.path().join("etc/dnf/automatic.conf.d").join(LINK)).unwrap();
+        assert!(run(t.path(), &f, &d, true));
+        assert_eq!(f.calls.borrow().len(), 4);
     }
     #[test] fn resolves_and_rejects_tampering() {
         let t = setup(); assert_eq!(config(t.path()).unwrap(), "security");

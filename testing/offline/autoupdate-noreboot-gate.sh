@@ -54,6 +54,11 @@ SIBLING_FILES = [
     "rust/sc-helper/src/bin/autoupdate-run.rs",
 ]
 
+STOCK_DROPINS = [
+    "rust/sc-helper/data/systemd/dnf5-automatic.service.d/50-avalonos.conf",
+    "rust/sc-helper/data/systemd/dnf-automatic.service.d/50-avalonos.conf",
+]
+
 LOCAL_REQUIRED_FILES = [
     "overlay/usr/lib/systemd/user/avalonos-update-center-notify.path",
     "overlay/usr/lib/systemd/user/avalonos-update-center-notify.service",
@@ -187,7 +192,7 @@ def check_ini_kv(label: str, text: str, expected: dict[str, str]) -> None:
             fail(f"{label}: expected {k}={want}, found {vals!r}")
 
 
-for rel in LOCAL_REQUIRED_FILES:
+for rel in LOCAL_REQUIRED_FILES + STOCK_DROPINS:
     p = root / rel
     if not p.is_file():
         fail(f"missing required file: {rel}")
@@ -211,6 +216,16 @@ for rel, exp in (
         txt = p.read_text(encoding="utf-8", errors="strict")
         scan_forbidden(rel, txt, "ini")
         check_ini_kv(rel, txt, exp)
+
+# The reset must precede the one exact replacement command, with no other directives.
+for rel in STOCK_DROPINS:
+    p = root / rel
+    if p.is_file():
+        txt = p.read_text(encoding="utf-8", errors="strict")
+        scan_forbidden(rel, txt, "unit")
+        lines = [line.strip() for line in txt.splitlines() if line.strip() and not line.strip().startswith(("#", ";"))]
+        if lines != ["[Service]", "ExecStart=", "ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit"]:
+            fail(f"{rel}: expected Service section, ExecStart reset, and exact stock-unit command")
 
 # Scan units
 for rel in (
@@ -307,6 +322,8 @@ if rs_spec.is_file():
         "%{_datadir}/avalonos/autoupdate/security.conf",
         "%{_datadir}/avalonos/autoupdate/all.conf",
         "%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf",
+        "%{_unitdir}/dnf5-automatic.service.d/50-avalonos.conf",
+        "%{_unitdir}/dnf-automatic.service.d/50-avalonos.conf",
     ):
         matches = [ln.strip() for ln in rs_files.splitlines() if conf_line in ln]
         if not matches:
@@ -344,6 +361,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 make_good_tree() {
     local dst="$1"
+    local unit
     mkdir -p \
         "$dst/rust/sc-helper/data/autoupdate" \
         "$dst/rust/sc-helper/data/systemd" \
@@ -412,6 +430,15 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+    for unit in dnf5-automatic dnf-automatic; do
+        mkdir -p "$dst/rust/sc-helper/data/systemd/$unit.service.d"
+        cat > "$dst/rust/sc-helper/data/systemd/$unit.service.d/50-avalonos.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit
+EOF
+    done
+
     cp "$ROOT/overlay/usr/lib/systemd/user/avalonos-update-center-notify.path" \
         "$dst/overlay/usr/lib/systemd/user/avalonos-update-center-notify.path"
     cp "$ROOT/overlay/usr/lib/systemd/user/avalonos-update-center-notify.service" \
@@ -461,6 +488,11 @@ make_good_tree "$tmp/good"
 run_check "$tmp/good" 1 >/dev/null
 echo "ok    self-test valid fixture accepted"
 
+for unit in dnf5-automatic dnf-automatic; do
+    expect_bad_fixture "missing-$unit-dropin" bash -c 'rm "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+    expect_bad_fixture "missing-$unit-reset" bash -c 'printf "[Service]\nExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+    expect_bad_fixture "wrong-$unit-command" bash -c 'printf "[Service]\nExecStart=\nExecStart=/usr/bin/dnf5 automatic\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+done
 expect_bad_fixture "reboot-when-changed" bash -c 'sed -i.bak "s/reboot = never/reboot = when-changed/" "$1/rust/sc-helper/data/autoupdate/security.conf"' _
 expect_bad_fixture "security-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = security/upgrade_type = default/" "$1/rust/sc-helper/data/autoupdate/security.conf"' _
 expect_bad_fixture "all-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = default/upgrade_type = security/" "$1/rust/sc-helper/data/autoupdate/all.conf"' _

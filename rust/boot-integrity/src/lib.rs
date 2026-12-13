@@ -141,7 +141,12 @@ pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
     }
     let m = dir.metadata()?;
     if !m.is_dir() || m.uid() != uid || m.gid() != if uid == 0 { 0 } else { nix::unistd::getgid().as_raw() } { return Err(invalid("insecure state directory")); }
-    if m.mode() & 0o7077 != 0 { dir.set_permissions(fs::Permissions::from_mode(0o700))?; }
+    match m.mode() & 0o7777 {
+        0o700 => (),
+        // 0.3.2 installed this directory as 0755; retain the upgrade repair.
+        0o755 => dir.set_permissions(fs::Permissions::from_mode(0o700))?,
+        _ => return Err(invalid("insecure state directory")),
+    }
     Ok(dir)
 }
 

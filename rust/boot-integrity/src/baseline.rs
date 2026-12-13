@@ -296,6 +296,12 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("loosen");
         boot_integrity::private_dir(d.path(), Path::new("state"), uid).expect("repair");
         assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, 0o700);
+        for mode in [0o720, 0o702] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("writable mode");
+            assert_eq!(boot_integrity::private_dir(d.path(), Path::new("state"), uid).unwrap_err().to_string(), "insecure state directory");
+            assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, mode);
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("restore");
         assert!(boot_integrity::private_dir(d.path(), Path::new("state"), uid.checked_add(1).expect("uid")).is_err());
         let target = d.path().join("target"); fs::create_dir(&target).expect("target");
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("target mode");
