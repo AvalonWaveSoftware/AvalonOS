@@ -97,4 +97,4 @@ addFilter(r"avalonos-integrity\.noarch: E: explicit-lib-dependency libdnf5-plugi
 
 # Updates must restore the hardened integrity hook and PAM stack; rpm -V and
 # hardening-verify detect local changes to these intentionally replaced configs.
-addFilter(r"avalonos-integrity\.noarch: W: conffile-without-noreplace-flag (/etc/dnf/libdnf5-plugins/actions\.d/avalonos-boot-baseline\.actions|/etc/pam\.d/avalonos-rebaseline)$")
+addFilter(r"avalonos-integrity\.noarch: W: conffile-without-noreplace-flag (/etc/dnf/libdnf5-plugins/actions\.d/avalonos-boot-baseline\.actions|/etc/dnf/libdnf5-plugins/actions\.d/00-avalonos-autoupdate-guard\.actions|/etc/pam\.d/avalonos-rebaseline)$")

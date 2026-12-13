@@ -402,6 +402,8 @@ done
 for file in packaging/integrity/systemd/*.service.d/*.conf; do
     install -Dpm 0644 "$file" "%{buildroot}%{_unitdir}/${file#packaging/integrity/systemd/}"
 done
+install -Dpm 0755 packaging/integrity/autoupdate-guard %{buildroot}%{_libexecdir}/avalonos/autoupdate-guard
+install -Dpm 0644 packaging/integrity/actions.d/00-avalonos-autoupdate-guard.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/00-avalonos-autoupdate-guard.actions
 install -Dpm 0644 packaging/integrity/actions.d/avalonos-boot-baseline.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
 install -Dpm 0644 packaging/integrity/avalonos-rebaseline.pam %{buildroot}%{_sysconfdir}/pam.d/avalonos-rebaseline
 for file in packaging/polkit-agent/*.service; do
@@ -682,8 +684,11 @@ fi
 %{_unitdir}/systemd-user-sessions.service.d/20-avalonos-gate.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins/actions.d
+%config %{_sysconfdir}/dnf/libdnf5-plugins/actions.d/00-avalonos-autoupdate-guard.actions
 %config %{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
 %config %{_sysconfdir}/pam.d/avalonos-rebaseline
+%dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/autoupdate-guard
 %dir %attr(0755,root,root) %{_datadir}/avalonos
 %{_datadir}/avalonos/dnf-policy.v1
 
