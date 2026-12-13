@@ -1,0 +1,103 @@
+# AvalonOS 0.4.5 Automatic-Updates VM Proof (`run-autoupdate-proof.py`)
+
+`testing/vm/run-autoupdate-proof.py` is a headless, stdlib-only Python 3 QEMU/KVM proof driver that validates AvalonOS 0.4.5 automatic updates in both `security` and `all` modes on a single UEFI virtual machine, proving that:
+
+1. Switching automatic update modes (`off -> security` and `security -> all`) requires polkit administrator authentication (`auth_admin`) through `/usr/bin/pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set`.
+2. Unattended execution of `avalonos-autoupdate.service` applies updates (including kernel `7.3.8-200.fc44`) and refreshes the boot integrity baseline (`boot-baseline verify` rc `0`).
+3. **Automatic updates never reboot the system**: `boot_id` and `journalctl --list-boots` stay unchanged, `uname -r` stays on `6.19.10-300.fc44`, `dnf5 needs-restarting -r` exits `1`, and `/run/avalonos-autoupdate/status.json` records `reboot_pending: true`.
+4. After an explicit manual reboot (`sudo systemctl reboot`), the VM boots cleanly into kernel `7.3.8-200.fc44` with `greetd` active, `/run/avalonos/hardening.verified` valid, no `/run/avalonos/hardening.failed`, and `boot-baseline verify` rc `0`.
+
+The driver runs completely headless (`-display none`), never invokes `sudo` on the host, and uses fixed absolute tool paths (`/usr/bin/qemu-system-x86_64`, `/usr/bin/qemu-img`, `/usr/sbin/mke2fs`, `/usr/sbin/debugfs`).
+
+## Host Prerequisites (Fedora)
+
+- Unprivileged read/write access to `/dev/kvm` (e.g. host user in `kvm` group; the script never calls `sudo`).
+- Installed host tools:
+  - `/usr/bin/qemu-system-x86_64`
+  - `/usr/bin/qemu-img`
+  - `/usr/sbin/mke2fs`
+  - `/usr/sbin/debugfs`
+- OVMF UEFI firmware installed in one of the standard Fedora paths (`/usr/share/OVMF/OVMF_CODE_4M.fd` or `/usr/share/edk2/ovmf/OVMF_CODE.fd`, with matching `OVMF_VARS*.fd`).
+- Python 3 (standard library only; no third-party packages).
+- Network access from the guest (via QEMU user-mode NAT) to the Fedora 44 repository for the PREP downgrade step (`kernel-core-6.19.10-300.fc44`).
+
+## Kit Layout (`--kit`)
+
+By default `--kit` is the directory containing `run-autoupdate-proof.py`. It must contain:
+
+```text
+<kit>/
+  iso/f/AvalonOS-netinst-x86_64-TEST.iso
+  boot/f/vmlinuz
+  boot/f/initrd.img
+  boot/f/cmdline.txt
+  seed/seed.img
+  seed/pw.txt
+```
+
+`seed/pw.txt` holds a throwaway password for the test VM user `qa` (`wheel`). The password is read directly on the host, validated against the QMP US keymap, and sent only via QMP keystrokes at echo-disabled prompts (`firstboot_tui`, VT2 `login`, `pkttyagent`, and `sudo -v`). It is never placed in process `argv`, environment variables, guest scripts, screenshots, or logs.
+
+## Local Repository Layout (`--repo-dir`)
+
+For the `security` mode proof, the driver starts a threaded Python `http.server` bound strictly to `127.0.0.1:18080` (reachable inside the QEMU guest as `http://10.0.2.2:18080/repo/44/x86_64/`), where the TEST build's `avalonos` repository already points.
+
+The repository at `--repo-dir` must contain signed `kernel*-7.3.8-200.fc44*` packages and `repodata/updateinfo.xml` with a security advisory covering them. Either directory layout is accepted:
+
+- **Webroot layout (recommended):** `<repo-dir>/repo/44/x86_64/repodata/repomd.xml`
+- **Flat repository layout:** `<repo-dir>/repodata/repomd.xml` (automatically mapped at `/repo/44/x86_64/`)
+
+## Usage
+
+```bash
+python3 testing/vm/run-autoupdate-proof.py \
+  --kit /path/to/vm-proof-kit \
+  --repo-dir /path/to/test-repo-root \
+  --out /path/to/output-dir \
+  --install-timeout 3600
+```
+
+### Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--kit DIR` | Script directory | Path to the VM proof kit (`iso/f`, `boot/f`, `seed/`). |
+| `--repo-dir DIR` | Auto-detected in `--kit` | Local repository directory served on `127.0.0.1:18080`. |
+| `--out DIR` | `<kit>/out-autoupdate-<timestamp>` | Output directory for evidence, screenshots, `RESULT.json`, and `SHA256SUMS`. |
+| `--install-timeout SEC` | `3600` | Timeout in seconds for the fresh UEFI installation (1–86400). |
+| `--keep-disks` | off | Retain `*.qcow2` disk images after the run (deleted by default). |
+
+Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `1024..65536`), `VM_REPO_PORT` (default `18080`, range `1024..65535`), `VM_BOOT_WAIT` (seconds, default `150`, range `10..900`).
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All proof steps passed. |
+| `1` | One or more proof steps failed (see `RESULT.json` and `evidence-*.txt`). |
+| `2` | Missing host tool, OVMF firmware, `/dev/kvm` access, required kit/repo file, or invalid arguments. |
+
+## Proof Flow
+
+1. **`fresh_install` + `fresh_boot`**: Installs the TEST ISO (`iso/f`) onto a fresh 40 GiB UEFI disk (`autoupdate-uefi.qcow2`), drives first-boot TUI on VT1 (`qa` + GRUB password; root remains locked), collects base evidence (`evidence-fresh.txt`), and captures `greeter-fresh.png`.
+2. **`prep_security` (manual setup, not part of the automatic proof)**: Boots the VM, installs `kernel-core-6.19.10-300.fc44`, `kernel-modules-core-6.19.10-300.fc44`, and `kernel-modules-6.19.10-300.fc44` from the Fedora repo, sets `6.19.10-300.fc44` as default with `grubby`, performs a manual reboot, confirms `uname -r` is `6.19.10-300.fc44`, removes the non-running `kernel*-7.3.8-200.fc44*` packages, verifies `/usr/libexec/avalonos/boot-baseline verify` rc `0`, and powers off.
+3. **`mode_security` + `post_reboot_security`**:
+   - Boots into `6.19.10-300.fc44`, logs into VT2 as `qa`, clears the VT, and invokes:
+     ```bash
+     printf '%s' '{"mode":"security"}' | /usr/bin/pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set
+     ```
+   - Captures `pkexec-prompt-security.png` while `pkttyagent` is awaiting admin authentication, then enters the test password.
+   - Runs a root guest script (via `sudo`) that records `boot_id`, `uname -r`, `rpm -q kernel-core`, `readlink /etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf`, `systemctl is-enabled avalonos-autoupdate.timer`, and `journalctl --list-boots` before; runs `systemctl start avalonos-autoupdate.service`; and records exit status, `journalctl -b -u avalonos-autoupdate --no-pager`, `boot_id` after, `last -x reboot shutdown | head`, `journalctl --list-boots` (full and `tail -3`), `dnf5 needs-restarting -r`, `/run/avalonos-autoupdate/status.json`, `tail -n 3 /var/lib/avalonos/software-center/history.jsonl`, `rpm -q kernel-core`, `boot-baseline verify`, `/run/avalonos/hardening.failed` absence, and any user-notifier journal lines.
+   - Because QEMU runs with `-no-reboot` during this stage, any unexpected automatic reboot exits the VM immediately and fails the proof.
+   - Issues an explicit manual reboot (`sudo systemctl reboot`), waits for clean exit, then runs `boot_and_check(first_boot=False)` verifying `greeter-post-security.png`, `hardening.verified`, `boot-baseline verify` rc `0`, and booted kernel `7.3.8-200.fc44`.
+4. **`prep_all` (manual setup, not part of the automatic proof)**: With `6.19.10-300.fc44` still installed, sets it as the default kernel with `grubby`, manually reboots, confirms `6.19.10-300.fc44` is running, removes `kernel*-7.3.8-200.fc44*`, verifies `boot-baseline verify` rc `0`, and powers off.
+5. **`mode_all` + `post_reboot_all`**: Repeats step 3 with `{"mode":"all"}` (proving `security -> all` also requires polkit admin authentication, saving `pkexec-prompt-all.png`, `evidence-autoupdate-all.txt`, `evidence-post-all.txt`, and `greeter-post-all.png`).
+
+## Output Artifacts (`--out`)
+
+- `RESULT.json`: Overall `PASS`/`FAIL` and per-step `PASS`/`FAIL`/`SKIP` status with full check lists.
+- `SHA256SUMS`: SHA-256 digests of all saved evidence, screenshots, logs, and `RESULT.json` (excludes `.qcow2`, `.fd`, `.sock`, `.img`, and `SHA256SUMS` itself).
+- `evidence-fresh.txt`, `evidence-prep-*.txt`, `evidence-autoupdate-{security,all}.txt`, `evidence-post-{security,all}.txt`: Structured guest output plus per-check `PASS`/`FAIL` summary.
+- `greeter-fresh.png`, `greeter-post-security.png`, `greeter-post-all.png`: VT1 greeter screenshots.
+- `pkexec-prompt-security.png`, `pkexec-prompt-all.png`: VT2 screenshots of the polkit `pkttyagent` admin authentication prompt prior to password entry.
+- `serial-*.log`, `qemu-*.out`: Serial and QEMU diagnostic logs per boot stage.
+- `*.qcow2`: Deleted automatically at the end of the run unless `--keep-disks` is passed.

@@ -1,0 +1,1545 @@
+#!/usr/bin/env python3
+"""AvalonOS 0.4.5 automatic-updates VM proof runner.
+
+Headless QEMU/KVM proof driver (no GUI window, never uses sudo on the host)
+that validates automatic updates in both 'security' and 'all' modes and proves
+that automatic updates NEVER trigger an automatic reboot.
+
+Flow (single UEFI VM, disk under --out):
+  1. fresh_install + fresh_boot:
+     Install from <kit>/iso/f and run boot_and_check(first_boot=True), saving
+     evidence-fresh.txt and greeter-fresh.png.
+  2. prep_security (manual setup, documented as setup, not part of automatic proof):
+     Boot, VT2 login as qa, install kernel 6.19.10-300.fc44 from Fedora repo,
+     set default with grubby, manually reboot, verify uname is 6.19, remove
+     non-running kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
+  3. mode_security + post_reboot_security:
+     Boot, VT2 login as qa, enable mode 'security' via polkit
+     (pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set with JSON stdin),
+     screenshot the pkttyagent prompt before entering the test password,
+     run avalonos-autoupdate.service (against host HTTP --repo-dir serving
+     updateinfo.xml for kernel 7.3.8-200), prove kernel 7.3.8-200 is installed
+     with NO automatic reboot (boot_id unchanged, list-boots unchanged,
+     needs-restarting rc=1, status.json reboot_pending=true, baseline rc=0),
+     then perform a manual reboot and run boot_and_check(first_boot=False).
+  4. prep_all (manual setup before 'all' mode):
+     Set default back to already-installed 6.19, manually reboot, verify 6.19,
+     remove kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
+  5. mode_all + post_reboot_all:
+     Boot, VT2 login as qa, change mode security -> all via polkit (admin auth
+     prompt screenshot), run avalonos-autoupdate.service, run the same no-reboot
+     and integrity checks, manually reboot, run boot_and_check(first_boot=False).
+  6. Write RESULT.json, delete *.qcow2 disks unless --keep-disks, and write
+     SHA256SUMS over the output directory.
+
+Exit codes:
+  0  all steps passed
+  1  one or more proof steps failed
+  2  missing host tool, firmware, KVM access, kit file, or invalid arguments
+
+<kit>/seed/pw.txt holds a throwaway password for the test user qa (test VMs
+only). The password is never passed in argv, environment, scripts, or logs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.server
+import json
+import os
+import posixpath
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+# Fixed absolute host tool paths on Fedora (ENV03-C).
+QEMU_BIN = "/usr/bin/qemu-system-x86_64"
+QEMU_IMG = "/usr/bin/qemu-img"
+MKE2FS = "/usr/sbin/mke2fs"
+DEBUGFS = "/usr/sbin/debugfs"
+REQUIRED_TOOLS = (QEMU_BIN, QEMU_IMG, MKE2FS, DEBUGFS)
+
+OVMF_PATHS = (
+    ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+    ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+    ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
+)
+
+# Sanitized environment for host subprocesses (ENV03-C).
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C.UTF-8"}
+
+# Kernel versions used in the 0.4.5 proof setup and verification.
+OLD_KERNEL_VR = "6.19.10-300.fc44"
+OLD_KERNEL_VMLINUZ = "/boot/vmlinuz-6.19.10-300.fc44.x86_64"
+NEW_KERNEL_VR = "7.3.8-200.fc44"
+NEW_KERNEL_REMOVE_GLOB = "kernel*-7.3.8-200.fc44*"
+
+# Autoupdate guest paths verified against rust/sc-helper/src/{autoupdate,autorun,core}.rs.
+AUTOUPDATE_LINK = "/etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf"
+AUTOUPDATE_TARGETS = {
+    "security": "/usr/share/avalonos/autoupdate/security.conf",
+    "all": "/usr/share/avalonos/autoupdate/all.conf",
+}
+AUTOUPDATE_STATUS_PATH = "/run/avalonos-autoupdate/status.json"
+SC_HISTORY_PATH = "/var/lib/avalonos/software-center/history.jsonl"
+SC_AUTOUPDATE_BIN = "/usr/libexec/avalonos/sc-autoupdate"
+
+# Strict parsing patterns (STR02-C).
+SECTION_RE = re.compile(r"^=== SECTION: ([a-z0-9_]+) ===$")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+UNAME_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9._-]+$")
+RPM_NEVRA_RE = re.compile(r"^[A-Za-z0-9._+:-]+$")
+ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+PROOF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+LIST_BOOTS_RE = re.compile(r"^\s*(-?\d+)\s+([0-9a-f]{32})\s+")
+LIST_BOOTS_HEADER_RE = re.compile(r"^\s*IDX\s+BOOT\s+ID\b")
+MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+MAX_JSON_BYTES = 65536
+MAX_PW_BYTES = 256
+
+# QMP US-layout keymaps covering all 95 printable ASCII characters (0x20..0x7e).
+SHIFTED_KEYS = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+    "*": "8", "(": "9", ")": "0", "_": "minus", "+": "equal",
+    "{": "bracket_left", "}": "bracket_right", "|": "backslash",
+    ":": "semicolon", '"': "apostrophe", "<": "comma", ">": "dot",
+    "?": "slash", "~": "grave_accent",
+}
+UNSHIFTED_KEYS = {
+    "-": "minus", "=": "equal", "[": "bracket_left", "]": "bracket_right",
+    "\\": "backslash", ";": "semicolon", "'": "apostrophe", ",": "comma",
+    ".": "dot", "/": "slash", "`": "grave_accent", " ": "spc",
+}
+
+DEFAULT_VM_MEM_MB = 4096
+DEFAULT_HTTP_PORT = 18080
+DEFAULT_BOOT_WAIT = 150
+
+
+def parse_bounded_env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    if not re.fullmatch(r"[0-9]{1,8}", raw):
+        raise ValueError("environment variable %s must be an integer in [%d, %d]" % (name, lo, hi))
+    val = int(raw)
+    if not (lo <= val <= hi):
+        raise ValueError("environment variable %s out of range [%d, %d]" % (name, lo, hi))
+    return val
+
+
+def mask_secret(text: str, secret: str) -> str:
+    """Scrub secret from any string before logging or writing to disk (MSC41-C)."""
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def log(msg: str, secret: str = "") -> None:
+    print(time.strftime("%H:%M:%S"), mask_secret(msg, secret), flush=True)
+
+
+def run_cmd(args: list[str], *, check: bool = False, capture_output: bool = False,
+            text: bool = False, timeout: int | None = None) -> subprocess.CompletedProcess:
+    """Execute a fixed-path host command with clean environment and checked rc (ENV03-C, ERR33-C)."""
+    if not args or not args[0].startswith("/"):
+        raise ValueError("host command must use a fixed absolute path")
+    proc = subprocess.run(
+        args,
+        env=CLEAN_ENV,
+        check=False,
+        capture_output=capture_output,
+        text=text,
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError("command %s exited with rc=%d" % (args[0], proc.returncode))
+    return proc
+
+
+def check_host_prereqs(kit: str, repo_dir: str) -> tuple[str, str] | None:
+    """Validate KVM, fixed tools, OVMF, kit files, and repo-dir. Return (code, vars) or None."""
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        log("FAIL: /dev/kvm is not readable and writable by this user (never uses sudo)")
+        return None
+    for tool in REQUIRED_TOOLS:
+        if not (os.path.isfile(tool) and os.access(tool, os.X_OK)):
+            log("FAIL: missing executable host tool: %s" % tool)
+            return None
+    fw_pair = None
+    for code, vars_ in OVMF_PATHS:
+        if os.path.isfile(code) and os.path.isfile(vars_):
+            fw_pair = (code, vars_)
+            break
+    if fw_pair is None:
+        log("FAIL: no OVMF UEFI firmware pair found")
+        return None
+    required_kit_files = (
+        os.path.join(kit, "iso", "f", "AvalonOS-netinst-x86_64-TEST.iso"),
+        os.path.join(kit, "boot", "f", "vmlinuz"),
+        os.path.join(kit, "boot", "f", "initrd.img"),
+        os.path.join(kit, "boot", "f", "cmdline.txt"),
+        os.path.join(kit, "seed", "seed.img"),
+        os.path.join(kit, "seed", "pw.txt"),
+    )
+    for path in required_kit_files:
+        if not os.path.isfile(path):
+            log("FAIL: missing required kit file: %s" % path)
+            return None
+    if detect_repo_layout(repo_dir) is None:
+        log("FAIL: --repo-dir %s must contain repo/44/x86_64/repodata/repomd.xml or repodata/repomd.xml" % repo_dir)
+        return None
+    return fw_pair
+
+
+def detect_repo_layout(repo_dir: str) -> str | None:
+    """Return 'webroot' if <repo_dir>/repo/44/x86_64/repodata/repomd.xml exists,
+    'flat' if <repo_dir>/repodata/repomd.xml exists, else None."""
+    if not repo_dir or not os.path.isdir(repo_dir):
+        return None
+    if os.path.isfile(os.path.join(repo_dir, "repo", "44", "x86_64", "repodata", "repomd.xml")):
+        return "webroot"
+    if os.path.isfile(os.path.join(repo_dir, "repodata", "repomd.xml")):
+        return "flat"
+    return None
+
+
+def make_repo_handler(root_dir: str, layout: str):
+    """Build a read-only HTTP handler serving --repo-dir on 127.0.0.1."""
+    real_root = os.path.realpath(root_dir)
+
+    class RepoHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=real_root, **kwargs)
+
+        def translate_path(self, path: str) -> str:
+            parsed = urllib.parse.urlsplit(path).path
+            decoded = urllib.parse.unquote(parsed)
+            if "\x00" in decoded:
+                return os.path.join(real_root, ".__invalid__")
+            norm = posixpath.normpath(decoded)
+            if layout == "flat":
+                if norm == "/repo/44/x86_64":
+                    norm = "/"
+                elif norm.startswith("/repo/44/x86_64/"):
+                    norm = norm[len("/repo/44/x86_64"):]
+            parts = [p for p in norm.split("/") if p and p not in (".", "..")]
+            candidate = os.path.realpath(os.path.join(real_root, *parts))
+            if candidate != real_root and not candidate.startswith(real_root + os.sep):
+                return os.path.join(real_root, ".__invalid__")
+            return candidate
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    return RepoHandler
+
+
+class LocalRepoServer:
+    """Threaded HTTP server bound strictly to 127.0.0.1 for guest 10.0.2.2 access."""
+
+    def __init__(self, repo_dir: str, port: int):
+        layout = detect_repo_layout(repo_dir)
+        if layout is None:
+            raise ValueError("invalid --repo-dir layout")
+        self.layout = layout
+        self.port = port
+        handler = make_repo_handler(repo_dir, layout)
+
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.srv = Server(("127.0.0.1", port), handler)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def powerdown(self, timeout: int = 90) -> int | None:
+        """Request clean ACPI poweroff via QMP and wait for exit."""
+        if not self.alive():
+            return self.p.returncode if self.p else None
+        try:
+            self.ex("system_powerdown")
+        except Exception:
+            return None
+        return self.wait_exit(timeout)
+
+    def stop(self) -> None:
+        try:
+            self.srv.shutdown()
+        finally:
+            self.srv.server_close()
+
+
+def validate_typeable(text: str, label: str, *, is_secret: bool = False) -> None:
+    """Validate that every character can be sent via QMP US keymap (STR02-C, MSC41-C)."""
+    for ch in text:
+        if ch.isascii() and (ch.isalpha() or ch.isdigit() or ch in SHIFTED_KEYS or ch in UNSHIFTED_KEYS):
+            continue
+        if is_secret:
+            raise ValueError("%s contains an untypeable character" % label)
+        raise ValueError("%s contains untypeable character %r" % (label, ch))
+
+
+def read_test_password(kit: str) -> str:
+    """Read the throwaway VM password from <kit>/seed/pw.txt without logging it (MSC41-C)."""
+    pw_path = os.path.join(kit, "seed", "pw.txt")
+    with open(pw_path, "r", encoding="utf-8") as fh:
+        pw = fh.read(MAX_PW_BYTES + 1).strip()
+    if not pw or len(pw) > MAX_PW_BYTES:
+        raise ValueError("seed/pw.txt must contain a non-empty password within %d bytes" % MAX_PW_BYTES)
+    validate_typeable(pw, "seed/pw.txt", is_secret=True)
+    return pw
+
+
+class VM:
+    """Headless UEFI KVM virtual machine driven via QMP."""
+
+    def __init__(self, name: str, fw_pair: tuple[str, str], disk: str, out: str,
+                 tag: str, extra: list[str], proof: str, kit: str, mem_mb: int):
+        self.out = out
+        self.tag = tag
+        self.name = name
+        self.qmp = os.path.join(out, "qmp-%s.sock" % tag)
+        self.ser = os.path.join(out, "serial-%s.log" % tag)
+        self.qemu_out = os.path.join(out, "qemu-%s.out" % tag)
+        code, vars_src = fw_pair
+        vars_dst = os.path.join(out, "%s-VARS.fd" % name)
+        if not os.path.exists(vars_dst):
+            shutil.copyfile(vars_src, vars_dst)
+        self.args = [
+            QEMU_BIN,
+            "-name", "aos-autoupdate-%s-%s" % (name, tag),
+            "-enable-kvm",
+            "-cpu", "host",
+            "-machine", "q35",
+            "-m", str(mem_mb),
+            "-smp", "2",
+            "-device", "virtio-vga",
+            "-display", "none",
+            "-netdev", "user,id=n0",
+            "-device", "virtio-net-pci,netdev=n0",
+            "-qmp", "unix:%s,server=on,wait=off" % self.qmp,
+            "-serial", "file:%s" % self.ser,
+            "-drive", "file=%s,format=qcow2,if=none,id=d0" % disk,
+            "-device", "virtio-blk-pci,drive=d0,bootindex=1",
+            "-drive", "file=%s,format=raw,if=none,id=seed,readonly=on" % os.path.join(kit, "seed", "seed.img"),
+            "-device", "virtio-blk-pci,drive=seed",
+            "-drive", "file=%s,format=raw,if=none,id=proof" % proof,
+            "-device", "virtio-blk-pci,drive=proof",
+            "-drive", "if=pflash,format=raw,readonly=on,file=%s" % code,
+            "-drive", "if=pflash,format=raw,file=%s" % vars_dst,
+        ] + list(extra)
+        self.p: subprocess.Popen | None = None
+        self.s: socket.socket | None = None
+        self.f = None
+        self._log_fh = None
+
+    def start(self) -> None:
+        if os.path.exists(self.qmp):
+            os.unlink(self.qmp)
+        self._log_fh = open(self.qemu_out, "w", encoding="utf-8")
+        try:
+            self.p = subprocess.Popen(
+                self.args,
+                env=CLEAN_ENV,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+            )
+            for _ in range(150):
+                if os.path.exists(self.qmp):
+                    break
+                if self.p.poll() is not None:
+                    raise RuntimeError("qemu exited at start with rc=%d (see %s)" % (self.p.returncode, os.path.basename(self.qemu_out)))
+                time.sleep(0.2)
+            else:
+                raise RuntimeError("timed out waiting for QMP socket %s" % os.path.basename(self.qmp))
+            sock = socket.socket(socket.AF_UNIX)
+            sock.settimeout(30)
+            connected = False
+            for _ in range(50):
+                try:
+                    sock.connect(self.qmp)
+                    connected = True
+                    break
+                except OSError:
+                    if self.p.poll() is not None:
+                        sock.close()
+                        raise RuntimeError("qemu exited before QMP connect (rc=%d)" % self.p.returncode)
+                    time.sleep(0.2)
+            if not connected:
+                sock.close()
+                raise RuntimeError("failed to connect to QMP socket %s" % os.path.basename(self.qmp))
+            self.s = sock
+            self.f = sock.makefile("rw", encoding="utf-8")
+            greeting = self.rd()
+            if "QMP" not in greeting:
+                raise RuntimeError("unexpected QMP greeting")
+            caps = self.ex("qmp_capabilities")
+            if "error" in caps:
+                raise RuntimeError("qmp_capabilities failed")
+        except Exception:
+            self.stop()
+            raise
+
+    def rd(self) -> dict:
+        if self.f is None:
+            raise RuntimeError("QMP connection is not open")
+        while True:
+            raw = self.f.readline()
+            if not raw:
+                raise RuntimeError("QMP EOF (qemu exited unexpectedly)")
+            msg = json.loads(raw)
+            if not isinstance(msg, dict):
+                raise RuntimeError("invalid QMP message")
+            if "event" not in msg:
+                return msg
+
+    def ex(self, cmd: str, args: dict | None = None) -> dict:
+        if self.f is None:
+            raise RuntimeError("QMP connection is not open")
+        payload: dict = {"execute": cmd}
+        if args is not None:
+            payload["arguments"] = args
+        self.f.write(json.dumps(payload) + "\n")
+        self.f.flush()
+        return self.rd()
+
+    def alive(self) -> bool:
+        return self.p is not None and self.p.poll() is None
+
+    def wait_exit(self, timeout: int) -> int | None:
+        """Wait for QEMU to exit cleanly. Returns exit code or None on timeout."""
+        if self.p is None:
+            return None
+        try:
+            return self.p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def powerdown(self, timeout: int = 90) -> int | None:
+        """Request clean ACPI poweroff via QMP and wait for exit."""
+        if not self.alive():
+            return self.p.returncode if self.p else None
+        try:
+            self.ex("system_powerdown")
+        except Exception:
+            return None
+        return self.wait_exit(timeout)
+
+    def stop(self) -> None:
+        if self.alive():
+            try:
+                self.ex("quit")
+            except Exception:
+                pass
+            try:
+                assert self.p is not None
+                self.p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                assert self.p is not None
+                self.p.kill()
+                self.p.wait(timeout=10)
+        for handle_name in ("f", "s", "_log_fh"):
+            handle = getattr(self, handle_name, None)
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+                setattr(self, handle_name, None)
+
+    def shot(self, path: str) -> bool:
+        resp = self.ex("screendump", {"filename": path, "format": "png"})
+        return "error" not in resp and os.path.isfile(path) and os.path.getsize(path) > 1000
+
+    def keys(self, key_list: list[str]) -> None:
+        resp = self.ex("send-key", {"keys": [{"type": "qcode", "data": k} for k in key_list]})
+        if "error" in resp:
+            raise RuntimeError("QMP send-key failed")
+        time.sleep(0.06)
+
+    def combo(self, *ks: str) -> None:
+        self.keys(list(ks))
+
+    def type_text(self, text: str, *, secret: bool = False) -> None:
+        validate_typeable(text, "secret input" if secret else "guest input", is_secret=secret)
+        for ch in text:
+            if ch.isalpha():
+                self.keys(["shift", ch.lower()] if ch.isupper() else [ch])
+            elif ch.isdigit():
+                self.keys([ch])
+            elif ch in SHIFTED_KEYS:
+                self.keys(["shift", SHIFTED_KEYS[ch]])
+            elif ch in UNSHIFTED_KEYS:
+                self.keys([UNSHIFTED_KEYS[ch]])
+
+    def line(self, text: str, *, secret: bool = False) -> None:
+        self.type_text(text, secret=secret)
+        self.keys(["ret"])
+        time.sleep(0.8)
+
+    def line_secret(self, secret_text: str) -> None:
+        """Send a password line over QMP without logging or echoing it (MSC41-C)."""
+        self.line(secret_text, secret=True)
+
+
+def make_proof(path: str) -> None:
+    """Create a fresh 64 MiB ext4 scratch disk labeled AOSPROOF (ERR33-C)."""
+    if os.path.exists(path):
+        os.unlink(path)
+    with open(path, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    run_cmd([MKE2FS, "-q", "-t", "ext4", "-L", "AOSPROOF", path], check=True)
+
+
+def read_proof(path: str, name: str) -> str | None:
+    """Read a named file from the AOSPROOF ext4 image via debugfs (STR02-C, ERR33-C)."""
+    if not PROOF_NAME_RE.fullmatch(name):
+        raise ValueError("invalid proof disk filename: %r" % (name,))
+    proc = run_cmd([DEBUGFS, "-R", "cat /%s" % name, path], capture_output=True, text=True)
+    if proc.returncode != 0 or "File not found" in proc.stderr:
+        return None
+    if len(proc.stdout.encode("utf-8", errors="replace")) > MAX_EVIDENCE_BYTES:
+        raise ValueError("proof file %s exceeded size limit" % name)
+    return proc.stdout
+
+
+def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]:
+    """Poll the proof disk for marker while verifying the VM stays alive."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if read_proof(proof, marker) is not None:
+            return True, ""
+        if not vm.alive():
+            # Check once more in case the guest wrote marker right before exiting.
+            if read_proof(proof, marker) is not None:
+                return True, ""
+            return False, "VM exited unexpectedly before writing %s (rc=%s)" % (marker, vm.p.returncode if vm.p else "?")
+        time.sleep(10)
+    return False, "timed out after %ds waiting for %s" % (timeout, marker)
+
+
+def send_script(vm: VM, path: str, body: str) -> None:
+    """Write an ASCII shell script into the guest via heredoc (STR02-C)."""
+    if not ABS_PATH_RE.fullmatch(path):
+        raise ValueError("invalid guest script path: %r" % (path,))
+    lines = body.strip().splitlines()
+    for idx, ln in enumerate(lines, 1):
+        if ln == "EOFS":
+            raise ValueError("guest script line %d collides with heredoc delimiter" % idx)
+        validate_typeable(ln, "guest script %s line %d" % (path, idx), is_secret=False)
+    vm.line("cat > %s <<'EOFS'" % path)
+    for ln in lines:
+        vm.line(ln)
+    vm.line("EOFS")
+
+
+def firstboot_tui(vm: VM, user: str, pw: str, tz: bool = True) -> None:
+    """Drive the real first-boot UI on tty1 (root stays locked; GRUB pw set)."""
+    vm.combo("ctrl", "alt", "f1")
+    time.sleep(3)
+    if tz:
+        vm.keys(["ret"])
+        time.sleep(8)  # time zone: Accept
+    vm.type_text(user)
+    vm.keys(["tab"])
+    vm.type_text(pw, secret=True)
+    vm.keys(["tab"])
+    vm.type_text(pw, secret=True)
+    vm.keys(["tab"])
+    vm.keys(["tab"])
+    vm.keys(["tab"])  # root password and confirm stay empty (root locked)
+    vm.type_text(pw, secret=True)
+    vm.keys(["tab"])
+    vm.type_text(pw, secret=True)
+    time.sleep(1)  # GRUB password and confirm (required)
+    vm.keys(["ret"])
+    time.sleep(40)
+
+
+def sudo_auth_vt(vm: VM, pw: str) -> None:
+    """Deterministically authenticate sudo on VT2 with tty echo disabled (MSC41-C).
+
+    Running 'sudo -k && sudo -v' clears any cached timestamp so sudo always
+    prompts on /dev/tty with echo off and never lets the password leak to bash
+    or to the VT framebuffer.
+    """
+    vm.line("sudo -k && sudo -v")
+    time.sleep(2)
+    vm.line_secret(pw)
+    time.sleep(3)
+
+
+def vt2_login(vm: VM, user: str, pw: str, *, auth_sudo: bool = True) -> None:
+    """Switch to VT2 and log in as qa (wheel), optionally priming sudo."""
+    vm.combo("ctrl", "alt", "f2")
+    time.sleep(4)
+    vm.keys(["ret"])
+    time.sleep(3)
+    vm.line(user)
+    time.sleep(3)
+    vm.line_secret(pw)
+    time.sleep(6)
+    if auth_sudo:
+        sudo_auth_vt(vm, pw)
+
+
+# ---------------------------------------------------------------------------
+# Strict guest output parsers (STR02-C)
+# ---------------------------------------------------------------------------
+
+def parse_sections(text: str) -> dict[str, str]:
+    """Parse structured guest output into a section dict; fail closed on malformed input."""
+    if not isinstance(text, str) or len(text) > MAX_EVIDENCE_BYTES or "\x00" in text:
+        return {}
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw_line in text.splitlines():
+        m = SECTION_RE.match(raw_line)
+        if m:
+            name = m.group(1)
+            if name in sections:
+                return {}
+            current = name
+            sections[current] = []
+        elif current is not None:
+            sections[current].append(raw_line)
+    return {k: "\n".join(v).strip() for k, v in sections.items()}
+
+
+def parse_uuid(text: str) -> str | None:
+    for ln in text.splitlines():
+        s = ln.strip().lower()
+        if s:
+            return s if UUID_RE.fullmatch(s) else None
+    return None
+
+
+def parse_rc(text: str, key: str) -> int | None:
+    pat = re.compile(r"^%s=(-?[0-9]{1,5})$" % re.escape(key))
+    found = None
+    for ln in text.splitlines():
+        m = pat.match(ln.strip())
+        if m:
+            found = int(m.group(1))
+    return found
+
+
+def parse_uname(text: str) -> str | None:
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s:
+            return s if UNAME_RE.fullmatch(s) else None
+    return None
+
+
+def parse_rpm_lines(text: str) -> list[str]:
+    out: list[str] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if RPM_NEVRA_RE.fullmatch(s):
+            out.append(s)
+    return out
+
+
+def parse_readlink(text: str) -> str | None:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return None
+    return lines[0] if ABS_PATH_RE.fullmatch(lines[0]) else None
+
+
+def parse_json_object(text: str) -> dict | None:
+    if not text or len(text.encode("utf-8", errors="replace")) > MAX_JSON_BYTES:
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def parse_list_boots(text: str) -> list[tuple[int, str]] | None:
+    """Parse 'journalctl --list-boots' lines into [(offset, boot_id_32hex), ...]."""
+    entries: list[tuple[int, str]] = []
+    header_seen = False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if not entries and not header_seen and LIST_BOOTS_HEADER_RE.match(ln):
+            header_seen = True
+            continue
+        m = LIST_BOOTS_RE.match(ln)
+        if not m:
+            return None
+        entries.append((int(m.group(1)), m.group(2).lower()))
+    return entries if entries else None
+
+
+def parse_history_lines(text: str) -> list[dict] | None:
+    entries: list[dict] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        obj = parse_json_object(s)
+        if obj is None:
+            return None
+        entries.append(obj)
+    return entries
+
+
+def has_kernel_vr(rpm_list: list[str], vr: str) -> bool:
+    prefix = "kernel-core-" + vr
+    return any(pkg == prefix or pkg.startswith(prefix + ".") for pkg in rpm_list)
+
+
+def is_missing_hardening_failed(text: str) -> bool:
+    return "No such file or directory" in text and "/run/avalonos/hardening.failed" in text
+
+
+# ---------------------------------------------------------------------------
+# Guest shell scripts (ASCII-only, spaces only, strict PATH/LC_ALL)
+# ---------------------------------------------------------------------------
+
+GUEST_COLLECT = r"""
+export PATH=/usr/sbin:/usr/bin
+export LC_ALL=C
+P=/mnt/aosproof; mkdir -p "$P"
+mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPROOF"{print $1; exit}')" "$P"
+{
+  echo "=== SECTION: uname ==="
+  uname -r
+  echo "=== SECTION: rpm ==="
+  rpm -q avalonos avalonos-integrity avalonos-rs kernel-core
+  echo "=== SECTION: greetd ==="
+  systemctl is-active greetd
+  echo "=== SECTION: run_avalonos ==="
+  ls -l /run/avalonos/
+  echo "=== SECTION: var_lib_avalonos ==="
+  ls -l /var/lib/avalonos/
+  echo "=== SECTION: hardening_verified ==="
+  cat /run/avalonos/hardening.verified
+  echo
+  echo "=== SECTION: hardening_failed ==="
+  ls -la /run/avalonos/hardening.failed 2>&1
+  echo "hf_rc=$?"
+  echo "=== SECTION: units ==="
+  systemctl --no-pager status avalonos-hardening-verify avalonos-integrity-migrate avalonos-boot-baseline-init 2>&1 | cat
+  echo "=== SECTION: journal ==="
+  journalctl -b --no-pager -u avalonos-hardening-verify -u avalonos-integrity-migrate -u avalonos-boot-baseline-init -u greetd 2>&1 | cat
+  echo "=== SECTION: dnf_config_scan ==="
+  /usr/libexec/avalonos/dnf-config-scan --diagnose > "$P/scan.txt" 2>&1
+  echo "scan_rc=$?"
+  tail -n 30 "$P/scan.txt"
+  echo "=== SECTION: boot_baseline ==="
+  /usr/libexec/avalonos/boot-baseline verify
+  echo "baseline_rc=$?"
+  echo "=== SECTION: failed_units ==="
+  systemctl --failed --no-pager | cat
+} > "$P/EVIDENCE.txt" 2>&1
+echo DONE-COLLECT > "$P/COLLECT.done"
+sync
+umount "$P"
+"""
+
+GUEST_PREP_SET_619_INSTALL = r"""
+export PATH=/usr/sbin:/usr/bin
+export LC_ALL=C
+P=/mnt/aosproof; mkdir -p "$P"
+mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPROOF"{print $1; exit}')" "$P"
+{
+  echo "=== SECTION: uname_before ==="
+  uname -r
+  echo "=== SECTION: kernel_core_before ==="
+  rpm -q kernel-core
+  echo "=== SECTION: install_619 ==="
+  /usr/bin/dnf5 -y install kernel-core-6.19.10-300.fc44 kernel-modules-core-6.19.10-300.fc44 kernel-modules-6.19.10-300.fc44
+  echo "install_rc=$?"
+  echo "=== SECTION: grubby_set_default ==="
+  /usr/sbin/grubby --set-default /boot/vmlinuz-6.19.10-300.fc44.x86_64
+  echo "grubby_rc=$?"
+  echo "=== SECTION: grubby_default_kernel ==="
+  /usr/sbin/grubby --default-kernel
+  echo "=== SECTION: kernel_core_after ==="
+  rpm -q kernel-core
+} > "$P/PREP_A.txt" 2>&1
+echo DONE-PREP-A > "$P/PREP_A.done"
+sync
+umount "$P"
+/usr/bin/systemctl reboot
+"""
+
+GUEST_PREP_SET_619_EXISTING = r"""
+export PATH=/usr/sbin:/usr/bin
+export LC_ALL=C
+P=/mnt/aosproof; mkdir -p "$P"
+mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPROOF"{print $1; exit}')" "$P"
+{
+  echo "=== SECTION: uname_before ==="
+  uname -r
+  echo "=== SECTION: kernel_core_before ==="
+  rpm -q kernel-core
+  echo "=== SECTION: install_619 ==="
+  rpm -q kernel-core-6.19.10-300.fc44
+  echo "install_rc=$?"
+  echo "=== SECTION: grubby_set_default ==="
+  /usr/sbin/grubby --set-default /boot/vmlinuz-6.19.10-300.fc44.x86_64
+  echo "grubby_rc=$?"
+  echo "=== SECTION: grubby_default_kernel ==="
+  /usr/sbin/grubby --default-kernel
+  echo "=== SECTION: kernel_core_after ==="
+  rpm -q kernel-core
+} > "$P/PREP_A.txt" 2>&1
+echo DONE-PREP-A > "$P/PREP_A.done"
+sync
+umount "$P"
+/usr/bin/systemctl reboot
+"""
+
+GUEST_PREP_REMOVE_738 = r"""
+export PATH=/usr/sbin:/usr/bin
+export LC_ALL=C
+P=/mnt/aosproof; mkdir -p "$P"
+mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPROOF"{print $1; exit}')" "$P"
+{
+  echo "=== SECTION: uname ==="
+  uname -r
+  echo "=== SECTION: kernel_core_before ==="
+  rpm -q kernel-core
+  echo "=== SECTION: remove_738 ==="
+  if uname -r | grep -q '^6\.19\.10-300\.fc44'; then
+    /usr/bin/dnf5 -y remove 'kernel*-7.3.8-200.fc44*'
+    echo "remove_rc=$?"
+  else
+    echo "REFUSED: running kernel is not 6.19.10-300.fc44"
+    echo "remove_rc=99"
+  fi
+  echo "=== SECTION: kernel_core_after ==="
+  rpm -q kernel-core
+  echo "=== SECTION: boot_baseline ==="
+  /usr/libexec/avalonos/boot-baseline verify
+  echo "baseline_rc=$?"
+} > "$P/PREP_B.txt" 2>&1
+echo DONE-PREP-B > "$P/PREP_B.done"
+sync
+umount "$P"
+/usr/bin/systemctl poweroff
+"""
+
+
+def build_guest_mode_script(mode: str) -> str:
+    """Build the guest script that triggers avalonos-autoupdate.service and records proof."""
+    if mode not in AUTOUPDATE_TARGETS:
+        raise ValueError("invalid autoupdate mode: %r" % (mode,))
+    return (
+        "export PATH=/usr/sbin:/usr/bin\n"
+        "export LC_ALL=C\n"
+        "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "mount -L AOSPROOF \"$P\" || mount \"/dev/$(lsblk -rno NAME,LABEL | awk '$2==\"AOSPROOF\"{print $1; exit}')\" \"$P\"\n"
+        "for _i in $(seq 1 30); do [ -f /tmp/pkexec-%s.rc ] && break; sleep 1; done\n"
+        "{\n"
+        "  echo \"=== SECTION: pkexec_rc ===\"\n"
+        "  if [ -f /tmp/pkexec-%s.rc ]; then echo \"pkexec_rc=$(cat /tmp/pkexec-%s.rc)\"; else echo \"pkexec_rc=-1\"; fi\n"
+        "  echo \"=== SECTION: pkexec_out ===\"\n"
+        "  cat /tmp/pkexec-%s.out 2>&1\n"
+        "  echo \"=== SECTION: boot_id_before ===\"\n"
+        "  cat /proc/sys/kernel/random/boot_id\n"
+        "  echo \"=== SECTION: uname_before ===\"\n"
+        "  uname -r\n"
+        "  echo \"=== SECTION: kernel_core_before ===\"\n"
+        "  rpm -q kernel-core\n"
+        "  echo \"=== SECTION: autoupdate_symlink ===\"\n"
+        "  readlink %s 2>&1\n"
+        "  echo \"=== SECTION: timer_enabled ===\"\n"
+        "  systemctl is-enabled avalonos-autoupdate.timer 2>&1\n"
+        "  echo \"=== SECTION: list_boots_before ===\"\n"
+        "  journalctl --list-boots --no-pager 2>&1\n"
+        "  echo \"=== SECTION: service_start ===\"\n"
+        "  systemctl start avalonos-autoupdate.service 2>&1\n"
+        "  echo \"service_rc=$?\"\n"
+        "  echo \"=== SECTION: journal_autoupdate ===\"\n"
+        "  journalctl -b -u avalonos-autoupdate --no-pager 2>&1\n"
+        "  echo \"=== SECTION: boot_id_after ===\"\n"
+        "  cat /proc/sys/kernel/random/boot_id\n"
+        "  echo \"=== SECTION: uname_after ===\"\n"
+        "  uname -r\n"
+        "  echo \"=== SECTION: last_reboot_shutdown ===\"\n"
+        "  last -x reboot shutdown | head\n"
+        "  echo \"=== SECTION: list_boots_after ===\"\n"
+        "  journalctl --list-boots --no-pager 2>&1\n"
+        "  echo \"=== SECTION: list_boots_tail ===\"\n"
+        "  journalctl --list-boots --no-pager | tail -3\n"
+        "  echo \"=== SECTION: needs_restarting ===\"\n"
+        "  /usr/bin/dnf5 needs-restarting -r 2>&1\n"
+        "  echo \"nr_rc=$?\"\n"
+        "  echo \"=== SECTION: status_json ===\"\n"
+        "  cat %s 2>&1\n"
+        "  echo\n"
+        "  echo \"=== SECTION: history_tail ===\"\n"
+        "  tail -n 3 %s 2>&1\n"
+        "  echo \"=== SECTION: kernel_core_after ===\"\n"
+        "  rpm -q kernel-core\n"
+        "  echo \"=== SECTION: boot_baseline ===\"\n"
+        "  /usr/libexec/avalonos/boot-baseline verify 2>&1\n"
+        "  echo \"baseline_rc=$?\"\n"
+        "  echo \"=== SECTION: hardening_failed ===\"\n"
+        "  ls -la /run/avalonos/hardening.failed 2>&1\n"
+        "  echo \"hf_rc=$?\"\n"
+        "  echo \"=== SECTION: notifier_journal ===\"\n"
+        "  journalctl -b --no-pager _SYSTEMD_USER_UNIT=avalonos-update-center-notify.service + _SYSTEMD_USER_UNIT=avalonos-update-center-notify.path + SYSLOG_IDENTIFIER=update-center-notify 2>&1 || true\n"
+        "} > \"$P/AUTOUPDATE.txt\" 2>&1\n"
+        "echo DONE-AUTOUPDATE > \"$P/AUTOUPDATE.done\"\n"
+        "sync\n"
+        "umount \"$P\"\n"
+    ) % (mode, mode, mode, mode, AUTOUPDATE_LINK, AUTOUPDATE_STATUS_PATH, SC_HISTORY_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Proof evaluation helpers (pure functions, unit-testable offline)
+# ---------------------------------------------------------------------------
+
+def evaluate_boot_evidence(ev: str, got: bool, shot_ok: bool,
+                           expect_kernel_vr: str | None = None) -> dict[str, bool]:
+    sec = parse_sections(ev)
+    hv = parse_json_object(sec.get("hardening_verified", ""))
+    hv_ok = hv is not None and isinstance(hv.get("boot_id"), str) and parse_uuid(hv["boot_id"]) is not None
+    scan_rc = parse_rc(sec.get("dnf_config_scan", ""), "scan_rc")
+    baseline_rc = parse_rc(sec.get("boot_baseline", ""), "baseline_rc")
+    hf_text = sec.get("hardening_failed", "")
+    hf_rc = parse_rc(hf_text, "hf_rc")
+    checks: dict[str, bool] = {
+        "guest collected evidence": got,
+        "greetd active": sec.get("greetd", "").strip() == "active",
+        "hardening.verified present": hv_ok,
+        "no hardening.failed": (hf_rc is not None and hf_rc != 0 and is_missing_hardening_failed(hf_text)),
+        "scan pass or warn": scan_rc in (0, 1),
+        "baseline verify rc 0": baseline_rc == 0,
+        "greeter screendump": shot_ok,
+    }
+    if expect_kernel_vr is not None:
+        uname = parse_uname(sec.get("uname", ""))
+        checks["booted kernel %s" % expect_kernel_vr] = (
+            uname is not None and uname.startswith(expect_kernel_vr)
+        )
+    return checks
+
+
+def evaluate_prep_a(ev: str, exit_rc: int | None) -> dict[str, bool]:
+    sec = parse_sections(ev)
+    install_rc = parse_rc(sec.get("install_619", ""), "install_rc")
+    grubby_rc = parse_rc(sec.get("grubby_set_default", ""), "grubby_rc")
+    default_k = parse_readlink(sec.get("grubby_default_kernel", ""))
+    rpms_after = parse_rpm_lines(sec.get("kernel_core_after", ""))
+    return {
+        "prep_a evidence present": bool(sec),
+        "kernel 6.19 installed": install_rc == 0 and has_kernel_vr(rpms_after, OLD_KERNEL_VR),
+        "grubby set-default rc 0": grubby_rc == 0 and default_k == OLD_KERNEL_VMLINUZ,
+        "manual reboot clean exit": exit_rc == 0,
+    }
+
+
+def evaluate_prep_b(ev: str, exit_rc: int | None) -> dict[str, bool]:
+    sec = parse_sections(ev)
+    uname = parse_uname(sec.get("uname", ""))
+    remove_rc = parse_rc(sec.get("remove_738", ""), "remove_rc")
+    rpms_after = parse_rpm_lines(sec.get("kernel_core_after", ""))
+    baseline_rc = parse_rc(sec.get("boot_baseline", ""), "baseline_rc")
+    return {
+        "prep_b evidence present": bool(sec),
+        "running kernel is 6.19": uname is not None and uname.startswith(OLD_KERNEL_VR),
+        "removed 7.3.8 kernel": remove_rc == 0 and not has_kernel_vr(rpms_after, NEW_KERNEL_VR),
+        "6.19 kernel still installed": has_kernel_vr(rpms_after, OLD_KERNEL_VR),
+        "baseline verify rc 0": baseline_rc == 0,
+        "poweroff clean exit": exit_rc == 0,
+    }
+
+
+def evaluate_mode_evidence(mode: str, ev: str, got: bool, pkexec_shot_ok: bool,
+                           reboot_exit_rc: int | None) -> dict[str, bool]:
+    sec = parse_sections(ev)
+    pkexec_rc = parse_rc(sec.get("pkexec_rc", ""), "pkexec_rc")
+    pkexec_json = parse_json_object(sec.get("pkexec_out", ""))
+    pkexec_json_ok = (
+        pkexec_json is not None
+        and pkexec_json.get("type") == "result"
+        and pkexec_json.get("ok") is True
+        and pkexec_json.get("code") == "ok"
+        and isinstance(pkexec_json.get("detail"), dict)
+        and pkexec_json["detail"].get("mode") == mode
+    )
+
+    boot_before = parse_uuid(sec.get("boot_id_before", ""))
+    boot_after = parse_uuid(sec.get("boot_id_after", ""))
+    uname_before = parse_uname(sec.get("uname_before", ""))
+    uname_after = parse_uname(sec.get("uname_after", ""))
+    rpms_before = parse_rpm_lines(sec.get("kernel_core_before", ""))
+    rpms_after = parse_rpm_lines(sec.get("kernel_core_after", ""))
+    symlink_target = parse_readlink(sec.get("autoupdate_symlink", ""))
+    timer_state = sec.get("timer_enabled", "").strip()
+    service_rc = parse_rc(sec.get("service_start", ""), "service_rc")
+    nr_rc = parse_rc(sec.get("needs_restarting", ""), "nr_rc")
+    baseline_rc = parse_rc(sec.get("boot_baseline", ""), "baseline_rc")
+    hf_text = sec.get("hardening_failed", "")
+    hf_rc = parse_rc(hf_text, "hf_rc")
+
+    boots_before = parse_list_boots(sec.get("list_boots_before", ""))
+    boots_after = parse_list_boots(sec.get("list_boots_after", ""))
+    boot_hex = boot_before.replace("-", "") if boot_before else None
+    no_new_boot = (
+        boots_before is not None
+        and boots_after is not None
+        and len(boots_before) == len(boots_after)
+        and boots_before == boots_after
+        and boot_hex is not None
+        and boots_after[-1][1] == boot_hex
+    )
+
+    status_obj = parse_json_object(sec.get("status_json", ""))
+    status_ok = (
+        status_obj is not None
+        and status_obj.get("verb") == "autoupdate"
+        and status_obj.get("mode") == mode
+        and status_obj.get("result") == "ok"
+        and status_obj.get("reboot_pending") is True
+        and isinstance(status_obj.get("time"), int)
+        and not isinstance(status_obj.get("time"), bool)
+        and status_obj["time"] > 0
+    )
+
+    expected_journal_line = "AVALONOS_AUTOUPDATE result=ok mode=%s reboot_pending=true" % mode
+    journal_ok = expected_journal_line in sec.get("journal_autoupdate", "")
+
+    history = parse_history_lines(sec.get("history_tail", ""))
+    history_ok = False
+    if history:
+        has_set = any(
+            e.get("verb") == "autoupdate-set"
+            and e.get("to") == mode
+            and e.get("result") == "ok"
+            for e in history
+        )
+        has_run = any(
+            e.get("verb") == "autoupdate"
+            and e.get("mode") == mode
+            and e.get("result") == "ok"
+            and e.get("reboot_pending") is True
+            for e in history
+        )
+        history_ok = has_set and has_run
+
+    return {
+        "guest collected evidence": got,
+        "pkexec prompt screendump": pkexec_shot_ok,
+        "pkexec sc-autoupdate rc 0": pkexec_rc == 0,
+        "pkexec json ok for mode": pkexec_json_ok,
+        "started on 6.19 without 7.3.8": (
+            uname_before is not None
+            and uname_before.startswith(OLD_KERNEL_VR)
+            and not has_kernel_vr(rpms_before, NEW_KERNEL_VR)
+        ),
+        "symlink matches mode": symlink_target == AUTOUPDATE_TARGETS[mode],
+        "timer enabled": timer_state == "enabled",
+        "service rc 0": service_rc == 0,
+        "kernel-core-7.3.8-200 installed": has_kernel_vr(rpms_after, NEW_KERNEL_VR),
+        "running kernel unchanged (6.19)": (
+            uname_after is not None and uname_after == uname_before
+        ),
+        "boot_id unchanged": boot_before is not None and boot_before == boot_after,
+        "no new boot in list-boots": no_new_boot,
+        "needs-restarting reports reboot needed (rc 1)": nr_rc == 1,
+        "status reboot_pending true": status_ok,
+        "journal structured line ok": journal_ok,
+        "history records autoupdate-set and autoupdate": history_ok,
+        "baseline verify rc 0": baseline_rc == 0,
+        "no hardening.failed": (hf_rc is not None and hf_rc != 0 and is_missing_hardening_failed(hf_text)),
+        "manual reboot clean exit": reboot_exit_rc == 0,
+    }
+
+
+def write_evidence_file(path: str, raw: str, checks: dict[str, bool], note: str = "") -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        if note:
+            fh.write(note.rstrip("\n") + "\n")
+        fh.write(raw)
+        if raw and not raw.endswith("\n"):
+            fh.write("\n")
+        for key, passed in checks.items():
+            fh.write("CHECK %s: %s\n" % (key, "PASS" if passed else "FAIL"))
+
+
+# ---------------------------------------------------------------------------
+# VM lifecycle steps
+# ---------------------------------------------------------------------------
+
+def step_install(name: str, fw_pair: tuple[str, str], kit: str, out: str,
+                 timeout: int, proof: str, mem_mb: int) -> tuple[str | None, dict]:
+    disk = os.path.join(out, "%s.qcow2" % name)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    run_cmd([QEMU_IMG, "create", "-q", "-f", "qcow2", disk, "40G"], check=True)
+    boot_dir = os.path.join(kit, "boot", "f")
+    with open(os.path.join(boot_dir, "cmdline.txt"), "r", encoding="utf-8") as fh:
+        cmdline = fh.read().strip() + " console=ttyS0,115200 console=tty0 avalonos.testseed=1"
+    iso = os.path.join(kit, "iso", "f", "AvalonOS-netinst-x86_64-TEST.iso")
+    extra = [
+        "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=cd0" % iso,
+        "-device", "ide-cd,drive=cd0,bus=ide.1",
+        "-kernel", os.path.join(boot_dir, "vmlinuz"),
+        "-initrd", os.path.join(boot_dir, "initrd.img"),
+        "-append", cmdline,
+        "-no-reboot",
+    ]
+    make_proof(proof)
+    vm = VM(name, fw_pair, disk, out, "install", extra, proof, kit, mem_mb)
+    log("%s: installing from iso/f (timeout %ds)" % (name, timeout))
+    vm.start()
+    try:
+        rc = vm.wait_exit(timeout)
+        if rc is None:
+            return None, {
+                "status": "FAIL",
+                "error": "install timed out after %ds" % timeout,
+                "checks": {"install completed rc 0": False},
+            }
+        if rc != 0:
+            return None, {
+                "status": "FAIL",
+                "error": "qemu install exited with rc=%d (see qemu-install.out)" % rc,
+                "checks": {"install completed rc 0": False},
+            }
+        return disk, {
+            "status": "PASS",
+            "checks": {"install completed rc 0": True},
+        }
+    finally:
+        vm.stop()
+
+
+def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
+                        out: str, tag: str, user: str, pw: str, proof: str,
+                        mem_mb: int, boot_wait: int, *, first_boot: bool = True,
+                        expect_kernel_vr: str | None = None) -> dict:
+    make_proof(proof)
+    vm = VM(name, fw_pair, disk, out, tag, [], proof, kit, mem_mb)
+    vm.start()
+    log("%s: booting (%s); waiting %ds" % (name, tag, boot_wait))
+    time.sleep(boot_wait)
+    try:
+        vm.shot(os.path.join(out, "screen-%s-before-login.png" % tag))
+        if first_boot:
+            firstboot_tui(vm, user, pw, tz=True)
+            vm.shot(os.path.join(out, "screen-%s-greeter-after-firstboot.png" % tag))
+        vt2_login(vm, user, pw, auth_sudo=True)
+        send_script(vm, "/tmp/collect.sh", GUEST_COLLECT)
+        vm.line("sudo bash /tmp/collect.sh")
+        got, err_msg = wait_done(vm, proof, "COLLECT.done", 300)
+        vm.combo("ctrl", "alt", "f1")
+        time.sleep(6)
+        shot_ok = vm.shot(os.path.join(out, "greeter-%s.png" % tag))
+        vm.powerdown(90)
+        ev = read_proof(proof, "EVIDENCE.txt") or ""
+        checks = evaluate_boot_evidence(ev, got, shot_ok, expect_kernel_vr=expect_kernel_vr)
+        note = ("FAIL: %s" % err_msg) if (not got and err_msg) else ""
+        write_evidence_file(os.path.join(out, "evidence-%s.txt" % tag), ev, checks, note=note)
+        ok = all(checks.values())
+        res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
+        if not ok and err_msg:
+            res["error"] = err_msg
+        return res
+    finally:
+        vm.stop()
+
+
+def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
+                        out: str, label: str, user: str, pw: str, proof: str,
+                        mem_mb: int, boot_wait: int, *, install_619: bool) -> dict:
+    """Manual setup step (not part of the automatic proof): boot into 6.19 and remove 7.3.8."""
+    # Boot A: install 6.19 (if requested), set default to 6.19, manual reboot.
+    tag_a = "prep-%s-set619" % label
+    make_proof(proof)
+    vm_a = VM(name, fw_pair, disk, out, tag_a, ["-no-reboot"], proof, kit, mem_mb)
+    vm_a.start()
+    log("%s: PREP (%s) boot A; waiting %ds" % (name, label, boot_wait))
+    time.sleep(boot_wait)
+    try:
+        vt2_login(vm_a, user, pw, auth_sudo=True)
+        script_a = GUEST_PREP_SET_619_INSTALL if install_619 else GUEST_PREP_SET_619_EXISTING
+        send_script(vm_a, "/tmp/prep-a.sh", script_a)
+        vm_a.line("sudo bash /tmp/prep-a.sh")
+        rc_a = vm_a.wait_exit(1800 if install_619 else 600)
+    finally:
+        vm_a.stop()
+    ev_a = read_proof(proof, "PREP_A.txt") or ""
+    checks_a = evaluate_prep_a(ev_a, rc_a)
+    write_evidence_file(
+        os.path.join(out, "evidence-%s.txt" % tag_a),
+        ev_a,
+        checks_a,
+        note="NOTE: PREP manual setup (not part of automatic proof)",
+    )
+    if not all(checks_a.values()):
+        return {
+            "status": "FAIL",
+            "note": "manual setup (not part of automatic proof)",
+            "error": "PREP boot A failed (see evidence-%s.txt)" % tag_a,
+            "checks": checks_a,
+        }
+
+    # Boot B: verify running 6.19, remove non-running 7.3.8, verify baseline rc=0, poweroff.
+    tag_b = "prep-%s-remove738" % label
+    make_proof(proof)
+    vm_b = VM(name, fw_pair, disk, out, tag_b, ["-no-reboot"], proof, kit, mem_mb)
+    vm_b.start()
+    log("%s: PREP (%s) boot B; waiting %ds" % (name, label, boot_wait))
+    time.sleep(boot_wait)
+    try:
+        vt2_login(vm_b, user, pw, auth_sudo=True)
+        send_script(vm_b, "/tmp/prep-b.sh", GUEST_PREP_REMOVE_738)
+        vm_b.line("sudo bash /tmp/prep-b.sh")
+        rc_b = vm_b.wait_exit(900)
+    finally:
+        vm_b.stop()
+    ev_b = read_proof(proof, "PREP_B.txt") or ""
+    checks_b = evaluate_prep_b(ev_b, rc_b)
+    write_evidence_file(
+        os.path.join(out, "evidence-%s.txt" % tag_b),
+        ev_b,
+        checks_b,
+        note="NOTE: PREP manual setup (not part of automatic proof)",
+    )
+    combined = {}
+    for k, v in checks_a.items():
+        combined["bootA: " + k] = v
+    for k, v in checks_b.items():
+        combined["bootB: " + k] = v
+    ok = all(combined.values())
+    res: dict = {
+        "status": "PASS" if ok else "FAIL",
+        "note": "manual setup (not part of automatic proof)",
+        "checks": combined,
+    }
+    if not ok:
+        res["error"] = "PREP boot B failed (see evidence-%s.txt)" % tag_b
+    return res
+
+
+def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
+                         out: str, mode: str, user: str, pw: str, proof: str,
+                         mem_mb: int, boot_wait: int) -> dict:
+    """Enable mode through polkit (admin auth), run avalonos-autoupdate.service, prove no auto-reboot, then manually reboot."""
+    tag = "autoupdate-%s" % mode
+    make_proof(proof)
+    # -no-reboot guarantees any unexpected automatic reboot exits QEMU early
+    # (caught by wait_done) AND lets our manual 'sudo systemctl reboot' exit
+    # cleanly so post-reboot boot_and_check can acquire disk.qcow2 safely.
+    vm = VM(name, fw_pair, disk, out, tag, ["-no-reboot"], proof, kit, mem_mb)
+    vm.start()
+    log("%s: booting for mode '%s'; waiting %ds" % (name, mode, boot_wait))
+    time.sleep(boot_wait)
+    pkexec_shot_ok = False
+    got = False
+    err_msg = ""
+    reboot_exit_rc: int | None = None
+    try:
+        # Log in on VT2 without priming sudo yet so the VT2 screen stays clean
+        # before the pkexec prompt screenshot.
+        vt2_login(vm, user, pw, auth_sudo=False)
+        vm.line("clear")
+        time.sleep(1)
+
+        # Exact protocol verified from rust/sc-helper/src/bin/sc-autoupdate.rs
+        # and rust/software-center/src/helper_client.rs:
+        #   argv[1] = "autoupdate-set"
+        #   stdin   = '{"mode":"security"}' or '{"mode":"all"}'
+        pkexec_cmd = (
+            "printf '%%s' '{\"mode\":\"%s\"}' | /usr/bin/pkexec %s autoupdate-set "
+            "> /tmp/pkexec-%s.out; echo $? > /tmp/pkexec-%s.rc"
+            % (mode, SC_AUTOUPDATE_BIN, mode, mode)
+        )
+        vm.line(pkexec_cmd)
+        time.sleep(5)
+
+        # Screenshot the visible pkttyagent admin-auth prompt BEFORE typing pw.
+        prompt_png = os.path.join(out, "pkexec-prompt-%s.png" % mode)
+        pkexec_shot_ok = vm.shot(prompt_png)
+        vm.line_secret(pw)
+        time.sleep(8)
+
+        # Now authenticate sudo (echo disabled) and run the unattended service proof script.
+        sudo_auth_vt(vm, pw)
+        guest_script = build_guest_mode_script(mode)
+        send_script(vm, "/tmp/autoupdate-%s.sh" % mode, guest_script)
+        vm.line("sudo bash /tmp/autoupdate-%s.sh" % mode)
+
+        got, err_msg = wait_done(vm, proof, "AUTOUPDATE.done", 1800)
+        if got and vm.alive():
+            # Manual reboot typed by the driver (refresh sudo first in case the
+            # update took longer than the 15-minute sudo timestamp_timeout).
+            log("%s: mode '%s' unattended check finished; issuing manual reboot" % (name, mode))
+            sudo_auth_vt(vm, pw)
+            vm.line("sudo systemctl reboot")
+            reboot_exit_rc = vm.wait_exit(300)
+            if reboot_exit_rc is None:
+                err_msg = "timed out waiting for manual reboot to exit VM"
+    finally:
+        vm.stop()
+
+    ev = read_proof(proof, "AUTOUPDATE.txt") or ""
+    checks = evaluate_mode_evidence(mode, ev, got, pkexec_shot_ok, reboot_exit_rc)
+    note = ("FAIL: %s" % err_msg) if err_msg else ""
+    write_evidence_file(os.path.join(out, "evidence-%s.txt" % tag), ev, checks, note=note)
+    ok = all(checks.values())
+    res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
+    if not ok and err_msg:
+        res["error"] = err_msg
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Artifact finalization (RESULT.json, disk cleanup, SHA256SUMS)
+# ---------------------------------------------------------------------------
+
+def cleanup_qcow2_disks(out: str) -> list[str]:
+    removed: list[str] = []
+    for root, _, files in os.walk(out):
+        for fname in sorted(files):
+            if fname.endswith(".qcow2"):
+                full = os.path.join(root, fname)
+                os.unlink(full)
+                removed.append(os.path.relpath(full, out))
+    return removed
+
+
+def write_sha256sums(out: str) -> None:
+    entries: list[str] = []
+    for root, _, files in os.walk(out):
+        for fname in sorted(files):
+            if fname.endswith((".qcow2", ".fd", ".sock", ".img")) or fname == "SHA256SUMS":
+                continue
+            full = os.path.join(root, fname)
+            if not os.path.isfile(full) or os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, out)
+            entries.append(rel)
+    entries.sort()
+    sums_path = os.path.join(out, "SHA256SUMS")
+    with open(sums_path, "w", encoding="utf-8") as fh:
+        for rel in entries:
+            full = os.path.join(out, rel)
+            digest = hashlib.sha256()
+            with open(full, "rb") as src:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            fh.write("%s  %s\n" % (digest.hexdigest(), rel))
+
+
+def resolve_default_repo_dir(kit: str) -> str:
+    for candidate in (
+        os.path.join(kit, "repo-autoupdate"),
+        os.path.join(kit, "repo-f"),
+        kit,
+    ):
+        if detect_repo_layout(candidate) is not None:
+            return candidate
+    return os.path.join(kit, "repo-f")
+
+
+def build_arg_parser(default_kit: str) -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="AvalonOS 0.4.5 headless KVM automatic-updates proof driver (no host sudo).",
+    )
+    ap.add_argument(
+        "--out",
+        default=None,
+        help="Output directory for evidence, screenshots, RESULT.json, SHA256SUMS",
+    )
+    ap.add_argument(
+        "--kit",
+        default=default_kit,
+        help="Kit directory containing iso/f, boot/f, seed/ (default: script directory)",
+    )
+    ap.add_argument(
+        "--repo-dir",
+        default=None,
+        help="Local repository directory served on 127.0.0.1:18080 (webroot with repo/44/x86_64/ or flat repo dir)",
+    )
+    ap.add_argument(
+        "--install-timeout",
+        type=int,
+        default=3600,
+        help="Timeout in seconds for fresh UEFI installation (default: 3600)",
+    )
+    ap.add_argument(
+        "--keep-disks",
+        action="store_true",
+        help="Keep *.qcow2 VM disk images after the run instead of deleting them",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    ap = build_arg_parser(script_dir)
+    args = ap.parse_args(argv)
+
+    if args.install_timeout <= 0 or args.install_timeout > 86400:
+        log("FAIL: --install-timeout must be between 1 and 86400 seconds")
+        return 2
+
+    try:
+        mem_mb = parse_bounded_env_int("VM_MEM", DEFAULT_VM_MEM_MB, 1024, 65536)
+        http_port = parse_bounded_env_int("VM_REPO_PORT", DEFAULT_HTTP_PORT, 1024, 65535)
+        boot_wait = parse_bounded_env_int("VM_BOOT_WAIT", DEFAULT_BOOT_WAIT, 10, 900)
+    except ValueError as exc:
+        log("FAIL: %s" % exc)
+        return 2
+
+    kit = os.path.abspath(args.kit)
+    out = os.path.abspath(args.out) if args.out else os.path.join(
+        kit, "out-autoupdate-" + time.strftime("%Y%m%d-%H%M%S")
+    )
+    repo_dir = os.path.abspath(args.repo_dir) if args.repo_dir else resolve_default_repo_dir(kit)
+
+    fw_pair = check_host_prereqs(kit, repo_dir)
+    if fw_pair is None:
+        return 2
+
+    try:
+        pw = read_test_password(kit)
+    except (OSError, ValueError) as exc:
+        log("FAIL: could not read test password: %s" % exc)
+        return 2
+
+    try:
+        repo_srv = LocalRepoServer(repo_dir, http_port)
+    except OSError as exc:
+        log("FAIL: could not bind local repo HTTP server on 127.0.0.1:%d: %s" % (http_port, exc))
+        return 2
+
+    os.makedirs(out, exist_ok=True)
+    repo_srv.start()
+    log("serving --repo-dir (%s layout) on 127.0.0.1:%d" % (repo_srv.layout, http_port))
+
+    vm_name = "autoupdate-uefi"
+    user = "qa"
+    proof = os.path.join(out, "proof.img")
+    steps: dict[str, dict] = {}
+    all_step_names = (
+        "fresh_install",
+        "fresh_boot",
+        "prep_security",
+        "mode_security",
+        "post_reboot_security",
+        "prep_all",
+        "mode_all",
+        "post_reboot_all",
+    )
+
+    try:
+        disk, res = step_install(vm_name, fw_pair, kit, out, args.install_timeout, proof, mem_mb)
+        steps["fresh_install"] = res
+        log("fresh_install: %s" % res["status"], pw)
+
+        if disk is not None and res["status"] == "PASS":
+            res = step_boot_and_check(
+                vm_name, fw_pair, disk, kit, out, "fresh", user, pw, proof,
+                mem_mb, boot_wait, first_boot=True,
+            )
+            steps["fresh_boot"] = res
+            log("fresh_boot: %s" % res["status"], pw)
+
+        if disk is not None and steps.get("fresh_boot", {}).get("status") == "PASS":
+            res = step_prep_downgrade(
+                vm_name, fw_pair, disk, kit, out, "security", user, pw, proof,
+                mem_mb, boot_wait, install_619=True,
+            )
+            steps["prep_security"] = res
+            log("prep_security: %s" % res["status"], pw)
+
+        if disk is not None and steps.get("prep_security", {}).get("status") == "PASS":
+            res = step_autoupdate_mode(
+                vm_name, fw_pair, disk, kit, out, "security", user, pw, proof,
+                mem_mb, boot_wait,
+            )
+            steps["mode_security"] = res
+            log("mode_security: %s" % res["status"], pw)
+
+        if disk is not None and steps.get("mode_security", {}).get("status") == "PASS":
+            res = step_boot_and_check(
+                vm_name, fw_pair, disk, kit, out, "post-security", user, pw, proof,
+                mem_mb, boot_wait, first_boot=False, expect_kernel_vr=NEW_KERNEL_VR,
+            )
+            steps["post_reboot_security"] = res
+            log("post_reboot_security: %s" % res["status"], pw)
+
+        if disk is not None and steps.get("post_reboot_security", {}).get("status") == "PASS":
+            res = step_prep_downgrade(
+                vm_name, fw_pair, disk, kit, out, "all", user, pw, proof,
+                mem_mb, boot_wait, install_619=False,
+            )
+            steps["prep_all"] = res
+            log("prep_all: %s" % res["status"], pw)
+
+        if disk is not None and steps.get("prep_all", {}).get("status") == "PASS":
+            res = step_autoupdate_mode(
+                vm_name, fw_pair, disk, kit, out, "all", user, pw, proof,
+                mem_mb, boot_wait,
+            )
+            steps["mode_all"] = res
+            log("mode_all: %s" % res["status"], pw)
+
+        if disk is not None and steps.get("mode_all", {}).get("status") == "PASS":
+            res = step_boot_and_check(
+                vm_name, fw_pair, disk, kit, out, "post-all", user, pw, proof,
+                mem_mb, boot_wait, first_boot=False, expect_kernel_vr=NEW_KERNEL_VR,
+            )
+            steps["post_reboot_all"] = res
+            log("post_reboot_all: %s" % res["status"], pw)
+
+    except Exception as exc:
+        safe_err = mask_secret("exception: %r" % (exc,), pw)
+        log("FAIL: " + safe_err, pw)
+        for name in all_step_names:
+            if name not in steps:
+                steps[name] = {"status": "FAIL", "error": safe_err, "checks": {}}
+                break
+    finally:
+        repo_srv.stop()
+        for name in all_step_names:
+            if name not in steps:
+                steps[name] = {"status": "SKIP", "checks": {}}
+        overall_pass = all(steps[name]["status"] == "PASS" for name in all_step_names)
+        result_doc = {
+            "overall": "PASS" if overall_pass else "FAIL",
+            "steps": {name: steps[name] for name in all_step_names},
+        }
+        with open(os.path.join(out, "RESULT.json"), "w", encoding="utf-8") as fh:
+            json.dump(result_doc, fh, indent=2)
+            fh.write("\n")
+        if not args.keep_disks:
+            removed = cleanup_qcow2_disks(out)
+            if removed:
+                log("deleted VM disks: %s" % ", ".join(removed))
+        write_sha256sums(out)
+
+    return 0 if all(steps[name]["status"] == "PASS" for name in all_step_names) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
