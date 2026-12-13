@@ -103,8 +103,9 @@ fetch_pinned() {  # SPEC SHA256FILE
 }
 fetch_pinned avalonos-nvim-parsers.spec nvim-parsers.sha256
 fetch_pinned avalonos-nvim-lsp.spec nvim-lsp.sha256
-# P-I33: the parsers spec verifies this list in %%prep (Source10).
+# P-I33 / P-I116: the parsers and lsp specs verify their sha256 lists in %%prep.
 cp -p "$ROOT/packaging/rpm/nvim-parsers.sha256" "$TOP/SOURCES/"
+cp -p "$ROOT/packaging/rpm/nvim-lsp.sha256" "$TOP/SOURCES/"
 
 # ---- rpmbuild ------------------------------------------------------------------
 for s in "${SPECS[@]}"; do

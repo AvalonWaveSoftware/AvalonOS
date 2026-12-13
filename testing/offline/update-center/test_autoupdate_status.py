@@ -185,6 +185,130 @@ class StatusTest(unittest.TestCase):
 
             self.assertEqual(stat.S_IMODE(NOTIFY_SCRIPT.stat().st_mode), 0o755)
 
+    def test_recovery_required_validation_and_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            path = t / "status.json"
+            for val in (True, False):
+                data = {
+                    "verb": "autoupdate",
+                    "mode": "security",
+                    "result": "failed",
+                    "reboot_pending": False,
+                    "failed_step": "update",
+                    "recovery_required": val,
+                    "time": 1730000000,
+                }
+                path.write_text(json.dumps(data))
+                parsed = notify._read_autoupdate_status(str(path), True)
+                self.assertIsNotNone(parsed)
+                self.assertIs(parsed["recovery_required"], val)
+
+            for bad in (1, 0, "true", "1", None, [], {}):
+                data = {
+                    "verb": "autoupdate",
+                    "mode": "security",
+                    "result": "failed",
+                    "reboot_pending": False,
+                    "failed_step": "verify",
+                    "recovery_required": bad,
+                    "time": 1730000000,
+                }
+                path.write_text(json.dumps(data))
+                self.assertIsNone(notify._read_autoupdate_status(str(path), True), f"expected rejection for {bad!r}")
+
+            for non_failed in ("ok", "refused"):
+                for val in (True, False):
+                    data = {
+                        "verb": "autoupdate",
+                        "mode": "security",
+                        "result": non_failed,
+                        "reboot_pending": False,
+                        "recovery_required": val,
+                        "time": 1730000000,
+                    }
+                    path.write_text(json.dumps(data))
+                    self.assertIsNone(notify._read_autoupdate_status(str(path), True))
+
+            dnf = t / "dnf"
+            notify_bin = t / "notify-send"
+            launch = t / "launch"
+            notify_args = t / "notify-args"
+            action_file = t / "action"
+            launched = t / "launched"
+            dnf.write_text('#!/bin/sh\nprintf \'[{"type":"reboot","reboot_required":false}]\'\n')
+            notify_bin.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\0" "$@" > "{notify_args}"\n'
+                f'cat "{action_file}"\n'
+            )
+            launch.write_text(f'#!/bin/sh\nprintf "launched\\n" >> "{launched}"\n')
+            for p in (dnf, notify_bin, launch):
+                p.chmod(0o755)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "AVALONOS_TEST_HOOKS": "1",
+                "AVALONOS_DNF5": str(dnf),
+                "AVALONOS_NOTIFY_SEND": str(notify_bin),
+                "AVALONOS_LAUNCH": str(launch),
+                "AVALONOS_AUTOUPDATE_STATUS": str(path),
+            }
+
+            action_file.write_text("default\n")
+            path.write_text(
+                json.dumps(
+                    {
+                        "verb": "autoupdate",
+                        "mode": "security",
+                        "result": "failed",
+                        "reboot_pending": False,
+                        "failed_step": "update",
+                        "recovery_required": True,
+                        "time": 1730000000,
+                    }
+                )
+                + "\n"
+            )
+            path.chmod(0o644)
+            res = subprocess.run([str(NOTIFY_SCRIPT)], env=env, check=False)
+            self.assertEqual(res.returncode, 0)
+            self.assertTrue(notify_args.is_file())
+            argv = [a.decode("utf-8") for a in notify_args.read_bytes().split(b"\0")[:-1]]
+            self.assertEqual(
+                argv,
+                [
+                    "--app-name=AvalonOS Update Center",
+                    "--urgency=critical",
+                    "--action=default=Open Update Center",
+                    "--wait",
+                    "Boot recovery required",
+                    "Automatic update failed and boot integrity verification failed; boot recovery is required before restarting - open Update Center",
+                ],
+            )
+            self.assertTrue(launched.is_file())
+
+            # Invalid recovery_required type fails closed with no notice.
+            notify_args.unlink(missing_ok=True)
+            launched.unlink(missing_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "verb": "autoupdate",
+                        "mode": "security",
+                        "result": "failed",
+                        "reboot_pending": False,
+                        "failed_step": "update",
+                        "recovery_required": "yes",
+                        "time": 1730000000,
+                    }
+                )
+                + "\n"
+            )
+            res = subprocess.run([str(NOTIFY_SCRIPT)], env=env, check=False)
+            self.assertEqual(res.returncode, 0)
+            self.assertFalse(notify_args.is_file())
+            self.assertFalse(launched.is_file())
+
     def test_rpm_source_staging(self):
         script = (ROOT / "scripts/build-rpms.sh").read_text()
         for path in ("installer/updates/etc/anaconda.repos.d/avalonos-rpmfusion.repo", "kickstart/AvalonOS.ks"):

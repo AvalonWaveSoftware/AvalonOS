@@ -1,8 +1,9 @@
 # Language servers for the AvalonOS Neovim setup (Code Security P-M2).
 # Before: mason downloaded lua_ls and marksman unpinned on first Neovim start.
 # Now: exact upstream release artefacts, pinned by version here and by sha256
-# in packaging/rpm/nvim-lsp.sha256 (checked by scripts/build-rpms.sh before
-# rpmbuild). bash-language-server comes from Fedora (nodejs-bash-language-server).
+# in packaging/rpm/nvim-lsp.sha256 (checked both by scripts/build-rpms.sh
+# before rpmbuild and in %prep below via Source3). bash-language-server comes
+# from Fedora (nodejs-bash-language-server).
 # Upstream ships these as prebuilt x86_64 binaries (marksman is a
 # self-contained .NET single-file executable), so nothing is compiled and the
 # binaries must not be stripped.
@@ -24,6 +25,7 @@ URL:            https://github.com/AvalonWaveSoftware/AvalonOS
 Source0:        https://github.com/LuaLS/lua-language-server/releases/download/%{luals_version}/lua-language-server-%{luals_version}-linux-x64.tar.gz
 Source1:        https://github.com/artempyanykh/marksman/releases/download/%{marksman_version}/marksman-linux-x64
 Source2:        https://raw.githubusercontent.com/artempyanykh/marksman/%{marksman_version}/LICENSE#/LICENSE-marksman
+Source3:        nvim-lsp.sha256
 ExclusiveArch:  x86_64
 # marksman is a .NET single-file app: it dlopen()s ICU at start and aborts
 # without it (QA 0.1.0-5 partial: the check section failed in a clean F44
@@ -44,10 +46,26 @@ They replace the unpinned downloads mason made on first start.
 
 %prep
 %setup -q -c -T
+# P-I116: a direct rpmbuild must verify the pinned sha256 sums before
+# extracting or copying upstream binaries (not only scripts/build-rpms.sh).
+# Paths come from Source macros so rpmlint stays clean.
+mkdir -p .source-check
+install -m 0644 %{SOURCE0} %{SOURCE1} %{SOURCE2} %{SOURCE3} .source-check/
+(
+    cd .source-check
+    for f in \
+        lua-language-server-%{luals_version}-linux-x64.tar.gz \
+        marksman-linux-x64 \
+        LICENSE-marksman; do
+        awk -v f="$f" '$1 ~ /^[0-9a-f]{64}$/ && $2 == f { found = 1 } END { exit !found }' nvim-lsp.sha256
+    done
+    sha256sum -c --strict nvim-lsp.sha256
+)
 mkdir luals
-tar -C luals -xzf %{SOURCE0}
-cp -p %{SOURCE1} marksman
-cp -p %{SOURCE2} LICENSE-marksman
+tar -C luals -xzf .source-check/lua-language-server-%{luals_version}-linux-x64.tar.gz
+cp -p .source-check/marksman-linux-x64 marksman
+cp -p .source-check/LICENSE-marksman LICENSE-marksman
+rm -rf .source-check
 cp -p luals/LICENSE LICENSE-lua-language-server
 
 %build

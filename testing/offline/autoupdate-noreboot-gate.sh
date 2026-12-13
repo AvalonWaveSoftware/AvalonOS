@@ -225,15 +225,22 @@ for rel, exp in (
         scan_forbidden(rel, txt, "ini")
         check_ini_kv(rel, txt, exp)
 
-# The reset must precede the one exact replacement command, with no other directives.
+# The reset must precede the one exact replacement command, timeout, and vetted isolation directives.
 for rel in STOCK_DROPINS:
     p = root / rel
     if p.is_file():
         txt = p.read_text(encoding="utf-8", errors="strict")
         scan_forbidden(rel, txt, "unit")
         lines = [line.strip() for line in txt.splitlines() if line.strip() and not line.strip().startswith(("#", ";"))]
-        if lines != ["[Service]", "ExecStart=", "ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit", "TimeoutStartSec=7800"]:
-            fail(f"{rel}: expected Service section, ExecStart reset, exact stock-unit command, and 7800 second timeout")
+        if lines != [
+            "[Service]",
+            "ExecStart=",
+            "ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit",
+            "TimeoutStartSec=7800",
+            "PrivateTmp=yes",
+            "ProtectHome=yes",
+        ]:
+            fail(f"{rel}: expected Service section, ExecStart reset, exact stock-unit command, 7800s timeout, PrivateTmp=yes, and ProtectHome=yes")
 
 # Scan units
 for rel in (
@@ -469,6 +476,8 @@ EOF
 ExecStart=
 ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit
 TimeoutStartSec=7800
+PrivateTmp=yes
+ProtectHome=yes
 EOF
     done
 
@@ -527,6 +536,8 @@ for unit in dnf5-automatic dnf-automatic; do
     expect_bad_fixture "missing-$unit-reset" bash -c 'printf "[Service]\nExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "missing-$unit-timeout" bash -c 'sed -i.bak "/TimeoutStartSec=/d" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "short-$unit-timeout" bash -c 'sed -i.bak "s/7800/90/" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+    expect_bad_fixture "missing-$unit-private-tmp" bash -c 'sed -i.bak "/PrivateTmp=/d" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+    expect_bad_fixture "missing-$unit-protect-home" bash -c 'sed -i.bak "/ProtectHome=/d" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "wrong-$unit-command" bash -c 'printf "[Service]\nExecStart=\nExecStart=/usr/bin/dnf5 automatic\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
 done
 expect_bad_fixture "short-avalonos-timeout" bash -c 'sed -i.bak "s/7800/7500/" "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _

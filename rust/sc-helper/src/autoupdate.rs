@@ -42,12 +42,44 @@ fn directory(root: &Path) -> Result<File, CoreError> {
     if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o022 != 0 { return Err(CoreError::Invalid("unsafe configuration directory")); }
     Ok(dir)
 }
-fn mode(dir: &File) -> Result<Mode, CoreError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rollback { None, Restored, Failed }
+impl Rollback {
+    fn as_str(self) -> &'static str {
+        match self { Self::None => "none", Self::Restored => "restored", Self::Failed => "failed" }
+    }
+}
+
+#[derive(Debug)]
+enum AutoUpdateError {
+    InvalidRequest,
+    TamperedConfig,
+    AliasResolutionFailed,
+    SetFailed { rollback: Rollback, history_failed: bool },
+    ResetFailed { primary: &'static str, history_failed: bool },
+    HistoryFailed { rollback: Option<Rollback> },
+    Other(CoreError),
+}
+impl From<CoreError> for AutoUpdateError { fn from(e: CoreError) -> Self { Self::Other(e) } }
+impl From<io::Error> for AutoUpdateError { fn from(e: io::Error) -> Self { Self::Other(e.into()) } }
+impl From<Errno> for AutoUpdateError { fn from(e: Errno) -> Self { Self::Other(e.into()) } }
+
+fn primary_message(err: &AutoUpdateError) -> &'static str {
+    match err {
+        AutoUpdateError::InvalidRequest => "Invalid request",
+        AutoUpdateError::TamperedConfig => "tampered configuration",
+        AutoUpdateError::AliasResolutionFailed => "alias resolution failed",
+        AutoUpdateError::Other(CoreError::Invalid(msg)) => msg,
+        _ => "Operation failed",
+    }
+}
+
+fn mode(dir: &File) -> Result<Mode, AutoUpdateError> {
     match readlinkat(dir, LINK) {
         Ok(target) if target == SECURITY => Ok(Mode::Security),
         Ok(target) if target == ALL => Ok(Mode::All),
         Err(Errno::ENOENT) => Ok(Mode::Off),
-        Ok(_) | Err(Errno::EINVAL) => Err(CoreError::Invalid("tampered configuration")),
+        Ok(_) | Err(Errno::EINVAL) => Err(AutoUpdateError::TamperedConfig),
         Err(e) => Err(e.into()),
     }
 }
@@ -75,17 +107,17 @@ fn replace(dir: &File, desired: Mode) -> Result<(), CoreError> {
     dir.sync_all()?;
     Ok(())
 }
-fn enabled(runner: &dyn Runner, unit: &'static str) -> Result<bool, CoreError> {
+fn enabled(runner: &dyn Runner, unit: &'static str) -> Result<bool, AutoUpdateError> {
     let out = runner.run(core::SYSTEMCTL, &["is-enabled".into(), unit.into()], None, TIMEOUT)?;
     match (out.status.code(), out.stdout.as_slice()) {
         (Some(0), b"alias\n") if unit == STOCK_COMPAT => {
             let target = runner.run(core::SYSTEMCTL, &["show".into(), "-p".into(), "Id".into(), "--value".into(), unit.into()], None, TIMEOUT)
-                .map_err(|_| CoreError::Invalid("alias resolution failed"))?;
+                .map_err(|_| AutoUpdateError::AliasResolutionFailed)?;
             let bytes = target.stdout.as_slice();
             if !target.status.success() || bytes.len() < 2 || bytes.len() > 257 || !bytes.ends_with(b"\n")
                 || !bytes[..bytes.len()-1].iter().all(|b| b.is_ascii_alphanumeric() || b"@._:-".contains(b))
                 || !bytes[..bytes.len()-1].ends_with(b".timer") || &bytes[..bytes.len()-1] != STOCK.as_bytes() {
-                return Err(CoreError::Invalid("alias resolution failed"));
+                return Err(AutoUpdateError::AliasResolutionFailed);
             }
             // STOCK is checked directly in every STOCK_TIMERS traversal, regardless of order.
             Ok(false)
@@ -93,7 +125,7 @@ fn enabled(runner: &dyn Runner, unit: &'static str) -> Result<bool, CoreError> {
         (Some(0), b"enabled\n") => Ok(true),
         (Some(1), b"disabled\n") => Ok(false),
         (Some(1), b"masked\n") | (Some(4), b"not-found\n") if STOCK_TIMERS.contains(&unit) => Ok(false),
-        _ => Err(CoreError::Invalid("cannot determine timer state")),
+        _ => Err(AutoUpdateError::Other(CoreError::Invalid("cannot determine timer state"))),
     }
 }
 fn timer(runner: &dyn Runner, on: bool) -> Result<(), CoreError> {
@@ -101,11 +133,13 @@ fn timer(runner: &dyn Runner, on: bool) -> Result<(), CoreError> {
     let out = runner.run(core::SYSTEMCTL, &[action.into(), "--now".into(), TIMER.into()], None, TIMEOUT)?;
     if out.status.success() { Ok(()) } else { Err(CoreError::Invalid("timer operation failed")) }
 }
-fn disable_stock(runner: &dyn Runner) -> Result<(), CoreError> {
+fn disable_stock(runner: &dyn Runner) -> Result<(), AutoUpdateError> {
     for unit in STOCK_TIMERS {
         if enabled(runner, unit)? {
             let out = runner.run(core::SYSTEMCTL, &["disable".into(), "--now".into(), unit.into()], None, TIMEOUT)?;
-            if !out.status.success() || enabled(runner, unit)? { return Err(CoreError::Invalid("stock timer operation failed")); }
+            if !out.status.success() || enabled(runner, unit)? {
+                return Err(AutoUpdateError::Other(CoreError::Invalid("stock timer operation failed")));
+            }
         }
     }
     Ok(())
@@ -122,19 +156,23 @@ fn last(root: &Path) -> Result<serde_json::Value, CoreError> {
     serde_json::from_slice(&data).map_err(|_| CoreError::Invalid("invalid status"))
 }
 // Only fixed labels and validated Mode names enter this diagnostic.
-struct FailureContext { step: &'static str, from: &'static str, to: &'static str, rollback: &'static str, reported: bool }
+struct FailureContext { step: &'static str, from: &'static str, to: &'static str, rollback: Rollback }
 impl FailureContext {
-    fn new() -> Self { Self { step: "read-mode", from: "unknown", to: "unknown", rollback: "none", reported: false } }
-    fn mark<T>(&mut self, step: &'static str, result: Result<T, CoreError>) -> Result<T, CoreError> {
+    fn new() -> Self { Self { step: "read-mode", from: "unknown", to: "unknown", rollback: Rollback::None } }
+    fn mark<T, E: Into<AutoUpdateError>>(&mut self, step: &'static str, result: Result<T, E>) -> Result<T, AutoUpdateError> {
         self.step = step;
-        result.map_err(|e| { if matches!(e, CoreError::Invalid("alias resolution failed")) { self.step = "alias-resolve"; } e })
+        result.map_err(|e| {
+            let err = e.into();
+            if matches!(err, AutoUpdateError::AliasResolutionFailed) { self.step = "alias-resolve"; }
+            err
+        })
     }
 }
 trait LogSink { fn log(&self, message: &str); }
 struct SystemLog;
 fn write_log(message: &str, writer: &mut dyn Write, journal: impl FnOnce(&str)) {
-    // The sink enforces a single line even if a future caller passes unsafe text.
-    let clean: String = message.chars().map(|c| if matches!(c, '\n' | '\r' | '\0') { '?' } else { c }).collect();
+    // Replace all control and bidi/line-separator characters to match runner sanitization.
+    let clean = core::sanitize_line(message);
     let _ = writeln!(writer, "{clean}");
     journal(&clean);
 }
@@ -150,8 +188,18 @@ impl LogSink for SystemLog {
         });
     }
 }
-fn report(sink: &dyn LogSink, verb: &str, ctx: &FailureContext, reason: &'static str) {
-    sink.log(&format!("sc-autoupdate: {verb} failed step={} reason={reason} from={} to={} rollback={}", ctx.step, ctx.from, ctx.to, ctx.rollback));
+fn report(sink: &dyn LogSink, verb: &str, ctx: &FailureContext, reason: &'static str, history_failed: bool) {
+    if history_failed {
+        sink.log(&format!(
+            "sc-autoupdate: {verb} failed step={} reason={reason} from={} to={} rollback={} history=failed",
+            ctx.step, ctx.from, ctx.to, ctx.rollback.as_str()
+        ));
+    } else {
+        sink.log(&format!(
+            "sc-autoupdate: {verb} failed step={} reason={reason} from={} to={} rollback={}",
+            ctx.step, ctx.from, ctx.to, ctx.rollback.as_str()
+        ));
+    }
 }
 fn valid_verb(verb: &str) -> &'static str {
     match verb { "autoupdate-state" => "autoupdate-state", "autoupdate-set" => "autoupdate-set", "autoupdate-reset" => "autoupdate-reset", _ => "unknown" }
@@ -159,7 +207,7 @@ fn valid_verb(verb: &str) -> &'static str {
 /// Report failures before request dispatch without including untrusted input.
 pub fn entry_failure(verb: &str, step: &'static str, reason: &'static str) {
     let ctx = FailureContext { step, ..FailureContext::new() };
-    report(&SystemLog, valid_verb(verb), &ctx, reason);
+    report(&SystemLog, valid_verb(verb), &ctx, reason, false);
 }
 fn restore(dir: &File, runner: &dyn Runner, previous: Mode, old_timer: bool) -> bool {
     let link_result = replace(dir, previous);
@@ -167,50 +215,50 @@ fn restore(dir: &File, runner: &dyn Runner, previous: Mode, old_timer: bool) -> 
     let verified = mode(dir).map(|m| m == previous).unwrap_or(false) && enabled(runner, TIMER).map(|e| e == old_timer).unwrap_or(false);
     link_result.is_ok() && timer_result.is_ok() && verified
 }
-fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut FailureContext, sink: &dyn LogSink) -> Result<serde_json::Value, CoreError> {
+fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     ctx.to = desired.name();
     let dir = ctx.mark("directory", directory(root))?;
     let previous = ctx.mark("read-mode", mode(&dir))?;
     ctx.from = previous.name();
     let old_timer = ctx.mark("timer-state", enabled(runner, TIMER))?;
-    let operation = (|| {
+    let operation = (|| -> Result<(), AutoUpdateError> {
         ctx.mark("disable-stock", disable_stock(runner))?;
         ctx.mark("replace-link", replace(&dir, desired))?;
         ctx.mark("timer-enable", timer(runner, desired != Mode::Off))?;
         let current = ctx.mark("verify", mode(&dir))?;
         let active = ctx.mark("verify", enabled(runner, TIMER))?;
-        if current != desired || active != (desired != Mode::Off) { return Err(CoreError::Invalid("verification failed")); }
+        if current != desired || active != (desired != Mode::Off) {
+            return Err(AutoUpdateError::Other(CoreError::Invalid("verification failed")));
+        }
         Ok(())
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
-    let rollback = if operation.is_err() { restore(&dir, runner, previous, old_timer) } else { true };
-    if operation.is_err() { ctx.rollback = if rollback { "restored" } else { "failed" }; }
     if operation.is_err() {
-        ctx.reported = true;
-        report(sink, "autoupdate-set", ctx, "operation-failed");
-        if !rollback { ctx.step = "rollback"; report(sink, "autoupdate-set", ctx, "rollback-failed"); }
+        ctx.rollback = if restore(&dir, runner, previous, old_timer) { Rollback::Restored } else { Rollback::Failed };
     }
-    let history = core::history_append(root, &serde_json::json!({"verb":"autoupdate-set","uid":uid,"from":previous.name(),"to":desired.name(),"result":result}));
-    if history.is_err() {
-        if operation.is_ok() { ctx.rollback = if restore(&dir, runner, previous, old_timer) { "restored" } else { "failed" }; }
+    let history_failed = core::history_append(
+        root,
+        &serde_json::json!({"verb":"autoupdate-set","uid":uid,"from":previous.name(),"to":desired.name(),"result":result}),
+    ).is_err();
+    if operation.is_err() {
+        return Err(AutoUpdateError::SetFailed { rollback: ctx.rollback, history_failed });
+    }
+    if history_failed {
+        ctx.rollback = if restore(&dir, runner, previous, old_timer) { Rollback::Restored } else { Rollback::Failed };
         ctx.step = "history";
-        report(sink, "autoupdate-set", ctx, "history-failed");
-        if operation.is_ok() && ctx.rollback == "failed" { ctx.step = "rollback"; report(sink, "autoupdate-set", ctx, "rollback-failed"); }
-        if operation.is_err() { return Err(CoreError::Invalid(if rollback { "operation failed; previous state restored" } else { "operation failed; rollback failed" })); }
-        return Err(CoreError::Invalid(if ctx.rollback == "restored" { "history failed; previous state restored" } else { "history failed; rollback failed" }));
+        return Err(AutoUpdateError::HistoryFailed { rollback: Some(ctx.rollback) });
     }
-    if operation.is_err() { return Err(CoreError::Invalid(if rollback { "operation failed; previous state restored" } else { "operation failed; rollback failed" })); }
     Ok(serde_json::json!({"mode":desired.name()}))
 }
-fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext, sink: &dyn LogSink) -> Result<serde_json::Value, CoreError> {
+fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     ctx.to = "off";
     let dir = ctx.mark("directory", directory(root))?;
     let previous = match ctx.mark("read-mode", mode(&dir)) {
         Ok(m) => { ctx.from = m.name(); m.name() },
-        Err(CoreError::Invalid("tampered configuration")) => { ctx.from = "tampered"; "tampered" },
+        Err(AutoUpdateError::TamperedConfig) => { ctx.from = "tampered"; "tampered" },
         Err(e) => return Err(e),
     };
-    let operation = (|| -> Result<(), CoreError> {
+    let operation = (|| -> Result<(), AutoUpdateError> {
         ctx.mark("replace-link", replace(&dir, Mode::Off))?;
         ctx.mark("timer-enable", timer(runner, false))?;
         ctx.mark("disable-stock", disable_stock(runner))?;
@@ -218,23 +266,30 @@ fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext, s
         let own = ctx.mark("verify", enabled(runner, TIMER))?;
         let stock = ctx.mark("verify", enabled(runner, STOCK))?;
         let compat = ctx.mark("verify", enabled(runner, STOCK_COMPAT))?;
-        if current != Mode::Off || own || stock || compat { return Err(CoreError::Invalid("verification failed")); }
+        if current != Mode::Off || own || stock || compat {
+            return Err(AutoUpdateError::Other(CoreError::Invalid("verification failed")));
+        }
         Ok(())
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
-    if operation.is_err() { ctx.reported = true; report(sink, "autoupdate-reset", ctx, "operation-failed"); }
-    if core::history_append(root, &serde_json::json!({"verb":"autoupdate-reset", "uid":uid, "from":previous, "to":"off", "result":result})).is_err() {
-        ctx.step = "history"; report(sink, "autoupdate-reset", ctx, "history-failed");
-        return Err(CoreError::HistoryFailed);
+    let history_failed = core::history_append(
+        root,
+        &serde_json::json!({"verb":"autoupdate-reset", "uid":uid, "from":previous, "to":"off", "result":result}),
+    ).is_err();
+    if let Err(err) = operation {
+        return Err(AutoUpdateError::ResetFailed { primary: primary_message(&err), history_failed });
     }
-    operation?;
+    if history_failed {
+        ctx.step = "history";
+        return Err(AutoUpdateError::HistoryFailed { rollback: None });
+    }
     Ok(serde_json::json!({"mode":"off"}))
 }
-fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32, ctx: &mut FailureContext, sink: &dyn LogSink) -> Result<serde_json::Value, CoreError> {
+fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     ctx.step = "parse-request";
     match verb {
         "autoupdate-state" => {
-            let _: Empty = serde_json::from_value(request)?;
+            let _: Empty = serde_json::from_value(request).map_err(|_| AutoUpdateError::InvalidRequest)?;
             let dir = ctx.mark("directory", directory(root))?;
             let current = ctx.mark("read-mode", mode(&dir))?; ctx.from = current.name(); ctx.to = current.name();
             let own = ctx.mark("timer-state", enabled(runner, TIMER))?;
@@ -244,28 +299,62 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
             Ok(serde_json::json!({"mode":current.name(), "timer_enabled":own, "stock_timer_enabled":stock | compat, "last":last}))
         },
         "autoupdate-set" => {
-            let req: Set = serde_json::from_value(request)?;
-            let desired = match req.mode.as_str() { "off" => Mode::Off, "security" => Mode::Security, "all" => Mode::All, _ => return Err(CoreError::Invalid("invalid mode")) };
-            change(root, runner, desired, uid, ctx, sink)
+            let req: Set = serde_json::from_value(request).map_err(|_| AutoUpdateError::InvalidRequest)?;
+            let desired = match req.mode.as_str() { "off" => Mode::Off, "security" => Mode::Security, "all" => Mode::All, _ => return Err(AutoUpdateError::InvalidRequest) };
+            change(root, runner, desired, uid, ctx)
         },
-        "autoupdate-reset" => { let _: Empty = serde_json::from_value(request)?; reset(root, runner, uid, ctx, sink) },
-        _ => Err(CoreError::Invalid("invalid verb")),
+        "autoupdate-reset" => {
+            let _: Empty = serde_json::from_value(request).map_err(|_| AutoUpdateError::InvalidRequest)?;
+            reset(root, runner, uid, ctx)
+        },
+        _ => Err(AutoUpdateError::InvalidRequest),
     }
 }
 fn dispatch_with_sink(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32, sink: &dyn LogSink) -> (i32, serde_json::Value) {
     let mut ctx = FailureContext::new();
-    let result = perform(root, runner, verb, request, uid, &mut ctx, sink);
-    // Operation and history failures have already been recorded with their rollback outcome.
-    if result.is_err() && !ctx.reported && !matches!(&result, Err(CoreError::Invalid("operation failed; previous state restored" | "operation failed; rollback failed" | "history failed; previous state restored" | "history failed; rollback failed")) | Err(CoreError::HistoryFailed)) {
-        let reason = if matches!(&result, Err(CoreError::Json(_) | CoreError::Invalid("invalid mode" | "invalid verb"))) { "invalid-request" } else { "operation-failed" };
-        report(sink, valid_verb(verb), &ctx, reason);
-    }
-    match result {
+    match perform(root, runner, verb, request, uid, &mut ctx) {
         Ok(detail) => (core::EXIT_OK, detail),
-        Err(CoreError::Json(_) | CoreError::Invalid("invalid mode") | CoreError::Invalid("invalid verb")) => (core::EXIT_INVALID, serde_json::json!({"message":"Invalid request"})),
-        Err(CoreError::HistoryFailed) => (core::EXIT_FAIL, serde_json::json!({"code":"history-failed","message":"Operation completed but history could not be saved"})),
-        Err(CoreError::Invalid(message)) => (core::EXIT_FAIL, serde_json::json!({"message":message})),
-        Err(_) => (core::EXIT_FAIL, serde_json::json!({"message":"Operation failed"})),
+        Err(err) => {
+            let (reason, history_failed) = match &err {
+                AutoUpdateError::InvalidRequest => ("invalid-request", false),
+                AutoUpdateError::HistoryFailed { .. } => ("history-failed", false),
+                AutoUpdateError::SetFailed { history_failed, .. }
+                | AutoUpdateError::ResetFailed { history_failed, .. } => ("operation-failed", *history_failed),
+                AutoUpdateError::TamperedConfig
+                | AutoUpdateError::AliasResolutionFailed
+                | AutoUpdateError::Other(_) => ("operation-failed", false),
+            };
+            report(sink, valid_verb(verb), &ctx, reason, history_failed);
+            match err {
+                AutoUpdateError::InvalidRequest => (core::EXIT_INVALID, serde_json::json!({"message":"Invalid request"})),
+                AutoUpdateError::TamperedConfig => (core::EXIT_FAIL, serde_json::json!({"message":"tampered configuration"})),
+                AutoUpdateError::AliasResolutionFailed => (core::EXIT_FAIL, serde_json::json!({"message":"alias resolution failed"})),
+                AutoUpdateError::SetFailed { rollback, history_failed } => {
+                    let message = match rollback {
+                        Rollback::Restored => "operation failed; previous state restored",
+                        Rollback::Failed => "operation failed; rollback failed",
+                        Rollback::None => "Operation failed",
+                    };
+                    if history_failed {
+                        (core::EXIT_FAIL, serde_json::json!({"message":message,"history_failed":true}))
+                    } else {
+                        (core::EXIT_FAIL, serde_json::json!({"message":message}))
+                    }
+                },
+                AutoUpdateError::ResetFailed { primary, history_failed } => {
+                    if history_failed {
+                        (core::EXIT_FAIL, serde_json::json!({"message":primary,"history_failed":true}))
+                    } else {
+                        (core::EXIT_FAIL, serde_json::json!({"message":primary}))
+                    }
+                },
+                AutoUpdateError::HistoryFailed { rollback: None } => (core::EXIT_FAIL, serde_json::json!({"code":"history-failed","message":"Operation completed but history could not be saved"})),
+                AutoUpdateError::HistoryFailed { rollback: Some(Rollback::Restored) } => (core::EXIT_FAIL, serde_json::json!({"message":"history failed; previous state restored"})),
+                AutoUpdateError::HistoryFailed { rollback: Some(Rollback::Failed | Rollback::None) } => (core::EXIT_FAIL, serde_json::json!({"message":"history failed; rollback failed"})),
+                AutoUpdateError::Other(CoreError::Invalid(message)) => (core::EXIT_FAIL, serde_json::json!({"message":message})),
+                AutoUpdateError::Other(_) => (core::EXIT_FAIL, serde_json::json!({"message":"Operation failed"})),
+            }
+        }
     }
 }
 pub fn dispatch(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32) -> (i32, serde_json::Value) {
@@ -388,6 +477,20 @@ mod tests {
         let mut sent = String::new();
         write_log("one\ntwo\0three\rfour", &mut Broken, |m| sent = m.to_string());
         assert_eq!(sent, "one?two?three?four");
+
+        // B13: all control and bidi/line-separator characters match runner's sanitize_line.
+        let mut dirty = String::from("a\x00\x07\x1b[31m\t\x7f\u{0085}\u{061c}\u{200e}\u{200f}\u{2028}\u{202e}\u{2066}\u{206f}z");
+        let mut sent2 = String::new();
+        write_log(&dirty, &mut Broken, |m| sent2 = m.to_string());
+        assert_eq!(sent2, "a???[31m??????????z");
+        assert!(!sent2.chars().any(|c| c.is_control() || matches!(c as u32, 0x061c | 0x200e..=0x200f | 0x2028..=0x202e | 0x2066..=0x206f)));
+        dirty.clear();
+        for cp in [0x061cu32, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2066, 0x2069, 0x206f] {
+            dirty.push(char::from_u32(cp).unwrap());
+        }
+        let mut sent3 = String::new();
+        write_log(&dirty, &mut Broken, |m| sent3 = m.to_string());
+        assert_eq!(sent3, "??????????");
     }
     #[test] fn diagnostic_validation_and_reset_are_single_lines() {
         let root = root(); let fake = Fake::new();
@@ -421,14 +524,75 @@ mod tests {
         }
     }
     #[test] fn history_and_operation_failures_keep_primary_failure() {
-        let root = root(); fs::remove_dir_all(root.path().join("var/lib/avalonos")).unwrap();
-        fs::write(root.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        // B12: compound failure (operation + rollback + history) emits exactly one log line.
+        let root_dir = root(); fs::remove_dir_all(root_dir.path().join("var/lib/avalonos")).unwrap();
+        fs::write(root_dir.path().join("var/lib/avalonos"), b"blocked").unwrap();
         let runner = AliasRunner { stock: false, valid: true, fail_actions: true }; let sink = capture();
-        let (code, detail) = dispatch_with_sink(root.path(), &runner, "autoupdate-set", serde_json::json!({"mode":"security"}), 1, &sink);
-        assert_eq!(code, core::EXIT_FAIL); assert_eq!(detail["message"], "operation failed; rollback failed");
-        let lines = sink.0.borrow(); assert_eq!(lines.len(), 3);
-        assert_eq!(lines.iter().filter(|m| m.contains("reason=rollback-failed")).count(), 1);
-        assert!(lines.iter().any(|m| m.contains("step=history reason=history-failed")));
+        let (code, detail) = dispatch_with_sink(root_dir.path(), &runner, "autoupdate-set", serde_json::json!({"mode":"security"}), 1, &sink);
+        assert_eq!(code, core::EXIT_FAIL);
+        assert_eq!(detail["message"], "operation failed; rollback failed");
+        assert_eq!(detail["history_failed"], true);
+        assert!(detail.get("code").is_none());
+        let lines = sink.0.borrow(); assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("autoupdate-set failed step=timer-enable reason=operation-failed from=off to=security rollback=failed history=failed"));
+
+        // B12: compound failure (history fails after success + rollback fails) emits exactly one log line.
+        struct FailRollback { enabled_state: Cell<bool>, fail_disable: bool }
+        impl Runner for FailRollback {
+            fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                let (code, out): (i32, &[u8]) = match args[0].as_str() {
+                    "is-enabled" if args[1] == TIMER => if self.enabled_state.get() { (0, b"enabled\n") } else { (1, b"disabled\n") },
+                    "is-enabled" => (1, b"disabled\n"),
+                    "enable" => { self.enabled_state.set(true); (0, b"") },
+                    "disable" if self.fail_disable => (1, b""),
+                    "disable" => { self.enabled_state.set(false); (0, b"") },
+                    _ => (1, b""),
+                };
+                Ok(Output { status: ExitStatus::from_raw(code << 8), stdout: out.to_vec(), stderr: vec![] })
+            }
+        }
+        let root2 = root();
+        fs::remove_dir_all(root2.path().join("var/lib/avalonos")).unwrap();
+        fs::write(root2.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        let rb_runner = FailRollback { enabled_state: Cell::new(false), fail_disable: true };
+        let sink2 = capture();
+        let (code2, detail2) = dispatch_with_sink(root2.path(), &rb_runner, "autoupdate-set", serde_json::json!({"mode":"security"}), 1, &sink2);
+        assert_eq!(code2, core::EXIT_FAIL);
+        assert_eq!(detail2["message"], "history failed; rollback failed");
+        let lines2 = sink2.0.borrow(); assert_eq!(lines2.len(), 1);
+        assert!(lines2[0].contains("autoupdate-set failed step=history reason=history-failed from=off to=security rollback=failed"));
+    }
+    #[test] fn reset_operation_and_history_failure_reports_primary_in_one_line() {
+        // B10 + B12: when reset() operation and history append both fail, report primary
+        // failure (not history-failed) and emit exactly one log line.
+        let root_dir = root();
+        fs::remove_dir_all(root_dir.path().join("var/lib/avalonos")).unwrap();
+        fs::write(root_dir.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        let fake = Fake::new();
+        fake.fail_next.set(true);
+        let sink = capture();
+        let (code, detail) = dispatch_with_sink(root_dir.path(), &fake, "autoupdate-reset", serde_json::json!({}), 1, &sink);
+        assert_eq!(code, core::EXIT_FAIL);
+        assert_eq!(detail["message"], "timer operation failed");
+        assert_eq!(detail["history_failed"], true);
+        assert!(detail.get("code").is_none());
+        let lines = sink.0.borrow();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("autoupdate-reset failed step=timer-enable reason=operation-failed from=off to=off rollback=none history=failed"));
+
+        // When reset() operation succeeds and only history append fails, keep history-failed code.
+        let root_ok = root();
+        fs::remove_dir_all(root_ok.path().join("var/lib/avalonos")).unwrap();
+        fs::write(root_ok.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        let fake_ok = Fake::new();
+        let sink_ok = capture();
+        let (code_ok, detail_ok) = dispatch_with_sink(root_ok.path(), &fake_ok, "autoupdate-reset", serde_json::json!({}), 1, &sink_ok);
+        assert_eq!(code_ok, core::EXIT_FAIL);
+        assert_eq!(detail_ok["code"], "history-failed");
+        assert_eq!(detail_ok["message"], "Operation completed but history could not be saved");
+        let lines_ok = sink_ok.0.borrow();
+        assert_eq!(lines_ok.len(), 1);
+        assert!(lines_ok[0].contains("autoupdate-reset failed step=history reason=history-failed from=off to=off rollback=none"));
     }
     #[test] fn history_failure_after_success_rolls_back_once() {
         let root = root(); fs::remove_dir_all(root.path().join("var/lib/avalonos")).unwrap();

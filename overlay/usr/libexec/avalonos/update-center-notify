@@ -7,7 +7,7 @@ import re
 import stat
 import subprocess
 
-_STATUS_ALLOWED_KEYS = frozenset({"verb", "mode", "result", "reboot_pending", "packages", "time", "failed_step"})
+_STATUS_ALLOWED_KEYS = frozenset({"verb", "mode", "result", "reboot_pending", "packages", "time", "failed_step", "recovery_required"})
 _STATUS_MODES = frozenset({"off", "security", "all"})
 _STATUS_RESULTS = frozenset({"ok", "failed", "refused"})
 _MAX_STATUS_BYTES = 8192
@@ -80,16 +80,22 @@ def _read_autoupdate_status(path: str, test_hooks: bool) -> dict | None:
             or not _FAILED_STEP_RE.fullmatch(step)
         ):
             return None
+    if "recovery_required" in data:
+        rec = data["recovery_required"]
+        if not isinstance(rec, bool) or data["result"] != "failed":
+            return None
     return data
 
 
-def _show_action_notice(notify: str, launch: str, title: str, body: str) -> None:
+def _show_action_notice(notify: str, launch: str, title: str, body: str, urgency: str = "normal") -> None:
+    if urgency not in ("normal", "critical"):
+        urgency = "normal"
     try:
         action = subprocess.run(
             [
                 notify,
                 "--app-name=AvalonOS Update Center",
-                "--urgency=normal",
+                f"--urgency={urgency}",
                 "--action=default=Open Update Center",
                 "--wait",
                 title,
@@ -126,12 +132,21 @@ def main():
             pass
     status_data = _read_autoupdate_status(autoupdate_status, test_hooks)
     if status_data is not None and status_data["result"] in ("failed", "refused"):
-        _show_action_notice(
-            notify,
-            launch,
-            "Automatic update failed",
-            "Automatic update failed - open Update Center",
-        )
+        if status_data.get("recovery_required") is True:
+            _show_action_notice(
+                notify,
+                launch,
+                "Boot recovery required",
+                "Automatic update failed and boot integrity verification failed; boot recovery is required before restarting - open Update Center",
+                urgency="critical",
+            )
+        else:
+            _show_action_notice(
+                notify,
+                launch,
+                "Automatic update failed",
+                "Automatic update failed - open Update Center",
+            )
     status_restart_pending = bool(
         status_data is not None
         and status_data["result"] == "ok"

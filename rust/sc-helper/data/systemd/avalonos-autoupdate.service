@@ -26,3 +26,15 @@ ProtectKernelModules=no
 ProtectSystem=no
 # Package installation may need to create setuid/setgid files.
 RestrictSUIDSGID=no
+# Vetted hardening compatible with root CAP_SYS_ADMIN and SELinux RPM scriptlets
+# (per systemd.exec(5), these do not imply NoNewPrivileges for root with
+# CAP_SYS_ADMIN; ProtectClock=no stays disabled until VM-retested).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+SystemCallArchitectures=native
+KeyringMode=private
+CapabilityBoundingSet=~CAP_SYS_TIME CAP_WAKE_ALARM CAP_SYS_BOOT
