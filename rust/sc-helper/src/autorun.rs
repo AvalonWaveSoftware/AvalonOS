@@ -1145,11 +1145,16 @@ fn run_with_logs(
                     let mut update_quiesced = true;
                     let update_ok = match runner.run(
                         core::DNF5,
-                        &["automatic".into(), "--downloadupdates".into(), "--installupdates".into()],
+                        &["--setopt=avalonos.skip_if_unavailable=0".into(), "automatic".into(), "--downloadupdates".into(), "--installupdates".into()],
                         None,
                         LONG,
                     ) {
-                        Ok(out) if out.status.success() => true,
+                        Ok(out) if out.status.success() && !crate::avalonos_repo_failed(&out.stdout, &out.stderr) => true,
+                        Ok(out) if out.status.success() => {
+                            failed_step = Some("update");
+                            log_fail_line_with_flags("update", "avalonos-repository", "0", false, stdout, stderr);
+                            false
+                        }
                         Ok(out) => {
                             failed_step = Some("update");
                             log_child_status_failure("update", out.status, &out.stdout, &out.stderr, stdout, stderr);
@@ -1523,7 +1528,7 @@ mod tests {
             } else if program == core::BOOT_BASELINE {
                 assert_eq!(timeout, SHORT);
                 self.verify.to_result()
-            } else if args.first().map(String::as_str) == Some("automatic") {
+            } else if args.iter().any(|a| a == "automatic") {
                 assert_eq!(timeout, LONG);
                 self.update.to_result()
             } else {
@@ -2013,7 +2018,7 @@ mod tests {
             calls,
             vec![
                 format!("{}:", core::SCAN),
-                format!("{}:automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                 format!("{}:verify", core::BOOT_BASELINE),
             ]
         );
@@ -2056,7 +2061,7 @@ mod tests {
                 *r2.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2100,7 +2105,7 @@ mod tests {
                 *r4.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2283,7 +2288,7 @@ mod tests {
             *r.calls.borrow(),
             vec![
                 format!("{}:", core::SCAN),
-                format!("{}:automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
             ]
         );
         assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=quiescence-failed rc=quiescence\n"));
@@ -2326,7 +2331,7 @@ mod tests {
                 self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
                 if program == core::SCAN {
                     Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
-                } else if program == core::DNF5 && args.first().map(String::as_str) == Some("automatic") {
+                } else if program == core::DNF5 && args.iter().any(|a| a == "automatic") {
                     let sh_args = vec![
                         "-c".into(),
                         self.script.clone(),
@@ -2413,7 +2418,7 @@ kill -9 "$$"
                 *runner.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2438,7 +2443,7 @@ kill -9 "$$"
                 self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
                 if program == core::SCAN {
                     Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
-                } else if program == core::DNF5 && args.first().map(String::as_str) == Some("automatic") {
+                } else if program == core::DNF5 && args.iter().any(|a| a == "automatic") {
                     let sh_args = vec![
                         "-c".into(),
                         self.script.clone(),
@@ -2523,7 +2528,7 @@ kill -9 "$$"
                 *runner.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                 ],
                 "boot-baseline verify must not run after detached descendant detection"
             );

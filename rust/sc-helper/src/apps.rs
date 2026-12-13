@@ -28,7 +28,7 @@ fn call(r: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<std:
     r.run(program, &args, None, Duration::from_secs(1800)).map_err(|_| err("command-failed", "Unable to run package manager"))
 }
 fn dnf(r: &dyn Runner, tail: &[String]) -> Result<std::process::Output, Error> {
-    let mut args: Vec<String> = ["-y", "--setopt=skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
+    let mut args: Vec<String> = ["-y", "--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
     args.extend_from_slice(tail); call(r, core::DNF5, args)
 }
 fn strings(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }

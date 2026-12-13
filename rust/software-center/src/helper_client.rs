@@ -401,10 +401,11 @@ pub fn call_detached() -> Result<HelperOutcome, ClientError> {
     run("/usr/bin/pkexec", "/usr/libexec/avalonos/sc-update-list", Wrapper::UpdateList, "list-updates", &json!({}), Duration::from_secs(180))
 }
 
-pub fn query_update_list() -> Result<Vec<UpdateListPackage>, ()> {
+pub fn query_update_list() -> Result<Vec<UpdateListPackage>, String> {
     match call_detached() {
-        Ok(outcome) => parse_update_list(&outcome),
-        Err(_) => Err(()),
+        Ok(outcome) if !outcome.success => Err(outcome.result["detail"].as_str().unwrap_or("Update list helper failed").to_owned()),
+        Ok(outcome) => parse_update_list(&outcome).map_err(|_| "Invalid update list response".to_owned()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -498,7 +499,7 @@ mod tests {
         action["packages"][0]["action"] = json!("install");
         assert!(parse_update_list(&listed(action, true)).is_err());
         let mut dup = openssl_detail();
-        dup["packages"].as_array_mut().unwrap().push(dup["packages"][0].clone());
+        let first = dup["packages"][0].clone(); dup["packages"].as_array_mut().unwrap().push(first);
         dup["count"] = json!(2);
         assert!(parse_update_list(&listed(dup, true)).is_err());
         assert!(parse_update_list(&listed(openssl_detail(), false)).is_err());

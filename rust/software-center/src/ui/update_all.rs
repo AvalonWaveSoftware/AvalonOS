@@ -7,7 +7,7 @@ use crate::helper_client::{self, ClientError, HelperOutcome, Wrapper};
 use super::{Action, TabView};
 
 #[derive(Default)]
-pub struct UpdateAll { plan: Option<Value>, screen: Screen, selected: usize, message: String, scroll: u16, source_names: BTreeMap<String, String> }
+pub struct UpdateAll { plan: Option<Value>, screen: Screen, selected: usize, message: String, scroll: u16, source_names: BTreeMap<String, String>, pending_count: Option<usize> }
 #[derive(Default, PartialEq, Eq)]
 enum Screen { #[default] Review, Changes, Drift, Result, Error }
 fn text(value: &str) -> String { crate::sanitize::strip_controls(value).replace(['\n', '\t'], " ") }
@@ -32,9 +32,15 @@ fn parse_source_names(output: &str) -> BTreeMap<String, String> {
 impl UpdateAll {
     pub fn load(&mut self) {
         self.load_with(helper_client::call);
+        if self.plan.is_some() {
+            match helper_client::query_update_list() {
+                Ok(packages) => self.pending_count = Some(packages.len()),
+                Err(error) => { self.plan = None; self.pending_count = None; self.message = error; self.screen = Screen::Error; }
+            }
+        }
     }
     fn load_with(&mut self, call: fn(Wrapper, &str, &Value) -> Result<HelperOutcome, ClientError>) {
-        self.plan = None; self.selected = 0; self.scroll = 0; self.message.clear(); self.source_names.clear();
+        self.plan = None; self.pending_count = None; self.selected = 0; self.scroll = 0; self.message.clear(); self.source_names.clear();
         match call(Wrapper::UpdateAll, "update-all-plan", &json!({})) {
             Ok(out) if out.success && valid_plan(&out.result["detail"]) => { self.plan = Some(out.result["detail"].clone()); self.screen = Screen::Review;
                 if self.plan.as_ref().is_some_and(|p| p["third_party"].as_array().is_some_and(|a| !a.is_empty())) {
@@ -73,7 +79,7 @@ impl UpdateAll {
             Screen::Result | Screen::Error => self.message.clone(),
             Screen::Review | Screen::Changes => {
                 let Some(p) = &self.plan else { return "Could not check updates.".into() };
-                let rpm = p["rpm"].as_array().map_or(0, Vec::len);
+                let rpm = self.pending_count.unwrap_or_else(|| p["rpm"].as_array().map_or(0, Vec::len));
                 let flatpak = p["flatpak"].as_array().map_or(0, Vec::len);
                 let mut lines = vec![format!("Update: {rpm} RPM packages, {flatpak} Flatpaks"), format!("Components: {}", p["components"].as_u64().unwrap_or(0))];
                 if let Some(sources) = p["sources"].as_object() { for (name, count) in sources { lines.push(format!("{}: {}", text(name), count.as_u64().unwrap_or(0))); } }

@@ -64,7 +64,7 @@ for action in "${actions[@]}"; do
   info=$(pkaction --verbose --action-id "$action" 2>/dev/null) || info=''
   # update-list is the read-only fixed argv. Every other action stays auth_admin.
   expected_active=auth_admin
-  if [[ $action == org.avalonos.softwarecenter.update-list ]]; then expected_active=yes; fi
+  if [[ $action == org.avalonos.softwarecenter.update-list ]]; then expected_active=auth_admin_keep; fi
   for pair in 'implicit any:no' 'implicit inactive:no' "implicit active:${expected_active}"; do
     key=${pair%%:*}; expected=${pair#*:}; label="$action $key=$expected"
     check bash -c 'printf "%s\n" "$1" | awk -F: -v k="$2" -v v="$3" '\''$1 ~ "^[[:space:]]*" k "[[:space:]]*$" {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if ($2 == v) ok=1} END {exit !ok}'\''' _ "$info" "$key" "$expected"

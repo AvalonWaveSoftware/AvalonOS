@@ -70,5 +70,5 @@ if bash "$base/packaging/dnf-config-scan/gen-dnf-policy.sh" --default-ids rpmfus
 fi
 # The shipped template supplies the AvalonOS override independently of substitution.
 bash "$base/packaging/dnf-config-scan/gen-dnf-policy.sh" "$base/packaging/rpm/avalonos.repo.in" > "$tmp/actual"
-grep -Fxq 'avalonos.skip_if_unavailable=1' "$tmp/actual"
+grep -Fxq 'avalonos.skip_if_unavailable=0' "$tmp/actual"
 printf '%s\n' 'dnf policy generator tests passed'

@@ -12,7 +12,7 @@ pub enum Reply {
     Loaded(String), Info(String), Preview(TransactionPreview), Finished(String),
     RpmDone(Vec<Row>, String), FlatpakDone(Vec<Row>),
 }
-type UpdateLister = Box<dyn Fn(&Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, ()> + Send>;
+type UpdateLister = Box<dyn Fn(&Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, String> + Send>;
 pub struct Worker { pub sender: Sender<Command>, pub receiver: Receiver<Reply>, thread: Option<JoinHandle<()>> }
 
 fn rpm_rows(items: Vec<UpdateItem>) -> Vec<Row> {
@@ -39,25 +39,23 @@ fn valid_helper_list(list: &[UpdateListPackage]) -> bool {
     list.iter().all(|p| p.action == "upgrade" && !p.name.is_empty() && !p.arch.is_empty() && !p.installed_evr.is_empty() && !p.available_evr.is_empty() && !p.repo.is_empty()
         && seen.insert((p.name.clone(), p.arch.clone(), p.available_evr.clone())))
 }
-fn merge_system_query(daemon: &Result<(Vec<UpdateItem>, String), String>, helper: &Result<Vec<UpdateListPackage>, ()>) -> (Query, Vec<Row>, String, String) {
-    let unknown = (Query::Unknown, Vec::new(), String::new(), "Update check failed. Pending updates are unknown.".into());
-    let Ok(packages) = helper else { return unknown; };
-    if !valid_helper_list(packages) { return unknown; }
-    match daemon {
-        Err(_) => (Query::HelperOnly, helper_rows(packages), "advisory data unavailable".into(), "Updates loaded.".into()),
-        Ok((items, advisory)) => {
-            let daemon_set: BTreeSet<_> = items.iter().map(|u| (u.name.clone(), u.arch.clone(), u.available_evr.clone())).collect();
-            let helper_set: BTreeSet<_> = packages.iter().map(|p| (p.name.clone(), p.arch.clone(), p.available_evr.clone())).collect();
-            if daemon_set == helper_set && items.len() == daemon_set.len() && packages.len() == helper_set.len() {
-                (Query::Ready, rpm_rows(items.clone()), advisory.clone(), "Updates loaded.".into())
-            } else {
-                (Query::Disagree, Vec::new(), String::new(), "Update lists disagree. Pending updates are unknown.".into())
-            }
+fn merge_system_query(daemon: &Result<(Vec<UpdateItem>, String), String>, helper: &Result<Vec<UpdateListPackage>, String>) -> (Query, Vec<Row>, String, String) {
+    let packages = match helper {
+        Ok(packages) if valid_helper_list(packages) => packages,
+        Ok(_) => return (Query::Unknown, Vec::new(), String::new(), "Invalid update list response".into()),
+        Err(error) => return (Query::Unknown, Vec::new(), String::new(), error.clone()),
+    };
+    if let Ok((items, advisory)) = daemon {
+        let daemon_set: BTreeSet<_> = items.iter().map(|u| (u.name.clone(), u.arch.clone(), u.available_evr.clone())).collect();
+        let helper_set: BTreeSet<_> = packages.iter().map(|p| (p.name.clone(), p.arch.clone(), p.available_evr.clone())).collect();
+        if daemon_set == helper_set && items.len() == packages.len() {
+            return (Query::Ready, rpm_rows(items.clone()), advisory.clone(), "Updates loaded.".into());
         }
     }
+    (Query::HelperOnly, helper_rows(packages), "advisory data unavailable".into(), "Updates loaded.".into())
 }
-fn agreeing_helper(daemon: &Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, ()> {
-    let items = daemon.as_ref().map_err(|_| ())?;
+fn agreeing_helper(daemon: &Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, String> {
+    let items = daemon.as_ref().map_err(Clone::clone)?;
     Ok(items.iter().map(|u| UpdateListPackage {
         name: u.name.clone(), arch: u.arch.clone(), installed_evr: u.installed_evr.clone(),
         available_evr: u.available_evr.clone(), repo: u.repo_id.clone(), action: "upgrade".into(),
@@ -432,12 +430,12 @@ mod tests {
         assert!(rows[0].security);
         assert_eq!(status, "Updates loaded.");
         let (query, rows, _, status) = merge_system_query(&daemon("3.5.1-3.fc44"), &helper("3.5.1-4.fc44"));
-        assert_eq!((query, rows.len(), status.as_str()), (Query::Disagree, 0, "Update lists disagree. Pending updates are unknown."));
+        assert_eq!((query, rows.len(), status.as_str()), (Query::HelperOnly, 1, "Updates loaded."));
         let (query, rows, _, _) = merge_system_query(&daemon("3.5.1-3.fc44"), &helper("1:3.5.1-3.fc44"));
-        assert_eq!(query, Query::Disagree);
-        assert!(rows.is_empty());
+        assert_eq!(query, Query::HelperOnly);
+        assert_eq!(rows.len(), 1);
         let (query, _, _, _) = merge_system_query(&daemon("1:1.0-1"), &helper("2:1.0-1"));
-        assert_eq!(query, Query::Disagree);
+        assert_eq!(query, Query::HelperOnly);
         let (query, rows, advisory, status) = merge_system_query(&Err("down".into()), &Ok(vec![]));
         assert_eq!(query, Query::HelperOnly);
         assert!(rows.is_empty());
@@ -447,15 +445,15 @@ mod tests {
         assert_eq!(query, Query::Ready);
         assert!(rows.is_empty());
         let (query, rows, _, _) = merge_system_query(&Ok((vec![], String::new())), &helper("1:1.0-1"));
-        assert_eq!(query, Query::Disagree);
-        assert!(rows.is_empty());
+        assert_eq!(query, Query::HelperOnly);
+        assert_eq!(rows.len(), 1);
         let (query, rows, _, _) = merge_system_query(&daemon("1:1.0-1"), &Ok(vec![]));
-        assert_eq!(query, Query::Disagree);
+        assert_eq!(query, Query::HelperOnly);
         assert!(rows.is_empty());
-        let (query, rows, _, status) = merge_system_query(&daemon("1:1.0-1"), &Err(()));
+        let (query, rows, _, status) = merge_system_query(&daemon("1:1.0-1"), &Err("helper failed".into()));
         assert_eq!(query, Query::Unknown);
         assert!(rows.is_empty());
-        assert_eq!(status, "Update check failed. Pending updates are unknown.");
+        assert_eq!(status, "helper failed");
         let dup = Ok(vec![pkg("openssl-libs", "1:3.5.1-3.fc44"), pkg("openssl-libs", "1:3.5.1-3.fc44")]);
         assert_eq!(merge_system_query(&daemon("1:3.5.1-3.fc44"), &dup).0, Query::Unknown);
         let mut install = pkg("openssl-libs", "1:3.5.1-3.fc44");
@@ -472,8 +470,8 @@ mod tests {
             Reply::Loaded(message) => { loaded = message; break; },
             _ => {}
         } }
-        assert_eq!(query, Query::Disagree);
-        assert_eq!(rows, 0);
+        assert_eq!(query, Query::HelperOnly);
+        assert_eq!(rows, 1);
         assert_eq!(loaded, "Updates loaded.");
         worker.close();
         let mut fake = FakeBackend::new();
@@ -487,7 +485,7 @@ mod tests {
             _ => {}
         } }
         assert_eq!(query, Query::HelperOnly);
-        assert_eq!(rows, 0);
+        assert_eq!(rows, 1);
         assert_eq!(advisory, "advisory data unavailable");
         worker.close();
     }

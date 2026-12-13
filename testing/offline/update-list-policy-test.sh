@@ -33,13 +33,13 @@ new = actions["org.avalonos.softwarecenter.update-list"]
 defaults = new.find("defaults")
 assert defaults.find("allow_any").text == "no"
 assert defaults.find("allow_inactive").text == "no"
-assert defaults.find("allow_active").text == "yes"
+assert defaults.find("allow_active").text == "auth_admin_keep"
 notes = [a for a in new.findall("annotate") if a.attrib.get("key") == "org.freedesktop.policykit.exec.path"]
 assert len(notes) == 1 and notes[0].text == "/usr/libexec/avalonos/sc-update-list"
 assert "$(command_line)" not in E.tostring(new, encoding="unicode")
 yes = [a for a in root.findall("action") if a.find("defaults/allow_active").text == "yes"]
 admin = [a for a in root.findall("action") if a.find("defaults/allow_active").text == "auth_admin"]
-assert len(yes) == 1, len(yes)
+assert len(yes) == 0, len(yes)
 assert len(admin) == 6, len(admin)
 assert len(actions) == 7
 text = open(spec, encoding="utf-8").read()

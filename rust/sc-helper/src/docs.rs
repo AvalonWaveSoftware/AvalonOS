@@ -32,7 +32,7 @@ fn run(runner: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<
     runner.run(program, &args, None, TIMEOUT)
 }
 fn dnf(runner: &dyn Runner, extra: &[String]) -> Result<Output, CoreError> {
-    let mut args = vec!["-y".into(), "--setopt=skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
+    let mut args = vec!["-y".into(), "--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
     args.extend_from_slice(extra);
     run(runner, core::DNF5, args)
 }

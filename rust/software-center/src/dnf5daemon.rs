@@ -239,7 +239,7 @@ impl Dnf5DaemonBackend {
                         }
                     }
                     (IFACE_BASE, "repo_key_import_request") => {
-                        if let Ok((p, key, _users, fingerprint, url, _time)) = message.body().deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, u64)>() {
+                        if let Ok((p, key, _users, fingerprint, url, _time)) = message.body().deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, i64)>() {
                             if p.as_str() == session {
                                 let refused = if fingerprint.is_empty() { key.clone() } else { fingerprint };
                                 let _ = sender.send(DaemonEvent::Refused(refused));
@@ -419,6 +419,7 @@ impl Backend for Dnf5DaemonBackend {
         drop(running);
         self.close();
         if let Some(panic) = callback_panic { std::panic::resume_unwind(panic); }
+        if let Some(key) = self.refused_keys.last() { return Err(BackendError::Error(format!("repository key not trusted/imported: {}", clean(key, false)))); }
         result?;
         pkgs.sort(); Ok(TransactionResult { ok: true, message: format!("Updated {} package(s).", pkgs.len()), upgraded: pkgs, details: vec![] })
     }

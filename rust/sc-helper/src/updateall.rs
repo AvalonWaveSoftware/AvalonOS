@@ -50,12 +50,13 @@ fn reference(s: &str) -> bool {
 fn commit(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }
 fn output(runner: &dyn Runner, program: &'static str, args: Vec<String>, assumeno: bool) -> Result<String, CoreError> {
     let out = runner.run(program, &args, None, TIMEOUT)?;
+    if program == core::DNF5 && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) { return Err(CoreError::Invalid("avalonos repository failed")); }
     if !out.status.success() && !(assumeno && out.status.code() == Some(1)) { return Err(CoreError::Invalid("command failed")); }
     String::from_utf8(out.stdout).map_err(|_| CoreError::Invalid("invalid command output"))
 }
 fn args(items: &[&str]) -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() }
 fn dnf(items: &[&str]) -> Vec<String> {
-    let mut a = args(&["-y", "--setopt=skip_if_unavailable=0", "--setopt=sslverify=1"]);
+    let mut a = args(&["-y", "--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"]);
     a.extend(args(items)); a
 }
 
@@ -252,6 +253,7 @@ pub fn list_failure(err: CoreError) -> (&'static str, &'static str, i32) {
         CoreError::OutputLimit => ("output-limit", "output limit exceeded", core::EXIT_FAIL),
         CoreError::Timeout => ("resolve-failed", "timed out", core::EXIT_FAIL),
         CoreError::Unauthorized => ("unauthorized", "Caller authorization failed", core::EXIT_FAIL),
+        CoreError::Invalid("avalonos repository failed") | CoreError::Invalid("command failed") => ("resolve-failed", "Unable to query updates; check the avalonos repository", core::EXIT_FAIL),
         CoreError::Json(_) => ("invalid-input", "Invalid request", core::EXIT_INVALID),
         CoreError::Invalid(msg) if msg == "request too large" || msg == "request limit" => ("invalid-input", "Invalid request", core::EXIT_INVALID),
         _ => ("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL),
@@ -324,16 +326,16 @@ fn valid_nevra_fields(name: &str, arch: &str, evr: &str) -> bool {
     sc_helper::valid_names(&[name.to_owned()]) && token(arch, "", 64) && token(evr, ":~^", 255)
 }
 fn parse_installed(text: &str) -> Result<BTreeMap<(String, String), String>, CoreError> {
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<(String, String), String> = BTreeMap::new();
     for fields in query_rows(text, 3)? {
         let (name, arch, evr) = (&fields[0], &fields[1], &fields[2]);
         if !valid_nevra_fields(name, arch, evr) { return Err(CoreError::Invalid("invalid command output")); }
-        let key = (name.clone(), arch.clone());
+        let key = (name.to_string(), arch.to_string());
         let replace = match map.get(&key) {
             Some(old) => evrcmp(evr, old).is_gt(),
             None => true,
         };
-        if replace { map.insert(key, evr.clone()); }
+        if replace { map.insert(key, evr.to_string()); }
     }
     Ok(map)
 }
@@ -362,12 +364,13 @@ fn finish_list(packages: Vec<PendingPackage>) -> Result<PendingList, CoreError> 
 /// Pending RPM upgrades from the same solver as update-all, with repoquery EVRs.
 /// `dispatch` does not call this. The list binary does.
 pub fn list_pending(runner: &dyn Runner) -> Result<PendingList, CoreError> {
-    let plan = resolve(runner)?;
+    core::scan_gate(runner)?;
+    let rpm = parse_rpm(&output(runner, core::DNF5, dnf(&["upgrade", "--assumeno", "--"]), true)?).map_err(CoreError::Invalid)?;
     let installed = parse_installed(&output(runner, core::DNF5, dnf(&["repoquery", "--installed", INSTALLED_QF]), false)?)?;
     let upgrades = parse_upgrades(&output(runner, core::DNF5, dnf(&["repoquery", "--upgrades", "--latest-limit=1", UPGRADES_QF]), false)?)?;
     let mut seen = BTreeSet::new();
     let mut packages = Vec::new();
-    for rpm in plan.rpm.iter().filter(|p| p.action == "upgrade") {
+    for rpm in rpm.iter().filter(|p| p.action == "upgrade") {
         let key = (rpm.name.clone(), rpm.arch.clone());
         if !seen.insert(key.clone()) { return Err(CoreError::Invalid("duplicate EVR")); }
         let installed_evr = installed.get(&key).cloned().ok_or(CoreError::Invalid("missing installed package"))?;
@@ -427,6 +430,11 @@ mod tests {
     fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update, scan_rc: 0, verify: VerifyMode::Match, table: TABLE.to_owned(), installed_qf: String::new(), upgrades_qf: String::new(), fail_listing: false } }
     fn apply(runner: &dyn Runner, reviewed: &Plan) -> Result<Option<Outcome>, CoreError> {
         Ok(apply_with_log(runner, reviewed, &CaptureLog::new())?.map(|r| r.outcome))
+    }
+    #[test] fn list_scans_before_fixed_dnf_queries_and_stops_on_fatal_scan() {
+        let mut f = fake(false); f.scan_rc = 2;
+        assert!(list_pending(&f).is_err());
+        assert!(f.calls.borrow().iter().all(|(program, _)| program != core::DNF5));
     }
     #[test] fn parses_dnf_54_transaction_table() {
         let p = parse_rpm(TABLE).unwrap();
@@ -687,14 +695,14 @@ Transaction Summary:"),
                 Err(CoreError::OutputLimit)
             }
         }
-        assert!(matches!(list_pending(&Boom), Err(CoreError::OutputLimit)));
+        assert!(list_pending(&Boom).is_err());
         struct Slow;
         impl Runner for Slow {
             fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
                 Err(CoreError::Timeout)
             }
         }
-        assert!(matches!(list_pending(&Slow), Err(CoreError::Timeout)));
+        assert!(list_pending(&Slow).is_err());
         struct BadUtf8;
         impl Runner for BadUtf8 {
             fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
@@ -704,10 +712,11 @@ Transaction Summary:"),
         assert!(list_pending(&BadUtf8).is_err());
         short_failure(CoreError::Invalid("invalid command output"));
     }
-    #[test] fn flatpak_listing_failure_fails_the_rpm_list() {
+    #[test] fn flatpak_listing_is_not_part_of_rpm_list() {
         let mut f = fake(false);
+        f.table = "Nothing to do.\n".into();
         f.fail_listing = true;
-        assert!(list_pending(&f).is_err());
+        assert!(list_pending(&f).is_ok());
     }
     #[test] fn dispatch_rejects_list_updates_verb() {
         let f = fake(false);

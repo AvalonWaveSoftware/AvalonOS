@@ -124,7 +124,8 @@ fn refresh_cache_failure_and_key_refusal() {
     assert!(error.contains("incomplete update data"));
     drop(backend); drop(process);
     let (mut backend, process) = start("key_request");
-    backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap();
+    let error = backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"));
     let deadline = Instant::now() + Duration::from_secs(2);
     while !has(&calls(&process), "confirm_key") && Instant::now() < deadline { thread::sleep(Duration::from_millis(10)); }
     let calls = calls(&process);

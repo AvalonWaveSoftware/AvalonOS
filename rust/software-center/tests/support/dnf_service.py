@@ -134,7 +134,7 @@ def call(connection, sender, path, interface, method, parameters, invocation):
                 connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'download_add_new', GLib.Variant('(otst)', (SESSION, 1, bad, 100)))
                 connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.rpm.Rpm', 'transaction_elem_progress', GLib.Variant('(ostt)', (SESSION, bad, 1, 2)))
             key = bad if scenario == 'controls' else 'ABCD1234'
-            connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'repo_key_import_request', GLib.Variant('(osassst)', (SESSION, key, ['Evil <e@x>'], 'FPR', bad if scenario == 'controls' else 'https://evil.invalid/key', 0)))
+            connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'repo_key_import_request', GLib.Variant('(osassx)', (SESSION, key, ['Evil <e@x>'], 'FPR', bad if scenario == 'controls' else 'https://evil.invalid/key', 0)))
         connection.flush_sync(None)
         time.sleep(1.5 if scenario == 'slow_transaction' else 0.1)
         if scenario in ('panic_progress', 'slow_transaction'):

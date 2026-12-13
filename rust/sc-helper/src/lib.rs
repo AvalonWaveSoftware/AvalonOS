@@ -156,3 +156,24 @@ mod tests {
         assert!(serde_json::from_str::<EmptyRequest>("{\"extra\":1}").is_err());
     }
 }
+
+/// Recognize DNF5 diagnostics for an unavailable AvalonOS repository.
+pub fn avalonos_repo_failed(stdout: &[u8], stderr: &[u8]) -> bool {
+    [stdout, stderr].iter().any(|bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        text.lines().any(|line| line.contains("Failed to download metadata (librepo) for repository \"avalonos\"")
+            || line.contains("Skipping repositories: avalonos"))
+    })
+}
+
+#[cfg(test)]
+mod avalonos_diagnostics_tests {
+    #[test]
+    fn dnf_549_avalonos_metadata_and_skip_are_errors() {
+        for message in ["Failed to download metadata (librepo) for repository \"avalonos\"", "Skipping repositories: avalonos"] {
+            assert!(super::avalonos_repo_failed(b"", message.as_bytes()));
+        }
+        assert!(!super::avalonos_repo_failed(b"", b"Skipping repositories: rpmfusion-free"));
+        assert!(!super::avalonos_repo_failed(b"", b""));
+    }
+}
