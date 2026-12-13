@@ -140,7 +140,7 @@ pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
         dir = File::from(fd);
     }
     let m = dir.metadata()?;
-    if !m.is_dir() || m.uid() != uid || (uid == 0 && m.gid() != 0) { return Err(invalid("insecure state directory")); }
+    if !m.is_dir() || m.uid() != uid || m.gid() != if uid == 0 { 0 } else { nix::unistd::getgid().as_raw() } { return Err(invalid("insecure state directory")); }
     if m.mode() & 0o7077 != 0 { dir.set_permissions(fs::Permissions::from_mode(0o700))?; }
     Ok(dir)
 }
@@ -165,28 +165,25 @@ pub fn atomic_write_at(dir: &File, name: &str, contents: &[u8]) -> io::Result<()
     result
 }
 
-/// Replace a file inside an already trusted, private directory, and sync both
-/// the data and directory. A caller must hold the shared state lock.
-pub fn atomic_write(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
-    if name.is_empty() || name.len() > 128 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) || name == "." || name == ".." {
-        return Err(invalid("invalid state filename"));
+/// Open a state file relative to a validated directory.
+pub fn open_at(dir: &File, name: &str, flags: nix::fcntl::OFlag, mode: nix::sys::stat::Mode) -> io::Result<File> {
+    use nix::fcntl::{openat, OFlag};
+    openat(dir, name, flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, mode).map(File::from).map_err(io::Error::from)
+}
+
+/// Test for an entry without following a symlink.
+pub fn exists_at(dir: &File, name: &str) -> io::Result<bool> {
+    use nix::fcntl::AtFlags;
+    match nix::sys::stat::fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true), Err(nix::errno::Errno::ENOENT) => Ok(false), Err(e) => Err(e.into()),
     }
-    if contents.len() > MAX_RECORD { return Err(invalid("state too large")); }
-    let directory = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)?;
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp = dir.join(format!(".{}.{}.{}.tmp", name, std::process::id(), sequence));
-    let mut created = false;
-    let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&temp)?;
-        created = true;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&temp, dir.join(name))?;
-        directory.sync_all()
-    })();
-    if result.is_err() && created { let _ = fs::remove_file(&temp); }
-    result
+}
+
+pub fn remove_at(dir: &File, name: &str) -> io::Result<()> {
+    use nix::unistd::{unlinkat, UnlinkatFlags};
+    match unlinkat(dir, name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(nix::errno::Errno::ENOENT) => Ok(()), Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -222,13 +219,36 @@ mod tests {
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o775)).expect("mode");
         assert!(private_dir(d.path(), Path::new("var/state"), nix::unistd::getuid().as_raw()).is_err());
     }
+    #[test] fn state_entry_operations_do_not_follow_symlinks() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let dir = File::open(d.path()).expect("dir");
+        fs::write(d.path().join("target"), b"data").expect("target");
+        symlink("target", d.path().join("link")).expect("link");
+        assert!(exists_at(&dir, "link").expect("exists"));
+        assert!(open_at(&dir, "link", nix::fcntl::OFlag::O_RDONLY, nix::sys::stat::Mode::empty()).is_err());
+        remove_at(&dir, "link").expect("remove");
+        assert!(!exists_at(&dir, "link").expect("absent"));
+        assert_eq!(fs::read(d.path().join("target")).expect("target"), b"data");
+    }
+    #[test] fn replaced_directory_does_not_redirect_write() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let uid = nix::unistd::getuid().as_raw();
+        let dir = private_dir(d.path(), Path::new("state"), uid).expect("state");
+        fs::create_dir(d.path().join("attacker")).expect("attacker");
+        fs::rename(d.path().join("state"), d.path().join("original")).expect("move");
+        symlink(d.path().join("attacker"), d.path().join("state")).expect("link");
+        atomic_write_at(&dir, "baseline", b"safe").expect("write");
+        assert_eq!(fs::read(d.path().join("original/baseline")).expect("read"), b"safe");
+        assert!(!d.path().join("attacker/baseline").exists());
+    }
     #[test] fn atomic_replace_is_private() {
         let d = tempfile::tempdir().expect("tempdir");
-        atomic_write(d.path(), "baseline", b"old").expect("first");
-        atomic_write(d.path(), "baseline", b"new").expect("second");
+        let dir = File::open(d.path()).expect("dir");
+        atomic_write_at(&dir, "baseline", b"old").expect("first");
+        atomic_write_at(&dir, "baseline", b"new").expect("second");
         let p = d.path().join("baseline");
         assert_eq!(fs::read(&p).expect("read"), b"new");
         assert_eq!(fs::metadata(p).expect("metadata").permissions().mode() & 0o777, 0o600);
-        assert!(atomic_write(d.path(), "../escape", b"x").is_err());
+        assert!(atomic_write_at(&dir, "../escape", b"x").is_err());
     }
 }

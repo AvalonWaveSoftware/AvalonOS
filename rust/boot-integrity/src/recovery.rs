@@ -42,9 +42,9 @@ mod tests {
     }
 }
 
-use std::fs::{self, OpenOptions};
+#[cfg(test)]
+use std::fs;
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use nix::unistd::{Group, User};
 use zeroize::{Zeroize, Zeroizing};
@@ -67,15 +67,15 @@ mod baseline {
     pub fn repair_marker(root: &Path) -> io::Result<()> {
         let dir = at(root, "/var/lib/avalonos");
         let runtime = at(root, "/run/avalonos");
-        private_dir(root, &dir)?; private_dir(root, &runtime)?;
+        let dir = private_dir(root, &dir)?; let runtime = private_dir(root, &runtime)?;
         let _guard = lock(&runtime)?;
-        super::repair_migration_marker(root, || super::command("/usr/libexec/avalonos/dnf-config-scan", &[]).map(|result| result.0))
+        super::repair_migration_marker_at(&dir, if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 }, || super::command("/usr/libexec/avalonos/dnf-config-scan", &[]).map(|result| result.0))
     }
 
     pub fn review_and_accept(root: &Path, offline: bool) -> io::Result<()> {
         let dir = at(root, "/var/lib/avalonos");
         let runtime = at(root, "/run/avalonos");
-        private_dir(root, &dir)?; private_dir(root, &runtime)?;
+        let dir = private_dir(root, &dir)?; let runtime = private_dir(root, &runtime)?;
         let _guard = lock(&runtime)?;
         let old = load(&dir)?;
         let now = snapshot(root)?;
@@ -96,7 +96,7 @@ mod baseline {
             for line in missing_listing(&now, super::owner)? { println!("{line}"); }
             now.record.files.keys().cloned().collect()
         };
-        match open_read(&dir.join("boot-baseline.log"), 4 * 1024 * 1024) {
+        match open_state(&dir, "boot-baseline.log", 4 * 1024 * 1024) {
             Ok(data) => if let Some(line) = String::from_utf8_lossy(&data).lines().last() {
                 println!("Last baseline event: {}", super::display_safe(line));
             },
@@ -112,16 +112,16 @@ mod baseline {
         // Recheck the snapshot after authorization; never accept unseen changes.
         let current = snapshot(root)?;
         if encode(&current)? != encode(&now)? { return Err(bad("boot files changed during review; retry")); }
-        super::repair_migration_marker(root, || super::command("/usr/libexec/avalonos/dnf-config-scan", &[]).map(|result| result.0))?;
+        super::repair_migration_marker_at(&dir, if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 }, || super::command("/usr/libexec/avalonos/dnf-config-scan", &[]).map(|result| result.0))?;
         atomic_write(&dir, "boot-baseline.unreconciled", b"rebaseline in progress\n")?;
         if let Some(old) = &old { atomic_write(&dir, "boot-baseline.prev", &encode(old)?)?; }
         atomic_write(&dir, BASE, &encode(&current)?)?;
         log(&dir, "rebaselined", &paths)?;
         super::command_ok("/usr/bin/logger", &["-t", "avalonos-boot-baseline", "-p", "auth.notice", "boot baseline rebaselined"])?;
         for marker in ["boot-baseline.alarm", "boot-baseline.unreconciled"] {
-            match fs::remove_file(dir.join(marker)) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
+            boot_integrity::remove_at(&dir, marker)?
         }
-        OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&dir)?.sync_all()?;
+        dir.sync_all()?;
         Ok(())
     }
 
@@ -148,42 +148,38 @@ mod baseline {
 }
 
 // Called only after administrator authorization, while the state lock is held.
+#[cfg(test)]
 fn repair_migration_marker(root: &Path, scan: impl FnOnce() -> io::Result<Option<i32>>) -> io::Result<()> {
-    let uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
-    repair_migration_marker_with_uid(root, uid, scan)
+    let uid = nix::unistd::getuid().as_raw();
+    let dir = boot_integrity::private_dir(root, Path::new("var/lib/avalonos"), uid)?;
+    repair_migration_marker_at(&dir, uid, scan)
 }
-fn repair_migration_marker_with_uid(root: &Path, uid: u32, scan: impl FnOnce() -> io::Result<Option<i32>>) -> io::Result<()> {
+fn repair_migration_marker_at(dir: &std::fs::File, uid: u32, scan: impl FnOnce() -> io::Result<Option<i32>>) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let dir = root.join("var/lib/avalonos");
-    let stamp = dir.join("integrity-migrate");
-    let stamp_file = OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(&stamp);
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+    let stamp_file = boot_integrity::open_at(dir, "integrity-migrate", OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty());
     let stamp_valid = match stamp_file {
         Ok(file) => Some(matches!(file.metadata(), Ok(m) if m.is_file() && m.uid() == uid && m.mode() & 0o7777 == 0o600)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => Some(false),
     };
     if stamp_valid == Some(false) {
-        fs::remove_file(&stamp)?;
-        OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&dir)?.sync_all()?;
+        boot_integrity::remove_at(dir, "integrity-migrate")?;
+        dir.sync_all()?;
         return Err(bad("invalid integrity migration stamp cleared; retry recovery"));
     }
-    if !boot_integrity::marker::check(root, uid) {
+    if !boot_integrity::marker::check_at(dir, uid) {
         if !matches!(scan(), Ok(Some(0 | 1))) {
             eprintln!("dnf config scan failed; marker not written (run dnf-config-scan --diagnose)");
             return Err(bad("dnf config scan failed"));
         }
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| bad("invalid system time"))?.as_secs();
-        boot_integrity::atomic_write(&dir, "hardening.ok", boot_integrity::marker::render(time).as_bytes())?;
+        boot_integrity::atomic_write_at(dir, "hardening.ok", boot_integrity::marker::render(time).as_bytes())?;
     }
-    match fs::remove_file(stamp) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
-    }
-    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)?.sync_all()?;
-    Ok(())
+    boot_integrity::remove_at(dir, "integrity-migrate")?;
+    dir.sync_all()
 }
 
 fn bad(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
@@ -287,7 +283,8 @@ fn verify_packages() -> io::Result<()> {
     Ok(())
 }
 fn reasons() -> io::Result<Vec<String>> {
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open("/run/avalonos/hardening.failed")?;
+    let dir = boot_integrity::private_dir(Path::new("/"), Path::new("run/avalonos"), 0)?;
+    let f = boot_integrity::open_at(&dir, "hardening.failed", nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK, nix::sys::stat::Mode::empty())?;
     if !f.metadata()?.is_file() { return Err(bad("invalid failure report")); }
     let mut data = Vec::new(); f.take(65537).read_to_end(&mut data)?;
     if data.len() > 65536 { return Err(bad("failure report too large")); }
@@ -384,10 +381,10 @@ mod migration_marker_tests {
         let d = tempfile::tempdir().expect("tempdir");
         let dir = d.path().join("var/lib/avalonos");
         fs::create_dir_all(&dir).expect("state");
-        boot_integrity::atomic_write(&dir, "hardening.ok", boot_integrity::marker::render(1).as_bytes()).expect("marker");
+        boot_integrity::atomic_write_at(&std::fs::File::open(&dir).expect("dir"), "hardening.ok", boot_integrity::marker::render(1).as_bytes()).expect("marker");
         let other = nix::unistd::getuid().as_raw().checked_add(1).expect("uid");
         assert!(!boot_integrity::marker::check(d.path(), other));
-        repair_migration_marker_with_uid(d.path(), other, || Ok(Some(0))).expect("repair");
+        repair_migration_marker_at(&std::fs::File::open(&dir).expect("dir"), other, || Ok(Some(0))).expect("repair");
         assert_ne!(fs::read(dir.join("hardening.ok")).expect("marker"), boot_integrity::marker::render(1).as_bytes());
     }
 
@@ -397,7 +394,7 @@ mod migration_marker_tests {
         let d = tempfile::tempdir().expect("tempdir");
         let dir = d.path().join("var/lib/avalonos");
         fs::create_dir_all(&dir).expect("state");
-        boot_integrity::atomic_write(&dir, "hardening.ok", boot_integrity::marker::render(1).as_bytes()).expect("marker");
+        boot_integrity::atomic_write_at(&std::fs::File::open(&dir).expect("dir"), "hardening.ok", boot_integrity::marker::render(1).as_bytes()).expect("marker");
         fs::write(dir.join("integrity-migrate"), b"").expect("stamp");
         fs::set_permissions(dir.join("integrity-migrate"), fs::Permissions::from_mode(0o600)).expect("mode");
         repair_migration_marker(d.path(), || panic!("must not scan")).expect("clear");

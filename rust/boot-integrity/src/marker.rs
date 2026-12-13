@@ -1,7 +1,7 @@
 //! Format and durable creation of the installation hardening marker.
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,9 +21,12 @@ pub fn valid(bytes: &[u8]) -> bool {
 
 /// Check the opened file, including its owner, permissions and bounded contents.
 pub fn check(root: &Path, uid: u32) -> bool {
-    let Ok(file) = OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(root.join("var/lib/avalonos/hardening.ok")) else { return false };
+    let Ok(dir) = crate::private_dir(root, Path::new("var/lib/avalonos"), uid) else { return false };
+    check_at(&dir, uid)
+}
+
+pub fn check_at(dir: &File, uid: u32) -> bool {
+    let Ok(file) = crate::open_at(dir, "hardening.ok", nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK, nix::sys::stat::Mode::empty()) else { return false };
     if !matches!(file.metadata(), Ok(m) if m.is_file() && m.uid() == uid && m.mode() & 0o7777 == 0o600 && m.len() > 0 && m.len() <= 256) { return false; }
     let mut bytes = Vec::new();
     file.take(257).read_to_end(&mut bytes).is_ok() && valid(&bytes)

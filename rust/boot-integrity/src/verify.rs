@@ -125,11 +125,18 @@ fn marker_with_uid(root: &Path, uid: u32) -> bool {
 
 fn baseline(root: &Path, runner: &impl Runner) -> Result<&'static str, &'static str> {
     let out = runner.run("/usr/libexec/avalonos/boot-baseline", &["verify"]).map_err(|_| "boot baseline verification could not run")?;
-    for name in ["/var/lib/avalonos/boot-baseline.alarm", "/var/lib/avalonos/boot-baseline.unreconciled"] {
-        if exists(root, name).map_err(|_| "cannot inspect boot baseline state")? { return Err("boot baseline alarm or unreconciled state present"); }
+    let uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
+    let dir = match boot_integrity::private_dir(root, Path::new("var/lib/avalonos"), uid) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err("cannot inspect boot baseline state"),
+    };
+    let present = |name| -> io::Result<bool> { match &dir { Some(dir) => boot_integrity::exists_at(dir, name), None => Ok(false) } };
+    for name in ["boot-baseline.alarm", "boot-baseline.unreconciled"] {
+        if present(name).map_err(|_| "cannot inspect boot baseline state")? { return Err("boot baseline alarm or unreconciled state present"); }
     }
-    let missing = !exists(root, "/var/lib/avalonos/boot-baseline.v1").map_err(|_| "cannot inspect boot baseline")?;
-    let ready = exists(root, "/var/lib/avalonos/user-ready").map_err(|_| "cannot inspect user-ready marker")?;
+    let missing = !present("boot-baseline.v1").map_err(|_| "cannot inspect boot baseline")?;
+    let ready = present("user-ready").map_err(|_| "cannot inspect user-ready marker")?;
     if !matches!(out.code, Some(0 | 1)) { return Err("boot baseline verification failed to run correctly"); }
     if missing { if !ready { Ok("pending") } else { Err("boot baseline missing") } }
     else if out.code == Some(0) { Ok("pass") } else { Err("boot baseline verification failed") }
@@ -162,7 +169,8 @@ pub(crate) fn run(root: &Path, runner: &impl Runner) -> io::Result<()> {
     check!("root_password", if read_file(root, "/etc/shadow").is_ok_and(|b| root_password(&b)) { Ok("pass") } else { Err("root password field empty or unreadable") });
     check!("hardening_marker", if marker(root) { Ok("pass") } else { Err("hardening marker missing or invalid") });
     check!("boot_baseline", baseline(root, runner));
-    let dir = path(root, "/run/avalonos");
+    let uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
+    let dir = boot_integrity::private_dir(root, Path::new("run/avalonos"), uid)?;
     let metadata = (|| -> io::Result<(String, u64)> {
         let bytes = read_file(root, "/proc/sys/kernel/random/boot_id")?;
         let id = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid boot id"))?.trim();
@@ -175,9 +183,9 @@ pub(crate) fn run(root: &Path, runner: &impl Runner) -> io::Result<()> {
         let (id, time) = metadata?;
         let entries = checks.iter().map(|(name, state)| format!("\"{name}\":\"{state}\"")).collect::<Vec<_>>().join(",");
         let json = format!("{{\"boot_id\":\"{id}\",\"time\":{time},\"checks\":{{{entries}}}}}\n");
-        boot_integrity::atomic_write(&dir, "hardening.verified", json.as_bytes())
+        boot_integrity::atomic_write_at(&dir, "hardening.verified", json.as_bytes())
     } else {
-        boot_integrity::atomic_write(&dir, "hardening.failed", format!("{}\n", reasons.join("\n")).as_bytes())?;
+        boot_integrity::atomic_write_at(&dir, "hardening.failed", format!("{}\n", reasons.join("\n")).as_bytes())?;
         Err(invalid("one or more checks failed"))
     }
 }
@@ -272,7 +280,7 @@ mod tests {
         let d = tempfile::tempdir().expect("temp");
         let dir = path(d.path(), "/var/lib/avalonos");
         fs::create_dir_all(&dir).expect("mkdir");
-        boot_integrity::atomic_write(&dir, "hardening.ok", boot_integrity::marker::render(1).as_bytes()).expect("write marker");
+        boot_integrity::atomic_write_at(&std::fs::File::open(&dir).expect("dir"), "hardening.ok", boot_integrity::marker::render(1).as_bytes()).expect("write marker");
         let uid = fs::metadata(&dir).expect("metadata").uid();
         assert!(marker_with_uid(d.path(), uid));
         let p = dir.join("hardening.ok");

@@ -1,9 +1,11 @@
-use boot_integrity::{atomic_write, hash_file, valid_boot_path, Record};
+use boot_integrity::{atomic_write_at as atomic_write, hash_file, valid_boot_path, Record};
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,59 +22,19 @@ fn open_read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) { Ok(_) => Ok(true), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false), Err(e) => Err(e) }
 }
-fn private_dir_with(path: &Path, expected_uid: u32) -> io::Result<()> {
-    let expected_gid = if expected_uid == 0 { 0 } else { nix::unistd::getgid().as_raw() };
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            // A competing creator may win; validate its entry in either case.
-            match builder.create(path) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(e),
-            }
-            fs::symlink_metadata(path)?
-        }
-        Err(e) => return Err(e),
-    };
-    check_private_metadata(&metadata, expected_uid, expected_gid)?;
-    let dir = OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    let metadata = dir.metadata()?;
-    check_private_metadata(&metadata, expected_uid, expected_gid)?;
-    if metadata.mode() & 0o7077 != 0 {
-        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
-        eprintln!("repaired mode of {} to 0700", path.display());
-    }
-    Ok(())
-}
-fn check_private_metadata(m: &fs::Metadata, uid: u32, gid: u32) -> io::Result<()> {
-    if m.file_type().is_symlink() { return Err(bad("insecure state directory: symlink")); }
-    if !m.is_dir() { return Err(bad("insecure state directory: not a directory")); }
-    if m.uid() != uid || m.gid() != gid { return Err(bad("insecure state directory: wrong owner")); }
-    Ok(())
-}
-fn private_dir(root: &Path, path: &Path) -> io::Result<()> {
-    let expected_uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
+fn private_dir(root: &Path, path: &Path) -> io::Result<File> {
+    let uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
     let relative = path.strip_prefix(root).map_err(|_| bad("invalid state directory path"))?;
-    let mut parent = root.to_path_buf();
-    let parent_rel = relative.parent().ok_or_else(|| bad("invalid state directory path"))?;
-    for component in std::iter::once(None).chain(parent_rel.components().map(Some)) {
-        if let Some(c) = component { parent.push(c.as_os_str()); }
-        let m = fs::symlink_metadata(&parent)?;
-        if m.file_type().is_symlink() { return Err(bad("insecure state directory: symlink")); }
-        if !m.is_dir() { return Err(bad("insecure state directory: not a directory")); }
-        if m.uid() != expected_uid { return Err(bad("insecure state directory: wrong owner")); }
-        if m.mode() & 0o022 != 0 { return Err(bad("insecure state directory: writable ancestor")); }
-    }
-    private_dir_with(path, expected_uid)
+    boot_integrity::private_dir(root, relative, uid)
 }
-fn lock(run: &Path) -> io::Result<File> {
-    let f = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(run.join("boot-baseline.lock"))?;
+fn open_state(dir: &File, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+    let f = boot_integrity::open_at(dir, name, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())?;
+    if !f.metadata()?.is_file() { return Err(bad("not a regular file")); }
+    let mut data = Vec::new(); f.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit { return Err(bad("file too large")); } Ok(data)
+}
+fn lock(run: &File) -> io::Result<File> {
+    let f = boot_integrity::open_at(run, "boot-baseline.lock", OFlag::O_RDWR | OFlag::O_CREAT, Mode::from_bits_truncate(0o600))?;
     if !f.metadata()?.is_file() { return Err(bad("invalid lock")); }
     f.lock()?; Ok(f)
 }
@@ -227,11 +189,11 @@ fn changed(old: &Snapshot, new: &Snapshot) -> bool {
         (old.saved != new.saved && !has_entry(&old.record, &new.saved)) ||
         (!new.next.is_empty() && !has_entry(&old.record, &new.next))
 }
-fn load(dir: &Path) -> io::Result<Option<Snapshot>> {
-    match open_read(&dir.join(BASE), 4 * 1024 * 1024) { Ok(b) => Ok(Some(decode(&b)?)), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None), Err(e) => Err(e) }
+fn load(dir: &File) -> io::Result<Option<Snapshot>> {
+    match open_state(dir, BASE, 4 * 1024 * 1024) { Ok(b) => Ok(Some(decode(&b)?)), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None), Err(e) => Err(e) }
 }
-fn marker(dir: &Path, n: &str) -> io::Result<bool> { exists(&dir.join(n)) }
-fn log(dir: &Path, event: &str, paths: &[String]) -> io::Result<()> {
+fn marker(dir: &File, n: &str) -> io::Result<bool> { boot_integrity::exists_at(dir, n) }
+fn log(dir: &File, event: &str, paths: &[String]) -> io::Result<()> {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| bad("clock before epoch"))?.as_secs();
     // Paths are JSON-escaped without adding a serialization dependency.
     let quote = |s: &str| {
@@ -240,8 +202,8 @@ fn log(dir: &Path, event: &str, paths: &[String]) -> io::Result<()> {
         out.push('"'); out
     };
     let line = format!("{{\"time\":{timestamp},\"event\":{},\"paths\":[{}]}}\n", quote(event), paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","));
-    let mut f = OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir.join("boot-baseline.log"))?;
-    if !f.metadata()?.is_file() { return Err(bad("invalid log")); } f.write_all(line.as_bytes())?; f.sync_all()?; OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)?.sync_all()
+    let mut f = boot_integrity::open_at(dir, "boot-baseline.log", OFlag::O_WRONLY | OFlag::O_APPEND | OFlag::O_CREAT, Mode::from_bits_truncate(0o600))?;
+    if !f.metadata()?.is_file() { return Err(bad("invalid log")); } f.write_all(line.as_bytes())?; f.sync_all()?; dir.sync_all()
 }
 fn identity(root: &Path) -> io::Result<(String, String)> {
     let boot = String::from_utf8(open_read(&at(root, "/proc/sys/kernel/random/boot_id"), 128)?).map_err(|_| bad("invalid boot id"))?.trim().to_owned();
@@ -251,7 +213,7 @@ fn identity(root: &Path) -> io::Result<(String, String)> {
     if ppid.is_empty() || !ppid.bytes().all(|b| b.is_ascii_digit()) { return Err(bad("invalid parent pid")); }
     Ok((boot, ppid.to_owned()))
 }
-fn refuse(dir: &Path, paths: &[String]) -> io::Result<()> {
+fn refuse(dir: &File, paths: &[String]) -> io::Result<()> {
     eprintln!("boot-baseline: refresh refused; administrator review required");
     atomic_write(dir, "boot-baseline.unreconciled", b"refresh refused\n")?;
     atomic_write(dir, "boot-baseline.alarm", b"refresh refused\n")?;
@@ -259,14 +221,14 @@ fn refuse(dir: &Path, paths: &[String]) -> io::Result<()> {
 }
 pub fn run(root: &Path, verb: &str) -> io::Result<i32> {
     let dir = at(root, "/var/lib/avalonos"); let runtime = at(root, "/run/avalonos");
-    private_dir(root, &dir)?; private_dir(root, &runtime)?; let _lock = lock(&runtime)?;
+    let dir = private_dir(root, &dir)?; let runtime = private_dir(root, &runtime)?; let _lock = lock(&runtime)?;
     if verb == "pre" {
-        match fs::remove_file(runtime.join("boot-baseline.prestate")) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
+        boot_integrity::remove_at(&runtime, "boot-baseline.prestate")?;
     }
     let old = match load(&dir) {
         Ok(old) => old,
         Err(e) if verb == "post" => {
-            match fs::remove_file(runtime.join("boot-baseline.prestate")) { Ok(()) => (), Err(err) if err.kind() == io::ErrorKind::NotFound => (), Err(err) => return Err(err) }
+            boot_integrity::remove_at(&runtime, "boot-baseline.prestate")?;
             refuse(&dir, &[])?; return Err(e);
         },
         Err(e) => return Err(e),
@@ -287,8 +249,8 @@ pub fn run(root: &Path, verb: &str) -> io::Result<i32> {
             atomic_write(&runtime, "boot-baseline.prestate", format!("{state} {boot} {} {ppid}\n", hex::encode(nonce)).as_bytes())?; Ok(0)
         }
         "post" => {
-            let pre = open_read(&runtime.join("boot-baseline.prestate"), 512).ok();
-            match fs::remove_file(runtime.join("boot-baseline.prestate")) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
+            let pre = open_state(&runtime, "boot-baseline.prestate", 512).ok();
+            boot_integrity::remove_at(&runtime, "boot-baseline.prestate")?;
             let state = pre.as_deref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| {
                 let parts: Vec<_> = s.split_whitespace().collect(); let (boot, ppid) = identity(root).ok()?;
                 if parts.len() == 4 && parts[1] == boot && parts[3] == ppid && parts[2].len() == 32 && parts[2].bytes().all(|b| b.is_ascii_hexdigit()) && matches!(parts[0], "OK" | "MISMATCH" | "NOBASE") { Some(parts[0].to_owned()) } else { None }
@@ -310,7 +272,7 @@ pub fn run(root: &Path, verb: &str) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use tempfile::TempDir;
     fn put(root: &Path, path: &str, data: &[u8]) {
         let p = at(root, path); fs::create_dir_all(p.parent().expect("parent")).expect("mkdir"); fs::write(p, data).expect("write");
@@ -329,20 +291,19 @@ mod tests {
         let d = tempfile::tempdir().expect("tempdir");
         let uid = nix::unistd::getuid().as_raw();
         let path = d.path().join("state");
-        private_dir_with(&path, uid).expect("create");
+        boot_integrity::private_dir(d.path(), Path::new("state"), uid).expect("create");
         assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, 0o700);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("loosen");
-        private_dir_with(&path, uid).expect("repair");
+        boot_integrity::private_dir(d.path(), Path::new("state"), uid).expect("repair");
         assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, 0o700);
-        assert_eq!(private_dir_with(&path, uid.checked_add(1).expect("uid" )).expect_err("wrong owner").to_string(), "insecure state directory: wrong owner");
-        let target = d.path().join("target");
-        fs::create_dir(&target).expect("target");
+        assert!(boot_integrity::private_dir(d.path(), Path::new("state"), uid.checked_add(1).expect("uid")).is_err());
+        let target = d.path().join("target"); fs::create_dir(&target).expect("target");
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("target mode");
-        let link = d.path().join("link"); symlink(&target, &link).expect("symlink");
-        assert_eq!(private_dir_with(&link, uid).expect_err("symlink").to_string(), "insecure state directory: symlink");
-        assert_eq!(fs::metadata(&target).expect("target metadata").mode() & 0o7777, 0o755);
-        let file = d.path().join("file"); fs::write(&file, b"data").expect("file");
-        assert_eq!(private_dir_with(&file, uid).expect_err("file").to_string(), "insecure state directory: not a directory");
+        symlink(&target, d.path().join("link")).expect("symlink");
+        assert!(boot_integrity::private_dir(d.path(), Path::new("link"), uid).is_err());
+        assert_eq!(fs::metadata(&target).expect("metadata").mode() & 0o7777, 0o755);
+        fs::write(d.path().join("file"), b"data").expect("file");
+        assert!(boot_integrity::private_dir(d.path(), Path::new("file"), uid).is_err());
     }
     #[test] fn init_refresh_and_deleted_baseline() {
         let d = fixture(); let r = d.path(); assert_eq!(run(r, "init").expect("init"), 0); assert_eq!(run(r, "verify").expect("verify"), 0);
