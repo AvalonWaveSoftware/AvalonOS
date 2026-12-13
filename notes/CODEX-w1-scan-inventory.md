@@ -1,0 +1,9 @@
+# w1 scan inventory
+
+Added a standalone static inventory module with bounded directory enumeration and reads, descriptor-based metadata checks, symlink findings, repository ID collision checks, and override checks. Added a sorted release-policy generator and an offline fixture test. The module accepts a root path and uses an internal expected-UID parameter for filesystem tests.
+
+CERT self-check: reads are bounded to 4096 entries and 1 MiB per file; file opens use O_NOFOLLOW and fstat, reject non-regular files, and do not write system files. Errors fail closed, and configuration values are not included in findings. The shell uses quoted arguments, no eval, a fixed PATH-independent set of external program paths, and pipefail. No secrets are handled. The generator writes to stdout; its caller must discard output on nonzero exit and use an atomic write if persisting it.
+
+Validation: `bash -n` on both scripts and `bash testing/offline/dnf-policy-gen-test.sh` passed. Rust tests cover dotfiles, duplicate IDs, override findings, modes, expected UID, symlinks, malformed input, and limits, but could not be compiled or run: cargo and rustc are unavailable here.
+
+Integration gaps: the requested file-only scope prohibits changing Cargo.toml or lib.rs. The integrating job must add `nix.workspace = true` and `tempfile.workspace = true` as a dev dependency, wire in the module, and compile/test on Fedora. Directory traversal uses path-based enumeration/canonicalization, so a concurrent attacker able to replace inventory directory components can race the checks; integration should ensure trusted immutable directory ancestry or harden traversal with directory descriptors before treating the result as a race-resistant security boundary. The module returns an error for unreadable, oversized, non-regular, or malformed input, which the caller must treat as failure.

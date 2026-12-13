@@ -21,8 +21,8 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.3.2
-Release:        3%{?dist}
+Version:        0.4.0
+Release:        1%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -31,6 +31,7 @@ BuildArch:      noarch
 
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  desktop-file-utils
+BuildRequires:  fedora-repos
 
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       %{name}-session = %{version}-%{release}
@@ -44,8 +45,10 @@ Requires:       %{name}-hw = %{version}-%{release}
 Requires:       %{name}-docs = %{version}-%{release}
 # Ships with the desktop (decision 2026-11-14 11:30 CT: "Ship avalonos-tailwhip").
 Requires:       %{name}-tailwhip = %{version}-%{release}
-Requires:       %{name}-update-center = %{version}-%{release}
+Requires:       %{name}-software-center = %{version}-%{release}
 Requires:       %{name}-cis = %{version}-%{release}
+Requires:       %{name}-dnf-config = %{version}-%{release}
+Requires:       %{name}-integrity = %{version}-%{release}
 Requires:       avalonos-rs = %{version}-%{release}
 Requires:       avalonos-autotyper = %{version}-%{release}
 # 0.3.2 (Master Chief, Dec 6 2026): Zen replaces Firefox (ADR 0022). The
@@ -57,6 +60,21 @@ Obsoletes:      avalonos-firefox < 0.3.2
 AvalonOS is a minimal Fedora-based desktop built on niri, greetd/tuigreet,
 waybar and rofi. This meta-package pulls in every AvalonOS component that
 the installer ships. The Fedora package set itself comes from the kickstart.
+
+%package dnf-config
+Summary:        AvalonOS DNF performance defaults
+
+%description dnf-config
+Managed DNF performance defaults, verified and restored by RPM.
+
+%package integrity
+Summary:        AvalonOS boot and hardening integrity integration
+Requires:       avalonos-rs = %{version}-%{release}
+Requires:       libdnf5-plugin-actions
+%{?systemd_requires}
+
+%description integrity
+System units, transaction hooks and policy for boot integrity verification.
 
 %package branding
 Summary:        AvalonOS palette, wallpaper and color themes
@@ -271,32 +289,31 @@ password, and never a root password. Installed with the desktop so QA can
 prepare seed disks; only QA test builds (avalonos-testseed) read them, a
 release system ignores them.
 
-%package update-center
+%package software-center
+Provides:       %{name}-update-center = %{version}-%{release}
+Obsoletes:      %{name}-update-center < %{version}-%{release}
 Requires:       avalonos-rs = %{version}-%{release}
-Summary:        AvalonOS Update Center: terminal UI for RPM and Flatpak updates
+Summary:        AvalonOS Software Center for RPM and Flatpak software
 License:        Apache-2.0
 Requires:       %{name}-branding = %{version}-%{release}
 Requires:       %{name}-desktop-tools = %{version}-%{release}
 Requires:       python3
-Requires:       python3-textual
-Requires:       python3-rich
-Requires:       python3-dasbus
-Requires:       python3-gobject-base
 Requires:       dnf5daemon-server
 Requires:       dnf5-plugins
 Requires:       polkit
 Requires:       alacritty
 Requires:       flatpak
 Requires:       /usr/bin/notify-send
+Requires:       lxpolkit
 
-%description update-center
-A Textual terminal UI, opened in a floating Alacritty window, to review and
-install updates: the RPM update list with security advisories and
-multi-select, package details and change history, a full system update, manual
-Flatpak updates, and a banner when a restart is needed (notification only;
-it never restarts the machine). Updates go through dnf5daemon-server on the
-system bus; a polkit rule asks members of wheel for the administrator
-password on every transaction. Signature checking is never turned off.
+%description software-center
+A terminal interface for the Software Center in a floating Alacritty
+window, with Browse, Search, Installed, Categories, Updates and Sources
+tabs. Install,
+remove and update RPM and Flatpak apps. System changes use five privileged
+helper programs run through polkit that ask for the administrator password.
+Signature checking is never turned off. A banner shows when a restart
+is needed (notification only; it never restarts the machine).
 
 
 %package cis
@@ -376,7 +393,27 @@ done
 # Nothing to build: scripts and data only.
 
 %install
+install -Dpm 0644 packaging/sc-helper/org.avalonos.softwarecenter.policy %{buildroot}%{_datadir}/polkit-1/actions/org.avalonos.softwarecenter.policy
+install -Dpm 0644 packaging/sc-helper/50-avalonos-softwarecenter.rules %{buildroot}%{_datadir}/polkit-1/rules.d/50-avalonos-softwarecenter.rules
+# Install the integrity gate, its transaction actions and PAM policy as plain files.
+for file in packaging/integrity/systemd/*.service; do
+    install -Dpm 0644 "$file" "%{buildroot}%{_unitdir}/$(basename "$file")"
+done
+for file in packaging/integrity/systemd/*.service.d/*.conf; do
+    install -Dpm 0644 "$file" "%{buildroot}%{_unitdir}/${file#packaging/integrity/systemd/}"
+done
+install -Dpm 0644 packaging/integrity/actions.d/avalonos-boot-baseline.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
+install -Dpm 0644 packaging/integrity/avalonos-rebaseline.pam %{buildroot}%{_sysconfdir}/pam.d/avalonos-rebaseline
+for file in packaging/polkit-agent/*.service; do
+    install -Dpm 0644 "$file" "%{buildroot}%{_userunitdir}/$(basename "$file")"
+done
+install -d %{buildroot}%{_userpresetdir}
+printf 'enable avalonos-polkit-agent.service\n' > %{buildroot}%{_userpresetdir}/80-avalonos.preset
+install -Dpm 0644 packaging/rpm/50-avalonos-optimize.conf %{buildroot}%{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
 cp -a overlay/. %{buildroot}/
+# The systemd user agent owns registration; keep lxpolkit for its fallback.
+sed -i '/^spawn-sh-at-startup "lxpolkit"$/d' %{buildroot}%{_sysconfdir}/niri/config.kdl
+cat packaging/polkit-agent/niri-window-rule.kdl >> %{buildroot}%{_sysconfdir}/niri/config.kdl
 # Stage the Rust shims without changing the Python reference files in the tree.
 for menu in net-menu monitor-menu; do
     mv -f %{buildroot}%{_datadir}/AvalonOS/$menu.rs-shim %{buildroot}%{_datadir}/AvalonOS/$menu
@@ -407,12 +444,50 @@ sed -e 's|@AVALONOS_REPO_BASEURL@|%{avalonos_repo_baseurl}|g' \
     packaging/rpm/avalonos.repo.in \
     > %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo
 chmod 0644 %{buildroot}%{_sysconfdir}/yum.repos.d/avalonos.repo
+# Use Fedora's packaged repository definitions and the shipped AvalonOS template.
+# RPM Fusion release repo files set none of these policy keys, so use DNF defaults.
+rpm -ql fedora-repos > repo-files.list
+grep -E '/[^/]+\.repo$' repo-files.list | LC_ALL=C sort -u > repo-policy-inputs.list
+mapfile -t repos < repo-policy-inputs.list
+test "${#repos[@]}" -gt 0
+install -d %{buildroot}%{_datadir}/avalonos
+bash packaging/dnf-config-scan/gen-dnf-policy.sh \
+    --default-ids rpmfusion-free,rpmfusion-free-updates,rpmfusion-nonfree,rpmfusion-nonfree-updates \
+    "${repos[@]}" packaging/rpm/avalonos.repo.in > %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
+# Fedora's Cisco repository is an exact, separately constrained allowlist entry.
+printf '%s\n' \
+    'fedora-cisco-openh264.priority=99' \
+    'fedora-cisco-openh264.cost=1000' \
+    'fedora-cisco-openh264.skip_if_unavailable=1' >> %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
+chmod 0644 %{buildroot}%{_datadir}/avalonos/dnf-policy.v1
 # Obsidian vault: read-only at /usr/share/avalonos/docs (dot files under
 # .obsidian must be listed explicitly in %%files; rpm globs skip them).
 install -d %{buildroot}%{_datadir}/avalonos/docs/.obsidian
 cp -a docs/avalonos-docs-vault/. %{buildroot}%{_datadir}/avalonos/docs/
 
 %check
+# minrate=100k is 102400 bytes/second in libdnf5.
+conf=%{buildroot}%{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
+for line in "[main]" max_parallel_downloads=15 fastestmirror=True minrate=100k timeout=10 install_weak_deps=False tsflags=nodocs; do
+    grep -Fxq "$line" "$conf" || exit 1
+done
+test "$(grep -cvE '^(#|$)' "$conf")" -eq 7
+# Confirm the generated policy includes every installed built-in repository.
+policy=%{buildroot}%{_datadir}/avalonos/dnf-policy.v1
+for id in fedora updates avalonos fedora-cisco-openh264 rpmfusion-free rpmfusion-free-updates rpmfusion-nonfree rpmfusion-nonfree-updates; do
+    for key in priority cost skip_if_unavailable; do
+        grep -Eq "^${id}\.${key}=[0-9]+$" "$policy" || exit 1
+    done
+done
+mapfile -t repos < repo-policy-inputs.list
+bash packaging/dnf-config-scan/gen-dnf-policy.sh \
+    --default-ids rpmfusion-free,rpmfusion-free-updates,rpmfusion-nonfree,rpmfusion-nonfree-updates \
+    "${repos[@]}" packaging/rpm/avalonos.repo.in > policy-check
+printf '%s\n' \
+    'fedora-cisco-openh264.priority=99' \
+    'fedora-cisco-openh264.cost=1000' \
+    'fedora-cisco-openh264.skip_if_unavailable=1' >> policy-check
+cmp "$policy" policy-check
 # Session files (wayland-sessions) use DesktopNames, which
 # desktop-file-validate does not know; only application entries are checked.
 for f in %{buildroot}%{_datadir}/AvalonOS/xdg-data/applications/*.desktop \
@@ -420,6 +495,28 @@ for f in %{buildroot}%{_datadir}/AvalonOS/xdg-data/applications/*.desktop \
          %{buildroot}%{_sysconfdir}/xdg/avalonos/autostart/*.desktop; do
     desktop-file-validate "$f"
 done
+
+%post software-center
+systemctl --global preset avalonos-polkit-agent.service >/dev/null 2>&1 || :
+
+%post integrity
+# Apply the preset on both fresh installs and upgrades from before this package.
+systemctl preset avalonos-hardening-verify.service avalonos-boot-baseline-init.service avalonos-integrity-migrate.service >/dev/null 2>&1 || :
+
+%posttrans integrity
+# Schedule migration only; the boot service establishes trust after the scan.
+if [ -e /var/lib/avalonos/user-ready ] && [ ! -e /var/lib/avalonos/hardening.ok ] && \
+   [ ! -e /var/lib/avalonos/boot-baseline.v1 ]; then
+    if [ -d /var/lib/avalonos ] && [ ! -L /var/lib/avalonos ] && \
+       [ ! -L /var/lib/avalonos/integrity-migrate ]; then
+        ( umask 077 && : > /var/lib/avalonos/integrity-migrate ) || \
+            echo "avalonos-integrity: failed to create migration stamp" >&2
+    else
+        echo "avalonos-integrity: unsafe migration stamp or state directory" >&2
+    fi
+fi
+echo "avalonos-integrity: upgrade migration evaluated" || :
+:
 
 %post greeter
 if getent passwd greetd >/dev/null; then
@@ -551,6 +648,39 @@ fi
 %{_sysconfdir}/pki/rpm-gpg/%{avalonos_key}
 %config(noreplace) %{_sysconfdir}/yum.repos.d/avalonos.repo
 
+
+%files dnf-config
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d
+%attr(0644,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
+
+%files integrity
+%license LICENSE
+%{_unitdir}/avalonos-hardening-verify.service
+%{_unitdir}/avalonos-integrity-migrate.service
+%{_unitdir}/avalonos-hardening-recovery.service
+%{_unitdir}/avalonos-boot-baseline-init.service
+%dir %attr(0755,root,root) %{_unitdir}/akmods.service.d
+%dir %attr(0755,root,root) %{_unitdir}/akmods-shutdown.service.d
+%dir %attr(0755,root,root) %{_unitdir}/akmods@.service.d
+%dir %attr(0755,root,root) %{_unitdir}/serial-getty@.service.d
+%dir %attr(0755,root,root) %{_unitdir}/avalonos-firstboot-user.service.d
+%dir %attr(0755,root,root) %{_unitdir}/greetd.service.d
+%dir %attr(0755,root,root) %{_unitdir}/getty@.service.d
+%dir %attr(0755,root,root) %{_unitdir}/systemd-user-sessions.service.d
+%{_unitdir}/akmods.service.d/50-avalonos-boot-baseline.conf
+%{_unitdir}/akmods-shutdown.service.d/50-avalonos-boot-baseline.conf
+%{_unitdir}/akmods@.service.d/50-avalonos-boot-baseline.conf
+%{_unitdir}/serial-getty@.service.d/20-avalonos-gate.conf
+%{_unitdir}/avalonos-firstboot-user.service.d/20-avalonos-gate.conf
+%{_unitdir}/greetd.service.d/20-avalonos-gate.conf
+%{_unitdir}/getty@.service.d/20-avalonos-gate.conf
+%{_unitdir}/systemd-user-sessions.service.d/20-avalonos-gate.conf
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins/actions.d
+%config %{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
+%config %{_sysconfdir}/pam.d/avalonos-rebaseline
+%dir %attr(0755,root,root) %{_datadir}/avalonos
+%{_datadir}/avalonos/dnf-policy.v1
 
 %files cis
 %license LICENSE
@@ -808,7 +938,13 @@ fi
 %license LICENSE
 %{_bindir}/tailwhip
 
-%files update-center
+%files software-center
+%{_userunitdir}/avalonos-polkit-agent.service
+%{_userunitdir}/avalonos-polkit-lxpolkit.service
+%dir %attr(0755,root,root) %{_userpresetdir}
+%{_userpresetdir}/80-avalonos.preset
+%{_datadir}/polkit-1/actions/org.avalonos.softwarecenter.policy
+%{_datadir}/polkit-1/rules.d/50-avalonos-softwarecenter.rules
 %license LICENSE
 %{_bindir}/avalonos-update-center-launch
 %dir %{_libexecdir}/avalonos
@@ -831,6 +967,9 @@ fi
 %endif
 
 %changelog
+* Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
+- Package the Software Center, integrity units and repository policy.
+
 * Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
 - Email Alerts: the relay certificate is now VERIFIED (P-H5; Master Chief, Dec 6
   9:15 PM CT: "Fix P-H5: verify relay certificates, with pin or custom CA for

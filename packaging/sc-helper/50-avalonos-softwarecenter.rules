@@ -1,0 +1,6 @@
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.avalonos.softwarecenter.") === 0 &&
+        !subject.isInGroup("wheel")) {
+        return polkit.Result.NO;
+    }
+});

@@ -1,0 +1,359 @@
+//! Display helpers for boot recovery. Inventory discovery and authorization must
+//! be performed by the caller before these values can be accepted.
+use boot_integrity::Entry;
+
+/// Remove terminal controls and Unicode bidirectional formatting characters.
+pub fn display_safe(value: &str) -> String {
+    value.chars().filter(|c| {
+        !c.is_control() && !matches!(*c, '\u{061c}' | '\u{200e}' | '\u{200f}' |
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+    }).collect()
+}
+
+fn describe(entry: Option<&Entry>) -> String {
+    match entry {
+        Some(entry) => format!("{} ({} bytes)", display_safe(&entry.digest).chars().take(12).collect::<String>(), entry.size),
+        None => "missing".to_owned(),
+    }
+}
+
+/// Format a single changed path for direct terminal output, with no pager.
+pub fn format_diff(path: &str, old: Option<&Entry>, new: Option<&Entry>, owner: &str) -> String {
+    format!("{} [FAIL] old: {}; new: {}; rpm: {}", display_safe(path),
+        describe(old), describe(new), display_safe(owner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_terminal_and_bidi_controls() {
+        assert_eq!(display_safe("a\x1b[31m\u{202e}b\u{2066}c\n"), "a[31mbc");
+    }
+
+    #[test]
+    fn formats_changes_and_missing_files_safely() {
+        let old = Entry { digest: "a".repeat(64), size: 42 };
+        let new = Entry { digest: "b".repeat(64), size: 99 };
+        assert_eq!(format_diff("/boot/x\u{202e}", Some(&old), Some(&new), "pkg\x1b"),
+            "/boot/x [FAIL] old: aaaaaaaaaaaa (42 bytes); new: bbbbbbbbbbbb (99 bytes); rpm: pkg");
+        assert!(format_diff("/boot/x", Some(&old), None, "unknown").contains("new: missing"));
+    }
+}
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use nix::unistd::{Group, User};
+use zeroize::{Zeroize, Zeroizing};
+
+// Keep inventory, serialization and locking identical to boot-baseline.
+mod baseline {
+    include!("baseline.rs");
+
+    fn missing_listing(now: &Snapshot, mut owner: impl FnMut(&str) -> io::Result<String>) -> io::Result<Vec<String>> {
+        let mut lines = vec!["No boot baseline is recorded (upgrade from 0.3.x or an interrupted migration). These boot files will be recorded:".to_owned()];
+        for (path, entry) in &now.record.files {
+            lines.push(super::format_diff(path, None, Some(entry), &owner(path)?));
+        }
+        lines.push(format!("Default kernel: {}", super::display_safe(&now.record.default)));
+        lines.push(format!("GRUB saved entry: {}", super::display_safe(&now.saved)));
+        lines.push(format!("GRUB next entry: {}", super::display_safe(&now.next)));
+        Ok(lines)
+    }
+
+    pub fn review_and_accept(root: &Path, offline: bool) -> io::Result<()> {
+        let dir = at(root, "/var/lib/avalonos");
+        let runtime = at(root, "/run/avalonos");
+        private_dir(root, &dir)?; private_dir(root, &runtime)?;
+        let _guard = lock(&runtime)?;
+        let old = load(&dir)?;
+        let now = snapshot(root)?;
+        let paths = if let Some(old) = &old {
+            let paths = old.record.changed_paths(&now.record);
+            for path in &paths {
+                let owner = super::owner(path)?;
+                println!("{}", super::format_diff(path, old.record.files.get(path), now.record.files.get(path), &owner));
+            }
+            if old.record.default != now.record.default {
+                println!("Default kernel: {} -> {}", super::display_safe(&old.record.default), super::display_safe(&now.record.default));
+            }
+            if old.saved != now.saved {
+                println!("GRUB saved entry: {} -> {}", super::display_safe(&old.saved), super::display_safe(&now.saved));
+            }
+            paths
+        } else {
+            for line in missing_listing(&now, super::owner)? { println!("{line}"); }
+            now.record.files.keys().cloned().collect()
+        };
+        match open_read(&dir.join("boot-baseline.log"), 4 * 1024 * 1024) {
+            Ok(data) => if let Some(line) = String::from_utf8_lossy(&data).lines().last() {
+                println!("Last baseline event: {}", super::display_safe(line));
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        if offline {
+            if super::input("Type REBASELINE to accept: ", 64)? != "REBASELINE" { return Err(bad("acceptance cancelled")); }
+        } else {
+            if super::input("Accept the current boot files as the new baseline? [y/N] ", 16)? != "y" { return Err(bad("acceptance cancelled")); }
+            super::authenticate()?;
+        }
+        // Recheck the snapshot after authorization; never accept unseen changes.
+        let current = snapshot(root)?;
+        if encode(&current)? != encode(&now)? { return Err(bad("boot files changed during review; retry")); }
+        atomic_write(&dir, "boot-baseline.unreconciled", b"rebaseline in progress\n")?;
+        if let Some(old) = &old { atomic_write(&dir, "boot-baseline.prev", &encode(old)?)?; }
+        atomic_write(&dir, BASE, &encode(&current)?)?;
+        log(&dir, "rebaselined", &paths)?;
+        super::command_ok("/usr/bin/logger", &["-t", "avalonos-boot-baseline", "-p", "auth.notice", "boot baseline rebaselined"])?;
+        for marker in ["boot-baseline.alarm", "boot-baseline.unreconciled"] {
+            match fs::remove_file(dir.join(marker)) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
+        }
+        File::open(&dir)?.sync_all()?;
+        super::repair_migration_marker(root, || super::command("/usr/libexec/avalonos/dnf-config-scan", &[]).map(|result| result.0))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod recovery_listing_tests {
+        use super::*;
+        #[test]
+        fn missing_baseline_lists_every_snapshot_path() {
+            let d = tempfile::tempdir().expect("tempdir");
+            let boot = d.path().join("boot");
+            fs::create_dir_all(&boot).expect("boot");
+            fs::write(boot.join("vmlinuz-1"), b"kernel").expect("kernel");
+            fs::write(boot.join("initramfs-1.img"), b"initramfs").expect("initramfs");
+            let now = snapshot(d.path()).expect("snapshot");
+            let lines = missing_listing(&now, |_| Ok("test-owner".into())).expect("listing");
+            for path in now.record.files.keys() {
+                assert!(lines.iter().any(|line| line.starts_with(path) && line.contains("old: missing") && line.contains("test-owner")));
+            }
+            assert!(lines.iter().any(|line| line.starts_with("Default kernel:")));
+            assert!(lines.iter().any(|line| line.starts_with("GRUB saved entry:")));
+            assert!(lines.iter().any(|line| line.starts_with("GRUB next entry:")));
+        }
+    }
+}
+
+// Called only after the reviewed baseline has been accepted and durably written.
+fn repair_migration_marker(root: &Path, scan: impl FnOnce() -> io::Result<Option<i32>>) -> io::Result<()> {
+    let dir = root.join("var/lib/avalonos");
+    let marker = dir.join("hardening.ok");
+    let valid = match OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(&marker) {
+        Ok(file) => {
+            if !file.metadata()?.is_file() { return Err(bad("invalid hardening marker file")); }
+            let mut data = Vec::new();
+            file.take(257).read_to_end(&mut data)?;
+            boot_integrity::marker::valid(&data)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if valid { return Ok(()); }
+    let stamp = dir.join("integrity-migrate");
+    match fs::symlink_metadata(&stamp) {
+        Ok(meta) if meta.file_type().is_file() => (),
+        Ok(_) => return Err(bad("invalid integrity migration stamp")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    if !matches!(scan(), Ok(Some(0 | 1))) {
+        eprintln!("dnf config scan failed; marker not written (run dnf-config-scan --diagnose)");
+        return Err(bad("dnf config scan failed"));
+    }
+    boot_integrity::marker::write(root)?;
+    fs::remove_file(stamp)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn bad(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
+fn input(prompt: &str, limit: usize) -> io::Result<String> {
+    print!("{prompt}"); io::stdout().flush()?;
+    let mut line = String::new();
+    let count = io::stdin().lock().take((limit + 1) as u64).read_line(&mut line)?;
+    if count == 0 || count > limit || !line.ends_with('\n') { return Err(bad("invalid or oversized input")); }
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+mod runner {
+    include!("verify.rs");
+    pub fn execute(program: &str, args: &[&str]) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+        let out = SystemRunner.run(program, args)?;
+        Ok((out.code, out.stdout, out.stderr))
+    }
+}
+fn command(program: &str, args: &[&str]) -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    runner::execute(program, args)
+}
+fn command_ok(program: &str, args: &[&str]) -> io::Result<()> {
+    if command(program, args)?.0 == Some(0) { Ok(()) } else { Err(bad("command failed")) }
+}
+fn owner(path: &str) -> io::Result<String> {
+    let (code, stdout, _) = command("/usr/bin/rpm", &["-qf", "--", path])?;
+    if code != Some(0) { return Ok("unowned or missing".into()); }
+    Ok(display_safe(&String::from_utf8_lossy(&stdout)))
+}
+fn wheel_member(name: &str, primary: u32, wheel_gid: u32, members: &[String]) -> bool {
+    name == "root" || primary == wheel_gid || members.iter().any(|m| m == name)
+}
+fn authorized(name: &str) -> io::Result<bool> {
+    if name.is_empty() || name.len() > 256 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) { return Ok(false); }
+    let user = User::from_name(name).map_err(io::Error::other)?.ok_or_else(|| bad("unknown user"))?;
+    if name == "root" { return Ok(user.uid.is_root()); }
+    let wheel = Group::from_name("wheel").map_err(io::Error::other)?.ok_or_else(|| bad("wheel group missing"))?;
+    Ok(wheel_member(name, user.gid.as_raw(), wheel.gid.as_raw(), &wheel.mem))
+}
+struct PamConversation { name: String, password: Zeroizing<String> }
+impl pam::Converse for PamConversation {
+    fn prompt_echo(&mut self, _: &std::ffi::CStr) -> Result<std::ffi::CString, ()> { std::ffi::CString::new(self.name.as_bytes()).map_err(|_| ()) }
+    fn prompt_blind(&mut self, _: &std::ffi::CStr) -> Result<std::ffi::CString, ()> { std::ffi::CString::new(self.password.as_bytes()).map_err(|_| ()) }
+    fn info(&mut self, msg: &std::ffi::CStr) { println!("{}", display_safe(&msg.to_string_lossy())); }
+    fn error(&mut self, msg: &std::ffi::CStr) { eprintln!("{}", display_safe(&msg.to_string_lossy())); }
+    fn username(&self) -> &str { &self.name }
+}
+fn authenticate() -> io::Result<()> {
+    let name = input("Administrator user name: ", 256)?;
+    if !authorized(&name)? { return Err(bad("user is not root or a wheel member")); }
+    print!("Password: "); io::stdout().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let result = (|| -> io::Result<String> {
+        use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+        let mut password = Zeroizing::new(String::new());
+        loop {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Release { continue; }
+                match key.code {
+                    KeyCode::Enter => return Ok(std::mem::take(&mut *password)),
+                    KeyCode::Backspace => { password.pop(); },
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => { password.zeroize(); return Err(bad("cancelled")); },
+                    KeyCode::Char(c) if !c.is_control() && password.len() + c.len_utf8() <= 1024 => password.push(c),
+                    _ => (),
+                }
+            }
+        }
+    })();
+    let restore = crossterm::terminal::disable_raw_mode();
+    println!();
+    let mut password = result?;
+    if let Err(e) = restore { password.zeroize(); return Err(e); }
+    let result = (|| -> io::Result<()> {
+        let conversation = PamConversation { name: name.clone(), password: Zeroizing::new(std::mem::take(&mut password)) };
+        let mut auth = pam::Authenticator::with_handler("avalonos-rebaseline", conversation).map_err(|_| bad("PAM initialization failed"))?;
+        auth.authenticate().map_err(|_| bad("authentication or account check failed"))
+    })();
+    password.zeroize();
+    result
+}
+fn verify_packages() -> io::Result<()> {
+    let (code, stdout, stderr) = command("/usr/bin/rpm", &["-V", "avalonos-integrity", "avalonos-cis", "avalonos-scap-l2", "avalonos-hw", "avalonos-dnf-config", "avalonos"])?;
+    let text = std::str::from_utf8(&stdout).map_err(|_| bad("invalid RPM output"))?;
+    let mut config = false;
+    for line in text.lines() {
+        let b = line.as_bytes();
+        if b.len() < 12 || !b[..9].iter().all(|c| b".SM5DLUGTP?".contains(c)) || b[9] != b' ' {
+            return Err(bad("recovery files may have changed; reinstall the integrity packages from trusted media"));
+        }
+        let rest = line[10..].trim_start();
+        let Some(path) = rest.strip_prefix("c ").map(str::trim) else {
+            return Err(bad("recovery files may have changed; reinstall the integrity packages from trusted media"));
+        };
+        if path.is_empty() || path == "/etc/pam.d/avalonos-rebaseline" || path.contains("hardening-recovery") || path.contains("hardening-verify") || path.contains("boot-baseline") {
+            return Err(bad("recovery files may have changed; reinstall the integrity packages from trusted media"));
+        }
+        config = true;
+    }
+    if !stderr.is_empty() || !(code == Some(0) && !config || code == Some(1) && config) {
+        return Err(bad("RPM verification failed; reinstall the integrity packages from trusted media"));
+    }
+    Ok(())
+}
+fn reasons() -> io::Result<Vec<String>> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open("/run/avalonos/hardening.failed")?;
+    if !f.metadata()?.is_file() { return Err(bad("invalid failure report")); }
+    let mut data = Vec::new(); f.take(65537).read_to_end(&mut data)?;
+    if data.len() > 65536 { return Err(bad("failure report too large")); }
+    let text = std::str::from_utf8(&data).map_err(|_| bad("invalid failure report"))?;
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.is_empty() { return Err(bad("empty failure report")); }
+    Ok(lines)
+}
+fn verify_and_start() -> io::Result<()> {
+    command_ok("/usr/libexec/avalonos/hardening-verify", &[])?;
+    command_ok("/usr/bin/systemctl", &["start", "systemd-user-sessions.service", "greetd.service"])
+}
+pub fn run() -> io::Result<()> {
+    if !nix::unistd::Uid::effective().is_root() { return Err(bad("recovery must run as root")); }
+    let args: Vec<_> = std::env::args_os().collect();
+    let offline = args.len() == 2 && args[1] == "rebaseline";
+    if args.len() != 1 && !offline { return Err(bad("usage: hardening-recovery [rebaseline]")); }
+    verify_packages()?;
+    if offline { return baseline::review_and_accept(Path::new("/"), true); }
+    let reasons = reasons()?;
+    for reason in &reasons { println!("{}", display_safe(reason)); }
+    let boot = reasons.iter().any(|r| r.starts_with("boot baseline"));
+    let known = reasons.iter().all(|r| r.starts_with("boot baseline") || matches!(r.as_str(), "dnf config scan failed" | "dnf.conf required settings missing or invalid" | "sshd present or cannot be inspected" | "root password field empty or unreadable" | "hardening marker missing or invalid"));
+    if !known { return Err(bad("failure requires manual investigation")); }
+    if boot { baseline::review_and_accept(Path::new("/"), false)?; }
+    if reasons.iter().any(|r| !r.starts_with("boot baseline")) { command_ok("/usr/libexec/avalonos/cis-apply", &[])?; }
+    verify_and_start()
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+    #[test] fn wheel_and_primary_group() {
+        let members = vec!["alice".to_owned()];
+        assert!(wheel_member("root", 0, 10, &members));
+        assert!(wheel_member("alice", 100, 10, &members));
+        assert!(wheel_member("bob", 10, 10, &members));
+        assert!(!wheel_member("mallory", 100, 10, &members));
+        assert!(!wheel_member("ali", 100, 10, &members));
+    }
+}
+
+#[cfg(test)]
+mod migration_marker_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn symlink_stamp_is_refused() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let dir = d.path().join("var/lib/avalonos");
+        fs::create_dir_all(&dir).expect("state");
+        fs::write(dir.join("target"), b"").expect("target");
+        symlink("target", dir.join("integrity-migrate")).expect("symlink");
+        assert!(repair_migration_marker(d.path(), || panic!("must not scan")).is_err());
+        assert!(!dir.join("hardening.ok").exists());
+    }
+
+    #[test]
+    fn accepted_scan_writes_marker_and_removes_stamp() {
+        for code in [0, 1] {
+            let d = tempfile::tempdir().expect("tempdir");
+            let dir = d.path().join("var/lib/avalonos");
+            fs::create_dir_all(&dir).expect("state");
+            fs::write(dir.join("integrity-migrate"), b"").expect("stamp");
+            fs::write(dir.join("hardening.ok"), b"invalid").expect("invalid marker");
+            repair_migration_marker(d.path(), || Ok(Some(code))).expect("repair");
+            assert!(boot_integrity::marker::valid(&fs::read(dir.join("hardening.ok")).expect("marker")));
+            assert!(!dir.join("integrity-migrate").exists());
+        }
+    }
+
+    #[test]
+    fn failed_scan_does_not_write_marker() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let dir = d.path().join("var/lib/avalonos");
+        fs::create_dir_all(&dir).expect("state");
+        fs::write(dir.join("integrity-migrate"), b"").expect("stamp");
+        assert!(repair_migration_marker(d.path(), || Ok(Some(2))).is_err());
+        assert!(!dir.join("hardening.ok").exists());
+        assert!(dir.join("integrity-migrate").exists());
+    }
+}

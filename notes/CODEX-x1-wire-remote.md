@@ -1,0 +1,7 @@
+# Remote wiring notes
+
+Implemented remote-add for flatpakrepo and URL/key inputs, including preview SHA-256 verification, and the privileged Flathub re-add flow. Successful changes append history; Flathub re-add checks absence, verifies the Flatpak read-back, rolls back failures, and removes the first-boot tombstone. The library fallback accepts only read-only verbs and reports invalid-input for other verbs.
+
+CERT self-check: requests use strict schemas, bounded network reads and validated names; preview mismatches abort before mutation; fixed command paths and the existing runner avoid shell invocation; temporary keys are created exclusively with mode 0600 and no-follow, and removed on exit. Existing secure history and Flatpak helper routines are used where applicable. The Flathub-specific path duplicates read-back and rollback because the existing add_remote explicitly forbids the protected name and is outside the permitted edit scope.
+
+Verification: added fake-runner tests for both remote-add input forms and Flathub existing/changed/success/rollback paths. `git diff --check` passed. Cargo and rustc are unavailable on this machine, so the tests were not compiled or run. An executable-level unknown-verb test and a successful ordinary remote-add fake-runner test remain gaps: the library entry point reads process arguments directly, and the existing Flatpak add helper hardcodes the real root. Real Flatpak and polkit integration require a suitable system.

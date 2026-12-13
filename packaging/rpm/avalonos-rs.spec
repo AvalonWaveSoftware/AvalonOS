@@ -1,11 +1,11 @@
 # Fedora 44 rust/cargo 1.100.0; use the packaged registry, never a vendor tree.
 Name:           avalonos-rs
-Version:        0.3.2
-Release:        3%{?dist}
+Version:        0.4.0
+Release:        1%{?dist}
 Summary:        AvalonOS Rust desktop and first-boot programs
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
 License:        Apache-2.0 AND MIT AND (Apache-2.0 WITH LLVM-exception) AND BSL-1.0 AND Unicode-3.0 AND Unicode-DFS-2016 AND (MIT OR Unlicense) AND Zlib
-Source0:        avalonos-rs-0.3.2.tar.gz
+Source0:        avalonos-rs-0.4.0.tar.gz
 # The product and its Fedora build are currently targeted at x86_64.
 ExclusiveArch:  x86_64
 # Reproducible binaries (QA I-1): rustc puts the absolute build directory into
@@ -17,6 +17,15 @@ ExclusiveArch:  x86_64
 BuildRequires:  cargo-rpm-macros >= 28.5
 BuildRequires:  rust
 BuildRequires:  cargo
+BuildRequires:  rust-sha2-devel
+BuildRequires:  rust-hex-devel
+BuildRequires:  rust-unicode-normalization-devel
+BuildRequires:  rust-zbus_polkit-devel
+BuildRequires:  rust-pam-devel
+BuildRequires:  rust-ipnet-devel
+BuildRequires:  rust-zeroize-devel
+BuildRequires:  rust-const-oid-devel
+BuildRequires:  pam-devel
 BuildRequires:  gtk4-devel
 # %%check only: update-center tests run a fake dnf5daemon on a private session bus.
 BuildRequires:  dbus-daemon
@@ -44,7 +53,9 @@ cd rust
 
 %build
 cd rust
-%cargo_build
+# Use Cargo directly: the parameterized %%cargo_build macro does not accept
+# Cargo long options. Keep its common options and rpm profile for target/rpm.
+%{__cargo} build %{__cargo_common_opts} --profile rpm --workspace --bins
 %{cargo_license_summary}
 # The macro prints the absolute build directory of each workspace crate as
 # "( OR tmp OR dir OR crate)" (it turns the slashes into " OR "), so the file
@@ -58,7 +69,12 @@ if grep -q '( OR ' LICENSE.dependencies; then echo 'LICENSE.dependencies still c
 install -Dpm 0755 rust/target/rpm/avalonos-monitor-menu %{buildroot}%{_libexecdir}/avalonos/avalonos-monitor-menu
 install -Dpm 0755 rust/target/rpm/avalonos-net-menu %{buildroot}%{_libexecdir}/avalonos/avalonos-net-menu
 install -Dpm 0755 rust/target/rpm/avalonos-make-user %{buildroot}%{_bindir}/avalonos-make-user
-install -Dpm 0755 rust/target/rpm/avalonos-update-center %{buildroot}%{_bindir}/avalonos-update-center
+install -Dpm 0755 rust/target/rpm/avalonos-software-center %{buildroot}%{_bindir}/avalonos-software-center
+ln -s avalonos-software-center %{buildroot}%{_bindir}/avalonos-update-center
+for bin in sc-apps sc-docs sc-update-all sc-source sc-core-source dnf-config-scan \
+    boot-baseline hardening-verify hardening-recovery avalonos-polkit-agent avalonos-polkit-prompt; do
+    install -Dpm 0755 "rust/target/rpm/$bin" "%{buildroot}%{_libexecdir}/avalonos/$bin"
+done
 
 %check
 cd rust
@@ -70,9 +86,24 @@ cd rust
 %{_libexecdir}/avalonos/avalonos-monitor-menu
 %{_libexecdir}/avalonos/avalonos-net-menu
 %{_bindir}/avalonos-make-user
+%{_bindir}/avalonos-software-center
 %{_bindir}/avalonos-update-center
+%{_libexecdir}/avalonos/sc-apps
+%{_libexecdir}/avalonos/sc-docs
+%{_libexecdir}/avalonos/sc-update-all
+%{_libexecdir}/avalonos/sc-source
+%{_libexecdir}/avalonos/sc-core-source
+%{_libexecdir}/avalonos/dnf-config-scan
+%{_libexecdir}/avalonos/boot-baseline
+%{_libexecdir}/avalonos/hardening-verify
+%{_libexecdir}/avalonos/hardening-recovery
+%{_libexecdir}/avalonos/avalonos-polkit-agent
+%{_libexecdir}/avalonos/avalonos-polkit-prompt
 
 %changelog
+* Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
+- Package the Software Center, helpers, integrity tools and polkit agent.
+
 * Sun Dec 06 2026 AvalonOS <avalonos@localhost> - 0.3.2-3
 - net-menu Email Alerts page: certificate-check choice (public CA, pinned SHA-256 fingerprint, custom CA file) with input validation, explains the relay requirement, the TLS policy refusal and certificate failures, empties the password entry after Test or Clear and when the page is left, port validation matches the helper.
 

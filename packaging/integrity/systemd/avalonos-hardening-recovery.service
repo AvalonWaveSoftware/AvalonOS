@@ -1,0 +1,14 @@
+[Unit]
+Description=AvalonOS hardening recovery
+Conflicts=getty@tty1.service plymouth-quit-wait.service
+ConditionPathExists=!/run/avalonos/hardening.verified
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TimeoutStartSec=infinity
+ExecStart=/usr/libexec/avalonos/hardening-recovery

@@ -1,0 +1,18 @@
+[Unit]
+Description=AvalonOS one-time 0.3.x upgrade integrity migration
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service avalonos-audit-refresh.service
+Before=avalonos-hardening-verify.service systemd-user-sessions.service getty.target greetd.service display-manager.service
+ConditionPathExists=/var/lib/avalonos/integrity-migrate
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+ExecStart=/usr/libexec/avalonos/hardening-verify --scan-gate
+ExecStart=/usr/libexec/avalonos/boot-baseline init
+ExecStart=/usr/libexec/avalonos/hardening-verify --write-marker
+ExecStart=/usr/bin/rm -f /var/lib/avalonos/integrity-migrate
+
+[Install]
+WantedBy=sysinit.target

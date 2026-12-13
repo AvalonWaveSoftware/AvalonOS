@@ -107,22 +107,21 @@ class Tests(unittest.TestCase):
             subprocess.run([sys.executable, '-c',
                             'import os, signal; os.kill(os.getpid(), signal.SIGINT)'], check=True)
         try:
-            with patch.object(mu.os, 'geteuid', return_value=0), patch.object(mu, 'already_done', return_value=False), patch.object(mu.curses, 'wrapper', side_effect=lambda fn: (child() or 0)), patch.object(mu, 'upgrade_and_reboot', side_effect=child):
+            with patch.object(mu.os, 'geteuid', return_value=0), patch.object(mu, 'ensure_root_not_empty'), patch.object(mu, 'already_done', return_value=False), patch.object(mu.curses, 'wrapper', side_effect=lambda fn: (child() or 0)):
                 self.assertEqual(mu.main(), 0)
         finally:
             for sig, handler in saved.items():
                 signal.signal(sig, handler)
 
-    def test_committed_wrapper_and_upgrade_interruptions(self):
+    def test_committed_wrapper_interruption(self):
         with tempfile.TemporaryDirectory() as tmp:
             flag = Path(tmp) / 'ready'
             def wrapper(fn):
                 flag.touch()
                 raise KeyboardInterrupt
-            with patch.object(mu, 'FLAG', str(flag)), patch.object(mu.os, 'geteuid', return_value=0), patch.object(mu, 'already_done', return_value=False), patch.object(mu.signal, 'signal'), patch.object(mu.curses, 'wrapper', side_effect=wrapper) as ui, patch.object(mu, 'upgrade_and_reboot', side_effect=[KeyboardInterrupt, EOFError, None]) as upgrade:
+            with patch.object(mu, 'FLAG', str(flag)), patch.object(mu.os, 'geteuid', return_value=0), patch.object(mu, 'ensure_root_not_empty'), patch.object(mu, 'already_done', return_value=False), patch.object(mu.signal, 'signal'), patch.object(mu.curses, 'wrapper', side_effect=wrapper) as ui:
                 self.assertEqual(mu.main(), 0)
                 self.assertEqual(ui.call_count, 1)
-                self.assertEqual(upgrade.call_count, 3)
 
 class DocsVaultTests(unittest.TestCase):
     """First-boot copy of /usr/share/avalonos/docs → ~/AvalonOS-Docs."""

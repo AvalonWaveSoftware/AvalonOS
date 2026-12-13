@@ -40,9 +40,11 @@ rm -rf "$TOP" "$REPO"; mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS} "$REPO" 
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/avalonos-$VER"
 (cd "$ROOT" && cp -a --parents LICENSE README.md INDEX.md How-to-Install.md docs overlay autotyper \
-    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/80-avalonos.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
-    "keys/$AV_KEY_NAME" ${TESTSRC[@]+"${TESTSRC[@]}"} \
+    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/50-avalonos-optimize.conf packaging/sc-helper packaging/integrity packaging/polkit-agent packaging/dnf-config-scan packaging/rpm/80-avalonos.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
+    ${TESTSRC[@]+"${TESTSRC[@]}"} \
     "$stage/avalonos-$VER/")
+mkdir -p "$stage/avalonos-$VER/keys"
+install -m 0644 "$AV_KEY_FILE" "$stage/avalonos-$VER/keys/$AV_KEY_NAME"
 find "$stage" -name __pycache__ -prune -exec rm -rf {} +
 tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner \
     --no-selinux --no-xattrs --no-acls --format=gnu -cf - "avalonos-$VER" \
@@ -52,21 +54,21 @@ tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 
 # Pin rust/cargo 1.100.0; install the generated SRPM's dependencies first
 # using scripts/rust-builddeps.sh. Run rpmbuild in a network-disabled build root.
 [ -f "$ROOT/rust/Cargo.lock" ] || { echo "build-rpms: Rust Cargo.lock missing" >&2; exit 1; }
-# Layout: avalonos-rs-0.3.2/rust/ (workspace) plus the read-only files its tests
+# Layout: avalonos-rs-0.4.0/rust/ (workspace) plus the read-only files its tests
 # read via ../../ (fixtures, niri config, palette env/css, waybar style.css, Update Center
 # launcher, polkit rules, dnf drop-in, avalonos.spec).
-mkdir -p "$stage/avalonos-rs-0.3.2/rust"
-cp -a "$ROOT/rust/." "$stage/avalonos-rs-0.3.2/rust/"
-rm -rf "$stage/avalonos-rs-0.3.2/rust/target"
+mkdir -p "$stage/avalonos-rs-0.4.0/rust"
+cp -a "$ROOT/rust/." "$stage/avalonos-rs-0.4.0/rust/"
+rm -rf "$stage/avalonos-rs-0.4.0/rust/target"
 (cd "$ROOT" && tar -cf - testing/offline/fixtures/rust-parity overlay/etc/niri/config.kdl \
     overlay/usr/share/AvalonOS/palette.env overlay/usr/share/AvalonOS/palette.css \
     overlay/etc/xdg/avalonos/waybar/style.css overlay/usr/bin/avalonos-update-center-launch \
     overlay/usr/share/polkit-1/rules.d \
     overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec) \
-    | tar -C "$stage/avalonos-rs-0.3.2" -xf -
+    | tar -C "$stage/avalonos-rs-0.4.0" -xf -
 tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner \
-    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.3.2 \
-    | gzip -n -9 > "$TOP/SOURCES/avalonos-rs-0.3.2.tar.gz"
+    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.4.0 \
+    | gzip -n -9 > "$TOP/SOURCES/avalonos-rs-0.4.0.tar.gz"
 
 # ---- pinned upstream sources (parsers, language servers) ---------------------
 # Each spec's sources are fetched once into the cache and must match the

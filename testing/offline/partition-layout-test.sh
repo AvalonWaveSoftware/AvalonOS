@@ -53,12 +53,12 @@ if fw=='uefi':
   assert rows[0][1:]==[v,r,*sizes,home], f'EXPECTED TABLE mismatch: {rows[0][1:]} vs {[v,r,*sizes,home]}'
 lines=open(path).read().splitlines()
 boot='part /boot/efi --fstype=efi --size=600 --ondisk=vda' if fw=='uefi' else 'part biosboot --fstype=biosboot --size=1 --ondisk=vda'
-assert lines[:4]==[boot,'part /boot --fstype=ext4 --size=2048 --ondisk=vda','part pv.01 --fstype=lvmpv --size=1 --grow --ondisk=vda','volgroup avalonos --pesize=4096 pv.01'], lines[:4]
+assert lines[:4]==[boot,'part /boot --fstype=ext4 --size=2048 --ondisk=vda --fsoptions="noatime,commit=30"','part pv.01 --fstype=lvmpv --size=1 --grow --ondisk=vda','volgroup avalonos --pesize=4096 pv.01'], lines[:4]
 assert len(lines)==10, f'expected 10 lines, got {len(lines)}'
 for line,(name,mount,mi,p,ma,opts),size in zip(lines[4:],spec+[('home','/home',5120,0,home,'nodev,nosuid')],sizes+[home]):
  tokens=shlex.split(line); expected=['logvol',mount,'--vgname=avalonos',f'--name={name}','--fstype=ext4',f'--size={mi}','--grow']
  if name!='home' or r>0: expected.append(f'--maxsize={size}')
- if opts: expected.append(f'--fsoptions={opts}')
+ expected.append('--fsoptions=' + (opts + ',' if opts else '') + 'noatime,commit=30')
  if name=='var_log_audit': expected.append('--mkfsoptions=-m 0')
  assert tokens==expected, f'{name}: got {tokens}, expected {expected}'
  assert size>=mi and size<=ma and size%4==0

@@ -1,0 +1,10 @@
+[Unit]
+Description=AvalonOS last-resort PolicyKit agent
+After=avalonos-polkit-agent.service
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+# Registrar must implement --can-fallback: exit 0 if its lock is free, 1 otherwise.
+ExecCondition=/usr/libexec/avalonos/avalonos-polkit-agent --can-fallback
+ExecStart=/usr/bin/lxpolkit

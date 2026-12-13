@@ -65,7 +65,7 @@ installer_disks() {  # parent disks of the installer medium / mounted sources
                    $(findmnt -rno SOURCE /run/install/repo 2>/dev/null) \
                    $(findmnt -rno SOURCE /run/install/sources 2>/dev/null) \
                    $(findmnt -rno SOURCE /run/install/ks 2>/dev/null); do
-            case "$dev" in /dev/*) ;; *) continue;; esac
+            case "$dev" in (/dev/*) ;; (*) continue;; esac
             src="$(av_lsblk_parent "$dev")" || exit 1
             printf '%s\n' "$src"
         done

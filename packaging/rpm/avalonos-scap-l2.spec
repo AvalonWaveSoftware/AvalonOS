@@ -41,7 +41,7 @@ install -Dpm 0644 %{SOURCE1} %{buildroot}%{_datadir}/xml/scap/ssg/avalonos-works
 
 %files
 %license LICENSE LICENSE.upstream-BSD-3-Clause
-%doc NOTICE
+%license NOTICE
 %{_datadir}/xml/scap/ssg/ssg-avalonos-ds.xml
 %{_datadir}/xml/scap/ssg/avalonos-workstation-l2-tailoring.xml
 

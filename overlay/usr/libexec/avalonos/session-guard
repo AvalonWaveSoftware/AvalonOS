@@ -10,8 +10,8 @@ if [[ ! ${XDG_SESSION_ID:-} =~ ^[A-Za-z0-9_.-]{1,64}$ || $XDG_SESSION_ID == -* ]
     exit 0
 fi
 interval=${AVALONOS_SESSION_GUARD_INTERVAL-2}
-if [[ $interval =~ ^0*([1-9]|[1-5][0-9]|60)$ ]]; then
-    interval=${BASH_REMATCH[1]}
+if [[ "$interval" =~ ^[0-9]{1,4}$ ]] && (( 10#$interval >= 1 && 10#$interval <= 3600 )); then
+    interval=$((10#$interval))
 else
     echo 'AvalonOS session guard: invalid interval; using 2 seconds.' >&2
     interval=2
@@ -19,7 +19,7 @@ fi
 misses=0
 first=1
 while :; do
-    if state=$(timeout 5 loginctl show-session -p State --value -- "$XDG_SESSION_ID" 2>/dev/null); then
+    if state=$(/usr/bin/timeout 10 loginctl show-session -p State --value -- "$XDG_SESSION_ID" 2>/dev/null); then
         misses=0
         case $state in
             active|online) ;;
@@ -34,9 +34,15 @@ while :; do
     first=0
     if [[ $state == ended ]] || (( misses >= 2 )); then
         echo "AvalonOS session guard: session $XDG_SESSION_ID ended ($state); stopping niri." >&2
-        timeout 10 systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target || true
-        timeout 10 systemctl --user stop niri.service || true
+        /usr/bin/timeout 10 systemctl --user start --job-mode=replace-irreversibly -- niri-shutdown.target || true
+        /usr/bin/timeout 10 systemctl --user stop -- niri.service || true
         exit 0
     fi
-    sleep "$interval"
+    remaining=$interval
+    while (( remaining > 0 )); do
+        chunk=$remaining
+        (( chunk <= 9 )) || chunk=9
+        /usr/bin/timeout 10 sleep -- "$chunk" || true
+        remaining=$((remaining - chunk))
+    done
 done

@@ -106,7 +106,7 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 On the first boot a text screen on tty1 asks for a **username and password**
 for the daily account, then a root password and a GRUB password (no default
 account exists; admin via `sudo` still works). See [[First-boot]] for what
-happens if a prompt is skipped or fails. After setup, AvalonOS waits up to 90 seconds for the network and runs `dnf upgrade` once. The upgrade needs a network and may fail without one; setup then reboots and tuigreet shows the login screen. This is the only automatic update. Afterwards, use the Update Center. See [[Updates]].
+happens if a prompt is skipped or fails. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; use the Update Center to retry. See [[Updates]].
 
 The installer image includes the Fedora `flatpak` package only. When a
 network route is up, first boot adds Flathub and installs Obsidian
@@ -182,3 +182,22 @@ Changes are temporary until saved. Do not also enable Fedora's
   or QXL, no render node) still cannot start the niri desktop; use a
   virtio GPU (2D or 3D), as in the previous item. Live confirmation of
   the virtio-gpu 2D / `avalonos.gpu=sw` path is pending QA re-test.
+
+
+New ext4 filesystems use `noatime,commit=30`, alongside the CIS mount options. After a crash or power loss, up to about 30 seconds of recent writes, including audit and log records, may be lost. Applications can use `fsync` for durability. Administrators who need stronger audit durability can set `flush = sync` or `flush = data` in `/etc/audit/auditd.conf`.
+
+After manually running `dracut`, `grub2-mkconfig`, `grubby`, or `akmods-run`,
+run the following before rebooting:
+
+```sh
+sudo /usr/libexec/avalonos/hardening-recovery rebaseline
+```
+
+The command requires effective root privileges, verifies the RPM packages and
+requires an existing baseline. Review the displayed differences and type
+`REBASELINE` only if you trust the current files. This command-line path does
+not invoke PAM; sudo may require authentication. Rebaselining re-trusts current
+boot files; it does not restore a known-good image. The interactive recovery
+unit instead asks for a root or wheel account and password through PAM after
+review. For offline rescue, see the boot integrity recovery guide; its ISO
+rescue chroot route is untested end to end and QA must test it once.

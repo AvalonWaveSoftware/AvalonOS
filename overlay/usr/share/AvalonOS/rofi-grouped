@@ -288,15 +288,18 @@ def request_pane(pane: str, mode: str) -> bool:
     if not path:
         return False
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         return False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             return False
-        os.write(fd, f"{pane}\t{LABELS.get(mode, 'All')}\n".encode())
-        return True
+        os.ftruncate(fd, 0)
+        data = f"{pane}\t{LABELS.get(mode, 'All')}\n".encode()
+        return os.write(fd, data) == len(data)
+    except OSError:
+        return False
     finally:
         os.close(fd)
 
@@ -310,8 +313,16 @@ def main() -> None:
     shown = apps_for_mode(apps, mode)
     retv = os.environ.get("ROFI_RETV", "0")
     info = os.environ.get("ROFI_INFO", "")
-    trace = os.environ.get("AVALONOS_LAUNCHER_TRACE", "")
-    if trace and retv != "0":
+    trace = os.environ.get("AVALONOS_LAUNCHER_TRACE", "") if os.environ.get("AVALONOS_TEST_HOOKS") == "1" else ""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    try:
+        trace_allowed = bool(trace and runtime and os.path.isabs(trace) and os.path.isabs(runtime)
+                             and os.path.commonpath((os.path.realpath(trace), os.path.realpath(runtime)))
+                             == os.path.realpath(runtime)
+                             and os.path.realpath(trace) != os.path.realpath(runtime))
+    except ValueError:
+        trace_allowed = False
+    if trace_allowed and retv != "0":
         # Test aid (launcher gate): the event and category only, never the
         # typed text or the selected row.
         try:

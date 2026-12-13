@@ -88,3 +88,13 @@ addFilter(r"avalonos-rs\.x86_64: E: explicit-lib-dependency libglvnd-gles\(x86-6
 # it, ADR 0022). The meta-package Obsoletes it so upgrades drop it; nothing
 # should Provide the old name, so rpmlint's rename heuristic does not apply.
 addFilter(r"avalonos\.noarch: W: obsolete-not-provided avalonos-firefox")
+
+# RPM verification and reinstall must restore this managed configuration.
+addFilter(r"non-conffile-in-etc /etc/dnf/libdnf5\.conf\.d/50-avalonos-optimize\.conf$")
+
+# The dnf5 actions plugin is a package dependency, not a shared-library soname.
+addFilter(r"avalonos-integrity\.noarch: E: explicit-lib-dependency libdnf5-plugin-actions$")
+
+# Updates must restore the hardened integrity hook and PAM stack; rpm -V and
+# hardening-verify detect local changes to these intentionally replaced configs.
+addFilter(r"avalonos-integrity\.noarch: W: conffile-without-noreplace-flag (/etc/dnf/libdnf5-plugins/actions\.d/avalonos-boot-baseline\.actions|/etc/pam\.d/avalonos-rebaseline)$")

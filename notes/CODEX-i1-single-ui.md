@@ -1,0 +1,7 @@
+# i1-single-ui
+
+- The main binary now imports `software_center::ui` instead of compiling a second UI module. Removed the binary-root backend imports that existed only for that duplicate. The library's backend, catalog, inventory, and other root modules remain necessary to its UI and other consumers.
+- Exposed `worker::info_body`, the fake worker constructors, and the hidden recording support used by binary unit tests. Cargo builds the library without `cfg(test)` for those tests, so their existing test helpers must be present in that library build. Existing UI types, fields, methods, loader, theme, and drawing entry points already had the needed visibility.
+- Added a binary regression test assigning library catalog, category, installed, and source models to the corresponding UI views. Reviewed UI uses in the binary, uc-parity, and integration tests.
+- CERT self-check: the change adds no external input, processes, filesystem operations, arithmetic, or unsafe code. Recording support now handles poisoned mutexes without `unwrap` when available in a non-test library build; its shared trace remains mutex-protected. Existing application error handling and behavior are unchanged.
+- Validation: `git diff --check` passed. Cargo and rustc are unavailable on this machine, so `cargo test -p software-center` (including library, both binaries, and integration tests) could not be run and remains required on a configured Rust host.

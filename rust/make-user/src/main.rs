@@ -376,23 +376,7 @@ fn main() {
             std::process::exit(1);
         }
         let _ = io::stdout().flush();
-        let mut upgrade_safety = RootSafety { armed: true };
-        operations::upgrade_and_reboot();
-        let safe = upgrade_safety.verify();
-        drop(upgrade_safety);
-        let expected = root_should_lock.unwrap_or(true);
-        if !safe || !operations::root_matches(expected) {
-            if expected {
-                let _ = operations::lock_root();
-            } else {
-                let _ = operations::ensure_root_safe();
-            }
-            // This invocation created the marker; do not leave it behind if
-            // post-setup commands changed the verified root state.
-            let _ = std::fs::remove_file(operations::flag());
-            eprintln!("avalonos-make-user: root password state changed during setup");
-            std::process::exit(1);
-        }
+
     }
     std::process::exit(rc);
 }

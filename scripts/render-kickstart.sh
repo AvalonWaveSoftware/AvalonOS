@@ -36,8 +36,8 @@ BOOTARGS='rhgb quiet audit=1 audit_backlog_limit=8192'
 AV_PACKAGES="$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/kickstart/packages.inc")"
 # Explicit CIS LVM layout generator (replaces autopart), inlined into both %pre
 # scripts: shebang, "set" line and the CLI test block are dropped.
-AV_LAYOUT="$(sed -e '1{/^#!/d}' -e '/^set -uo pipefail$/d' -e '/^# AV-CLI-BEGIN/,/^# AV-CLI-END/d' "$ROOT/kickstart/avalonos-storage-layout.sh")"
-AV_LSBLK="$(sed -e '1{/^#!/d}' "$ROOT/kickstart/avalonos-lsblk.sh")"
+AV_LAYOUT="$(sed -e '1d' -e '/^set -uo pipefail$/d' -e '/^# AV-CLI-BEGIN/,/^# AV-CLI-END/d' "$ROOT/kickstart/avalonos-storage-layout.sh")"
+AV_LSBLK="$(sed -e '1d' "$ROOT/kickstart/avalonos-lsblk.sh")"
 grep -q '^avalonos_layout()' <<<"$AV_LAYOUT" && ! grep -q 'BASH_SOURCE' <<<"$AV_LAYOUT" \
     || { echo "render-kickstart: storage layout generator missing or CLI block not stripped" >&2; exit 1; }
 grep -q '^av_lsblk_eligible()' <<<"$AV_LSBLK" \
@@ -47,7 +47,7 @@ if [ "$mode" = interactive ]; then
     AV_PRE="$(printf '%s\n' '%pre --interpreter=/usr/bin/bash --erroronfail --log=/tmp/avalonos-diskpick.log'
               printf '%s\n' "$AV_LAYOUT"
               printf '%s\n' "$AV_LSBLK"
-              sed '1{/^#!/d}' "$ROOT/kickstart/avalonos-diskpick.sh"
+              sed '1d' "$ROOT/kickstart/avalonos-diskpick.sh"
               printf '%s\n' '%end')"
 else
     AV_STORAGE="$(printf '%s\n' \
@@ -59,7 +59,7 @@ else
     AV_PRE="$(printf '%s\n' '%pre --interpreter=/usr/bin/bash --erroronfail --log=/tmp/avalonos-erase-all.log'
               printf '%s\n' "$AV_LAYOUT"
               printf '%s\n' "$AV_LSBLK"
-              sed '1{/^#!/d}' "$ROOT/kickstart/avalonos-erase-all-pre.sh"
+              sed '1d' "$ROOT/kickstart/avalonos-erase-all-pre.sh"
               printf '%s\n' '%end')"
 fi
 # %post signature verifier, written to /root by the main %post (P-M1).
@@ -75,7 +75,7 @@ AV_INSTGUARD="$(printf '%s\n' '%pre --interpreter=/usr/bin/bash --erroronfail --
                 printf '%s\n' "cat > /tmp/avalonos-updates.sha256 <<'AVALONOS_MANIFEST_EOF'"
                 printf '%s\n' "$MANIFEST"
                 printf '%s\n' 'AVALONOS_MANIFEST_EOF'
-                sed '1{/^#!/d}' "$ROOT/kickstart/avalonos-instguard.sh"
+                sed '1d' "$ROOT/kickstart/avalonos-instguard.sh"
                 printf '%s\n' '%end')"
 if [ "$TEST_BUILD" = 1 ]; then
     AV_TESTSEED="$(cat <<'AV_TS_EOF'

@@ -22,6 +22,23 @@ case "${AVALONOS_TEST_BUILD:-0}" in
     *) echo "AVALONOS_TEST_BUILD must be 0 or 1" >&2; exit 2 ;;
 esac
 AV_KEY_FILE="$ROOT/keys/$AV_KEY_NAME"
+if [[ ${AVALONOS_TEST_KEY_FILE+x} ]]; then
+    [[ ${AVALONOS_TEST_BUILD:-0} == 1 ]] || { echo "avalonos-keys: test key requires AVALONOS_TEST_BUILD=1" >&2; exit 2; }
+    av_root=$(realpath -e -- "$ROOT") || { echo "avalonos-keys: invalid repo root" >&2; exit 2; }
+    AV_KEY_FILE=$(realpath -e -- "$AVALONOS_TEST_KEY_FILE") || { echo "avalonos-keys: invalid test key path" >&2; exit 2; }
+    case "$AV_KEY_FILE" in "$av_root"|"$av_root"/*) echo "avalonos-keys: test key must be outside the repo" >&2; exit 2;; esac
+    [[ -f $AV_KEY_FILE ]] || { echo "avalonos-keys: test key must be a regular file" >&2; exit 2; }
+    grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----$' "$AV_KEY_FILE" && ! grep -q '^-----BEGIN PGP PRIVATE KEY BLOCK-----$' "$AV_KEY_FILE" || { echo "avalonos-keys: expected an armored public key" >&2; exit 2; }
+    av_gpg_home=$(mktemp -d) || { echo "avalonos-keys: cannot create temporary key home" >&2; exit 2; }
+    if ! av_key_info=$(gpg --batch --homedir "$av_gpg_home" --show-keys --with-colons "$AV_KEY_FILE" 2>/dev/null); then
+        rm -rf -- "$av_gpg_home"; echo "avalonos-keys: cannot read test key" >&2; exit 2
+    fi
+    rm -rf -- "$av_gpg_home"
+    av_fpr=$(printf '%s\n' "$av_key_info" | awk -F: '$1=="pub" {n++; primary=1; next} $1=="sub" {primary=0} $1=="fpr" && primary {print tolower($10); primary=0} END {if (n != 1) exit 1}') || { echo "avalonos-keys: expected exactly one primary key" >&2; exit 2; }
+    [[ $av_fpr =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ && $av_fpr != "$AV_PROD_PIN" ]] || { echo "avalonos-keys: invalid or production fingerprint" >&2; exit 2; }
+    printf '%s\n' "$av_key_info" | awk -F: '$1=="uid" && index($10,"TEST-ONLY") {found=1} END {exit !found}' || { echo "avalonos-keys: test key needs a TEST-ONLY uid" >&2; exit 2; }
+    AV_KEY_PIN=$av_fpr AV_TEST_PIN=$av_fpr
+fi
 # Short key IDs as rpm prints them in signature headers ("Key ID ...").
 AV_KEY_ID="${AV_KEY_PIN: -16}"
 AV_OTHER_ID="${AV_OTHER_PIN: -16}"

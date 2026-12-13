@@ -351,6 +351,10 @@ Everything else is the unmodified upstream file.
 
 ## Test builds (QA only)
 
+When two Podman containers bind-mount the same directory, do not use `:Z` on
+both: their SELinux relabels can race. Use `--security-opt label=disable` or
+`:z`, as `install-upgrade-gate.sh` does.
+
 Decision 2026-11-14 11:31 CT: "Strip the test-seed from release ISOs, keep it
 for test builds only". A **release** ISO (the default, and every CI release
 job: `AVALONOS_TEST_BUILD: "0"`) has no seed code, unit or kickstart line:
@@ -359,6 +363,14 @@ job: `AVALONOS_TEST_BUILD: "0"`) has no seed code, unit or kickstart line:
 release ISO with any seed artifact (the RPM, seed strings in the kickstarts,
 GRUB configs or `updates.img`, or seed code in any RPM payload; only docs and
 `tailwhip` may mention it).
+
+For a VM proof only, generate a throwaway key outside the repo with a UID
+containing `TEST-ONLY`. Set `AVALONOS_TEST_BUILD=1` and
+`AVALONOS_TEST_KEY_FILE` to its armored public key path for every build and
+verification command. For signing, also set `AVALONOS_TEST_GNUPGHOME` to the
+external mode 0700 key home and `AVALONOS_TEST_PASSFILE` to its external mode
+0600 passphrase file. Never commit the key; never use it for anything shipped.
+The resulting installed public key retains the name `RPM-GPG-KEY-avalonos-test`.
 
 Build a QA test ISO:
 

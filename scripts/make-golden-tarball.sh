@@ -17,21 +17,21 @@ die() { echo "make-golden-tarball: $*" >&2; exit 1; }
 listed="$(mktemp)"; actual="$(mktemp)"; STAGE="$(mktemp -d)"
 trap 'rm -rf "$listed" "$actual" "$STAGE"' EXIT
 grep -v '^#' "$MANIFEST" | cut -f4 | sort > "$listed"
-(cd "$SRC" && find . -mindepth 0 \( -type f -o -type d \) | sort) > "$actual"
+(cd "$SRC" && find . -mindepth 0 \( -type f -o -type d -o -type l \) | sort) > "$actual"
 if ! diff -q "$listed" "$actual" >/dev/null; then
     diff "$listed" "$actual" | sed -n 's/^</  only in manifest:/p; s/^>/  only in overlay\/:/p' >&2
     die "overlay/ and packaging/overlay.manifest disagree; run scripts/update-overlay-manifest.sh"
 fi
-if (cd "$SRC" && find . ! -type f ! -type d | grep -q .); then
-    die "overlay/ contains symlinks or special files; the golden tarball only carries files and directories"
+if (cd "$SRC" && find . ! -type f ! -type d ! -type l | grep -q .); then
+    die "overlay/ contains unsupported special files"
 fi
 
 # Stage a copy with the manifest's modes and mtimes.
-cp -r --preserve=mode "$SRC/." "$STAGE/"
+cp -a "$SRC/." "$STAGE/"
 dirs=()
 while IFS=$'\t' read -r type mode mtime path; do
     case "$type" in '#'*|'') continue;; esac
-    chmod "$mode" "$STAGE/$path"
+    if [ "$type" != l ]; then chmod "$mode" "$STAGE/$path"; fi
     if [ "$type" = d ]; then dirs+=("$mtime $path"); else touch -h -d "@$mtime" "$STAGE/$path"; fi
 done < "$MANIFEST"
 for ((i=${#dirs[@]}-1; i>=0; i--)); do

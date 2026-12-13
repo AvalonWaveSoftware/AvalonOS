@@ -4,36 +4,21 @@ set -e
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-niri}"
 export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
 
-uid="$(id -u)"
+uid="$(/usr/bin/timeout 10 id -u)"
 if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
     export XDG_RUNTIME_DIR="/run/user/${uid}"
 fi
 if [ ! -d "$XDG_RUNTIME_DIR" ]; then
-    install -d -m 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    /usr/bin/timeout 10 install -d -m 700 -- "$XDG_RUNTIME_DIR" 2>/dev/null || true
 fi
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
     export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
 fi
 
 # Migrate unmodified historical rofi defaults before starting niri.
-if command -v timeout >/dev/null 2>&1; then
-    timeout 5 /usr/libexec/avalonos/rofi-config-migrate || true
-else
-    /usr/libexec/avalonos/rofi-config-migrate || true
-fi
+/usr/bin/timeout 10 /usr/libexec/avalonos/rofi-config-migrate || true
 
-# greetd already opened a PAM session and set XDG_VTNR/SEAT. A login-shell
-# re-exec can drop those and leave niri importing the wrong DRM node.
-if [ -z "${XDG_VTNR:-}" ]; then
-    if [ -n "$SHELL" ] && grep -qx "$SHELL" /etc/shells \
-        && ! echo "$SHELL" | grep -Eq 'false|nologin'; then
-        if [ "${1:-}" != "-l" ]; then
-            exec "$SHELL" -l -c 'exec "$0" -l "$@"' "$0" "$@"
-        fi
-        shift
-    fi
-fi
-
+# greetd supplies the PAM session and desktop environment.
 if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
     export XDG_RUNTIME_DIR="/run/user/${uid}"
 fi
@@ -41,22 +26,23 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; th
     export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
 fi
 
-if ! systemctl --user show-environment >/dev/null 2>&1; then
+if ! /usr/bin/timeout 10 systemctl --user show-environment >/dev/null 2>&1; then
     echo "AvalonOS: no systemd --user bus (XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR)." >&2
     echo "Log in from the greeter on VT1 (Ctrl+Alt+F1), not from a raw TTY/SSH shell." >&2
     exit 1
 fi
 
-if systemctl --user -q is-active niri.service; then
+if /usr/bin/timeout 10 systemctl --user -q is-active -- niri.service; then
     echo 'A niri session is already running.' >&2
     exit 1
 fi
 
-systemctl --user reset-failed >/dev/null 2>&1 || true
-if ! systemctl --user unset-environment XDG_SESSION_ID >/dev/null 2>&1; then
-    echo 'AvalonOS: could not clear previous session ID; guard may use a stale ID.' >&2
+/usr/bin/timeout 10 systemctl --user reset-failed >/dev/null 2>&1 || true
+if ! /usr/bin/timeout 10 systemctl --user unset-environment -- XDG_SESSION_ID >/dev/null 2>&1; then
+    echo 'AvalonOS: could not clear previous session ID; refusing to start.' >&2
+    exit 1
 fi
-systemctl --user import-environment \
+/usr/bin/timeout 10 systemctl --user import-environment -- \
     XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SEAT XDG_VTNR \
     XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS HOME USER LOGNAME SHELL PATH \
     >/dev/null 2>&1 || true
@@ -65,8 +51,8 @@ case ${XDG_SESSION_ID:-} in
     ''|-*|*[!A-Za-z0-9_.-]*) echo 'AvalonOS: missing or invalid session ID; guard may be disabled.' >&2 ;;
     *)
         if [ "${#XDG_SESSION_ID}" -le 64 ]; then
-            if ! systemctl --user import-environment XDG_SESSION_ID >/dev/null 2>&1 ||
-                ! systemctl --user show-environment 2>/dev/null | grep -Fx -- "XDG_SESSION_ID=$XDG_SESSION_ID" >/dev/null; then
+            if ! /usr/bin/timeout 10 systemctl --user import-environment -- XDG_SESSION_ID >/dev/null 2>&1 ||
+                ! /usr/bin/timeout 10 systemctl --user show-environment 2>/dev/null | /usr/bin/timeout 10 grep -Fx -- "XDG_SESSION_ID=$XDG_SESSION_ID" >/dev/null; then
                 echo 'AvalonOS: could not import session ID; guard may be disabled.' >&2
             fi
         else
@@ -75,7 +61,7 @@ case ${XDG_SESSION_ID:-} in
         ;;
 esac
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    dbus-update-activation-environment --systemd \
+    /usr/bin/timeout 10 dbus-update-activation-environment --systemd -- \
         XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR XDG_VTNR XDG_SEAT \
         DBUS_SESSION_BUS_ADDRESS HOME USER \
         >/dev/null 2>&1 || true
@@ -95,8 +81,8 @@ gpu_env=/run/avalonos/gpu.env
 # avalonos-gpu-select can point niri at it.
 display_only=0
 late_gpu=
-if grep -qx 'AVALONOS_DISPLAY_ONLY=1' "$gpu_env" 2>/dev/null; then
-    live="$("${AVALONOS_GPU_SELECT:-/usr/libexec/avalonos/gpu-select}" --check 2>/dev/null || echo display-only)"
+if /usr/bin/timeout 10 grep -qx -- 'AVALONOS_DISPLAY_ONLY=1' "$gpu_env" 2>/dev/null; then
+    live="$(/usr/bin/timeout 10 "${AVALONOS_GPU_SELECT:-/usr/libexec/avalonos/gpu-select}" --check 2>/dev/null || echo display-only)"
     case "$live" in
         render) ;;
         "alt "*) display_only=1; late_gpu="${live#alt }" ;;
@@ -104,24 +90,31 @@ if grep -qx 'AVALONOS_DISPLAY_ONLY=1' "$gpu_env" 2>/dev/null; then
     esac
 fi
 
-started="$(date +%s)"
+started="$(/usr/bin/timeout 10 date +%s)"
 rc=0
 if [ "$display_only" = 1 ]; then
     rc=2
 else
     teardown() {
         trap '' TERM HUP INT
-        timeout 10 systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target >/dev/null 2>&1 || true
-        timeout 10 systemctl --user stop niri.service >/dev/null 2>&1 || true
-        timeout 10 systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET >/dev/null 2>&1 || true
+        /usr/bin/timeout 10 systemctl --user start --job-mode=replace-irreversibly -- niri-shutdown.target >/dev/null 2>&1 || true
+        /usr/bin/timeout 10 systemctl --user stop -- niri.service >/dev/null 2>&1 || true
+        /usr/bin/timeout 10 systemctl --user unset-environment -- WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET >/dev/null 2>&1 || true
         exit 0
     }
     trap teardown TERM HUP INT
-    systemctl --user --wait start niri.service &
-    wait "$!" || rc=$?
+    if /usr/bin/timeout 10 systemctl --user start -- niri.service; then
+        while /usr/bin/timeout 10 systemctl --user -q is-active -- niri.service; do
+            /usr/bin/timeout 10 sleep -- 2 || true
+        done
+        result=$(/usr/bin/timeout 10 systemctl --user show --property=Result --value -- niri.service 2>/dev/null) || result=unknown
+        case "$result" in success|"") ;; *) rc=1 ;; esac
+    else
+        rc=1
+    fi
     trap - TERM HUP INT
 fi
-if [ "$rc" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 20 ]; then
+if [ "$rc" -ne 0 ] && [ $(( $(/usr/bin/timeout 10 date +%s) - started )) -lt 20 ]; then
     # Last resort only: niri failed even with kms_swrast, or cannot draw here.
     if [ -n "$late_gpu" ]; then
         msg="AvalonOS: a GPU ($late_gpu) appeared after boot; reboot so the desktop (niri) can render on it."
@@ -130,11 +123,11 @@ if [ "$rc" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 20 ]; then
     else
         msg="AvalonOS: the desktop (niri) could not start on this display."
     fi
-    printf '%s\n' "$msg" "$(grep '^#' "$gpu_env" 2>/dev/null | sed 's/^# //')" \
-        | systemd-cat -t avalonos-session -p err 2>/dev/null || true
+    printf '%s\n' "$msg" "$(/usr/bin/timeout 10 grep -- '^#' "$gpu_env" 2>/dev/null | /usr/bin/timeout 10 sed 's/^# //')" \
+        | /usr/bin/timeout 10 systemd-cat -t avalonos-session -p err 2>/dev/null || true
     {
         printf '\n  %s\n\n' "$msg"
-        sed -n 's/^# /  GPU: /p' "$gpu_env" 2>/dev/null
+        /usr/bin/timeout 10 sed -n 's/^# /  GPU: /p' -- "$gpu_env" 2>/dev/null
         if [ "$display_only" = 1 ]; then
             printf '  In a VM, switch the display to a virtio GPU (QEMU: -vga virtio, or\n'
             printf '  virtio-vga-gl + gl=on; not -vga std/cirrus). Hyper-V and server BMC\n'
@@ -146,7 +139,7 @@ if [ "$rc" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 20 ]; then
         printf '  Details: journalctl --user -u niri -b ; journalctl -t avalonos-session\n'
         printf '  A text console is on Ctrl+Alt+F2. Press Enter to return to the login screen.\n'
     } >&2
-    read -r _ < /dev/tty 2>/dev/null || sleep 30
+    read -r _ < /dev/tty 2>/dev/null || /usr/bin/timeout 10 sleep 9
 fi
-systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target >/dev/null 2>&1 || true
-systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET >/dev/null 2>&1 || true
+/usr/bin/timeout 10 systemctl --user start --job-mode=replace-irreversibly -- niri-shutdown.target >/dev/null 2>&1 || true
+/usr/bin/timeout 10 systemctl --user unset-environment -- WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET >/dev/null 2>&1 || true

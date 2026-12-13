@@ -62,7 +62,7 @@ services --enabled=NetworkManager,iwd,greetd --disabled=bluetooth
 
 @AVALONOS_PRE@
 
-%packages --exclude-weakdeps --ignoremissing
+%packages --exclude-weakdeps --excludedocs --ignoremissing
 @AVALONOS_PACKAGES@
 %end
 
@@ -129,6 +129,11 @@ cp -a /tmp/avalonos-diskpick.log /mnt/sysimage/root/ 2>/dev/null || true
 
 %post --log=/root/avalonos-post.log --erroronfail
 set -euo pipefail
+scan_ok() {
+    local rc=0
+    /usr/libexec/avalonos/dnf-config-scan || rc=$?
+    [ "$rc" -le 1 ]
+}
 REPO=/var/lib/avalonos/repo
 [ -f "$REPO/repodata/repomd.xml" ] || { echo "AvalonOS: missing $REPO" >&2; exit 1; }
 
@@ -186,6 +191,41 @@ dnf -y --setopt=install_weak_deps=False \
     --setopt=avalonos-local.gpgkey=file:///etc/pki/rpm-gpg/@AVALONOS_KEY_NAME@ \
     --setopt=avalonos-local.skip_if_unavailable=0 \
     install avalonos avalonos-scap-l2
+# 3.1: verify the key files themselves and effective package-manager policy.
+preflight=0
+for f in "${!PIN[@]}"; do
+    key_info="$(gpg --batch --show-keys --with-colons "$f")" || preflight=1
+    primary_count="$(printf '%s\n' "$key_info" | awk -F: '$1 == "pub" {n++} END {print n+0}')"
+    fp="$(printf '%s\n' "$key_info" | awk -F: '$1 == "pub" {want=1; next} want && $1 == "fpr" {print tolower($10); want=0}')"
+    [ "$primary_count" = 1 ] && [ "$fp" = "${PIN[$f]}" ] || preflight=1
+done
+scan_ok || preflight=1
+rpm --verifydb || preflight=1
+upgrade_rc=1
+if [ "$preflight" -eq 0 ]; then
+    # Three bounded attempts, with the prescribed backoff before each attempt.
+    for delay in 10 30 90; do
+        sleep "$delay"
+        upgrade_rc=0
+        dnf5 -y --setopt=install_weak_deps=False --setopt=skip_if_unavailable=0 --setopt=sslverify=1 upgrade || upgrade_rc=$?
+        [ "$upgrade_rc" -eq 0 ] && break
+    done
+    if [ "$upgrade_rc" -ne 0 ]; then
+        rpm --verifydb
+        dnf5 check
+    fi
+fi
+if [ "$upgrade_rc" -ne 0 ]; then
+    install -d -m 0700 /var/lib/avalonos
+    ( umask 077; printf 'Upgrade deferred at %s; status=%s; preflight=%s\n' "$(date -u +%FT%TZ)" "$upgrade_rc" "$preflight" > /var/lib/avalonos/upgrade-deferred )
+    logger -p user.warning 'AvalonOS install upgrade deferred'
+fi
+# 3b: use the newest installed kernel after any successful transaction.
+newest_kernel="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort -V | tail -n 1)"
+[ -n "$newest_kernel" ] && [ -f "/boot/vmlinuz-$newest_kernel" ]
+grubby --set-default "/boot/vmlinuz-$newest_kernel"
+# 3.3: a package scriptlet must not weaken repository policy.
+scan_ok
 audit_signatures
 echo "AvalonOS: avalonos RPMs installed; all packages still verified against pinned keys"
 rpm -q avalonos avalonos-session avalonos-greeter avalonos-firstboot avalonos-scap-l2
@@ -260,10 +300,6 @@ if [ -x /usr/libexec/avalonos/cis-apply ]; then
 else
     echo "AvalonOS: cis-apply missing" >&2; exit 1
 fi
-# AIDE database last among hardening steps (adds a few minutes to the install).
-if command -v aide >/dev/null 2>&1; then
-    aide --init && mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
-fi
 systemctl enable avalonos-aide-init.service avalonos-audit-refresh.service 2>/dev/null || true
 
 # Release builds: nothing here. QA test builds (AVALONOS_TEST_BUILD=1) only:
@@ -272,18 +308,26 @@ systemctl enable avalonos-aide-init.service avalonos-audit-refresh.service 2>/de
 
 # The verifier goes only after its last use (the QA test block above calls
 # audit_signatures again; QA r6 FAIL 1). scripts/check-ks-order.sh enforces it.
-rm -f /root/avalonos-sigcheck.py
 rm -rf "$REPO"
 echo "AvalonOS packages installed"
+rm -f /root/avalonos-sigcheck.py
 %end
 
 # Hardware: NVIDIA akmod (only with a 10de GPU) and the NVIDIA-only simpledrm
 # blacklist. Non-fatal, so a failed akmod build does not stop the install.
-%post --log=/root/avalonos-hw-post.log
-/usr/libexec/avalonos/hw-setup
+%post --log=/root/avalonos-hw-post.log --erroronfail
+set -euo pipefail
+/usr/libexec/avalonos/hw-setup || echo "AvalonOS: hardware setup failed" >&2
 # GPU firmware must be in the initramfs (Alder Lake etc. wedge without it).
-if command -v dracut >/dev/null; then
-    dracut -f --regenerate-all || dracut -f || true
-fi
+dracut -f --regenerate-all
 exit 0
+%end
+
+# Finalize the hardening record only after hardware setup and dracut.
+%post --log=/root/avalonos-final-post.log --erroronfail
+set -euo pipefail
+aide --init
+mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+install -d -m 0700 /var/lib/avalonos
+/usr/libexec/avalonos/hardening-verify --write-marker
 %end

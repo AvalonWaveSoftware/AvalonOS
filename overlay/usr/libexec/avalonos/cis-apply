@@ -285,10 +285,10 @@ ensure_postfix() {
             case $line in
                 "set "*" = "*)
                     key=${line#set }; val=${key#* = }; key=${key%% = *}
-                    [[ $key =~ ^smtp_(tls|sasl)_[A-Za-z_]+$ && $val =~ ^[A-Za-z0-9_:/.-]+$ ]] && _cf_set "$key" "$val" || : ;;
+                    [[ ( $key =~ ^smtp_(tls|sasl)_[A-Za-z_]+$ || $key == tls_append_default_CA ) && ( $val =~ ^[A-Za-z0-9_:/.-]+$ || ( $key == smtp_tls_CApath && -z $val ) ) ]] && _cf_set "$key" "$val" || : ;;
                 "unset "*)
                     key=${line#unset }
-                    [[ $key =~ ^smtp_(tls|sasl)_[A-Za-z_]+$ ]] && sed -i "/^[[:space:]]*$key[[:space:]]*=/d" "$f" || : ;;
+                    [[ $key =~ ^smtp_(tls|sasl)_[A-Za-z_]+$ || $key == tls_append_default_CA ]] && sed -i "/^[[:space:]]*$key[[:space:]]*=/d" "$f" || : ;;
                 "remove "*)
                     path=${line#remove }
                     [[ ( ${path##*/} == sasl_passwd* || ${path##*/} == avalonos-relay-ca.pem ) && $path == /* ]] && rm -f -- "$path" || : ;;

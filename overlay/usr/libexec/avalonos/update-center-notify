@@ -11,6 +11,16 @@ def main():
         dnf = os.environ.get("AVALONOS_DNF5") or dnf
         notify = os.environ.get("AVALONOS_NOTIFY_SEND") or notify
         launch = os.environ.get("AVALONOS_LAUNCH") or launch
+    notices = []
+    if os.path.exists("/var/lib/avalonos/upgrade-deferred"):
+        notices.append("The installation upgrade was deferred; open Update Center to retry.")
+    if os.path.exists("/var/lib/avalonos/boot-baseline.unreconciled"):
+        notices.append("The boot integrity baseline needs reconciliation.")
+    if notices:
+        try:
+            subprocess.run([notify, "--app-name=AvalonOS Update Center", "Installation needs attention", " ".join(notices)], check=False)
+        except OSError:
+            pass
     try:
         result = subprocess.run([dnf, "-q", "--disablerepo=*", "needs-restarting", "--json"],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)

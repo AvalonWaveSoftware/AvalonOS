@@ -14,6 +14,13 @@ import re, shlex, sys
 rc = 0
 for ks in sys.argv[1:]:
     lines = open(ks, encoding="utf-8").read().split("\n")
+    content = "\n".join(lines)
+    if "AvalonOS installer kickstart" in content:
+        required = ["install avalonos avalonos-scap-l2", "preflight=0", "dnf5 -y --setopt=install_weak_deps=False", "grubby --set-default", "# 3.3:", "# CIS Workstation L2.", "rm -f /root/avalonos-sigcheck.py", "%post --log=/root/avalonos-hw-post.log", "dracut -f --regenerate-all", "%post --log=/root/avalonos-final-post.log", "aide --init", "/usr/libexec/avalonos/hardening-verify --write-marker"]
+        positions = [content.find(item) for item in required]
+        if -1 in positions or positions != sorted(positions):
+            print(f"check-ks-order: {ks}: missing or out-of-order installer steps", file=sys.stderr)
+            rc = 1
     gone = {}                                   # path -> line number of the rm
     funcs, cur = {}, None                       # shell function -> body text
     for l in lines:

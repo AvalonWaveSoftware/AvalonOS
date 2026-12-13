@@ -1,11 +1,20 @@
 # cargo-deny 0.21.0; the gate substitutes a temporary offline database path.
 [advisories]
+# Dated ignores: Architect owns review by 2027-01-11.
+# Remove the serde_json ignores when Fedora ships version 1.0.157 or newer;
+# review the serde yanked exceptions when a non-yanked Fedora package is available.
 unmaintained = "all"
 unsound = "all"
 db-path = ".advisory-db"
 db-urls = []
 yanked = "deny"
 ignore = [
+    { id = "RUSTSEC-2026-0649", reason = "2026-12-12: RawValue token stack overflow; serde_json 1.0.154 is the newest in Fedora 44 (patched in >= 1.0.157, not packaged yet); raw_value feature not enabled in the workspace manifests (dependency features unverified); no HashMap<bool,_> use; root helpers parse JSON only after polkit auth_admin; review by 2027-01-11 (30 days) or when Fedora ships serde_json >= 1.0.157, then drop this ignore" },
+    { id = "RUSTSEC-2026-0650", reason = "2026-12-12: RawValue token stack overflow; serde_json 1.0.154 is the newest in Fedora 44 (patched in >= 1.0.157, not packaged yet); raw_value feature not enabled in the workspace manifests (dependency features unverified); no HashMap<bool,_> use; root helpers parse JSON only after polkit auth_admin; review by 2027-01-11 (30 days) or when Fedora ships serde_json >= 1.0.157, then drop this ignore" },
+    { id = "RUSTSEC-2026-0659", reason = "2026-12-12: serde_json vulnerability; serde_json 1.0.154 is the newest in Fedora 44 (patched in >= 1.0.157, not packaged yet); raw_value feature not enabled in the workspace manifests (dependency features unverified); no HashMap<bool,_> use; root helpers parse JSON only after polkit auth_admin; review by 2027-01-11 (30 days) or when Fedora ships serde_json >= 1.0.157, then drop this ignore" },
+    { crate = "serde@1.0.229", reason = "2026-12-12: yanked upstream; Fedora 44 package is pinned in the lockfile; offline directory registries cannot check yanks; review by 2027-01-11 (30 days) or when a non-yanked Fedora package is available, then drop this ignore" },
+    { crate = "serde_core@1.0.229", reason = "2026-12-12: yanked upstream; Fedora 44 package is pinned in the lockfile; offline directory registries cannot check yanks; review by 2027-01-11 (30 days) or when a non-yanked Fedora package is available, then drop this ignore" },
+    { crate = "serde_derive@1.0.229", reason = "2026-12-12: yanked upstream; Fedora 44 package is pinned in the lockfile; offline directory registries cannot check yanks; review by 2027-01-11 (30 days) or when a non-yanked Fedora package is available, then drop this ignore" },
     { id = "RUSTSEC-2026-0370", reason = "2026-12-04: unmaintained, merged into zbus 6; re-review when update-center is ported to zbus 6 and zbus5 compat crates are dropped in 0.3.1" },
     { id = "RUSTSEC-2026-0371", reason = "2026-12-04: unmaintained, merged into zbus 6; re-review when update-center is ported to zbus 6 and zbus5 compat crates are dropped in 0.3.1" },
     { id = "RUSTSEC-2026-0372", reason = "2026-12-04: unmaintained, merged into zbus 6; re-review when update-center is ported to zbus 6 and zbus5 compat crates are dropped in 0.3.1" },

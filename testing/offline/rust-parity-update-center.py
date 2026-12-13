@@ -253,22 +253,26 @@ def main():
         print("usage: rust-parity-update-center.sh [--negative-control]", file=sys.stderr)
         return 2
     cases = json.loads(FIXTURE.read_text())
-    binary = Path(os.environ.get("AVALONOS_RS_BIN_DIR", ROOT / "rust/target/release")) / "avalonos-update-center"
+    binary = Path(os.environ.get("AVALONOS_RS_BIN_DIR", ROOT / "rust/target/release")) / "avalonos-software-center"
     python = [sys.executable, "-c", "from avalonos_update_center.main import main; raise SystemExit(main(['--demo']))"]
     try:
         old, _ = capture(python, cases)
-        new, _ = capture([str(binary), "--demo"], cases)
+        # The renamed product retains the demo behavior but has a new title.
+        rust_cases = [dict(case, expect=[text.replace("AvalonOS Update Center",
+                       "AvalonOS Software Center") for text in case["expect"]])
+                      for case in cases]
+        new, _ = capture([str(binary), "--demo"], rust_cases)
     except (OSError, AssertionError) as exc:
         print("FAIL launch or interaction: {}".format(exc))
         print("0 pass / 1 fail")
         return 1
     failures = 0
-    for case, left, right in zip(cases, old, new):
-        if not matches(left, case) or not matches(right, case):
+    for case, rust_case, left, right in zip(cases, rust_cases, old, new):
+        if not matches(left, case) or not matches(right, rust_case):
             failures += 1
             print("FAIL {}: Python missing {}; Rust missing {}; Python unexpected {}; Rust unexpected {}".format(
                 case["name"], [s for s in case["expect"] if s not in left],
-                [s for s in case["expect"] if s not in right],
+                [s for s in rust_case["expect"] if s not in right],
                 [s for s in case.get("absent", []) if s in left],
                 [s for s in case.get("absent", []) if s in right]))
         else:
@@ -277,7 +281,7 @@ def main():
     if failures:
         return 1
     if negative:
-        changed = dict(cases[0], expect=cases[0]["expect"] + ["__deliberately_absent_fixture__"])
+        changed = dict(rust_cases[0], expect=rust_cases[0]["expect"] + ["__deliberately_absent_fixture__"])
         detected = not matches(new[0], changed)
         print(("PASS" if detected else "FAIL") + " negative control detected fixture perturbation")
         return 0 if detected else 1

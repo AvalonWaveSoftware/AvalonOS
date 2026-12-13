@@ -45,6 +45,7 @@ run_gate() {
     if (( rc == 77 )); then skips+=("$name"); ((skip_count+=1))
     elif (( rc != 0 )); then failures+=("$name (rc=$rc)"); fi
 }
+run_gate test-key-input-test.sh bash "$root/testing/offline/test-key-input-test.sh"
 run_gate rpmlint-all-test.sh "$root/testing/offline/rpmlint-all-test.sh" "$repo"
 run_gate check-packaged-dirs "$root/scripts/check-packaged-dirs.sh" --tree
 run_gate rpm-install-gate.sh "$root/testing/offline/rpm-install-gate.sh" --repo "$repo"
@@ -71,6 +72,17 @@ run_gate firstboot-root-gate.sh "$root/testing/offline/firstboot-root-gate.sh"
 run_gate firstboot-root-gate-negative "$root/testing/offline/firstboot-root-gate.sh" --negative
 run_gate ipsec-default-gate.sh "$root/testing/offline/ipsec-default-gate.sh"
 run_gate ipsec-default-gate-negative "$root/testing/offline/ipsec-default-gate.sh" --negative
+run_gate ks-marker-test.sh bash "$root/testing/offline/ks-marker-test.sh" "$root"
+run_gate integrity-migrate-test.sh bash "$root/testing/offline/integrity-migrate-test.sh" "$root"
+if ! command -v podman >/dev/null 2>&1; then
+    echo 'SKIP: install-upgrade-gate.sh needs podman on the host (run it directly: testing/offline/install-upgrade-gate.sh NEW_REPO PREV_REPO ROOT) (rc=77)'
+    skips+=(install-upgrade-gate.sh); ((skip_count+=1))
+elif [[ -n $prev ]]; then
+    run_gate install-upgrade-gate.sh "$root/testing/offline/install-upgrade-gate.sh" "$repo" "$prev" "$root"
+else
+    echo 'SKIP: install-upgrade-gate.sh needs --prev-repo (rc=77)'
+    skips+=(install-upgrade-gate.sh); ((skip_count+=1))
+fi
 run_gate docs-vault-test.sh bash "$root/testing/offline/docs-vault-test.sh"
 # 0.3.2: first-boot Flathub installs (Obsidian, ADR 0021; Zen, ADR 0022) and the Firefox retirement.
 run_gate flathub-obsidian-test.sh bash "$root/testing/offline/flathub-obsidian-test.sh"
@@ -80,6 +92,7 @@ run_gate email-alerts-helper-test.sh bash "$root/testing/offline/email-alerts-he
 run_gate email-alerts-helper-test-nc bash "$root/testing/offline/email-alerts-helper-test.sh" --negative-control
 # 0.3.0 item 7: helper shutdown + polkit stop rule (with a permissive-rule
 # negative control) run inside the full update-center suite.
+run_gate polkit-stop-rule-test.sh bash "$root/testing/offline/polkit-stop-rule-test.sh" "$root"
 run_gate update-center-pytest env PYTHONPATH="$root/overlay/usr/share/avalonos-update-center" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider "$root/testing/offline/update-center"
 # 0.3.0 Phase B: always-on offline tests.
 run_gate rofi-config-migrate-test.sh "$root/testing/offline/rofi-config-migrate-test.sh"

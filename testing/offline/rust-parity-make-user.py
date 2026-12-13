@@ -315,7 +315,7 @@ print(json.dumps({'ok':True}))
             ok &= not ordered or (all(pos >= 0 for pos in positions) and positions == sorted(positions))
             ok &= cfg.is_file() and cfg.read_text() == 'GRUB2_' + 'PASSWORD=' + 'grub.pbkdf2.sha512.10000.ABCD.1234\n'
             ok &= 'stdin-invalid' not in calls and 'signal-disposition-invalid' not in calls and 'grub-stdin-session-ok' in calls
-            ok &= 'nm-online -t 90' in calls and 'dnf -y --setopt=install_weak_deps=False upgrade' in calls and 'systemctl reboot' in calls
+            ok &= 'nm-online -t 90' not in calls and 'systemctl reboot' not in calls and ' upgrade' not in calls
             if not resume and home_case not in ('kanshi_symlink', 'config_symlink'):
                 ok &= (home / '.config/kanshi').is_dir() and (home / '.config/kanshi').stat().st_mode & 0o777 == 0o700
             if resume: ok &= 'useradd ' not in calls and b'already created' in screen
@@ -461,9 +461,6 @@ run_case('panic clears GRUB', full, expected=False, panic_stage='grub')
 run_case('daily chpasswd failure rolls back', full, expected=False, fail_command='daily-chpasswd')
 run_case('marker failure leaves root safe', full, expected=False, marker_failure=True)
 run_case('failed root lock does not continue', full, expected=False, fail_command='passwd-lock')
-run_case('upgrade failure still reboots', full, fail_command='dnf')
-run_case('upgrade NP repaired for locked root', full, poison_command='dnf')
-run_case('upgrade NP blocks completion for root password', [b'avalonqa',daily,daily,secret,secret,secret,secret], expected=False, poison_command='dnf')
 run_case('chage failure rolls back', full, expected=False, fail_command='chage')
 run_case('useradd failure rolls back', full, expected=False, fail_command='useradd')
 run_case('name taken is not removed', full, expected=False, fail_command='useradd9')

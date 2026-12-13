@@ -38,6 +38,7 @@ cf=$dir/main.cf; touch "$cf"
 case $mode in
   h) case ${args[0]} in
        default_database_type) echo hash ;;
+       smtp_tls_security_level) if [ -f "${0%/bin/*}/weak-level" ]; then echo encrypt; else sed -n "s/^smtp_tls_security_level *= *//p" "$cf" | tail -1; fi ;;
        mydestination) cat "${0%/bin/*}/mydestination" 2>/dev/null || echo "avalonos.example.test, localhost.example.test, localhost" ;;
        *) sed -n "s/^${args[0]} *= *//p" "$cf" | tail -1 ;;
      esac ;;
@@ -82,7 +83,21 @@ if [ -e "$base/send.reason" ]; then sed -i "s/(fake)/($(cat "$base/send.reason")
 exit 0
 F
 fake journalctl <<'F'
-cat "${0%/bin/*}/logs/journal" 2>/dev/null || :
+base=${0%/bin/*}
+if [ -e "$base/journal.track" ]; then printf 'call\n' >> "$base/journal.calls"; fi
+if [ -e "$base/journal.fail" ]; then exit 1; fi
+if [ -e "$base/journal.fail-once" ]; then
+    rm -f "$base/journal.fail-once"
+    cat "$base/logs/journal"
+    exit 1
+fi
+if [ -e "$base/journal.large" ]; then
+    awk 'NR == 1 { print; sub(/^ABC123:/, "WRONG:"); duplicate=$0; next }
+         { print }
+         END { for (i=0; i<30000; i++) print "unrelated journal line padding 012345678901234567890123456789"; print duplicate }' "$base/logs/journal"
+else
+    cat "$base/logs/journal" 2>/dev/null || :
+fi
 F
 fake logger <<'F'
 printf '%s\n' "$*" >> "${0%/bin/*}/logs/logger.log"
@@ -242,6 +257,36 @@ expect_test() { # label status reason want
     chk "test email, $1 -> '$4' (rc $5)" sh -c '[ "$1" = "$2" ] && [ "$3" = "$4" ]' sh "$out" "$4" "$rc" "$5"
 }
 expect_test "delivery sent" sent "" ok 0
+
+# The first matching line precedes more than a pipe buffer of journal output.
+# A later match has a different queue ID, so success also checks first-match wins.
+touch "$T/journal.large"
+expect_test "large journal, first matching queue ID" sent "" ok 0
+
+# Recreate the original early-exit pipeline without the new failure guard, so
+# this control proves that the large producer actually triggers SIGPIPE.
+mkhelper "$HELPER" "$T/helper.sigpipe.base"
+sed 's/!found \&\& index($0, id) { sub(\/:.\*\/, "", $1); print $1; found=1 }/index($0, id) { sub(\/:.\*\/, "", $1); print $1; exit }/; s/) || qid=$/)/' "$T/helper.sigpipe.base" > "$T/helper.sigpipe"
+chmod 0755 "$T/helper.sigpipe"
+if cmp -s "$T/helper.sigpipe.base" "$T/helper.sigpipe"; then
+    nok "SIGPIPE negative control mutation applied"
+else
+    : > "$T/logs/journal"
+    sigpipe_out=$("$T/helper.sigpipe" test 2>>"$T/logs/stderr.all"); sigpipe_rc=$?
+    chk "SIGPIPE negative control: original lookup exits 141 silently" sh -c '[ "$1" = 141 ] && [ -z "$2" ]' sh "$sigpipe_rc" "$sigpipe_out"
+fi
+rm -f "$T/journal.large"
+
+# A producer may emit a match and then fail; discard that partial result and
+# retry instead of exiting silently or treating the failed read as successful.
+touch "$T/journal.fail-once" "$T/journal.track"
+expect_test "transient journal failure is retried" sent "" ok 0
+chk "transient failure discards partial queue ID and retries lookup" sh -c '[ ! -e "$1/journal.fail-once" ] && [ "$(wc -l < "$1/journal.calls")" -eq 3 ]' sh "$T"
+rm -f "$T/journal.track"
+touch "$T/journal.fail"
+expect_test "persistent journal failure reports failed" sent "" failed 1
+rm -f "$T/journal.fail"
+
 expect_test "bounced" bounced "" failed 1
 expect_test "deferred" deferred "" failed 1
 expect_test "no result in time" none "" failed 1
@@ -269,6 +314,15 @@ id2=$(sed -n 's/^Message-ID: <\(.*\)>$/\1/p' "$T/logs/sent.mail")
 chk "test Message-ID is a random UUID, different every run (P-I93)" sh -c 'echo "$1" | grep -Eq "^avalonos-email-alerts-test\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@localhost$" && [ "$1" != "$2" ]' sh "$id1" "$id2"
 chk "test email went to root with a test subject" sh -c 'grep -qx "To: root" "$1" && grep -q "^Subject: AvalonOS Email Alerts test" "$1"' sh "$T/logs/sent.mail"
 chk "sendmail got only -i root" grep -qx "$T/bin/sendmail -i root" "$T/logs/argv.log"
+# A hand-edited weaker level must be repaired before the test message is sent.
+sed -i 's/^smtp_tls_security_level = .*/smtp_tls_security_level = encrypt/' "$T/etc/postfix/main.cf"
+: > "$T/logs/journal"; : > "$T/logs/argv.log"; run test
+chk "test repairs hand-edited encrypt before sending" sh -c '[ "$1" = ok ] && grep -Fxq "smtp_tls_security_level = verify" "$2" && grep -q "/sendmail" "$3"' sh "$out" "$T/etc/postfix/main.cf" "$T/logs/argv.log"
+: > "$T/weak-level"; : > "$T/logs/argv.log"; run test
+chk "test refuses to send if postconf still reports encrypt" sh -c '[ "$1" = 1 ] && [ "$2" = "failed: policy" ] && ! grep -q "/sendmail" "$3"' sh "$rc" "$out" "$T/logs/argv.log"
+rm -f "$T/weak-level"
+
+
 
 # ---- relay without login, then no relay -------------------------------------
 input $'address=alerts@example.test\nrelay=smtp.example.test\nport=25\nuser=\n'
@@ -296,7 +350,9 @@ chk "a relay is accepted for any valid address (relay with no login)" test "$out
 # ---- managed-tls: the one TLS policy, also used by cis-apply (P-M9, P-L44) -------
 out=$("$H" managed-tls --no-relay)
 chk "managed-tls --no-relay: public-mode floor (verify + system bundle), unset wrappermode + 4 SASL keys, remove the sasl map files and any custom CA" \
-    test "$out" = "set smtp_tls_security_level = verify
+    test "$out" = "unset smtp_tls_CApath
+unset tls_append_default_CA
+set smtp_tls_security_level = verify
 set smtp_tls_CAfile = /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
 set smtp_tls_verify_cert_match = hostname
 unset smtp_tls_fingerprint_digest
@@ -460,6 +516,11 @@ if [ "$HAVE_SSL" = 1 ]; then
 fi
 input "${base}tls_mode=pin"$'\ntls_pin='"$PIN64"$'\n'; run set "$T/in"
 out=$("$H" managed-tls)
+chk "custom CA isolates trust from default CA paths" sh -c '
+    f=$(sed -n "/^valid_pin()/,/^}/p;/^norm_pin()/,/^}/p;/^tls_mode_ok()/p;/^tls_lines()/,/^}/p" "$1"); eval "$f"
+    CAFILE=/tmp/ca.pem; SYSTEM_CA=/tmp/system.pem; SASL=/tmp/sasl; TLS_MODE_DEFAULT=public
+    out=$(tls_lines smtp.example.test 587 no ca "") || exit 1
+    printf "%s\n" "$out" | grep -Fxq "set smtp_tls_CApath = " && printf "%s\n" "$out" | grep -Fxq "set tls_append_default_CA = no"' sh "$HELPER"
 chk "managed-tls for a pin relay: fingerprint level, digest, cert_match; unset CAfile and verify_cert_match" sh -c 'for l in "set smtp_tls_security_level = fingerprint" "set smtp_tls_fingerprint_digest = sha256" "set smtp_tls_fingerprint_cert_match = $2" "unset smtp_tls_CAfile" "unset smtp_tls_verify_cert_match"; do printf "%s\n" "$1" | grep -Fxq "$l" || exit 1; done' sh "$out" "$PINC"
 cp "$T/etc/avalonos/email-alerts.conf" "$T/state.pin"
 sed -i 's/^TLS_MODE=.*/TLS_MODE=encrypt/' "$T/etc/avalonos/email-alerts.conf"; out=$("$H" managed-tls)

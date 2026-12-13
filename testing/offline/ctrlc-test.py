@@ -1,5 +1,5 @@
 """Offline Ctrl-C / Ctrl-D / Ctrl-\\ / Ctrl-Z test of avalonos-make-user in a
-real pty (curses, TERM=linux). create_user/upgrade_and_reboot are stubbed and
+real pty (curses, TERM=linux). create_user is stubbed and
 record calls; geteuid/already_done stubbed. Run: python3 ctrlc-test.py"""
 from pathlib import Path
 import tempfile
@@ -17,7 +17,6 @@ def child(log, kbi_first=False, read_failure=False):
     mu.already_done = lambda: False
     mu.valid_name = lambda n: None if n else "enter a username"
     mu.create_user = lambda n, p, h=None: open(log, "a").write(f"create {n} {p}\n")
-    mu.upgrade_and_reboot = lambda: open(log, "a").write("upgrade\n")
     # 0.3.0: root and GRUB are fields of the same form. Stub the system side
     # (passwd/chpasswd/grub2-mkpasswd) so this suite stays on key handling;
     # the root never-NP paths are covered by firstboot-root-gate.sh.
@@ -77,7 +76,7 @@ def case(label, keys, kill_sigint=False, kbi_first=False, expect_create=True, re
     os.close(fd)
     logtxt = open(log).read(); os.unlink(log)
     tb = b"Traceback" in screen
-    ok = restored and (not tb) and ((rc == 1) if read_failure else ((rc == 0 and "create alice s3cret99" in logtxt and "root locked" in logtxt and "grub" in logtxt and "upgrade" in logtxt) if expect_create else rc == "hung"))
+    ok = restored and (not tb) and ((rc == 1) if read_failure else ((rc == 0 and "create alice s3cret99" in logtxt and "root locked" in logtxt and "grub" in logtxt) if expect_create else rc == "hung"))
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'} {label}: rc={rc} traceback={tb} calls={logtxt.split(chr(10))[:-1]} "
           f"ignored-msg={b'ignored: create your user' in screen}")

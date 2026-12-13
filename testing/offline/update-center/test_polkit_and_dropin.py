@@ -32,9 +32,9 @@ def test_polkit_denies_confirm_key_and_config_override_for_non_root():
     # Must not Depends/install the optional YES package; the rule exists to
     # override it if an admin installed it anyway.
     spec = (ROOT / "packaging/rpm/avalonos.spec").read_text()
-    uc = spec[spec.index("%package update-center"):spec.index("%description update-center")]
+    uc = spec[spec.index("%package software-center"):spec.index("%description software-center")]
     assert "dnf5daemon-server-polkit" not in uc
-    assert "dnf5daemon-server-polkit" not in (ROOT / "packaging/rpm/avalonos.spec").read_text().split("%package update-center", 1)[1].split("%package", 1)[0]
+    assert "dnf5daemon-server-polkit" not in (ROOT / "packaging/rpm/avalonos.spec").read_text().split("%package software-center", 1)[1].split("%package", 1)[0]
 
 
 def test_changelog_dropin_adds_other_and_lives_in_vendor_dir():
@@ -46,9 +46,11 @@ def test_changelog_dropin_adds_other_and_lives_in_vendor_dir():
     # Do not clobber Fedora defaults by listing only a replacement of comps.
     # A single "other" is enough because libdnf merges list options.
     assert str(DROPIN).endswith("/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf")
-    # Packaged by the Update Center, not by -d / hw.
+    # Packaged by the Software Center, not by -d / hw.
     spec = (ROOT / "packaging/rpm/avalonos.spec").read_text()
-    start = spec.index("%files update-center")
-    end = spec.index("%changelog", start)
+    start = spec.index("%files software-center")
+    end = spec.find("%files ", start + 1)
+    if end == -1:
+        end = spec.index("%changelog", start)
     assert "dnf5/libdnf.conf.d/50-avalonos-update-center.conf" in spec[start:end]
 

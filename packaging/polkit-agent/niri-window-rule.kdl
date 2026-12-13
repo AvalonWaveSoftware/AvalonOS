@@ -1,0 +1,5 @@
+// Include in the compositor configuration when the agent is installed.
+window-rule {
+    match app-id="^org\\.avalonos\\.polkit$"
+    open-floating true
+}

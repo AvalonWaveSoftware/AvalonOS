@@ -1,0 +1,11 @@
+# w8 integrity recovery
+
+Implemented the missing hardening-recovery binary, with the existing boot-baseline inventory, snapshot encoding, state lock, and atomic writer reused inside the recovery module. It reviews the changed inventory, default and saved entries and last log event; requires PAM plus root/wheel for interactive acceptance or the REBASELINE confirmation for the root-only rescue route; rechecks the snapshot; records the prior baseline, event, journal entry and clears the alarm markers. A durable unreconciled marker protects an interrupted rebaseline. Package verification precedes repair or acceptance, and successful interactive recovery runs the verifier and starts the login services. The existing PAM policy already matched the requested stack. Updated the recovery document and added wheel membership tests alongside the existing formatting tests.
+
+## Validation and gaps
+
+`python3 testing/offline/integrity-packaging-test.py` passes (4 tests). Cargo and rustc are unavailable on this machine: compilation, Rust unit tests, PAM behavior, RPM integration and the ISO/chroot flow have not been tested. The ISO route should not be described as tested until that target-system validation is performed. Cargo.lock has not been regenerated; packaging must resolve the added dependencies. PAM 0.7 itself and its C ABI can create password copies outside this code's control; the conversation's stored password is zeroized on drop.
+
+## CERT self-check
+
+Subprocesses use fixed absolute paths and the existing bounded, timed runner with a cleared environment; no shell is used. External display text is stripped of controls and bidi formatting. Input and command output are bounded; state records use the existing private-directory, locked, exclusive-temp atomic writer, and a durable marker keeps failed updates closed. Passwords are not passed in arguments, environment, or logs and the Rust-owned buffer is zeroized. Existing baseline inventory checks use path-based parent inspection followed by opens rather than fully descriptor-relative traversal; they depend on root-controlled directories and retain a race under a hostile concurrent root. RPM verification depends on the installed RPM database, which is not an offline trust anchor. Target-system security and integration testing remains necessary.

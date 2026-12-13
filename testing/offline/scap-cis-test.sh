@@ -74,7 +74,7 @@ grep -q 'Storage=persistent' "$ROOT/overlay/etc/systemd/journald.conf.d/50-avalo
 sud="$ROOT/overlay/etc/sudoers.d/50-avalonos-cis"
 grep -q 'use_pty' "$sud" && grep -q 'logfile="/var/log/sudo.log"' "$sud" \
     && grep -q 'timestamp_timeout=15' "$sud" && ok "sudoers CIS" || nok "sudoers CIS"
-[ "$(stat -c '%a' "$sud")" = 440 ] && ok "sudoers mode 0440" || nok "sudoers mode 0440 (have $(stat -c '%a' "$sud"))"
+grep -Fxq -- '%attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/50-avalonos-cis' "$ROOT/packaging/rpm/avalonos.spec" && ok "sudoers package mode 0440" || nok "sudoers package mode 0440"
 
 grep -q 'minlen = 14' "$ROOT/overlay/etc/security/pwquality.conf.d/50-avalonos.conf" \
     && grep -q 'difok = 2' "$ROOT/overlay/etc/security/pwquality.conf.d/50-avalonos.conf" \
@@ -173,8 +173,8 @@ grep -q -- '-F path=/usr/bin/chacl' "$rd/30-privileged-fixed.rules" \
     && grep -q -- '-F path=/usr/sbin/usermod' "$rd/30-privileged-fixed.rules" \
     && ok "fixed privileged paths" || nok "fixed privileged paths"
 for f in "$rd"/*.rules; do
-    mode=$(stat -c '%a' "$f")
-    [ "$mode" = 600 ] && ok "mode 0600 $(basename "$f")" || nok "mode 0600 $(basename "$f") have $mode"
+    entry="%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/audit/rules.d/$(basename "$f")"
+    grep -Fxq -- "$entry" "$ROOT/packaging/rpm/avalonos.spec" && ok "package mode 0600 $(basename "$f")" || nok "package mode 0600 $(basename "$f")"
 done
 
 # packages / kickstart: add CIS pkgs, do not add ssh server, do not change bluetooth
@@ -272,8 +272,8 @@ if grep -q '%config(noreplace) %{_sysconfdir}/modprobe.d/avalonos-cis-extra.conf
 else
     nok "spec packages T3 extra modules"
 fi
-grep -q '%package cis' "$ROOT/packaging/rpm/avalonos.spec" && grep -q '^Version:[[:space:]]*0\.3\.[0-9]' "$ROOT/packaging/rpm/avalonos.spec" \
-    && ok "avalonos-cis subpackage and product 0.3.x" || nok "avalonos-cis subpackage and product 0.3.x"
+grep -q '%package cis' "$ROOT/packaging/rpm/avalonos.spec" && grep -q '^Version:[[:space:]]*0\.4\.0' "$ROOT/packaging/rpm/avalonos.spec" \
+    && ok "avalonos-cis subpackage and product 0.4.0" || nok "avalonos-cis subpackage and product 0.4.0"
 
 # preset cannot mask; aliases are in the overlay. Do not enable bluetooth.
 if grep -E '^[[:space:]]*(enable|disable)[[:space:]].*bluetooth' "$ROOT/packaging/rpm/80-avalonos.preset"; then

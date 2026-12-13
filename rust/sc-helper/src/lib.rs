@@ -1,0 +1,155 @@
+//! Software Center privilege boundaries. The library dispatches read-only verbs;
+//! separate privileged wrappers authorize and execute mutating transactions.
+use std::io::{self, Read, Write};
+use std::process::{Command, Stdio};
+mod confusables;
+mod readonly;
+
+const MAX_REQUEST: u64 = 4 * 1024 * 1024;
+const ID: &str = "/usr/bin/id";
+const GETENT: &str = "/usr/bin/getent";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyRequest {}
+
+fn command_output(path: &str, args: &[&str]) -> io::Result<Vec<u8>> {
+    let mut child = Command::new(path).args(args).env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut out = Vec::new();
+    let result = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?
+        .take(65537).read_to_end(&mut out);
+    if result.is_err() || out.len() > 65536 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("child output invalid"));
+    }
+    if !child.wait()?.success() { return Err(io::Error::other("child failed")); }
+    Ok(out)
+}
+
+fn authorized() -> bool {
+    let Ok(uid) = std::env::var("PKEXEC_UID") else { return false };
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) || uid.parse::<u32>().is_err() { return false; }
+    let Ok(group) = command_output(GETENT, &["group", "wheel"]) else { return false };
+    let Ok(group) = std::str::from_utf8(&group) else { return false };
+    let Some(gid) = group.trim_end().split(':').nth(2).and_then(|s| s.parse::<u32>().ok()) else { return false };
+    let Ok(groups) = command_output(ID, &["-G", "--", &uid]) else { return false };
+    let Ok(groups) = std::str::from_utf8(&groups) else { return false };
+    groups.split_ascii_whitespace().any(|g| g.parse::<u32>() == Ok(gid))
+}
+
+/// Validate package arguments before they may be handed to a package manager.
+pub fn valid_names(names: &[String]) -> bool {
+    if names.is_empty() || names.len() > 200 { return false; }
+    let Ok(pattern) = regex::Regex::new(r"^[A-Za-z0-9._+~^:][A-Za-z0-9._+~^:-]{0,254}$") else { return false };
+    let mut bytes = 0usize;
+    for name in names {
+        let Some(n) = bytes.checked_add(name.len()).and_then(|n| n.checked_add(1)) else { return false };
+        bytes = n;
+        if bytes > 65536 || !pattern.is_match(name) || name.to_ascii_lowercase().ends_with(".rpm") { return false; }
+    }
+    true
+}
+
+/// Refuse display names confusable with built-in sources.
+pub fn valid_source_name(name: &str) -> bool {
+    let count = name.chars().count();
+    if count == 0 || count > 80 || name.chars().any(|c| c.is_control() || c == '$' || matches!(c as u32, 0x00ad | 0x0600..=0x0605 | 0x061c | 0x06dd | 0x070f | 0x0890..=0x0891 | 0x08e2 | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f)) { return false; }
+    let folded = confusables::skeleton(&confusables::casefold(name));
+    // Some uppercase prototypes (such as Greek digamma) lose their ASCII
+    // mapping when case-folded first. Check their original skeleton as well.
+    let original = confusables::skeleton(&confusables::casefold(&confusables::skeleton(name)));
+    // U+1959 resembles ASCII u but is not in Unicode 17's confusables data.
+    let tai_le: String = name.chars().map(|c| if c == '\u{1959}' { 'u' } else { c }).collect();
+    let tai_le = confusables::skeleton(&confusables::casefold(&tai_le));
+    let compact = |s: &str| s.chars().filter(|&c| c != ' ').collect::<String>();
+    let folded_compact = compact(&folded);
+    let original_compact = compact(&original);
+    let tai_le_compact = compact(&tai_le);
+    !["Fedora", "AvalonOS", "Flathub", "RPM Fusion"].iter().any(|builtin| {
+        let protected = confusables::skeleton(&confusables::casefold(builtin));
+        let protected_compact = compact(&protected);
+        folded == protected || folded_compact == protected_compact ||
+            original == protected || original_compact == protected_compact ||
+            tai_le == protected || tai_le_compact == protected_compact
+    })
+}
+
+fn result<T: serde::Serialize>(ok: bool, code: &str, detail: T) -> bool {
+    let value = serde_json::json!({"type":"result", "ok":ok, "code":code, "detail":detail});
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{value}").is_ok()
+}
+
+fn lock() -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    match std::fs::DirBuilder::new().mode(0o755).create("/run/avalonos") {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    let dir = std::fs::symlink_metadata("/run/avalonos")?;
+    if !dir.is_dir() || dir.uid() != 0 || dir.mode() & 0o022 != 0 {
+        return Err(io::Error::other("invalid lock directory"));
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/run/avalonos/sc.lock")?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other("invalid lock file"));
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+/// Entry point used by each separately compiled wrapper.
+pub fn run(verbs: &[&str]) -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 || !verbs.contains(&args[1].as_str()) || !["repo-list", "remote-list", "docs-state"].contains(&args[1].as_str()) {
+        result(false, "invalid-input", "Unknown verb or arguments"); return 2;
+    }
+    if std::env::set_current_dir("/").is_err() || !authorized() {
+        result(false, "unauthorized", "Caller authorization failed"); return 1;
+    }
+    let mut input = Vec::new();
+    if io::stdin().lock().take(MAX_REQUEST + 1).read_to_end(&mut input).is_err() || input.len() as u64 > MAX_REQUEST {
+        result(false, "invalid-input", "Invalid request size"); return 2;
+    }
+    let _lock = match lock() {
+        Ok(lock) => lock,
+        Err(_) => { result(false, "lock-failed", "Unable to acquire Software Center lock"); return 1; }
+    };
+    if let Some(response) = readonly::dispatch(&readonly::SystemRunner, &args[1], &input) {
+        return match response {
+            Ok(detail) => if result(true, "ok", detail) { 0 } else { 1 },
+            Err("invalid-input") => { result(false, "invalid-input", "Invalid request schema"); 2 },
+            Err(code) => { result(false, code, "Unable to read system state"); 1 },
+        };
+    }
+    result(false, "invalid-input", "Unknown verb or arguments"); 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn names_reject_patterns_and_paths() {
+        for s in ["x.rpm", "X.RPM", "/tmp/x", "x*", "@group", "-x", "x y"] { assert!(!valid_names(&[s.into()])); }
+        assert!(valid_names(&["package-1.2:3.x86_64".into()]));
+        assert!(!valid_names(&vec!["x".into(); 201]));
+    }
+    #[test] fn protected_names() {
+        for s in ["Fedora", "Ｆｅｄｏｒａ", "Fedоra", "FEDORA", "F℮dora", "𝐅𝐞𝐝𝐨𝐫𝐚", "Ϝedora", "R P M Fusion", "RPMFusion", "Flathᥙb", "AvaIonOS", "bad\u{202e}name", "bad$name", "bad\nname"] {
+            assert!(!valid_source_name(s), "accepted {s:?}");
+        }
+        for s in ["Example source", "Fedora Tools Mirror"] {
+            assert!(valid_source_name(s), "rejected {s:?}");
+        }
+    }
+    #[test] fn strict_empty_schema() {
+        assert!(serde_json::from_str::<EmptyRequest>("{}").is_ok());
+        assert!(serde_json::from_str::<EmptyRequest>("{\"extra\":1}").is_err());
+    }
+}

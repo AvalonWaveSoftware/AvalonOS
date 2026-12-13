@@ -1,0 +1,7 @@
+# w1-int-verify
+
+Implemented the pre-login verifier and binary: fixed-order package, DNF, SSH, root shadow, hardening marker and boot-baseline checks; first-boot pending handling; bounded child output and 60-second deadlines; and atomic result files using the existing library helper. Unit tests cover RPM classification, config and shadow parsing, pending and alarm states, command ordering, failure output, symlinks, oversized files and the successful token (when tests run as root).
+
+CERT self-check: fixed absolute commands and argv, cleared environment, no shell; bounded reads and output, deadlines and checked I/O; no password or command output in result files; no-follow descriptor reads and marker metadata checks; existing exclusive 0600 temporary file, fsync, rename and directory fsync for result writes. Paths are fixed; trusted parent directories are assumed as in the existing atomic-write helper. The service must clear previous result files before invocation, as specified in section 5.2.
+
+Gaps: cargo and rustc are unavailable on this machine, so the code and tests have not been compiled or run. The root-owned success test requires a root test environment. End-to-end integration with the shipped commands, service, and VM boot remains unverified. The separately developed boot-baseline implementation uses a runtime lock even for verify; its behavior must be reviewed against the verifier's read-only intent during integration. The disk-based baseline and rpm database do not protect against an offline attacker able to modify both.

@@ -85,7 +85,7 @@ run() { # keys...
     : > "$work/log"
     : > "$work/trace"
     PATH="$work/bin:$PATH" XDG_DATA_DIRS="$work/apps" XDG_RUNTIME_DIR="$work/rt" HOME="$work" \
-        KEYS="$work/keys" LOG="$work/log" AVALONOS_LAUNCHER_TRACE="$work/trace" \
+        KEYS="$work/keys" LOG="$work/log" AVALONOS_TEST_HOOKS=1 AVALONOS_LAUNCHER_TRACE="$work/trace" \
         timeout 20 "$work/bin/avalonos-launcher" >/dev/null 2>&1 || true
 }
 expect_trace() { # label pattern...
