@@ -163,15 +163,26 @@ fn close_stops_listener_before_reopening_session() {
         fs::read_dir("/proc/self/task").unwrap().filter_map(std::result::Result::ok)
             .filter(|entry| fs::read_to_string(entry.path().join("comm")).map(|s| s.trim() == "uc-dnf-signals").unwrap_or(false)).count()
     };
+    // list_updates joins the listener before returning so a refusal cannot sit
+    // on a detached thread. Repeating that, then close, must not leak a thread.
     for _ in 0..3 {
         assert_eq!(backend.list_updates().unwrap().len(), 2);
-        assert_eq!(listener_count(), 1);
+        assert_eq!(listener_count(), 0, "list_updates left a signal listener running");
         backend.close();
         assert_eq!(listener_count(), 0, "listener survived close_session");
     }
+    // preview keeps the session listener. close must stop it before the next session.
+    assert!(backend.preview_full_update().unwrap().ok);
+    assert_eq!(listener_count(), 1, "preview did not keep the signal listener");
+    backend.close();
+    assert_eq!(listener_count(), 0, "listener survived close_session");
+    assert_eq!(backend.list_updates().unwrap().len(), 2);
+    assert_eq!(listener_count(), 0, "reopen leaked a signal listener");
+    backend.close();
+    assert_eq!(listener_count(), 0, "listener survived close_session");
     let calls = calls(&process);
-    assert_eq!(calls.iter().filter(|c| c["method"] == "open_session").count(), 3);
-    assert_eq!(calls.iter().filter(|c| c["method"] == "close_session").count(), 3);
+    assert_eq!(calls.iter().filter(|c| c["method"] == "open_session").count(), 5);
+    assert_eq!(calls.iter().filter(|c| c["method"] == "close_session").count(), 5);
 }
 
 #[test]
