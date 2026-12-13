@@ -30,8 +30,10 @@ Flow (single UEFI VM, disk under --out):
      needs-restarting rc=1, status.json reboot_pending=true, baseline rc=0),
      then perform a manual reboot and run boot_and_check(first_boot=False).
   5. prep_all (manual setup before 'all' mode):
-     Set default back to already-installed 6.19, manually reboot, verify 6.19,
-     remove kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
+     Set default back to already-installed 6.19, rebaseline boot integrity via
+     hardening-recovery rebaseline (after verifying diff is limited to the
+     default-kernel change), manually reboot, verify 6.19, remove
+     kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
   6. mode_all + post_reboot_all:
      Boot, VT2 login as qa, change mode security -> all via polkit (admin auth
      prompt screenshot), run avalonos-autoupdate.service, run the same no-reboot
@@ -104,6 +106,11 @@ SC_HISTORY_PATH = "/var/lib/avalonos/software-center/history.jsonl"
 SC_AUTOUPDATE_BIN = "/usr/libexec/avalonos/sc-autoupdate"
 SC_UPDATE_ALL_BIN = "/usr/libexec/avalonos/sc-update-all"
 DNF_CONFIG_SCAN_BIN = "/usr/libexec/avalonos/dnf-config-scan"
+HARDENING_RECOVERY_BIN = "/usr/libexec/avalonos/hardening-recovery"
+REBASELINE_PROMPT = "Type REBASELINE to accept: "
+REBASELINE_OUTPUT_CAP = 65536
+REBASELINE_TIMEOUT = 120
+SERIAL_TAIL_CAP = 65536
 UPDATEALL_WARN_FIXTURE_PATH = "/etc/dnf/repos.override.d/99-avalonos-proof-warn.repo"
 UPDATEALL_FIXTURE_HEADER = "TEST-ONLY fixture: forced WARN finding"
 UPDATEALL_POLKIT_ACTION = "org.avalonos.softwarecenter.update-all"
@@ -679,6 +686,7 @@ def make_proof(path: str, out: str) -> None:
         "updateall-apply.sh": wrap_guest_script(build_guest_updateall_apply_script("UA_APPLY"), "UA_APPLY"),
         "updateall-collect.sh": wrap_guest_script(build_guest_updateall_script(), "UPDATE_ALL"),
         "pkexec-pty-driver.py": build_guest_pkexec_pty_driver(),
+        "rebaseline-driver.py": build_guest_rebaseline_driver(),
     }
     with tempfile.TemporaryDirectory(prefix="vmproof-") as tmp:
         for name, body in scripts.items():
@@ -1298,6 +1306,113 @@ def validate_prompt_transcript(transcript: str, expected_action_id: str) -> bool
     return any(polkit_line_is_password_prompt(raw, allow_redacted=True) for raw in lines[action_idx + 1:])
 
 
+# Shared diff validator: build_guest_rebaseline_driver() embeds this exact
+# source so guest-side acceptance and host-side evidence evaluation cannot drift.
+def validate_rebaseline_diff(
+    before_prompt: str,
+    expected_kernel: str,
+    _kernel_re: re.Pattern[str] = re.compile(r"/boot/vmlinuz-[A-Za-z0-9._+-]{1,200}"),
+    _default_re: re.Pattern[str] = re.compile(
+        r"^Default kernel: (/boot/vmlinuz-[A-Za-z0-9._+-]{1,200}) -> (/boot/vmlinuz-[A-Za-z0-9._+-]{1,200})$"
+    ),
+    _saved_re: re.Pattern[str] = re.compile(
+        r"^GRUB saved entry: ([A-Za-z0-9._+-]{0,512}) -> ([A-Za-z0-9._+-]{1,512})$"
+    ),
+) -> tuple[bool, str]:
+    """Return (True, 'ok') only if the hardening-recovery diff is limited to the expected default-kernel change."""
+    if not isinstance(before_prompt, str) or not isinstance(expected_kernel, str):
+        return False, "invalid_input"
+    if len(before_prompt) > 65536 or "\x00" in before_prompt or "\r" in before_prompt:
+        return False, "invalid_bytes"
+    if _kernel_re.fullmatch(expected_kernel) is None:
+        return False, "invalid_expected_kernel"
+    if not before_prompt or not before_prompt.endswith("\n"):
+        return False, "missing_diff_lines"
+    expected_kver = expected_kernel[len("/boot/vmlinuz-"):]
+    lines = before_prompt[:-1].split("\n")
+    if not lines or len(lines) > 3:
+        return False, "unexpected_line_count"
+    stage = 0
+    for line in lines:
+        if stage == 0:
+            m = _default_re.fullmatch(line)
+            if m is None:
+                return False, "unexpected_diff_line"
+            old_k, new_k = m.group(1), m.group(2)
+            if old_k == new_k:
+                return False, "unchanged_default_kernel"
+            if new_k != expected_kernel:
+                return False, "unexpected_default_kernel"
+            stage = 1
+            continue
+        if stage == 1 and line.startswith("GRUB saved entry: "):
+            m = _saved_re.fullmatch(line)
+            if m is None:
+                return False, "invalid_saved_entry"
+            old_s, new_s = m.group(1), m.group(2)
+            if old_s == new_s:
+                return False, "unchanged_saved_entry"
+            if new_s != expected_kver and not new_s.endswith("-" + expected_kver):
+                return False, "unexpected_saved_entry"
+            stage = 2
+            continue
+        if stage in (1, 2) and line.startswith("Last baseline event: "):
+            payload = line[len("Last baseline event: "):]
+            if not payload or len(payload) > 65536:
+                return False, "invalid_baseline_event"
+            try:
+                obj = json.loads(payload)
+            except ValueError:
+                return False, "invalid_baseline_event"
+            if not isinstance(obj, dict) or set(obj.keys()) != {"time", "event", "paths"}:
+                return False, "invalid_baseline_event"
+            ev_time = obj["time"]
+            ev_name = obj["event"]
+            ev_paths = obj["paths"]
+            if isinstance(ev_time, bool) or not isinstance(ev_time, int) or ev_time < 0:
+                return False, "invalid_baseline_event"
+            if ev_name not in ("initialized", "refreshed", "rebaselined"):
+                return False, "refused_baseline_event"
+            if not isinstance(ev_paths, list) or not all(isinstance(p, str) for p in ev_paths):
+                return False, "invalid_baseline_event"
+            stage = 3
+            continue
+        return False, "unexpected_diff_line"
+    if stage < 1:
+        return False, "missing_default_kernel_diff"
+    return True, "ok"
+
+
+def validate_rebaseline_section(section_text: str, expected_kernel: str) -> bool:
+    """Verify the recorded hardening_rebaseline section has rc=0 and only the expected default-kernel diff."""
+    if not isinstance(section_text, str) or "\x00" in section_text:
+        return False
+    if len(section_text.encode("utf-8", errors="replace")) > REBASELINE_OUTPUT_CAP + 256:
+        return False
+    lines = section_text.splitlines()
+    if not lines:
+        return False
+    rc_lines = [ln.strip() for ln in lines if ln.strip().startswith("rebaseline_rc=")]
+    if len(rc_lines) != 1 or rc_lines[0] != "rebaseline_rc=0":
+        return False
+    if lines[-1].strip() != "rebaseline_rc=0":
+        return False
+    body = lines[:-1]
+    if body and body[-1] == "":
+        body = body[:-1]
+    if not body:
+        return False
+    prompt_line = body[-1]
+    if prompt_line not in (REBASELINE_PROMPT, REBASELINE_PROMPT.rstrip(" ")):
+        return False
+    diff_lines = body[:-1]
+    if not diff_lines:
+        return False
+    before_prompt = "\n".join(diff_lines) + "\n"
+    ok, _ = validate_rebaseline_diff(before_prompt, expected_kernel)
+    return ok
+
+
 def parse_uname(text: str) -> str | None:
     for ln in text.splitlines():
         s = ln.strip()
@@ -1467,9 +1582,24 @@ mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPRO
   echo "install_rc=$?"
   echo "=== SECTION: grubby_set_default ==="
   /usr/sbin/grubby --set-default /boot/vmlinuz-6.19.10-300.fc44.x86_64
-  echo "grubby_rc=$?"
+  grubby_rc=$?
+  echo "grubby_rc=$grubby_rc"
   echo "=== SECTION: grubby_default_kernel ==="
   /usr/sbin/grubby --default-kernel
+  echo "=== SECTION: hardening_rebaseline ==="
+  if [ "$grubby_rc" -eq 0 ]; then
+    /usr/bin/python3 "$P/rebaseline-driver.py" /boot/vmlinuz-6.19.10-300.fc44.x86_64 2>&1 | /usr/bin/tail -c 65536
+    rebaseline_pipe=("${PIPESTATUS[@]}")
+    rebaseline_rc="${rebaseline_pipe[0]}"
+    if [ "$rebaseline_rc" -eq 0 ] && [ "${rebaseline_pipe[1]}" -ne 0 ]; then
+      rebaseline_rc="${rebaseline_pipe[1]}"
+    fi
+    echo
+    echo "rebaseline_rc=$rebaseline_rc"
+  else
+    echo "SKIPPED: grubby --set-default failed (grubby_rc=$grubby_rc)"
+    echo "rebaseline_rc=99"
+  fi
   echo "=== SECTION: kernel_core_after ==="
   rpm -q kernel-core
 } > "$P/PREP_A.txt" 2>&1
@@ -1487,6 +1617,16 @@ mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPRO
 {
   echo "=== SECTION: uname ==="
   uname -r
+  echo "=== SECTION: hardening_verify_status ==="
+  /usr/bin/systemctl status avalonos-hardening-verify --no-pager 2>&1 | /usr/bin/tail -c 65536
+  verify_status_pipe=("${PIPESTATUS[@]}")
+  echo
+  echo "verify_status_rc=${verify_status_pipe[0]} tail_rc=${verify_status_pipe[1]}"
+  echo "=== SECTION: hardening_verify_journal ==="
+  /usr/bin/journalctl -b -u avalonos-hardening-verify --no-pager 2>&1 | /usr/bin/tail -c 65536
+  verify_journal_pipe=("${PIPESTATUS[@]}")
+  echo
+  echo "verify_journal_rc=${verify_journal_pipe[0]} tail_rc=${verify_journal_pipe[1]}"
   echo "=== SECTION: kernel_core_before ==="
   rpm -q kernel-core
   echo "=== SECTION: remove_738 ==="
@@ -1508,6 +1648,305 @@ sync
 umount "$P"
 /usr/bin/systemctl poweroff
 """
+
+
+def build_guest_rebaseline_driver() -> str:
+    """Build the guest-side Python 3 driver for diff-gated hardening-recovery rebaseline.
+
+    Spawns /usr/libexec/avalonos/hardening-recovery rebaseline directly (no shell),
+    reads its review output up to the documented 'Type REBASELINE to accept: ' prompt
+    under strict byte and time caps, validates via the shared validate_rebaseline_diff
+    helper that only the expected default-kernel change is present, and writes
+    'REBASELINE\\n' only when that check passes. Otherwise closes stdin without
+    confirming and exits nonzero (SP 800-193 Detect/Recover; CERT ERR/IDS/FIO/STR).
+    """
+    src = r'''#!/usr/bin/env python3
+"""Diff-gated driver for hardening-recovery rebaseline (test harness only)."""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+HARDENING_RECOVERY_BIN = "/usr/libexec/avalonos/hardening-recovery"
+REBASELINE_PROMPT = "Type REBASELINE to accept: "
+REBASELINE_CONFIRM = b"REBASELINE\n"
+REBASELINE_OUTPUT_CAP = 65536
+REBASELINE_TIMEOUT = 120.0
+# SHARED_REBASELINE_HELPERS
+
+
+def parse_args(argv: list[str]) -> tuple[str, str, float]:
+    expected_kernel = ""
+    recovery_bin = HARDENING_RECOVERY_BIN
+    timeout = REBASELINE_TIMEOUT
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--cmd":
+            if i + 1 >= len(argv):
+                raise ValueError("missing value for --cmd")
+            recovery_bin = argv[i + 1]
+            i += 2
+        elif tok == "--timeout":
+            if i + 1 >= len(argv):
+                raise ValueError("missing value for --timeout")
+            timeout = float(argv[i + 1])
+            i += 2
+        elif tok.startswith("-"):
+            raise ValueError("unknown option: " + tok)
+        elif not expected_kernel:
+            expected_kernel = tok
+            i += 1
+        else:
+            raise ValueError("unexpected positional argument")
+    if not re.fullmatch(r"/boot/vmlinuz-[A-Za-z0-9._+-]{1,200}", expected_kernel):
+        raise ValueError("invalid expected kernel path")
+    if not re.fullmatch(r"/[A-Za-z0-9._/-]{1,256}", recovery_bin):
+        raise ValueError("invalid recovery binary path")
+    if timeout <= 0.0 or timeout > 600.0:
+        raise ValueError("timeout out of bounds")
+    return expected_kernel, recovery_bin, timeout
+
+
+def _emit_result(out_buf: bytearray, err_buf: bytearray, refuse_reason: str) -> None:
+    if out_buf:
+        text = bytes(out_buf).decode("utf-8", errors="replace")
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+    if err_buf:
+        err_text = bytes(err_buf).decode("utf-8", errors="replace")
+        sys.stdout.write(err_text)
+        if not err_text.endswith("\n"):
+            sys.stdout.write("\n")
+    if refuse_reason:
+        sys.stdout.write("rebaseline_refused: %s\n" % refuse_reason)
+    sys.stdout.flush()
+
+
+def run_rebaseline(expected_kernel: str, recovery_bin: str, timeout: float) -> int:
+    prompt_bytes = REBASELINE_PROMPT.encode("ascii")
+    env = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C.UTF-8"}
+    try:
+        proc = subprocess.Popen(
+            [recovery_bin, "rebaseline"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            close_fds=True,
+        )
+    except OSError as exc:
+        _emit_result(bytearray(), bytearray(), "exec_failed_%s" % type(exc).__name__)
+        return 127
+
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    out_buf = bytearray()
+    err_buf = bytearray()
+    open_fds = {stdout_fd, stderr_fd}
+    deadline = time.monotonic() + timeout
+    confirmed = False
+    confirmed_out_len = 0
+    refuse_reason = ""
+    exceeded = False
+
+    def close_stdin() -> None:
+        if proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def terminate_child() -> None:
+        close_stdin()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    def read_chunk(fd: int) -> None:
+        nonlocal exceeded, refuse_reason
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                return
+            raise
+        if not chunk:
+            open_fds.discard(fd)
+            return
+        buf = out_buf if fd == stdout_fd else err_buf
+        if len(buf) + len(chunk) > REBASELINE_OUTPUT_CAP:
+            room = REBASELINE_OUTPUT_CAP - len(buf)
+            if room > 0:
+                buf.extend(chunk[:room])
+            exceeded = True
+            refuse_reason = refuse_reason or "output_cap_exceeded"
+            terminate_child()
+            open_fds.clear()
+            return
+        buf.extend(chunk)
+
+    try:
+        while open_fds:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                refuse_reason = refuse_reason or "timeout"
+                terminate_child()
+                break
+            try:
+                readable, _, _ = select.select(list(open_fds), [], [], min(0.25, remaining))
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            for fd in readable:
+                read_chunk(fd)
+                if exceeded:
+                    break
+            if exceeded or refuse_reason:
+                break
+            if not confirmed and out_buf.endswith(prompt_bytes):
+                # Drain any immediately available stderr before deciding.
+                if stderr_fd in open_fds:
+                    try:
+                        r_err, _, _ = select.select([stderr_fd], [], [], 0.05)
+                    except OSError as exc:
+                        r_err = [] if exc.errno == errno.EINTR else (_ for _ in ()).throw(exc)
+                    if r_err:
+                        read_chunk(stderr_fd)
+                if exceeded:
+                    break
+                if err_buf:
+                    refuse_reason = "unexpected_stderr_before_prompt"
+                    close_stdin()
+                    break
+                try:
+                    out_text = bytes(out_buf).decode("utf-8")
+                except UnicodeDecodeError:
+                    refuse_reason = "invalid_utf8"
+                    close_stdin()
+                    break
+                before_prompt = out_text[:-len(REBASELINE_PROMPT)]
+                ok, reason = validate_rebaseline_diff(before_prompt, expected_kernel)
+                if not ok:
+                    refuse_reason = reason
+                    close_stdin()
+                    break
+                try:
+                    proc.stdin.write(REBASELINE_CONFIRM)
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except OSError:
+                    refuse_reason = "stdin_write_failed"
+                    break
+                confirmed = True
+                confirmed_out_len = len(out_buf)
+
+        if refuse_reason and proc.poll() is None:
+            close_stdin()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                terminate_child()
+
+        while open_fds and not exceeded:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                refuse_reason = refuse_reason or "timeout"
+                terminate_child()
+                break
+            try:
+                readable, _, _ = select.select(list(open_fds), [], [], min(0.25, remaining))
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            if not readable:
+                if proc.poll() is not None:
+                    break
+                continue
+            for fd in readable:
+                read_chunk(fd)
+                if exceeded:
+                    break
+
+        if proc.poll() is None:
+            remaining = max(0.1, min(5.0, deadline - time.monotonic()))
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                refuse_reason = refuse_reason or "timeout"
+                terminate_child()
+    finally:
+        terminate_child()
+        for fh in (proc.stdout, proc.stderr):
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    rc = proc.returncode
+    if not refuse_reason:
+        if not confirmed:
+            refuse_reason = "prompt_not_seen"
+        elif rc != 0:
+            refuse_reason = ""
+        elif err_buf:
+            refuse_reason = "unexpected_stderr_after_confirm"
+        elif len(out_buf) != confirmed_out_len:
+            refuse_reason = "unexpected_stdout_after_confirm"
+
+    if confirmed and not refuse_reason and not exceeded and rc == 0:
+        _emit_result(out_buf, bytearray(), "")
+        return 0
+
+    _emit_result(out_buf, err_buf, refuse_reason)
+    if refuse_reason == "timeout":
+        return 124
+    if rc is not None and rc != 0:
+        return 128 + abs(rc) if rc < 0 else rc
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    try:
+        expected_kernel, recovery_bin, timeout = parse_args(argv)
+    except ValueError as exc:
+        sys.stdout.write("rebaseline_refused: bad_args_%s\n" % str(exc).replace(" ", "_"))
+        sys.stdout.flush()
+        return 2
+    return run_rebaseline(expected_kernel, recovery_bin, timeout)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+    marker = "# SHARED_REBASELINE_HELPERS\n"
+    if src.count(marker) != 1:
+        raise RuntimeError("rebaseline driver missing shared helper marker")
+    helper_src = inspect.getsource(validate_rebaseline_diff).rstrip() + "\n"
+    return src.replace(marker, helper_src, 1)
 
 
 def build_mode_snapshot(phase: str) -> str:
@@ -2954,19 +3393,26 @@ def evaluate_boot_evidence(ev: str, got: bool, shot_ok: bool,
     return checks
 
 
-def evaluate_prep_a(ev: str, exit_rc: int | None) -> dict[str, bool]:
+def evaluate_prep_a(ev: str, exit_rc: int | None, *, require_rebaseline: bool = False) -> dict[str, bool]:
     sec = parse_sections(ev)
     install_rc = parse_rc(sec.get("install_619", ""), "install_rc")
     grubby_rc = parse_rc(sec.get("grubby_set_default", ""), "grubby_rc")
     default_k = parse_readlink(sec.get("grubby_default_kernel", ""))
     rpms_after = parse_rpm_lines(sec.get("kernel_core_after", ""))
-    return {
+    checks: dict[str, bool] = {
         "prep_a evidence present": bool(sec),
         "TEST-ONLY VM HTTPS probe rc 0": parse_rc(sec.get("vm_tls", ""), "curl_rc") == 0,
         "kernel 6.19 installed": install_rc == 0 and has_kernel_vr(rpms_after, OLD_KERNEL_VR),
         "grubby set-default rc 0": grubby_rc == 0 and default_k == OLD_KERNEL_VMLINUZ,
         "manual reboot clean exit": exit_rc == 0,
     }
+    if require_rebaseline:
+        rebaseline_sec = sec.get("hardening_rebaseline", "")
+        rebaseline_rc = parse_rc(rebaseline_sec, "rebaseline_rc")
+        checks["rebaseline rc 0"] = (
+            rebaseline_rc == 0 and validate_rebaseline_section(rebaseline_sec, OLD_KERNEL_VMLINUZ)
+        )
+    return checks
 
 
 def evaluate_prep_b(ev: str, exit_rc: int | None) -> dict[str, bool]:
@@ -3111,13 +3557,64 @@ def evaluate_mode_evidence(mode: str, ev: str, got: bool, pkexec_shot_ok: bool,
     }
 
 
-def write_evidence_file(path: str, raw: str, checks: dict[str, bool], note: str = "") -> None:
+def read_serial_tail(path: str, max_bytes: int = SERIAL_TAIL_CAP) -> str:
+    """Read at most the final max_bytes from a regular serial log file without following symlinks."""
+    if not isinstance(max_bytes, int) or max_bytes <= 0 or max_bytes > MAX_EVIDENCE_BYTES:
+        raise ValueError("invalid serial tail cap")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return "(serial console log not found)"
+    except OSError as exc:
+        log("failed to open serial console log %s: %s" % (os.path.basename(path), type(exc).__name__))
+        return "(serial console log unavailable: %s)" % type(exc).__name__
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            log("refused non-regular serial console log %s" % os.path.basename(path))
+            return "(serial console log not a regular file)"
+        if st.st_size == 0:
+            return "(serial console log empty)"
+        truncated = st.st_size > max_bytes
+        if truncated:
+            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(8192, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError as exc:
+        log("failed to read serial console log %s: %s" % (os.path.basename(path), type(exc).__name__))
+        return "(serial console log unreadable: %s)" % type(exc).__name__
+    finally:
+        os.close(fd)
+    text = b"".join(chunks).replace(b"\x00", b"").decode("utf-8", errors="replace")
+    if truncated:
+        return "(truncated to last %d bytes)\n%s" % (max_bytes, text)
+    return text
+
+
+def format_serial_console_diag(path: str, secret: str = "") -> str:
+    """Format bounded host-side serial console output for prep diagnostic evidence."""
+    body = mask_secret(read_serial_tail(path, SERIAL_TAIL_CAP), secret)
+    return "=== SECTION: serial_console ===\n" + body.rstrip("\n") + "\n"
+
+
+def write_evidence_file(path: str, raw: str, checks: dict[str, bool], note: str = "",
+                        extra_diag: str = "") -> None:
     with open(path, "w", encoding="utf-8") as fh:
         if note:
             fh.write(note.rstrip("\n") + "\n")
         fh.write(raw)
         if raw and not raw.endswith("\n"):
             fh.write("\n")
+        if extra_diag:
+            fh.write(extra_diag)
+            if not extra_diag.endswith("\n"):
+                fh.write("\n")
         for key, passed in checks.items():
             fh.write("CHECK %s: %s\n" % (key, "PASS" if passed else "FAIL"))
 
@@ -3433,7 +3930,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
             vm_a.line("sudo bash /mnt/aosproof/%s" % script_a)
             screen(vm_a)
             got_a, err_a = wait_done(vm_a, proof, "PREP_A.done", 1800 if install_619 else 600)
-        if got_a and all(evaluate_prep_a(read_proof(proof, "PREP_A.txt") or "", 0).values()):
+        if got_a and all(evaluate_prep_a(read_proof(proof, "PREP_A.txt") or "", 0, require_rebaseline=not install_619).values()):
             sudo_auth_vt(vm_a, pw)
             vm_a.line("sudo systemctl reboot")
             rc_a = vm_a.wait_exit(300)
@@ -3445,12 +3942,14 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
     finally:
         vm_a.stop()
     ev_a = read_proof_final(proof, "PREP_A.txt") or ""
-    checks_a = evaluate_prep_a(ev_a, rc_a)
+    checks_a = evaluate_prep_a(ev_a, rc_a, require_rebaseline=not install_619)
+    serial_a = "" if got_a else format_serial_console_diag(vm_a.ser, pw)
     write_evidence_file(
         os.path.join(out, "evidence-%s.txt" % tag_a),
         ev_a,
         checks_a,
         note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + err_a) if err_a else ""),
+        extra_diag=serial_a,
     )
     if not all(checks_a.values()):
         return {
@@ -3485,11 +3984,13 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         vm_b.stop()
     ev_b = read_proof_final(proof, "PREP_B.txt") or ""
     checks_b = evaluate_prep_b(ev_b, rc_b)
+    serial_b = format_serial_console_diag(vm_b.ser, pw)
     write_evidence_file(
         os.path.join(out, "evidence-%s.txt" % tag_b),
         ev_b,
         checks_b,
         note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + err_b) if err_b else ""),
+        extra_diag=serial_b,
     )
     combined = {}
     for k, v in checks_a.items():

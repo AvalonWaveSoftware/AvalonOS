@@ -1893,5 +1893,555 @@ class RepoServerTests(unittest.TestCase):
         self.assertFalse(proof.evaluate_mode_evidence("security", ev.replace('"result":"failed"', '"result":"ok"'), True, True, None)["rollback_clean"])
 
 
+class PrepRebaselineAndDiagTests(unittest.TestCase):
+    def _prep_a_evidence(self, rebaseline_body=None):
+        parts = [
+            "=== SECTION: vm_tls ===\ncurl_rc=0",
+            "=== SECTION: install_619 ===\nkernel-core-6.19.10-300.fc44.x86_64\ninstall_rc=0",
+            "=== SECTION: grubby_set_default ===\ngrubby_rc=0",
+            "=== SECTION: grubby_default_kernel ===\n" + proof.OLD_KERNEL_VMLINUZ,
+        ]
+        if rebaseline_body is not None:
+            parts.append("=== SECTION: hardening_rebaseline ===\n" + rebaseline_body)
+        parts.append(
+            "=== SECTION: kernel_core_after ===\n"
+            "kernel-core-6.19.10-300.fc44.x86_64\n"
+            "kernel-core-7.3.8-200.fc44.x86_64"
+        )
+        return "\n".join(parts) + "\n"
+
+    def _valid_rebaseline_body(self, *, include_saved=True, include_event=True, rc=0):
+        lines = [
+            "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> " + proof.OLD_KERNEL_VMLINUZ,
+        ]
+        if include_saved:
+            lines.append(
+                "GRUB saved entry: 0123456789abcdef0123456789abcdef-7.3.8-200.fc44.x86_64 -> "
+                "0123456789abcdef0123456789abcdef-6.19.10-300.fc44.x86_64"
+            )
+        if include_event:
+            lines.append(
+                'Last baseline event: {"time":1700000000,"event":"refreshed",'
+                '"paths":["/boot/vmlinuz-7.3.8-200.fc44.x86_64"]}'
+            )
+        lines.append(proof.REBASELINE_PROMPT)
+        lines.append("")
+        lines.append("rebaseline_rc=%d" % rc)
+        return "\n".join(lines)
+
+    def test_prep_a_rebaseline_check_existing_only_and_fail_closed(self):
+        # Install path is unchanged: no rebaseline check and no hardening-recovery call.
+        self.assertNotIn("hardening-recovery", proof.GUEST_PREP_SET_619_INSTALL)
+        self.assertNotIn("rebaseline-driver.py", proof.GUEST_PREP_SET_619_INSTALL)
+        install_checks = proof.evaluate_prep_a(self._prep_a_evidence(rebaseline_body=None), 0)
+        self.assertNotIn("rebaseline rc 0", install_checks)
+        self.assertTrue(all(install_checks.values()))
+
+        # Existing path requires rebaseline rc 0 and a diff limited to the default-kernel change.
+        for kwargs in (
+            {"include_saved": True, "include_event": True},
+            {"include_saved": False, "include_event": True},
+            {"include_saved": False, "include_event": False},
+        ):
+            checks = proof.evaluate_prep_a(
+                self._prep_a_evidence(self._valid_rebaseline_body(**kwargs)),
+                0,
+                require_rebaseline=True,
+            )
+            self.assertTrue(checks["rebaseline rc 0"], kwargs)
+            self.assertTrue(all(checks.values()), kwargs)
+
+        # Nonzero or missing rebaseline_rc fails the existing path.
+        for bad_body in (
+            None,
+            "",
+            self._valid_rebaseline_body(rc=1),
+            self._valid_rebaseline_body(rc=2),
+            self._valid_rebaseline_body(rc=99),
+            self._valid_rebaseline_body(rc=0) + "\nrebaseline_rc=0",
+            self._valid_rebaseline_body(rc=0).replace("rebaseline_rc=0", ""),
+        ):
+            checks = proof.evaluate_prep_a(
+                self._prep_a_evidence(bad_body), 0, require_rebaseline=True,
+            )
+            self.assertFalse(checks["rebaseline rc 0"], repr(bad_body))
+            self.assertFalse(all(checks.values()))
+
+        # Diff not limited to the default-kernel change fails even if rebaseline_rc=0.
+        bad_diffs = [
+            "/boot/grub2/grub.cfg [FAIL] old: aaaaaaaaaaaa (10 bytes); new: bbbbbbbbbbbb (12 bytes); rpm: grub2-common\n"
+            + self._valid_rebaseline_body(rc=0),
+            "No boot baseline is recorded (upgrade from 0.3.x or an interrupted migration). These boot files will be recorded:\n"
+            "Default kernel: " + proof.OLD_KERNEL_VMLINUZ + "\n" + proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+            "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> /boot/vmlinuz-6.18.0-1.fc44.x86_64\n"
+            + proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+            "Default kernel: " + proof.OLD_KERNEL_VMLINUZ + " -> " + proof.OLD_KERNEL_VMLINUZ + "\n"
+            + proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+            "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> " + proof.OLD_KERNEL_VMLINUZ + "\n"
+            "GRUB saved entry: abc-7.3.8-200.fc44.x86_64 -> abc-evil-entry\n"
+            + proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+            "GRUB saved entry: abc-7.3.8-200.fc44.x86_64 -> abc-6.19.10-300.fc44.x86_64\n"
+            + proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+            "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> " + proof.OLD_KERNEL_VMLINUZ + "\n"
+            'Last baseline event: {"time":1700000000,"event":"refused","paths":["/boot/grub2/grub.cfg"]}\n'
+            + proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+            "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> " + proof.OLD_KERNEL_VMLINUZ + "\n"
+            "Unexpected extra line\n" + proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+            proof.REBASELINE_PROMPT + "\nrebaseline_rc=0",
+        ]
+        for body in bad_diffs:
+            checks = proof.evaluate_prep_a(
+                self._prep_a_evidence(body), 0, require_rebaseline=True,
+            )
+            self.assertFalse(checks["rebaseline rc 0"], body)
+
+    def _write_fake_recovery(self, path: Path, body: str) -> Path:
+        path.write_text("#!/usr/bin/python3\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_rebaseline_driver_happy_path_and_refusals(self):
+        src = proof.build_guest_rebaseline_driver()
+        src.encode("ascii")
+        compile(src, "rebaseline-driver.py", "exec")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver = t / "rebaseline-driver.py"
+            driver.write_text(src, encoding="ascii")
+
+            # 1. Happy path: answers REBASELINE\n only after checking default-kernel-only diff.
+            accepted = t / "accepted.txt"
+            fake_ok = self._write_fake_recovery(
+                t / "fake_ok.py",
+                "import sys\n"
+                "assert sys.argv[1:] == ['rebaseline'], sys.argv\n"
+                "sys.stdout.write('Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> "
+                + proof.OLD_KERNEL_VMLINUZ + "\\n')\n"
+                "sys.stdout.write('GRUB saved entry: abc-7.3.8-200.fc44.x86_64 -> abc-6.19.10-300.fc44.x86_64\\n')\n"
+                "sys.stdout.write('Last baseline event: {\"time\":1,\"event\":\"refreshed\",\"paths\":[]}\\n')\n"
+                "sys.stdout.write('Type REBASELINE to accept: ')\n"
+                "sys.stdout.flush()\n"
+                "ans = sys.stdin.readline()\n"
+                "open(%r, 'w', encoding='utf-8').write(ans)\n"
+                "sys.exit(0 if ans == 'REBASELINE\\n' else 1)\n" % str(accepted),
+            )
+            res = subprocess.run(
+                ["/usr/bin/python3", str(driver), "--cmd", str(fake_ok), "--timeout", "5", proof.OLD_KERNEL_VMLINUZ],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(accepted.read_text(encoding="utf-8"), "REBASELINE\n")
+            self.assertTrue(
+                proof.validate_rebaseline_section(res.stdout + "\nrebaseline_rc=0\n", proof.OLD_KERNEL_VMLINUZ)
+            )
+
+            # 2. Boot file changed: driver must NOT send REBASELINE and must exit nonzero.
+            for name, diff_text, expected_reason in (
+                (
+                    "changed_file",
+                    "/boot/initramfs-6.19.10-300.fc44.x86_64.img [FAIL] old: aaaaaaaaaaaa (10 bytes); "
+                    "new: bbbbbbbbbbbb (11 bytes); rpm: unowned or missing\n"
+                    "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> " + proof.OLD_KERNEL_VMLINUZ + "\n",
+                    "unexpected_diff_line",
+                ),
+                (
+                    "missing_baseline",
+                    "No boot baseline is recorded (upgrade from 0.3.x or an interrupted migration). "
+                    "These boot files will be recorded:\n"
+                    "Default kernel: " + proof.OLD_KERNEL_VMLINUZ + "\n",
+                    "unexpected_diff_line",
+                ),
+                (
+                    "wrong_target",
+                    "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> /boot/vmlinuz-6.18.0-1.fc44.x86_64\n",
+                    "unexpected_default_kernel",
+                ),
+                (
+                    "bad_saved",
+                    "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> " + proof.OLD_KERNEL_VMLINUZ + "\n"
+                    "GRUB saved entry: abc-7.3.8-200.fc44.x86_64 -> abc-7.3.8-200.fc44.x86_64-bad\n",
+                    "unexpected_saved_entry",
+                ),
+                (
+                    "refused_event",
+                    "Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> " + proof.OLD_KERNEL_VMLINUZ + "\n"
+                    'Last baseline event: {"time":1,"event":"refused","paths":[]}\n',
+                    "refused_baseline_event",
+                ),
+            ):
+                seen_file = t / ("seen_" + name + ".txt")
+                fake_bad = self._write_fake_recovery(
+                    t / ("fake_" + name + ".py"),
+                    "import sys\n"
+                    "sys.stdout.write(%r)\n"
+                    "sys.stdout.write('Type REBASELINE to accept: ')\n"
+                    "sys.stdout.flush()\n"
+                    "ans = sys.stdin.read()\n"
+                    "open(%r, 'w', encoding='utf-8').write(ans)\n"
+                    "if ans != 'REBASELINE\\n':\n"
+                    "    sys.stderr.write('hardening-recovery: invalid or oversized input\\n')\n"
+                    "    sys.exit(1)\n"
+                    "sys.exit(0)\n" % (diff_text, str(seen_file)),
+                )
+                bad_res = subprocess.run(
+                    ["/usr/bin/python3", str(driver), "--cmd", str(fake_bad), "--timeout", "5", proof.OLD_KERNEL_VMLINUZ],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(bad_res.returncode, 0, name)
+                self.assertEqual(seen_file.read_text(encoding="utf-8"), "", name)
+                self.assertIn("rebaseline_refused: " + expected_reason, bad_res.stdout, name)
+
+            # 3. RPM verification failure before prompt: exits nonzero with stderr preserved.
+            fake_rpm_fail = self._write_fake_recovery(
+                t / "fake_rpm_fail.py",
+                "import sys\n"
+                "sys.stderr.write('hardening-recovery: RPM verification failed\\n')\n"
+                "sys.exit(1)\n",
+            )
+            rpm_res = subprocess.run(
+                ["/usr/bin/python3", str(driver), "--cmd", str(fake_rpm_fail), "--timeout", "5", proof.OLD_KERNEL_VMLINUZ],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(rpm_res.returncode, 1)
+            self.assertIn("RPM verification failed", rpm_res.stdout)
+
+            # 4. Snapshot changed after confirmation: exits nonzero.
+            fake_post_fail = self._write_fake_recovery(
+                t / "fake_post_fail.py",
+                "import sys\n"
+                "sys.stdout.write('Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> "
+                + proof.OLD_KERNEL_VMLINUZ + "\\nType REBASELINE to accept: ')\n"
+                "sys.stdout.flush()\n"
+                "sys.stdin.readline()\n"
+                "sys.stderr.write('hardening-recovery: boot files changed during review; retry\\n')\n"
+                "sys.exit(1)\n",
+            )
+            post_res = subprocess.run(
+                ["/usr/bin/python3", str(driver), "--cmd", str(fake_post_fail), "--timeout", "5", proof.OLD_KERNEL_VMLINUZ],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(post_res.returncode, 1)
+            self.assertIn("boot files changed during review", post_res.stdout)
+
+            # 5. Oversized output is capped and never confirmed.
+            oversized_seen = t / "oversized_seen.txt"
+            fake_huge = self._write_fake_recovery(
+                t / "fake_huge.py",
+                "import sys\n"
+                "sys.stdout.write('X' * 80000 + '\\nType REBASELINE to accept: ')\n"
+                "sys.stdout.flush()\n"
+                "ans = sys.stdin.read()\n"
+                "open(%r, 'w', encoding='utf-8').write(ans)\n"
+                "sys.exit(1)\n" % str(oversized_seen),
+            )
+            huge_res = subprocess.run(
+                ["/usr/bin/python3", str(driver), "--cmd", str(fake_huge), "--timeout", "5", proof.OLD_KERNEL_VMLINUZ],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(huge_res.returncode, 0)
+            self.assertIn("rebaseline_refused: output_cap_exceeded", huge_res.stdout)
+            if oversized_seen.exists():
+                self.assertEqual(oversized_seen.read_text(encoding="utf-8"), "")
+
+            # 6. Timeout kills child and exits 124.
+            fake_hang = self._write_fake_recovery(
+                t / "fake_hang.py",
+                "import time\ntime.sleep(30)\n",
+            )
+            hang_res = subprocess.run(
+                ["/usr/bin/python3", str(driver), "--cmd", str(fake_hang), "--timeout", "0.5", proof.OLD_KERNEL_VMLINUZ],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(hang_res.returncode, 124)
+            self.assertIn("rebaseline_refused: timeout", hang_res.stdout)
+
+    def test_prep_scripts_rebaseline_and_prep_b_verify_diagnostics_bounded(self):
+        # Kernel cmdline must never add systemd.journald.forward_to_console.
+        driver_src = Path(__file__).with_name("run-autoupdate-proof.py").read_text(encoding="utf-8")
+        self.assertNotIn("systemd.journald.forward_to_console", driver_src)
+
+        existing = proof.GUEST_PREP_SET_619_EXISTING
+        self.assertIn("=== SECTION: hardening_rebaseline ===", existing)
+        self.assertIn('rebaseline-driver.py" /boot/vmlinuz-6.19.10-300.fc44.x86_64', existing)
+        self.assertIn("tail -c 65536", existing)
+        self.assertIn('if [ "$grubby_rc" -eq 0 ]; then', existing)
+        self.assertIn('rebaseline_rc=99', existing)
+
+        prep_b = proof.GUEST_PREP_REMOVE_738
+        self.assertIn("=== SECTION: hardening_verify_status ===", prep_b)
+        self.assertIn("systemctl status avalonos-hardening-verify --no-pager", prep_b)
+        self.assertIn("=== SECTION: hardening_verify_journal ===", prep_b)
+        self.assertIn("journalctl -b -u avalonos-hardening-verify", prep_b)
+        self.assertGreaterEqual(prep_b.count("tail -c 65536"), 2)
+
+        # Execute wrapped prep-b.sh with stubbed binaries producing oversized status/journal.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            for name, code in (
+                ("uname", "#!/bin/sh\necho 6.19.10-300.fc44.x86_64\n"),
+                ("rpm", "#!/bin/sh\necho kernel-core-6.19.10-300.fc44.x86_64\n"),
+                ("dnf5", "#!/bin/sh\nexit 0\n"),
+                ("systemctl", "#!/usr/bin/python3\nimport sys\nsys.stdout.write('S' * 70000 + '\\n')\nsys.exit(3)\n"),
+                ("journalctl", "#!/usr/bin/python3\nimport sys\nsys.stdout.write('J' * 70000 + '\\n')\nsys.exit(0)\n"),
+                ("boot-baseline", "#!/bin/sh\nexit 0\n"),
+            ):
+                p = fake_bin / name
+                p.write_text(code, encoding="utf-8")
+                p.chmod(0o755)
+            wrapped = proof.wrap_guest_script(proof.GUEST_PREP_REMOVE_738, "PREP_B")
+            wrapped = wrapped.replace("P=/mnt/aosproof", "P=" + str(t))
+            wrapped = wrapped.replace("export PATH=/usr/sbin:/usr/bin LC_ALL=C", "export PATH=" + str(fake_bin) + ":/usr/sbin:/usr/bin LC_ALL=C")
+            wrapped = wrapped.replace("/usr/bin/systemctl", str(fake_bin / "systemctl"))
+            wrapped = wrapped.replace("/usr/bin/journalctl", str(fake_bin / "journalctl"))
+            wrapped = wrapped.replace("/usr/bin/dnf5", str(fake_bin / "dnf5"))
+            wrapped = wrapped.replace("/usr/libexec/avalonos/boot-baseline", str(fake_bin / "boot-baseline"))
+            wrapped = wrapped.replace("sync || rc=1", ":").replace('sync -f "$P" || rc=1', ":")
+            res = subprocess.run(["/bin/bash"], input=wrapped, text=True, capture_output=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            ev_b = (t / "PREP_B.txt").read_text(encoding="utf-8")
+            sec = proof.parse_sections(ev_b)
+            self.assertEqual(sec["hardening_verify_status"].count("S"), 65535)
+            self.assertIn("verify_status_rc=3 tail_rc=0", sec["hardening_verify_status"])
+            self.assertEqual(sec["hardening_verify_journal"].count("J"), 65535)
+            self.assertIn("verify_journal_rc=0 tail_rc=0", sec["hardening_verify_journal"])
+            checks = proof.evaluate_prep_b(ev_b, 0)
+            self.assertTrue(all(checks.values()), checks)
+
+        # Execute wrapped prep-a-existing.sh end to end (happy path and grubby failure skip).
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            (t / "TLS.txt").write_text("curl_rc=0\n", encoding="utf-8")
+            marker = t / "recovery_called"
+            fake_rec = self._write_fake_recovery(
+                t / "fake_rec.py",
+                (
+                    "import sys\n"
+                    "open(%r, 'w', encoding='utf-8').write('called\\n')\n"
+                    "sys.stdout.write('Default kernel: /boot/vmlinuz-7.3.8-200.fc44.x86_64 -> "
+                    + proof.OLD_KERNEL_VMLINUZ + "\\n')\n"
+                    "sys.stdout.write('GRUB saved entry: abc-7.3.8-200.fc44.x86_64 -> abc-6.19.10-300.fc44.x86_64\\n')\n"
+                    "sys.stdout.write('Last baseline event: {\"time\":1,\"event\":\"refreshed\",\"paths\":[]}\\n')\n"
+                    "sys.stdout.write('Type REBASELINE to accept: ')\n"
+                    "sys.stdout.flush()\n"
+                    "sys.exit(0 if sys.stdin.readline() == 'REBASELINE\\n' else 1)\n"
+                ) % str(marker),
+            )
+            driver_src = proof.build_guest_rebaseline_driver().replace(
+                'HARDENING_RECOVERY_BIN = "/usr/libexec/avalonos/hardening-recovery"',
+                "HARDENING_RECOVERY_BIN = %r" % str(fake_rec),
+            )
+            (t / "rebaseline-driver.py").write_text(driver_src, encoding="utf-8")
+            for name, code in (
+                ("uname", "#!/bin/sh\necho 7.3.8-200.fc44.x86_64\n"),
+                ("rpm", "#!/bin/sh\necho kernel-core-6.19.10-300.fc44.x86_64\n"),
+                ("grubby", "#!/bin/sh\nif [ \"$1\" = '--default-kernel' ]; then echo " + proof.OLD_KERNEL_VMLINUZ + "; fi\nexit 0\n"),
+            ):
+                p = fake_bin / name
+                p.write_text(code, encoding="utf-8")
+                p.chmod(0o755)
+            wrapped = proof.wrap_guest_script(proof.GUEST_PREP_SET_619_EXISTING, "PREP_A")
+            wrapped = wrapped.replace("P=/mnt/aosproof", "P=" + str(t))
+            wrapped = wrapped.replace("export PATH=/usr/sbin:/usr/bin LC_ALL=C", "export PATH=" + str(fake_bin) + ":/usr/sbin:/usr/bin LC_ALL=C")
+            wrapped = wrapped.replace("/usr/sbin/grubby", str(fake_bin / "grubby"))
+            wrapped = wrapped.replace("sync || rc=1", ":").replace('sync -f "$P" || rc=1', ":")
+            res = subprocess.run(["/bin/bash"], input=wrapped, text=True, capture_output=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(marker.is_file())
+            ev_a = (t / "PREP_A.txt").read_text(encoding="utf-8")
+            checks_a = proof.evaluate_prep_a(ev_a, 0, require_rebaseline=True)
+            self.assertTrue(checks_a["rebaseline rc 0"], ev_a)
+            self.assertTrue(all(checks_a.values()), checks_a)
+
+            # When grubby --set-default fails, rebaseline is skipped with rebaseline_rc=99.
+            marker.unlink()
+            (fake_bin / "grubby").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            res2 = subprocess.run(["/bin/bash"], input=wrapped, text=True, capture_output=True, timeout=15)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertFalse(marker.exists())
+            ev_a2 = (t / "PREP_A.txt").read_text(encoding="utf-8")
+            checks_a2 = proof.evaluate_prep_a(ev_a2, 0, require_rebaseline=True)
+            self.assertFalse(checks_a2["rebaseline rc 0"])
+            self.assertIn("rebaseline_rc=99", ev_a2)
+
+    def test_serial_tail_helper_bounds_symlinks_and_secret_masking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            missing = t / "missing.log"
+            self.assertEqual(proof.read_serial_tail(str(missing)), "(serial console log not found)")
+
+            empty = t / "empty.log"
+            empty.write_bytes(b"")
+            self.assertEqual(proof.read_serial_tail(str(empty)), "(serial console log empty)")
+
+            small = t / "small.log"
+            small.write_bytes(b"boot line 1\x00\nsecret=ThrowAwayPw!\n")
+            diag = proof.format_serial_console_diag(str(small), "ThrowAwayPw!")
+            self.assertIn("=== SECTION: serial_console ===", diag)
+            self.assertIn("boot line 1\n", diag)
+            self.assertNotIn("ThrowAwayPw!", diag)
+            self.assertIn("[REDACTED]", diag)
+
+            big = t / "big.log"
+            big.write_bytes(b"A" * 10000 + b"B" * proof.SERIAL_TAIL_CAP)
+            tail = proof.read_serial_tail(str(big))
+            self.assertIn("(truncated to last %d bytes)" % proof.SERIAL_TAIL_CAP, tail)
+            self.assertNotIn("A", tail)
+            self.assertEqual(tail.count("B"), proof.SERIAL_TAIL_CAP)
+
+            link = t / "link.log"
+            link.symlink_to(small)
+            with mock.patch.object(proof, "log"):
+                self.assertIn("unavailable", proof.read_serial_tail(str(link)))
+
+    def test_step_prep_downgrade_existing_rebaseline_and_serial_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            proof_img = str(out / "proof.img")
+            disk = str(out / "disk.qcow2")
+
+            class StubVM:
+                def __init__(self, name, fw_pair, disk_p, out_dir, tag, extra, proof_p, kit, mem_mb):
+                    self.tag = tag
+                    self.out = out_dir
+                    self.ser = os.path.join(out_dir, "serial-%s.log" % tag)
+                    self.lines = []
+                    self._alive = True
+
+                def start(self):
+                    Path(self.ser).write_text("serial output for %s\n" % self.tag, encoding="utf-8")
+
+                def stop(self):
+                    self._alive = False
+
+                def alive(self):
+                    return self._alive
+
+                def line(self, text, *, secret=False):
+                    self.lines.append(text)
+
+                def wait_exit(self, timeout):
+                    return 0
+
+            # Case 1: Boot A rebaseline rc nonzero -> fails at boot A without rebooting.
+            ev_a_fail = self._prep_a_evidence(self._valid_rebaseline_body(rc=2))
+            created = []
+
+            def make_vm(*args, **kwargs):
+                vm = StubVM(*args, **kwargs)
+                created.append(vm)
+                return vm
+
+            with mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "VM", side_effect=make_vm), \
+                 mock.patch.object(proof.time, "sleep"), \
+                 mock.patch.object(proof, "vt2_login"), \
+                 mock.patch.object(proof, "sudo_auth_vt"), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "run_guest", return_value=(True, "")), \
+                 mock.patch.object(proof, "wait_done", return_value=(True, "")), \
+                 mock.patch.object(proof, "read_proof", return_value=ev_a_fail), \
+                 mock.patch.object(proof, "read_proof_final", return_value=ev_a_fail):
+                res = proof.step_prep_downgrade(
+                    "vm", ("code", "vars"), disk, "/kit", str(out), "all",
+                    "qa", "pw", proof_img, 4096, 1, install_619=False,
+                )
+            self.assertEqual(res["status"], "FAIL")
+            self.assertFalse(res["checks"]["rebaseline rc 0"])
+            self.assertEqual(len(created), 1)
+            self.assertNotIn("sudo systemctl reboot", created[0].lines)
+
+            # Case 2: Boot A passes, Boot B guest script never starts -> serial captured, prep_b evidence present stays FAIL.
+            ev_a_ok = self._prep_a_evidence(self._valid_rebaseline_body(rc=0))
+            created.clear()
+            run_guest_answers = [(True, ""), (False, "guest script never started")]
+
+            def fake_read(_p, name):
+                return ev_a_ok if name == "PREP_A.txt" else None
+
+            with mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "VM", side_effect=make_vm), \
+                 mock.patch.object(proof.time, "sleep"), \
+                 mock.patch.object(proof, "vt2_login"), \
+                 mock.patch.object(proof, "sudo_auth_vt"), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "run_guest", side_effect=run_guest_answers), \
+                 mock.patch.object(proof, "wait_done", return_value=(True, "")), \
+                 mock.patch.object(proof, "read_proof", side_effect=fake_read), \
+                 mock.patch.object(proof, "read_proof_final", side_effect=fake_read):
+                res = proof.step_prep_downgrade(
+                    "vm", ("code", "vars"), disk, "/kit", str(out), "all",
+                    "qa", "pw", proof_img, 4096, 1, install_619=False,
+                )
+            self.assertEqual(res["status"], "FAIL")
+            self.assertTrue(res["checks"]["bootA: rebaseline rc 0"])
+            self.assertFalse(res["checks"]["bootB: prep_b evidence present"])
+            ev_b_file = (out / "evidence-prep-all-remove738.txt").read_text(encoding="utf-8")
+            self.assertIn("=== SECTION: serial_console ===", ev_b_file)
+            self.assertIn("serial output for prep-all-remove738", ev_b_file)
+            self.assertIn("CHECK prep_b evidence present: FAIL", ev_b_file)
+
+            # Case 3: Boot A guest script never starts -> serial captured in boot A evidence, prep_a evidence present stays FAIL.
+            created.clear()
+            with mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "VM", side_effect=make_vm), \
+                 mock.patch.object(proof.time, "sleep"), \
+                 mock.patch.object(proof, "vt2_login"), \
+                 mock.patch.object(proof, "sudo_auth_vt"), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "run_guest", return_value=(False, "guest script never started")), \
+                 mock.patch.object(proof, "read_proof", return_value=None), \
+                 mock.patch.object(proof, "read_proof_final", return_value=None):
+                res = proof.step_prep_downgrade(
+                    "vm", ("code", "vars"), disk, "/kit", str(out), "all",
+                    "qa", "pw", proof_img, 4096, 1, install_619=False,
+                )
+            self.assertEqual(res["status"], "FAIL")
+            self.assertFalse(res["checks"]["prep_a evidence present"])
+            ev_a_file = (out / "evidence-prep-all-set619.txt").read_text(encoding="utf-8")
+            self.assertIn("=== SECTION: serial_console ===", ev_a_file)
+            self.assertIn("serial output for prep-all-set619", ev_a_file)
+            self.assertIn("CHECK prep_a evidence present: FAIL", ev_a_file)
+
+            # Case 4: Install path (install_619=True) passes without rebaseline section and records serial in boot B.
+            ev_a_install = self._prep_a_evidence(rebaseline_body=None)
+            ev_b_ok = (
+                "=== SECTION: uname ===\n6.19.10-300.fc44.x86_64\n"
+                "=== SECTION: hardening_verify_status ===\nactive\nverify_status_rc=0 tail_rc=0\n"
+                "=== SECTION: hardening_verify_journal ===\nverified\nverify_journal_rc=0 tail_rc=0\n"
+                "=== SECTION: remove_738 ===\nremove_rc=0\n"
+                "=== SECTION: kernel_core_after ===\nkernel-core-6.19.10-300.fc44.x86_64\n"
+                "=== SECTION: boot_baseline ===\nbaseline_rc=0\n"
+            )
+            created.clear()
+
+            def fake_read_install(_p, name):
+                return ev_a_install if name == "PREP_A.txt" else ev_b_ok
+
+            with mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "VM", side_effect=make_vm), \
+                 mock.patch.object(proof.time, "sleep"), \
+                 mock.patch.object(proof, "vt2_login"), \
+                 mock.patch.object(proof, "sudo_auth_vt"), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "run_guest", return_value=(True, "")), \
+                 mock.patch.object(proof, "wait_done", return_value=(True, "")), \
+                 mock.patch.object(proof, "read_proof", side_effect=fake_read_install), \
+                 mock.patch.object(proof, "read_proof_final", side_effect=fake_read_install):
+                res = proof.step_prep_downgrade(
+                    "vm", ("code", "vars"), disk, "/kit", str(out), "security",
+                    "qa", "pw", proof_img, 4096, 1, install_619=True,
+                )
+            self.assertEqual(res["status"], "PASS", res)
+            self.assertNotIn("bootA: rebaseline rc 0", res["checks"])
+            ev_b_sec = (out / "evidence-prep-security-remove738.txt").read_text(encoding="utf-8")
+            self.assertIn("=== SECTION: serial_console ===", ev_b_sec)
+            self.assertIn("serial output for prep-security-remove738", ev_b_sec)
+
+
 if __name__ == '__main__':
     unittest.main()
