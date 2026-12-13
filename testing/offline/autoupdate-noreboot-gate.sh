@@ -453,9 +453,9 @@ make_good_tree "$tmp/good"
 run_check "$tmp/good" 1 >/dev/null
 echo "ok    self-test valid fixture accepted"
 
-expect_bad_fixture "reboot-when-changed" bash -c 'sed -i "s/reboot = never/reboot = when-changed/" "$1/packaging/sc-helper/autoupdate/security.conf"' _
-expect_bad_fixture "security-wrong-upgrade-type" bash -c 'sed -i "s/upgrade_type = security/upgrade_type = default/" "$1/packaging/sc-helper/autoupdate/security.conf"' _
-expect_bad_fixture "all-wrong-upgrade-type" bash -c 'sed -i "s/upgrade_type = default/upgrade_type = security/" "$1/packaging/sc-helper/autoupdate/all.conf"' _
+expect_bad_fixture "reboot-when-changed" bash -c 'sed -i.bak "s/reboot = never/reboot = when-changed/" "$1/packaging/sc-helper/autoupdate/security.conf"' _
+expect_bad_fixture "security-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = security/upgrade_type = default/" "$1/packaging/sc-helper/autoupdate/security.conf"' _
+expect_bad_fixture "all-wrong-upgrade-type" bash -c 'sed -i.bak "s/upgrade_type = default/upgrade_type = security/" "$1/packaging/sc-helper/autoupdate/all.conf"' _
 expect_bad_fixture "reboot-command-in-conf" bash -c 'printf "reboot_command = /sbin/reboot\n" >> "$1/packaging/sc-helper/autoupdate/50-avalonos.conf"' _
 expect_bad_fixture "unit-success-action" bash -c 'printf "SuccessAction=reboot\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
 expect_bad_fixture "unit-failure-action" bash -c 'printf "FailureAction=poweroff\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
@@ -464,10 +464,10 @@ expect_bad_fixture "unit-on-success" bash -c 'printf "OnSuccess=reboot.target\n"
 expect_bad_fixture "unit-exec-start-post" bash -c 'printf "ExecStartPost=/usr/sbin/reboot\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
 expect_bad_fixture "unit-start-limit-action" bash -c 'printf "StartLimitAction=reboot\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.service"' _
 expect_bad_fixture "timer-job-timeout-action" bash -c 'printf "JobTimeoutAction=poweroff\n" >> "$1/packaging/sc-helper/systemd/avalonos-autoupdate.timer"' _
-expect_bad_fixture "spec-percent-config" bash -c 'sed -i "s|%{_datadir}/avalonos/autoupdate/security.conf|%config %{_datadir}/avalonos/autoupdate/security.conf|" "$1/packaging/rpm/avalonos-rs.spec"' _
-expect_bad_fixture "spec-post-systemctl-reboot" bash -c 'sed -i "s|%systemd_post avalonos-autoupdate.timer|%systemd_post avalonos-autoupdate.timer\nsystemctl reboot|" "$1/packaging/rpm/avalonos-rs.spec"' _
-expect_bad_fixture "spec-postun-with-restart" bash -c 'sed -i "s|%systemd_postun avalonos-autoupdate.timer|%systemd_postun_with_restart avalonos-autoupdate.timer|" "$1/packaging/rpm/avalonos-rs.spec"' _
-expect_bad_fixture "preset-enables-timer" bash -c 'sed -i "s|disable avalonos-autoupdate.timer|enable avalonos-autoupdate.timer|" "$1/packaging/rpm/avalonos-rs.spec"' _
+expect_bad_fixture "spec-percent-config" bash -c 'sed -i.bak "s|%{_datadir}/avalonos/autoupdate/security.conf|%config %{_datadir}/avalonos/autoupdate/security.conf|" "$1/packaging/rpm/avalonos-rs.spec"' _
+expect_bad_fixture "spec-post-systemctl-reboot" bash -c 'sed -i.bak "s|%systemd_post avalonos-autoupdate.timer|%systemd_post avalonos-autoupdate.timer\nsystemctl reboot|" "$1/packaging/rpm/avalonos-rs.spec"' _
+expect_bad_fixture "spec-postun-with-restart" bash -c 'sed -i.bak "s|%systemd_postun avalonos-autoupdate.timer|%systemd_postun_with_restart avalonos-autoupdate.timer|" "$1/packaging/rpm/avalonos-rs.spec"' _
+expect_bad_fixture "preset-enables-timer" bash -c 'sed -i.bak "s|disable avalonos-autoupdate.timer|enable avalonos-autoupdate.timer|" "$1/packaging/rpm/avalonos-rs.spec"' _
 expect_bad_fixture "rust-shutdown" bash -c 'printf "fn bad() { let _ = std::process::Command::new(\"shutdown\"); }\n" >> "$1/rust/sc-helper/src/bin/autoupdate-run.rs"' _
 expect_bad_fixture "rust-kexec" bash -c 'printf "fn bad() { let _ = \"kexec\"; }\n" >> "$1/rust/sc-helper/src/autorun.rs"' _
 expect_bad_fixture "notify-systemctl-poweroff" bash -c 'printf "# systemctl poweroff\n" >> "$1/overlay/usr/libexec/avalonos/update-center-notify"' _

@@ -508,13 +508,9 @@ systemctl preset avalonos-hardening-verify.service avalonos-boot-baseline-init.s
 if [ -f /var/lib/avalonos/user-ready ] && [ ! -L /var/lib/avalonos/user-ready ] && \
    [ ! -e /var/lib/avalonos/hardening.ok ] && [ ! -L /var/lib/avalonos/hardening.ok ] && \
    [ ! -e /var/lib/avalonos/boot-baseline.v1 ] && [ ! -L /var/lib/avalonos/boot-baseline.v1 ]; then
-    _expected_owner="0:0"
-    if [ -n "${TEST_STATE:-}" ] && [ "$(id -u)" -ne 0 ]; then
-        _expected_owner="$(id -u):$(id -g)"
-    fi
     _dir_stat="$(LC_ALL=C stat -c '%u:%g %a' /var/lib/avalonos 2>/dev/null || true)"
     if [ -d /var/lib/avalonos ] && [ ! -L /var/lib/avalonos ] && \
-       { [ "$_dir_stat" = "$_expected_owner 700" ] || [ "$_dir_stat" = "$_expected_owner 755" ]; } && \
+       { [ "$_dir_stat" = "0:0 700" ] || [ "$_dir_stat" = "0:0 755" ]; } && \
        [ ! -e /var/lib/avalonos/integrity-migrate ] && \
        [ ! -L /var/lib/avalonos/integrity-migrate ] && \
        [ ! -p /var/lib/avalonos/integrity-migrate ]; then
