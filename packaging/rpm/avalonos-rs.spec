@@ -150,6 +150,9 @@ cd rust
 
 %changelog
 * Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Log failing automatic-update runner steps and bounded sanitized child
+  output to the journal and standard error, and record the failing step in
+  history and status.
 - Software Center opt-in automatic updates: Off, Security only, or All;
   polkit auth_admin authorization and no automatic reboots.
 - Accept validated dnf5 replacing rows in Software Center transaction previews.
