@@ -241,13 +241,27 @@ impl Dnf5DaemonBackend {
                         }
                     }
                     (IFACE_BASE, "repo_key_import_request") => {
-                        if let Ok((p, key, _users, fingerprint, url, _time)) = message.body().deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, i64)>() {
-                            if p.as_str() == session {
+                        let body = message.body();
+                        // dnf5 5.4.9 documents i64. Accept u64 so a wider timestamp still gets confirm_key(false).
+                        let parsed = body.deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, i64)>().ok().or_else(|| {
+                            body.deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, u64)>().ok().map(|(p, key, users, fingerprint, url, time)| {
+                                (p, key, users, fingerprint, url, i64::try_from(time).unwrap_or(i64::MAX))
+                            })
+                        });
+                        match parsed {
+                            Some((p, key, _users, fingerprint, url, _time)) if p.as_str() == session => {
                                 let refused = if fingerprint.is_empty() { key.clone() } else { fingerprint };
-                                let _ = sender.send(DaemonEvent::Refused(refused));
                                 let _ = sender.send(DaemonEvent::Progress(clean(&format!("Refused to import repository key {key} ({url}); install it from its package or as admin."), true), None));
-                                if let Ok(repo) = Proxy::new(&conn, SERVICE, session.as_str(), IFACE_REPO) { let _ = repo.call_noreply("confirm_key", &(key, false)); }
+                                // confirm_key(false) records the rejection. A failed call is still a refusal:
+                                // the key was not imported.
+                                let confirm = Proxy::new(&conn, SERVICE, session.as_str(), IFACE_REPO)
+                                    .and_then(|repo| repo.call::<_, _, ()>("confirm_key", &(key, false)));
+                                match confirm {
+                                    Ok(()) | Err(_) => { let _ = sender.send(DaemonEvent::Refused(refused)); }
+                                }
                             }
+                            Some(_) => {}
+                            None => { let _ = sender.send(DaemonEvent::Refused("unreadable repository key".into())); }
                         }
                     }
                     _ => (),
@@ -304,8 +318,10 @@ impl Dnf5DaemonBackend {
     }
     fn preview(&mut self, specs: &[String], full: bool) -> Result<TransactionPreview> {
         self.cancel_preview();
+        self.refused_keys.clear();
         let path = self.open()?;
         if self.listener.is_none() { self.connect_signals(&path)?; }
+        let result = (|| {
         let interactive = options(&[("interactive", OptionValue::Bool(true))])?;
         self.proxy(path.as_str(), IFACE_RPM)?.call::<_, _, ()>("upgrade", &(specs, &interactive)).map_err(|e| map_error(&e.to_string()))?;
         let reply = self.proxy(path.as_str(), IFACE_GOAL)?.call_method("resolve", &(interactive,)).map_err(|e| map_error(&e.to_string()))?;
@@ -323,10 +339,18 @@ impl Dnf5DaemonBackend {
             TransactionPreview { ok: false, items, problems: problems.iter().map(|p| clean(p, true)).collect(), ..Default::default() }
         } else {
             let (needs_confirm, beyond_selection) = backend::classify_preview(&items, specs, full);
-            self.pending_path = Some(path);
+            self.pending_path = Some(path.clone());
             TransactionPreview { ok: true, items, needs_confirm, beyond_selection, problems: vec![] }
         };
         self.pending = Some(preview.clone()); Ok(preview)
+        })();
+        // Drain a key prompt from resolve before reporting success, then keep a
+        // listener so commit can still refuse a later prompt.
+        let result = self.finish_query(result);
+        if result.is_ok() && self.listener.is_none() {
+            if let Err(error) = self.connect_signals(&path) { self.cancel_preview(); return Err(error); }
+        }
+        result
     }
 }
 
@@ -363,7 +387,10 @@ impl Backend for Dnf5DaemonBackend {
     }
     fn package_info(&mut self, key: &str) -> Result<PackageInfo> {
         let (name, arch) = key.rsplit_once('.').filter(|(n,_)| !n.is_empty()).ok_or_else(|| BackendError::Error(format!("Bad package key {key:?}")))?;
+        self.refused_keys.clear();
         let path = self.open()?;
+        if self.listener.is_none() { self.connect_signals(&path)?; }
+        let result = (|| {
         let common = || vec![("patterns", OptionValue::Strings(vec![name.into()])), ("with_provides", OptionValue::Bool(false)), ("with_filenames", OptionValue::Bool(false)), ("with_binaries", OptionValue::Bool(false)), ("with_src", OptionValue::Bool(false)), ("icase", OptionValue::Bool(false))];
         let mut args = common(); args.extend([("package_attrs", strings(&INFO_ATTRS)), ("scope", string("upgrades")), ("latest_limit", OptionValue::Int(1))]);
         let avail = self.list(path.as_str(), &args)?;
@@ -385,6 +412,8 @@ impl Backend for Dnf5DaemonBackend {
         let mut changelog = changes(available); let mut source = "available";
         if changelog.is_empty() { if let Some(row) = installed { changelog = changes(row); if !changelog.is_empty() { source = "installed"; } } }
         Ok(PackageInfo { name: clean(name, false), arch: clean(arch, false), installed_evr: installed.map(|p| clean(&text(p, "evr"), false)).unwrap_or_default(), available_evr: clean(&text(available, "evr"), false), repo_id: clean(&text(available, "repo_id"), false), summary: clean(&text(available, "summary"), false), description: clean(&text(available, "description"), true), url: clean(&text(available, "url"), false), license: clean(&text(available, "license"), false), download_size: number(available, "download_size"), install_size: number(available, "install_size"), changelog, advisories, changelog_source: source.into() })
+        })();
+        self.finish_query(result)
     }
     fn preview_update(&mut self, keys: &[String]) -> Result<TransactionPreview> {
         let keys = validate_keys(keys)?;

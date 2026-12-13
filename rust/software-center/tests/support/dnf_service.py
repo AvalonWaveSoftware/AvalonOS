@@ -111,6 +111,15 @@ def call(connection, sender, path, interface, method, parameters, invocation):
         if interface.endswith('Advisory') and scenario == 'advisory_failure':
             invocation.return_dbus_error('org.rpm.dnf.v0.Error.Failed', 'Advisory.list failed')
             return
+        if scenario == 'info_key' and interface.endswith('Rpm'):
+            connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'repo_key_import_request', GLib.Variant('(osasssx)', (SESSION, 'ABCD1234', ['User'], 'FPR', 'https://example.invalid/key', 0)))
+            connection.flush_sync(None)
+        elif scenario == 'info_key_u64' and interface.endswith('Rpm'):
+            connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'repo_key_import_request', GLib.Variant('(osassst)', (SESSION, 'ABCD1234', ['User'], 'FPR', 'https://example.invalid/key', 0)))
+            connection.flush_sync(None)
+        elif scenario == 'info_key_bad' and interface.endswith('Rpm'):
+            connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'repo_key_import_request', GLib.Variant('(s)', ('nope',)))
+            connection.flush_sync(None)
         if interface.endswith('Advisory'):
             rows = advisories
         else:
@@ -120,6 +129,9 @@ def call(connection, sender, path, interface, method, parameters, invocation):
             rows = [r for r in rows if not patterns or r['name'] in patterns]
         invocation.return_value(GLib.Variant('(aa{sv})', ([row(r) for r in rows],)))
     elif method == 'resolve':
+        if scenario == 'preview_key':
+            connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'repo_key_import_request', GLib.Variant('(osasssx)', (SESSION, 'ABCD1234', ['User'], 'FPR', 'https://example.invalid/key', 0)))
+            connection.flush_sync(None)
         objects = [('Package','Upgrade','User',{},row({'name':'openssl-libs','evr':'1:3.5.1-3.fc44','arch':'x86_64'})), ('Package','Replaced','User',{},row({'name':'openssl-libs','evr':'1:3.5.1-1.fc44','arch':'x86_64'}))]
         if scenario == 'obsolete':
             objects[1] = ('Package','Replaced','User',{},row({'name':'old','evr':'1','arch':'i686'}))

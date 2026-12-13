@@ -103,7 +103,7 @@ fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
             app.progress = Some(0.0);
             // Unknown and Disagree keep their status, including "Updates loaded."
             if !query_status_locked(app) {
-                if message == "Updates loaded." && matches!(app.query, ui::Query::Ready | ui::Query::HelperOnly) {
+                if message == "Updates loaded." && app.query == ui::Query::Ready {
                     app.set_status(theme_warning.as_deref().unwrap_or(&message));
                 } else if message != "Updates loaded." {
                     app.set_status(&message);

@@ -4,7 +4,8 @@ pub const FLATPAK: &str = "/usr/bin/flatpak";
 pub const COLUMNS: &str = "ref,application,name,branch,origin,version";
 pub const INSTALLATIONS: [&str; 2] = ["system", "user"];
 fn executable() -> String {
-    if std::env::var("AVALONOS_TEST_HOOKS").as_deref() == Ok("1") { if let Ok(v) = std::env::var("AVALONOS_FLATPAK") { if !v.is_empty() { return v; } } }
+    #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
+    if crate::test_hooks_enabled() { if let Ok(v) = std::env::var("AVALONOS_FLATPAK") { if !v.is_empty() { return v; } } }
     FLATPAK.into()
 }
 fn clean(s: &str) -> String { strip_controls(s).replace(['\n', '\t'], " ") }

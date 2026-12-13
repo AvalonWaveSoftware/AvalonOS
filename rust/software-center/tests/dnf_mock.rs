@@ -141,6 +141,29 @@ fn refresh_cache_failure_and_key_refusal() {
 }
 
 #[test]
+fn package_info_and_preview_finish_key_refusal() {
+    let (_lock, mut backend, process) = start("info_key");
+    let error = backend.package_info("openssl-libs.x86_64").unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"), "{error}");
+    let calls = calls(&process);
+    let confirm = calls.iter().find(|c| c["method"] == "confirm_key").unwrap();
+    assert_eq!(confirm["args"], serde_json::json!(["ABCD1234", false]));
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("info_key_u64");
+    let error = backend.package_info("openssl-libs.x86_64").unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"), "{error}");
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("info_key_bad");
+    let error = backend.package_info("openssl-libs.x86_64").unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: unreadable repository key"), "{error}");
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, _process) = start("preview_key");
+    let error = backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"), "{error}");
+    drop(backend);
+}
+
+#[test]
 fn invalid_specs_full_update_and_idempotent_close() {
     let (_lock, mut backend, process) = start("normal");
     for bad in ["../x.rpm", "http://evil/x.rpm", "/tmp/x.rpm", "*", "-x.y", "noarchsep", "a?.b"] {

@@ -31,7 +31,10 @@ fn dnf(r: &dyn Runner, tail: &[String]) -> Result<std::process::Output, Error> {
     let mode = if tail.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if tail.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
     let mut args: Vec<String> = ["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
     if let Some(mode) = mode { args.push(mode.into()); }
-    args.extend_from_slice(tail); call(r, core::DNF5, args)
+    args.extend_from_slice(tail);
+    let out = call(r, core::DNF5, args)?;
+    if sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) { return Err(err("command-failed", "avalonos repository failed")); }
+    Ok(out)
 }
 fn strings(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
 fn text(out: &[u8]) -> Result<&str, Error> { std::str::from_utf8(out).map_err(|_| err("command-failed", "Invalid package manager output")) }
@@ -192,6 +195,20 @@ mod tests {
         assert!(!capture.0.borrow().iter().any(|a| a == "-y"));
         dnf(&capture, &["install".into()]).unwrap();
         assert!(capture.0.borrow().iter().any(|a| a == "-y"));
+    }
+    #[test] fn avalonos_repository_text_fails_even_when_dnf_exits_zero() {
+        struct Script { stderr: &'static [u8] }
+        impl Runner for Script {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: self.stderr.to_vec() })
+            }
+        }
+        let failed = dnf(&Script { stderr: b"Skipping repositories: fedora, avalonos, updates\n" }, &["repoquery".into()]).unwrap_err();
+        assert_eq!(failed.code, "command-failed");
+        assert_eq!(failed.detail, "avalonos repository failed");
+        assert!(dnf(&Script { stderr: b"Skipping repositories: avalonos-testing\n" }, &["repoquery".into()]).is_ok());
+        assert!(dnf(&Script { stderr: b"Error loading repo \"myavalonos\" (skipping due to \"skip_if_unavailable=true\"):\n" }, &["repoquery".into()]).is_ok());
     }
 
     use std::cell::RefCell;

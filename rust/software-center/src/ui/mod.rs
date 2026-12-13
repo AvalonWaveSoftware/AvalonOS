@@ -48,8 +48,9 @@ pub enum Event { Up, Down, Tab, Space, All, Security, Info, Update, Full, Refres
 pub enum RpmState { #[default] Loading, Loaded, Failed(String) }
 
 /// Cross-check of the daemon list and the read-only helper list.
+/// Only `Ready` may render a count. `Unknown` and `Disagree` clear the rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Query { #[default] Unknown, Ready, HelperOnly, Disagree }
+pub enum Query { #[default] Unknown, Ready, Disagree }
 
 #[derive(Default)]
 pub struct App {
@@ -74,8 +75,7 @@ impl App {
         self.selected.retain(|key| rows.iter().any(|row| &row.key == key));
         self.rpm = rows;
         self.rpm_state = RpmState::Loaded;
-        // HelperOnly keeps the helper list; every other replacement is the daemon list.
-        if self.query != Query::HelperOnly { self.query = Query::Ready; }
+        self.query = Query::Ready;
         self.clamp_cursor();
     }
     pub fn fail_rpm(&mut self, error: &str) {
@@ -101,13 +101,6 @@ impl App {
                 self.query = Query::Ready;
                 self.set_status(status);
             }
-            Query::HelperOnly => {
-                self.query = Query::HelperOnly;
-                self.advisory_error = if advisory.is_empty() { "advisory data unavailable".into() } else { advisory };
-                self.replace_rpm(rows);
-                self.query = Query::HelperOnly;
-                self.set_status(status);
-            }
             Query::Disagree | Query::Unknown => {
                 self.fail_rpm(status);
                 self.query = query;
@@ -123,7 +116,7 @@ impl App {
             RpmState::Failed(error) => return format!("Update check failed: update state unknown — {}", error),
             RpmState::Loaded => {}
         }
-        if !matches!(self.query, Query::Ready | Query::HelperOnly) {
+        if self.query != Query::Ready {
             return "Update check failed. Pending updates are unknown.".into();
         }
         if self.advisory_error.is_empty() {
@@ -133,7 +126,7 @@ impl App {
     pub fn event(&mut self, event: Event) -> Effect {
         match &self.screen {
             Screen::Info(_) => { match event { Event::Cancel | Event::Quit => self.screen = Screen::Main, Event::Down => self.scroll = self.scroll.saturating_add(1), Event::Up => self.scroll = self.scroll.saturating_sub(1), _ => {} } return Effect::None; }
-            Screen::ConfirmFull => { match event { Event::Tab => self.confirm_cancel = !self.confirm_cancel, Event::Accept if self.confirm_cancel => { self.screen = Screen::Main; self.confirm_cancel = false; }, Event::Accept if self.rpm_state == RpmState::Loaded => { self.screen = Screen::Main; self.busy = true; return Effect::PreviewFull; }, Event::Cancel => { self.screen = Screen::Main; self.confirm_cancel = false; }, _ => {} } return Effect::None; }
+            Screen::ConfirmFull => { match event { Event::Tab => self.confirm_cancel = !self.confirm_cancel, Event::Accept if self.confirm_cancel => { self.screen = Screen::Main; self.confirm_cancel = false; }, Event::Accept if self.rpm_state == RpmState::Loaded && self.query == Query::Ready => { self.screen = Screen::Main; self.busy = true; return Effect::PreviewFull; }, Event::Cancel => { self.screen = Screen::Main; self.confirm_cancel = false; }, _ => {} } return Effect::None; }
             Screen::Preview(_) => { match event { Event::Tab => self.confirm_cancel = !self.confirm_cancel, Event::Accept if self.confirm_cancel => { self.screen = Screen::Main; self.confirm_cancel = false; return Effect::CancelPreview; }, Event::Accept => { self.screen = Screen::Main; return Effect::CommitPreview; }, Event::Cancel => { self.screen = Screen::Main; self.confirm_cancel = false; return Effect::CancelPreview; }, Event::Down => self.scroll = self.scroll.saturating_add(1), Event::Up => self.scroll = self.scroll.saturating_sub(1), _ => {} } return Effect::None; }
             Screen::Main => {}
         }
@@ -160,7 +153,7 @@ impl App {
                 if keys.is_empty() { self.set_status("Select updates first."); }
                 else { self.busy = true; return if self.tab == Tab::System { Effect::PreviewSelected(keys) } else { Effect::UpdateFlatpak(keys) }; }
             },
-            Event::Full if !self.busy && !self.loading && !self.closing && self.rpm_state == RpmState::Loaded && matches!(self.query, Query::Ready | Query::HelperOnly) => { self.confirm_cancel = true; self.screen = Screen::ConfirmFull; },
+            Event::Full if !self.busy && !self.loading && !self.closing && self.rpm_state == RpmState::Loaded && self.query == Query::Ready => { self.confirm_cancel = true; self.screen = Screen::ConfirmFull; },
             Event::Refresh if !self.busy && !self.loading && !self.closing => { self.loading = true; self.rpm_state = RpmState::Loading; self.flatpak_state = RpmState::Loading; return Effect::Refresh; },
             Event::Quit if !self.closing => { self.closing = true; return Effect::Quit; },
             _ => {}
@@ -207,7 +200,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, foreground: Color, background: Col
     frame.render_widget(Paragraph::new("Space Select  a Select all  s Security  i Info  u Update  f Full  r Refresh  q Quit").style(base), chunks[7]);
     let (title, body, footer) = match &app.screen {
         Screen::Main => return,
-        Screen::ConfirmFull => ("Full system update", if app.rpm_state == RpmState::Loaded { format!("There are {} pending updates. The admin password will be asked.", app.rpm.len()) } else { app.summary() }, if app.rpm_state == RpmState::Loaded { "Enter: Update everything   Esc: Cancel" } else { "Esc: Cancel" }),
+        Screen::ConfirmFull => ("Full system update", if app.rpm_state == RpmState::Loaded && app.query == Query::Ready { format!("There are {} pending updates. The admin password will be asked.", app.rpm.len()) } else { app.summary() }, if app.rpm_state == RpmState::Loaded && app.query == Query::Ready { "Enter: Update everything   Esc: Cancel" } else { "Esc: Cancel" }),
         Screen::Info(s) => ("Package information", clean(s), "Esc / q: close"),
         Screen::Preview(p) => {
             let mut body = String::new();
@@ -439,15 +432,6 @@ mod tests {
         assert!(app.rpm.is_empty());
         assert_eq!(app.event(Event::Full), Effect::None);
         assert!(!app.summary().contains("0 updates"));
-        app.apply_query(Query::HelperOnly, vec![], String::new(), "Updates loaded.");
-        let summary = app.summary();
-        assert!(summary.contains("0 updates"));
-        assert!(summary.contains("advisory data unavailable"));
-        assert!(!summary.contains("0 security"));
-        assert_eq!(app.query, Query::HelperOnly);
-        app.event(Event::Full);
-        assert!(matches!(app.screen, Screen::ConfirmFull));
-        app.screen = Screen::Main;
         app.apply_query(Query::Ready, vec![], String::new(), "Updates loaded.");
         assert!(app.summary().contains("0 updates"));
         assert!(app.summary().contains("0 security"));

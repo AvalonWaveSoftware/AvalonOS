@@ -4,7 +4,8 @@ pub const PALETTE_ENV: &str = "/usr/share/AvalonOS/palette.env";
 pub const THEME_NAME: &str = "avalonos";
 pub const REQUIRED: [&str; 7] = ["AVALONOS_BG", "AVALONOS_BG_ALT", "AVALONOS_BORDER_IDLE", "AVALONOS_FG", "AVALONOS_NEON", "AVALONOS_ACCENT", "AVALONOS_ACCENT_DIM"];
 pub fn palette_path() -> String {
-    if std::env::var("AVALONOS_TEST_HOOKS").as_deref() == Ok("1") { if let Ok(path) = std::env::var("AVALONOS_PALETTE_ENV") { if !path.is_empty() { return path; } } }
+    #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
+    if crate::test_hooks_enabled() { if let Ok(path) = std::env::var("AVALONOS_PALETTE_ENV") { if !path.is_empty() { return path; } } }
     PALETTE_ENV.into()
 }
 pub fn load_palette(path: &Path) -> Result<BTreeMap<String, String>, String> {

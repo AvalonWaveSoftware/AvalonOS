@@ -109,7 +109,10 @@ chmod 0644 %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset
 
 %check
 cd rust
-%cargo_test
+# test-hooks is not passed to %%build. The installed binary is already copied
+# from that build. %%check uses the rpm profile, which is not the debug harness,
+# so the feature is enabled only here.
+%cargo_test -f software-center/test-hooks
 
 %files
 %license rust/LICENSE.dependencies

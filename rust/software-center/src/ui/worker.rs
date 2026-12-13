@@ -50,6 +50,15 @@ fn merge_system_query(daemon: &Result<(Vec<UpdateItem>, String), String>, helper
         (Query::Disagree, Vec::new(), String::new(), "Update lists disagree. Pending updates are unknown.".into())
     }
 }
+/// Demo and `AVALONOS_TEST_HOOKS` may copy the daemon list only in a test
+/// build. A release or rpm binary always asks the read-only helper, including
+/// when `--demo` selected the sample backend.
+fn use_agreeing_helper(demo: bool) -> bool {
+    #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
+    { demo || crate::test_hooks_enabled() }
+    #[cfg(not(any(test, feature = "test-hooks", avalonos_test_hooks)))]
+    { let _ = demo; false }
+}
 fn agreeing_helper(daemon: &Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, String> {
     let items = daemon.as_ref().map_err(Clone::clone)?;
     Ok(items.iter().map(|u| UpdateListPackage {
@@ -106,10 +115,9 @@ impl Worker {
         let flatpak: Box<dyn FlatpakBackend + Send> = if demo { Box::new(FakeFlatpakBackend::new()) } else { Box::new(FlatpakCliBackend::new()) };
         let (tx, commands) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
-        // AVALONOS_TEST_HOOKS is the process harness (no pkexec / sc-update-list).
-        // Agree with the daemon list so a transaction can still be driven.
-        // Production still calls the helper and hides the list when that call fails.
-        let lister: UpdateLister = if demo || std::env::var("AVALONOS_TEST_HOOKS").as_deref() == Ok("1") {
+        // Test builds may agree with the daemon list so a harness can drive a
+        // transaction without pkexec. Release and rpm binaries always call the helper.
+        let lister: UpdateLister = if use_agreeing_helper(demo) {
             Box::new(agreeing_helper)
         } else {
             Box::new(|_| crate::helper_client::query_update_list())
@@ -180,7 +188,7 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
                 invalidate_flatpak_on_panic = false;
                 let restart_status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() };
                 let _ = replies.send(Reply::Restart(restart_status)); restart_sent = true;
-                let loaded = if matches!(loaded_query, Query::Ready | Query::HelperOnly) { flatpak_problem.unwrap_or_else(|| "Updates loaded.".into()) } else { "Updates loaded.".into() };
+                let loaded = if loaded_query == Query::Ready { flatpak_problem.unwrap_or_else(|| "Updates loaded.".into()) } else { "Updates loaded.".into() };
                 let _ = replies.send(Reply::Loaded(loaded));
             }
             Command::Info(key) => { let body = match rpm.package_info(&key) { Ok(i) => info_body(i), Err(e) => e.to_string() }; let _ = replies.send(Reply::Info(body)); }

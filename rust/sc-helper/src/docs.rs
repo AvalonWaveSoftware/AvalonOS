@@ -36,7 +36,9 @@ fn dnf(runner: &dyn Runner, extra: &[String]) -> Result<Output, CoreError> {
     let mut args = vec!["--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
     if let Some(mode) = mode { args.push(mode.into()); }
     args.extend_from_slice(extra);
-    run(runner, core::DNF5, args)
+    let output = run(runner, core::DNF5, args)?;
+    if sc_helper::avalonos_repo_failed(&output.stdout, &output.stderr) { return Err(CoreError::Invalid("avalonos repository failed")); }
+    Ok(output)
 }
 fn success(output: Output) -> Result<Output, CoreError> {
     if output.status.success() { Ok(output) } else { Err(CoreError::Invalid("command failed")) }
@@ -187,6 +189,18 @@ mod tests {
         assert!(!capture.0.borrow().iter().any(|a| a == "-y"));
         dnf(&capture, &["install".into()]).unwrap();
         assert!(capture.0.borrow().iter().any(|a| a == "-y"));
+    }
+    #[test] fn avalonos_repository_text_fails_even_when_dnf_exits_zero() {
+        struct Script { stderr: &'static [u8] }
+        impl Runner for Script {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                Ok(Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: self.stderr.to_vec() })
+            }
+        }
+        let failed = dnf(&Script { stderr: b"Failed to download metadata (baseurl: \"file:///tmp/no-such\") for repository \"avalonos\": Cannot download repomd.xml\n" }, &["repoquery".into()]).unwrap_err();
+        assert!(matches!(failed, CoreError::Invalid("avalonos repository failed")));
+        assert!(dnf(&Script { stderr: b"Skipping repositories: avalonos-testing, rpmfusion-free\n" }, &["repoquery".into()]).is_ok());
     }
 
     use std::cell::RefCell;
