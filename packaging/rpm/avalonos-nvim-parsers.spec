@@ -113,6 +113,13 @@ done
 %{_libdir}/avalonos/nvim-parsers/
 
 %changelog
+* Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Software Center opt-in automatic updates: Off, Security only, or All;
+  polkit auth_admin authorization and no automatic reboots.
+- Add automatic-run guard and release-URL gate.
+- Include 0.4.0 fix batch: QA-H1 scan, QA-M1, P-L57..62,
+  QA-L1..L3, and P-I109/111/112.
+
 * Sun Nov 29 2026 AvalonOS <avalonos@localhost> - 0.1.0-4
 - Python grammar is pinned to commit 293fdc02 (v0.25.0) with sha256-verified
   sources; the python.so build-id changed with identical sources

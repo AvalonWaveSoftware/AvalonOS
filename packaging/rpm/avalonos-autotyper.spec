@@ -77,6 +77,13 @@ fi
 %{_libexecdir}/avalonos/autotyper-toggle
 
 %changelog
+* Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Software Center opt-in automatic updates: Off, Security only, or All;
+  polkit auth_admin authorization and no automatic reboots.
+- Add automatic-run guard and release-URL gate.
+- Include 0.4.0 fix batch: QA-H1 scan, QA-M1, P-L57..62,
+  QA-L1..L3, and P-I109/111/112.
+
 * Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
 - Update the AvalonOS suite to 0.4.0.
 

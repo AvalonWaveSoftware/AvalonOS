@@ -99,6 +99,7 @@ chmod 0644 %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset
 
 %post
 %systemd_post avalonos-autoupdate.timer
+%tmpfiles_create %{_tmpfilesdir}/avalonos-autoupdate.conf
 
 %preun
 %systemd_preun avalonos-autoupdate.timer
@@ -138,6 +139,7 @@ cd rust
 %dir %{_unitdir}/dnf-automatic.service.d
 %{_unitdir}/dnf-automatic.service.d/50-avalonos.conf
 %{_tmpfilesdir}/avalonos-autoupdate.conf
+%ghost %dir %attr(0755,root,root) /run/avalonos-autoupdate
 %{_presetdir}/80-avalonos-autoupdate.preset
 %dir %{_datadir}/avalonos
 %dir %{_datadir}/avalonos/autoupdate
@@ -147,6 +149,13 @@ cd rust
 %ghost %{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
 
 %changelog
+* Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Software Center opt-in automatic updates: Off, Security only, or All;
+  polkit auth_admin authorization and no automatic reboots.
+- Add automatic-run guard and release-URL gate.
+- Include 0.4.0 fix batch: QA-H1 scan, QA-M1, P-L57..62,
+  QA-L1..L3, and P-I109/111/112.
+
 * Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
 - Package the Software Center, helpers, integrity tools and polkit agent.
 
