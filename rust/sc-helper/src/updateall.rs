@@ -127,13 +127,12 @@ fn resolve(runner: &dyn Runner) -> Result<Plan, CoreError> {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Counts { updated: usize, failed: usize }
 #[derive(Debug, Serialize, PartialEq, Eq)]
-struct Outcome { rpm: Counts, flatpak: Counts }
+struct Outcome { rpm: Counts, flatpak: Counts, scan: core::ScanVerdict }
 fn apply(runner: &dyn Runner, reviewed: &Plan) -> Result<Option<Outcome>, CoreError> {
-    let scan = runner.run(core::SCAN, &[], None, Duration::from_secs(120))?;
-    if !scan.status.success() { return Err(CoreError::ScanError); }
+    let scan = core::scan_gate(runner)?;
     let fresh = resolve(runner)?;
     if &fresh != reviewed { return Ok(None); }
-    let mut result = Outcome { rpm: Counts { updated: 0, failed: 0 }, flatpak: Counts { updated: 0, failed: 0 } };
+    let mut result = Outcome { rpm: Counts { updated: 0, failed: 0 }, flatpak: Counts { updated: 0, failed: 0 }, scan };
     if !fresh.rpm.is_empty() {
         // Removal and replacement transactions cannot be expressed safely as pinned upgrades.
         if fresh.rpm.iter().any(|p| p.action != "upgrade" && p.action != "install") { return Err(CoreError::Invalid("unsupported transaction action")); }
@@ -192,7 +191,7 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{ExitStatus, Output};
     const TABLE: &str = "Package                 Arch       Version           Repository        Size\nUpgrading:\n bash                    x86_64     5.2.32-1.fc41    updates           2.0 MiB\n nano                    x86_64     8.1-1.fc41       fedora            800 KiB\n\nTransaction Summary:\n Upgrading: 2 packages\n";
-    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, fail_update: bool }
+    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, fail_update: bool, scan_rc: i32 }
     impl Runner for Fake {
         fn run(&self, prog: &'static str, argv: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push((prog.into(), argv.to_vec()));
@@ -202,10 +201,10 @@ mod tests {
                 else if argv.iter().any(|x| x == "--show-commit") { "a".repeat(64) }
                 else if argv.iter().any(|x| x == "-m") { "[Context]\nshared=network;\n".into() }
                 else { String::new() };
-            Ok(Output { status: ExitStatus::from_raw(if is_update && self.fail_update { 1 << 8 } else { 0 }), stdout: text.into_bytes(), stderr: vec![] })
+            Ok(Output { status: ExitStatus::from_raw(if prog == core::SCAN { self.scan_rc << 8 } else if is_update && self.fail_update { 1 << 8 } else { 0 }), stdout: text.into_bytes(), stderr: vec![] })
         }
     }
-    fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update } }
+    fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update, scan_rc: 0 } }
     #[test] fn parses_dnf_54_transaction_table() {
         let p = parse_rpm(TABLE).unwrap();
         assert_eq!(p.len(), 2); assert_eq!(p[0].nevra, "bash-5.2.32-1.fc41.x86_64"); assert_eq!(p[0].repo, "updates");
@@ -219,7 +218,17 @@ mod tests {
     }
     #[test] fn reports_each_ecosystem() {
         let f = fake(true); let plan = resolve(&f).unwrap(); let out = apply(&f, &plan).unwrap().unwrap();
-        assert_eq!(out, Outcome { rpm: Counts { updated: 2, failed: 0 }, flatpak: Counts { updated: 0, failed: 1 } });
+        assert_eq!(out, Outcome { rpm: Counts { updated: 2, failed: 0 }, flatpak: Counts { updated: 0, failed: 1 }, scan: core::ScanVerdict::Pass });
+    }
+    #[test] fn scan_warning_proceeds_and_failure_stops_before_dnf() {
+        let mut f = fake(false); let plan = resolve(&f).unwrap();
+        f.calls.borrow_mut().clear(); f.scan_rc = 1;
+        let out = apply(&f, &plan).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&out).unwrap()["scan"], "warn");
+        assert!(f.calls.borrow().iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "upgrade") && !a.iter().any(|x| x == "--assumeno")));
+        f.calls.borrow_mut().clear(); f.scan_rc = 2;
+        assert!(matches!(apply(&f, &plan), Err(CoreError::ScanError)));
+        assert!(!f.calls.borrow().iter().any(|(p, _)| p == core::DNF5));
     }
     #[test] fn permissions_diff_and_schema() {
         let old = metadata("[Context]\nshared=network;\n").unwrap();

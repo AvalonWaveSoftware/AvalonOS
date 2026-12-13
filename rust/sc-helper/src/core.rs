@@ -4,6 +4,7 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -103,6 +104,18 @@ impl HelperLock {
 }
 
 pub trait Runner { fn run(&self, prog: &'static str, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError>; }
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanVerdict { Pass, Warn }
+pub fn scan_gate(runner: &dyn Runner) -> Result<ScanVerdict, CoreError> {
+    let output = runner.run(SCAN, &[], None, Duration::from_secs(120))?;
+    if output.status.signal().is_some() { return Err(CoreError::ScanError); }
+    match output.status.code() {
+        Some(0) => Ok(ScanVerdict::Pass),
+        Some(1) => Ok(ScanVerdict::Warn),
+        _ => Err(CoreError::ScanError),
+    }
+}
 pub struct SystemRunner;
 impl Runner for SystemRunner {
     fn run(&self, prog: &'static str, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
@@ -245,7 +258,6 @@ pub fn history_append(root: &Path, entry: &serde_json::Value) -> Result<(), Core
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
     #[test] fn uid_parsing() {
         for bad in ["", "-1", "+1", " 1", "4294967295", "4294967296", "1x"] { assert!(parse_uid(bad).is_err()); }
         assert_eq!(parse_uid("4294967294").unwrap(), 4294967294);
@@ -258,6 +270,20 @@ mod tests {
     }
     struct Fake;
     impl Runner for Fake { fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> { Ok(Output { status: std::process::ExitStatus::from_raw(2 << 8), stdout: b"bad config".to_vec(), stderr: vec![] }) } }
+    struct ScanStatus(i32);
+    impl Runner for ScanStatus {
+        fn run(&self, prog: &'static str, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+            assert_eq!(prog, SCAN); assert!(args.is_empty()); assert!(stdin.is_none()); assert_eq!(timeout, Duration::from_secs(120));
+            Ok(Output { status: std::process::ExitStatus::from_raw(self.0), stdout: vec![], stderr: vec![] })
+        }
+    }
+    #[test] fn scan_gate_classifies_exit_status() {
+        assert_eq!(scan_gate(&ScanStatus(0)).unwrap(), ScanVerdict::Pass);
+        assert_eq!(scan_gate(&ScanStatus(1 << 8)).unwrap(), ScanVerdict::Warn);
+        for status in [2 << 8, 127 << 8, 9] {
+            assert!(matches!(scan_gate(&ScanStatus(status)), Err(CoreError::ScanError)));
+        }
+    }
     #[test] fn scan_rollback() {
         let d = tempfile::tempdir().unwrap(); let path = Path::new("/config");
         fs::write(d.path().join("config"), b"old").unwrap();
