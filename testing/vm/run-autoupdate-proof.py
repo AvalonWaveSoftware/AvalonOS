@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.server
+import inspect
 import json
 import os
 import posixpath
@@ -1005,8 +1006,122 @@ def parse_kv_value(text: str, key: str) -> str | None:
 
 
 TRANSCRIPT_TAG_RE = re.compile(r"^--- (UA_PLAN|UA_REPLAN|UA_APPLY) ---$")
-POLKIT_AUTH_FOR_RE = re.compile(r"^==== AUTHENTICATING FOR (.+) ====$")
-POLKIT_PW_LINE_RE = re.compile(r"^Password:[ \t]*(?:\[REDACTED\][ \t]*)?$")
+
+# These helpers are the only prompt-match implementation. build_guest_pkexec_pty_driver()
+# embeds this source into the guest driver so check_prompt and the evidence
+# evaluators cannot drift. Normalization is for matching only; saved transcripts
+# stay raw bytes.
+
+
+def normalize_transcript_line(
+    line: str,
+    _csi: re.Pattern[str] = re.compile("\x1b" + r"\[[0-?]*[ -/]*[@-~]"),
+    _osc: re.Pattern[str] = re.compile("\x1b" + r"\][^\x07\x1b]*(?:\x07|\x1b\\)"),
+) -> str:
+    """Strip trailing CRs and ANSI CSI/OSC sequences.
+
+    CSI is ESC [ parameters/intermediates then a final byte. OSC runs until BEL
+    or ST (ESC \\). The CSI classes do not overlap and OSC stops at its
+    terminators, so both patterns are linear. Returns "" for a non-string or a
+    line above 65536 characters so a huge line cannot match a banner.
+    """
+    if not isinstance(line, str) or len(line) > 65536:
+        return ""
+    # A PTY with ONLCR can deliver CR CR LF. Drop every trailing CR.
+    line = line.rstrip("\r")
+    return _csi.sub("", _osc.sub("", line))
+
+
+def polkit_banner_action(raw_line: str) -> tuple[str, bool] | None:
+    """Return (action_id, contiguous) for an AUTHENTICATING FOR banner.
+
+    contiguous is False when the cleaned id is not a contiguous substring of
+    the raw line. CSI or OSC inside the id must not glue it into a different id.
+    """
+    if not isinstance(raw_line, str) or len(raw_line) > 65536:
+        return None
+    norm = normalize_transcript_line(raw_line)
+    prefix = "==== AUTHENTICATING FOR "
+    suffix = " ===="
+    if not norm.startswith(prefix) or not norm.endswith(suffix):
+        return None
+    action_id = norm[len(prefix):-len(suffix)]
+    if not action_id or "\x1b" in action_id or "\r" in action_id or "\n" in action_id:
+        return None
+    raw = raw_line.rstrip("\r")
+    return (action_id, (prefix + action_id + suffix) in raw)
+
+
+def polkit_line_is_auth_end(raw_line: str) -> bool:
+    """True when the line is a polkit AUTHENTICATION COMPLETE/FAILED/CANCELED banner."""
+    if not isinstance(raw_line, str) or len(raw_line) > 65536:
+        return False
+    return normalize_transcript_line(raw_line) in (
+        "==== AUTHENTICATION COMPLETE ====",
+        "==== AUTHENTICATION FAILED ====",
+        "==== AUTHENTICATION CANCELED ====",
+    )
+
+
+def polkit_line_is_password_prompt(
+    raw_line: str,
+    *,
+    allow_redacted: bool = False,
+    _plain: re.Pattern[str] = re.compile(r"Password:[ \t]*"),
+    _redacted: re.Pattern[str] = re.compile(r"Password:[ \t]*(?:\[REDACTED\][ \t]*)?"),
+) -> bool:
+    """True for a trailing-ready Password: line whose text is contiguous in the raw line."""
+    if not isinstance(raw_line, str) or len(raw_line) > 65536:
+        return False
+    norm = normalize_transcript_line(raw_line)
+    pattern = _redacted if allow_redacted else _plain
+    if pattern.fullmatch(norm) is None:
+        return False
+    raw = raw_line.rstrip("\r")
+    return "Password:" in raw
+
+
+def split_transcript_lines(text: str) -> list[str]:
+    """Split a transcript on LF without modifying the caller's raw text.
+
+    A trailing CR stays on the line so normalize_transcript_line can strip it.
+    That keeps a CRLF banner and a Password: prompt that ends in CR matchable.
+    """
+    if not isinstance(text, str):
+        return []
+    return text.split("\n")
+
+
+def check_prompt(text: str, expected_action_id: str) -> str:
+    """Classify a pre-password PTY transcript. Ready requires one clean action id.
+
+    Any other action id, a second banner, an id forged by stripping CSI/OSC, or
+    an auth-end line is not ready. The password prompt must be the trailing line.
+    """
+    lines = split_transcript_lines(text)
+    actions: list[str] = []
+    tainted = False
+    action_idx = -1
+    for idx, raw in enumerate(lines):
+        parsed = polkit_banner_action(raw)
+        if parsed is None:
+            continue
+        action_id, contiguous = parsed
+        if not contiguous:
+            tainted = True
+        actions.append(action_id)
+        action_idx = idx
+    if tainted or any(action != expected_action_id for action in actions) or len(actions) > 1:
+        return "wrong_action"
+    if any(polkit_line_is_auth_end(raw) for raw in lines):
+        return "auth_ended"
+    if len(actions) == 1 and action_idx >= 0:
+        after = lines[action_idx + 1:]
+        if after and polkit_line_is_password_prompt(after[-1]):
+            if any(normalize_transcript_line(line).startswith("Password:") for line in after[:-1]):
+                return "pending"
+            return "ready"
+    return "pending"
 
 
 def parse_prompt_transcripts(text: str) -> dict[str, str]:
@@ -1029,20 +1144,30 @@ def parse_prompt_transcripts(text: str) -> dict[str, str]:
 
 
 def validate_prompt_transcript(transcript: str, expected_action_id: str) -> bool:
-    """Verify a redacted PTY transcript has exactly the expected action line followed by a Password: prompt."""
+    """Verify a redacted PTY transcript shows exactly the expected action and a Password: line.
+
+    Matching uses normalize_transcript_line. The transcript argument is not modified;
+    callers keep the raw evidence bytes.
+    """
     if not isinstance(transcript, str) or not transcript or "\x00" in transcript:
         return False
-    norm = transcript.replace("\r\n", "\n").replace("\r", "\n")
-    lines = norm.split("\n")
-    action_indices: list[tuple[int, str]] = []
-    for idx, line in enumerate(lines):
-        m = POLKIT_AUTH_FOR_RE.match(line)
-        if m:
-            action_indices.append((idx, m.group(1)))
-    if len(action_indices) != 1 or action_indices[0][1] != expected_action_id:
+    if not isinstance(expected_action_id, str) or not expected_action_id or "\x1b" in expected_action_id:
         return False
-    action_idx = action_indices[0][0]
-    return any(POLKIT_PW_LINE_RE.match(line) for line in lines[action_idx + 1:])
+    lines = split_transcript_lines(transcript)
+    actions: list[tuple[int, str]] = []
+    tainted = False
+    for idx, raw in enumerate(lines):
+        parsed = polkit_banner_action(raw)
+        if parsed is None:
+            continue
+        action_id, contiguous = parsed
+        if not contiguous:
+            tainted = True
+        actions.append((idx, action_id))
+    if tainted or len(actions) != 1 or actions[0][1] != expected_action_id:
+        return False
+    action_idx = actions[0][0]
+    return any(polkit_line_is_password_prompt(raw, allow_redacted=True) for raw in lines[action_idx + 1:])
 
 
 def parse_uname(text: str) -> str | None:
@@ -1446,10 +1571,12 @@ def build_guest_pkexec_pty_driver() -> str:
     an argv list (no shell), redirects stdin from the request JSON file while giving
     pkexec a fresh controlling PTY for polkit's textual agent, verifies the exact
     expected action id line and trailing 'Password:' prompt before writing the
-    password once, redacts the password from all output/transcripts, and fails closed
-    within bounded timeouts.
+    password once. Polkit color and other ANSI CSI/OSC sequences are stripped
+    only for that match, by the same helpers the host evidence evaluator uses.
+    The password is redacted from all output/transcripts. Raw transcript bytes
+    are saved unchanged. The driver fails closed within bounded timeouts.
     """
-    return r'''#!/usr/bin/env python3
+    src = r'''#!/usr/bin/env python3
 """Prompt-gated PTY driver for AvalonOS update-all pkexec calls (test harness only)."""
 from __future__ import annotations
 
@@ -1469,13 +1596,7 @@ MAX_PW_BYTES = 256
 MAX_TRANSCRIPT_BYTES = 65536
 ACTION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 KEY_RE = re.compile(r"^[a-z_]+$")
-AUTH_FOR_RE = re.compile(r"^==== AUTHENTICATING FOR (.+) ====$")
-PW_PROMPT_RE = re.compile(r"^Password:[ \t]*$")
-AUTH_END_LINES = frozenset((
-    "==== AUTHENTICATION COMPLETE ====",
-    "==== AUTHENTICATION FAILED ====",
-    "==== AUTHENTICATION CANCELED ====",
-))
+# SHARED_PROMPT_HELPERS
 
 
 def sync_parent_dir(path: str) -> None:
@@ -1517,11 +1638,10 @@ def write_text_file(path: str, content: str, *, sync_fs: bool = False) -> None:
 
 
 def unlink_sync(path: str, *, sync_fs: bool = False) -> None:
+    """Remove path. FileNotFoundError means it is already gone. Other OSError propagates."""
     try:
         os.unlink(path)
     except FileNotFoundError:
-        return
-    except OSError:
         return
     if sync_fs:
         sync_parent_dir(path)
@@ -1530,7 +1650,7 @@ def unlink_sync(path: str, *, sync_fs: bool = False) -> None:
 def unlink_owned_pw(pw_path: str) -> None:
     try:
         st = os.lstat(pw_path)
-    except OSError:
+    except FileNotFoundError:
         return
     if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
         unlink_sync(pw_path, sync_fs=True)
@@ -1568,7 +1688,12 @@ def read_and_delete_pw(pw_path: str) -> str:
             except OSError:
                 pass
         if should_unlink:
-            unlink_sync(pw_path, sync_fs=True)
+            # Removal failure must propagate so the caller does not submit.
+            try:
+                unlink_sync(pw_path, sync_fs=True)
+            except OSError:
+                raw = b""
+                raise
     text = raw.decode("utf-8").rstrip("\r\n")
     if not text or len(text.encode("utf-8")) > MAX_PW_BYTES or "\n" in text or "\r" in text or "\x00" in text:
         raise ValueError("invalid password content")
@@ -1586,29 +1711,6 @@ def redact_text(text: str, secret: str) -> str:
     if secret and secret in text:
         return text.replace(secret, "[REDACTED]")
     return text
-
-
-def check_prompt(text: str, expected_action_id: str) -> str:
-    norm = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = norm.split("\n")
-    actions = []
-    action_idx = -1
-    for idx, line in enumerate(lines):
-        m = AUTH_FOR_RE.match(line)
-        if m:
-            actions.append(m.group(1))
-            action_idx = idx
-    if any(a != expected_action_id for a in actions) or len(actions) > 1:
-        return "wrong_action"
-    if any(line in AUTH_END_LINES for line in lines):
-        return "auth_ended"
-    if len(actions) == 1 and action_idx >= 0:
-        after = lines[action_idx + 1:]
-        if after and PW_PROMPT_RE.match(after[-1]):
-            if any(line.startswith("Password:") for line in after[:-1]):
-                return "pending"
-            return "ready"
-    return "pending"
 
 
 def status_to_rc(status: int) -> int:
@@ -1791,6 +1893,7 @@ def main(argv: list[str]) -> int:
     wait_ack = bool(opts["wait_ack"])
 
     pw = ""
+    report_success = False
     master_fd: int | None = None
     slave_fd: int | None = None
     pid: int | None = None
@@ -1799,7 +1902,11 @@ def main(argv: list[str]) -> int:
     truncated = False
 
     def record_failure(state: str, note: str = "") -> None:
-        unlink_sync(waiting_file, sync_fs=True)
+        try:
+            unlink_sync(waiting_file, sync_fs=True)
+        except OSError as exc:
+            extra = "unlink_error: %s" % type(exc).__name__
+            note = (note + "\n" + extra) if note else extra
         write_text_file(noprompt_file, "NO_PROMPT\n", sync_fs=True)
         write_text_file(prompt_file, "%s=%s\n" % (prompt_key, state), sync_fs=True)
         raw = bytes(pre_bytes) + bytes(post_bytes)
@@ -2058,6 +2165,7 @@ def main(argv: list[str]) -> int:
             full_text += "\n[TRUNCATED]\n"
         write_text_file(prompt_file, "%s=prompt_seen\n" % prompt_key, sync_fs=True)
         write_text_file(transcript_file, full_text, sync_fs=True)
+        report_success = True
         return exit_rc
     except Exception as exc:
         if pid is not None:
@@ -2070,8 +2178,16 @@ def main(argv: list[str]) -> int:
         return 2
     finally:
         pw = ""
-        unlink_sync(waiting_file, sync_fs=True)
-        unlink_owned_pw(pw_file)
+        pw_unlink_failed = False
+        try:
+            unlink_sync(waiting_file, sync_fs=True)
+        except OSError as exc:
+            sys.stderr.write("pkexec-pty-driver: waiting-file unlink failed: %s\n" % type(exc).__name__)
+        try:
+            unlink_owned_pw(pw_file)
+        except OSError as exc:
+            pw_unlink_failed = True
+            sys.stderr.write("pkexec-pty-driver: password unlink failed: %s\n" % type(exc).__name__)
         if slave_fd is not None:
             try:
                 os.close(slave_fd)
@@ -2082,11 +2198,28 @@ def main(argv: list[str]) -> int:
                 os.close(master_fd)
             except OSError:
                 pass
+        # A password file that is still present on the success path must not
+        # be reported as success. An already-failing path keeps its return code.
+        if pw_unlink_failed and report_success:
+            raise OSError("password unlink failed")
 
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 '''
+    marker = "# SHARED_PROMPT_HELPERS\n"
+    if src.count(marker) != 1:
+        raise RuntimeError("pkexec pty driver missing shared helper marker")
+    helpers = (
+        normalize_transcript_line,
+        polkit_banner_action,
+        polkit_line_is_auth_end,
+        polkit_line_is_password_prompt,
+        split_transcript_lines,
+        check_prompt,
+    )
+    helper_src = "\n".join(inspect.getsource(fn).rstrip() for fn in helpers) + "\n"
+    return src.replace(marker, helper_src, 1)
 
 
 def _build_pkexec_pty_invocation(
@@ -2149,7 +2282,8 @@ def build_guest_updateall_plan_script(marker: str = "UA_PLAN") -> str:
             "UA_PLAN_EMPTY.json", "UA_PLAN.out", "UA_PLAN.err",
             "update-all-plan", UPDATEALL_PLAN_EXEC_TIMEOUT,
         )
-        + "printf 'plan_rc=%s\\n' \"$plan_rc\" > \"$P/UA_PLAN.rc\"\n"
+        + "printf 'plan_rc=%s\\n' \"$plan_rc\" > \"$P/UA_PLAN.rc\" || exit 1\n"
+        + "sync || exit 1\n"
     )
 
 
@@ -2414,7 +2548,8 @@ def build_guest_updateall_apply_script(marker: str = "UA_APPLY") -> str:
         "  printf 'driver_error: missing_plan\\n' > \"$P/UA_APPLY.transcript\"\n"
         "  update_rc=2\n"
         "fi\n"
-        "printf 'update_rc=%s\\n' \"$update_rc\" > \"$P/UA_APPLY.rc\"\n"
+        "printf 'update_rc=%s\\n' \"$update_rc\" > \"$P/UA_APPLY.rc\" || exit 1\n"
+        "sync || exit 1\n"
     )
 
 
@@ -2536,7 +2671,7 @@ def wrap_guest_script(body: str, marker: str) -> str:
     return ("#!/bin/bash\nset -u\nexport PATH=/usr/sbin:/usr/bin LC_ALL=C\n"
             "P=/mnt/aosproof\n"
             "printf 'STARTED\\n' > \"$P/%s.started\" || exit 1\n"
-            "finish() { rc=$?; trap - EXIT; touch \"$P/%s.txt\" || rc=1; printf 'rc=%%s\\n' \"$rc\" > \"$P/%s.done\" || rc=1; sync || rc=1; exit \"$rc\"; }\n"
+            "finish() { rc=$?; trap - EXIT; touch \"$P/%s.txt\" || rc=1; sync || rc=1; printf 'rc=%%s\\n' \"$rc\" > \"$P/%s.done\" || rc=1; sync || rc=1; exit \"$rc\"; }\n"
             "trap finish EXIT\n%s\n") % (marker, evidence, marker, body)
 
 

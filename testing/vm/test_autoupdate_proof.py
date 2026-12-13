@@ -2,6 +2,7 @@
 """Offline tests for VM proof delivery and lifecycle handling."""
 import concurrent.futures
 import http.client
+import inspect
 import json
 import re
 import ssl
@@ -299,6 +300,14 @@ class UpdateAllEvidenceTests(unittest.TestCase):
         driver_src = proof.build_guest_pkexec_pty_driver()
         driver_src.encode("ascii")
         compile(driver_src, "pkexec-pty-driver.py", "exec")
+        # One shared helper source: the guest driver embeds the host functions.
+        for fn in (
+            proof.normalize_transcript_line,
+            proof.polkit_banner_action,
+            proof.check_prompt,
+        ):
+            self.assertEqual(driver_src.count("def %s(" % fn.__name__), 1)
+            self.assertIn(inspect.getsource(fn), driver_src)
         self.assertIn("import pty", driver_src)
         self.assertIn("import select", driver_src)
         self.assertIn("os.execve(", driver_src)
@@ -715,6 +724,230 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 "apply_prompt_state=prompt_closed\n",
             ))
             self.assertNotIn(secret, (t / "UA_APPLY.transcript").read_text(encoding="utf-8"))
+
+    def test_colored_polkit_banners_match_fail_closed(self):
+        aid = proof.UPDATEALL_POLKIT_ACTION
+        other = "org.freedesktop.policykit.exec"
+
+        def paint(text: str) -> str:
+            return "\x1b[1;31m%s\x1b[0m" % text
+
+        ready = (
+            paint("==== AUTHENTICATING FOR %s ====" % aid) + "\r\n"
+            "Authenticating as: qa\r\n"
+            "\x1b[1;31mPassword: \x1b[0m"
+        )
+        ready_osc = "\x1b]0;pkexec\x07" + ready
+        self.assertEqual(proof.check_prompt(ready, aid), "ready")
+        self.assertEqual(proof.check_prompt(ready_osc, aid), "ready")
+        doubled = paint("==== AUTHENTICATING FOR %s ====" % aid) + "\r\r\nPassword: "
+        self.assertEqual(proof.check_prompt(doubled, aid), "ready")
+        self.assertTrue(proof.validate_prompt_transcript(ready, aid))
+        self.assertIn("\x1b[1;31m", ready)
+
+        def ended(label: str) -> str:
+            return ready + "\r\n" + paint(label) + "\r"
+
+        for label in (
+            "==== AUTHENTICATION COMPLETE ====",
+            "==== AUTHENTICATION FAILED ====",
+            "==== AUTHENTICATION CANCELED ====",
+        ):
+            self.assertEqual(proof.check_prompt(ended(label), aid), "auth_ended")
+            self.assertNotEqual(proof.check_prompt(ended(label), aid), "ready")
+
+        # A finished transcript still proves the prompt action; the raw CSI stays in evidence.
+        finished = ready + "\r\n" + paint("==== AUTHENTICATION COMPLETE ====")
+        self.assertTrue(proof.validate_prompt_transcript(finished, aid))
+        plan_and_apply = "--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n" % (finished, finished)
+        evidence = self.evidence(prompt_transcript=plan_and_apply)
+        self.assertIn("\x1b[1;31m", evidence)
+        verified = proof.evaluate_updateall_evidence(evidence, True, True, True)
+        self.assertTrue(verified["pkexec prompt transcript verified"])
+
+        wrong = paint("==== AUTHENTICATING FOR %s ====" % other) + "\nPassword: "
+        self.assertEqual(proof.check_prompt(wrong, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(wrong, aid))
+        wrong_ev = self.evidence(prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n" % (wrong, wrong))
+        self.assertFalse(
+            proof.evaluate_updateall_evidence(wrong_ev, True, True, True)["pkexec prompt transcript verified"]
+        )
+
+        extra = ready + "\n" + paint("==== AUTHENTICATING FOR %s ====" % other)
+        self.assertEqual(proof.check_prompt(extra, aid), "wrong_action")
+
+        forged = "==== AUTHENTICATING FOR org.avalonos.softwarecenter\x1b[31m.update-all ====\nPassword: "
+        self.assertEqual(proof.check_prompt(forged, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(forged, aid))
+        shorter = "org.avalonos.softwarecenter"
+        forged_shorter = "==== AUTHENTICATING FOR org.avalonos\x1b[31m.softwarecenter ====\nPassword: "
+        self.assertNotEqual(proof.check_prompt(forged_shorter, shorter), "ready")
+        self.assertFalse(proof.validate_prompt_transcript(forged_shorter, shorter))
+        forged_ev = self.evidence(
+            prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n" % (forged, ready)
+        )
+        self.assertIn("\x1b[31m", forged_ev)
+        self.assertFalse(
+            proof.evaluate_updateall_evidence(forged_ev, True, True, True)["pkexec prompt transcript verified"]
+        )
+
+        glued_pw = paint("==== AUTHENTICATING FOR %s ====" % aid) + "\nPass\x1b[31mword: "
+        self.assertNotEqual(proof.check_prompt(glued_pw, aid), "ready")
+        self.assertFalse(proof.validate_prompt_transcript(glued_pw, aid))
+
+    def test_pty_driver_accepts_colored_banner_and_keeps_raw_transcript(self):
+        secret = "ColorBannerPw#1"
+        aid = proof.UPDATEALL_POLKIT_ACTION
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text(
+                "#!/usr/bin/python3\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(b'\\x1b[1;31m==== AUTHENTICATING FOR %s ====\\x1b[0m\\n')\n"
+                "    tty.write(b'Authenticating as: qa\\n')\n"
+                "    tty.write(b'\\x1b]0;pkexec\\x07Password: ')\n"
+                "    line = tty.readline().decode('utf-8').strip()\n"
+                "    tty.write(b'\\n\\x1b[1;31m==== AUTHENTICATION COMPLETE ====\\x1b[0m\\n')\n"
+                "print('ok' if line == %r else 'bad')\n" % (aid, secret),
+                encoding="utf-8",
+            )
+            fake_pkexec.chmod(0o755)
+            res = subprocess.run(
+                self._driver_cmd(driver, t, fake_pkexec, wait_ack=False),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            self.assertFalse(pw_file.exists())
+            self.assertEqual((t / "UA_APPLY.out").read_text(encoding="utf-8").strip(), "ok")
+            transcript = (t / "UA_APPLY.transcript").read_text(encoding="utf-8")
+            self.assertIn("\x1b[1;31m", transcript)
+            self.assertIn("\x1b]0;pkexec\x07", transcript)
+            self.assertNotIn(secret, transcript)
+            self.assertNotIn(secret, res.stdout)
+            self.assertTrue(proof.validate_prompt_transcript(transcript, aid))
+
+    def test_pty_driver_rejects_csi_injected_inside_action_id(self):
+        secret = "NeverSendForgedIdPw!"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            got_input = t / "got_input"
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text(
+                "#!/usr/bin/python3\n"
+                "import select\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(b'==== AUTHENTICATING FOR org.avalonos.softwarecenter\\x1b[31m.update-all ====\\n')\n"
+                "    tty.write(b'Password: ')\n"
+                "    r, _, _ = select.select([tty.fileno()], [], [], 5.0)\n"
+                "    if r:\n"
+                "        data = tty.read(64)\n"
+                "        if data and data != b'\\x03':\n"
+                "            with open(%r, 'wb') as fh:\n"
+                "                fh.write(data)\n" % str(got_input),
+                encoding="utf-8",
+            )
+            fake_pkexec.chmod(0o755)
+            res = subprocess.run(
+                self._driver_cmd(driver, t, fake_pkexec, prompt_timeout=5.0),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 125, res.stderr or res.stdout)
+            self.assertFalse(got_input.exists())
+            self.assertFalse(pw_file.exists())
+            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=wrong_action\n")
+            transcript = (t / "UA_APPLY.transcript").read_text(encoding="utf-8")
+            self.assertIn("\x1b[31m", transcript)
+            self.assertNotIn(secret, transcript)
+            self.assertFalse(proof.validate_prompt_transcript(transcript, proof.UPDATEALL_POLKIT_ACTION))
+
+    def test_password_unlink_failure_does_not_submit(self):
+        secret = "UnlinkFailPw#9"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            ran = t / "ran"
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text("#!/usr/bin/python3\nopen(%r, 'w').write('ran')\n" % str(ran), encoding="utf-8")
+            fake_pkexec.chmod(0o755)
+            ns = {"__name__": "pkexec_pty_driver"}
+            exec(compile(driver.read_text(encoding="ascii"), "pkexec-pty-driver.py", "exec"), ns)
+            real_unlink = os.unlink
+
+            def failing_pw_unlink(path):
+                if str(path).endswith(".pw"):
+                    raise OSError("password unlink failed")
+                return real_unlink(path)
+
+            argv = [
+                "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                "--pw-file", str(pw_file),
+                "--req-file", str(t / "UA_PLAN_REQ.json"),
+                "--out-file", str(t / "UA_APPLY.out"),
+                "--err-file", str(t / "UA_APPLY.err"),
+                "--waiting-file", str(t / "UA_APPLY.waiting"),
+                "--noprompt-file", str(t / "UA_APPLY.noprompt"),
+                "--prompt-file", str(t / "UA_APPLY.prompt"),
+                "--prompt-key", "apply_prompt_state",
+                "--transcript-file", str(t / "UA_APPLY.transcript"),
+                "--prompt-timeout", "2",
+                "--ack-timeout", "2",
+                "--exec-timeout", "2",
+                "--", str(fake_pkexec), "/usr/libexec/avalonos/sc-update-all", "update-all",
+            ]
+            os.unlink = failing_pw_unlink
+            try:
+                rc = ns["main"](argv)
+            finally:
+                os.unlink = real_unlink
+            self.assertEqual(rc, 2)
+            self.assertFalse(ran.exists())
+            self.assertTrue(pw_file.exists())
+            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=pw_file_error\n")
+            transcript = (t / "UA_APPLY.transcript").read_text(encoding="utf-8")
+            self.assertNotIn(secret, transcript)
+            self.assertIn("pw_file_error", transcript)
+
+    def test_done_marker_written_after_driver_rc_recorded(self):
+        for marker, rc_name, builder in (
+            ("UA_PLAN", "plan_rc", lambda: proof.build_guest_updateall_plan_script("UA_PLAN")),
+            ("UA_REPLAN", "plan_rc", lambda: proof.build_guest_updateall_plan_script("UA_REPLAN")),
+            ("UA_APPLY", "update_rc", lambda: proof.build_guest_updateall_apply_script("UA_APPLY")),
+        ):
+            wrapped = proof.wrap_guest_script(builder(), marker)
+            finish, body = wrapped.split("trap finish EXIT", 1)
+            sync_at = finish.find("sync || rc=1")
+            done_at = finish.find("%s.done" % marker)
+            self.assertGreaterEqual(sync_at, 0)
+            self.assertLess(sync_at, done_at)
+            rc_write = "printf '%s=" % rc_name
+            self.assertLess(body.find(rc_write), body.find("sync || exit 1"))
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "pkexec-pty-driver.py").write_text("import sys\nsys.exit(4)\n", encoding="utf-8")
+                if marker == "UA_APPLY":
+                    Path(tmp, "UA_PLAN_REQ.json").write_text("{}", encoding="utf-8")
+                script = wrapped.replace("P=/mnt/aosproof", "P=" + tmp)
+                script = script.replace("sync || rc=1", ":").replace("sync || exit 1", ":")
+                script = script.replace(
+                    "printf '%s=%%s\\n' \"$%s\" > \"$P/%s.rc\" || exit 1" % (rc_name, rc_name, "UA_PLAN" if rc_name == "plan_rc" else "UA_APPLY"),
+                    "printf '%s=%%s\\n' \"$%s\" > \"$P/%s.rc\" || exit 1\nprintf 'rc-recorded\\n' >> \"$P/order.log\""
+                    % (rc_name, rc_name, "UA_PLAN" if rc_name == "plan_rc" else "UA_APPLY"),
+                )
+                script = script.replace(
+                    "printf 'rc=%%s\\n' \"$rc\" > \"$P/%s.done\" || rc=1" % marker,
+                    "printf 'done-written\\n' >> \"$P/order.log\"\nprintf 'rc=%%s\\n' \"$rc\" > \"$P/%s.done\" || rc=1" % marker,
+                )
+                res = subprocess.run(["/bin/bash"], input=script, text=True, capture_output=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                rc_file = "UA_PLAN.rc" if rc_name == "plan_rc" else "UA_APPLY.rc"
+                self.assertEqual(Path(tmp, rc_file).read_text(encoding="utf-8"), "%s=4\n" % rc_name)
+                self.assertEqual(Path(tmp, "%s.done" % marker).read_text(encoding="utf-8"), "rc=0\n")
+                self.assertEqual(
+                    Path(tmp, "order.log").read_text(encoding="utf-8"),
+                    "rc-recorded\ndone-written\n",
+                )
 
     def test_proof_secret_file_write_and_remove_helpers(self):
         with tempfile.TemporaryDirectory() as tmp:
