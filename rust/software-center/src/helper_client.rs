@@ -450,10 +450,23 @@ mod timeout_tests {
 
     #[test]
     fn child_inherits_callers_process_group() {
-        // Fixed shell script is test-only and emits a valid helper response.
-        let script = "pgid=$(/bin/ps -o pgid= -p $$); printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":\"%s\"}\\n' \"$pgid\"";
+        // Fixed shell script is test-only: drain stdin first so the request writer
+        // cannot race child exit with EPIPE, then emit a valid helper response.
+        let script = "cat >/dev/null; pgid=$(/bin/ps -o pgid= -p $$); printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":\"%s\"}\\n' \"$pgid\"";
         let outcome = run_args("/bin/sh", &["-c", script], Wrapper::Apps, "install",
             &serde_json::json!({}), Duration::from_secs(2)).unwrap();
+        let pgid: i32 = outcome.result["detail"].as_str().unwrap().trim().parse().unwrap();
+        assert_eq!(pgid, nix::unistd::getpgrp().as_raw());
+    }
+
+    #[test]
+    fn child_inherits_callers_process_group_drains_large_request() {
+        // B24 regression: draining stdin prevents BrokenPipe even when the request
+        // exceeds the kernel pipe buffer and the child would otherwise exit first.
+        let script = "cat >/dev/null; pgid=$(/bin/ps -o pgid= -p $$); printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":\"%s\"}\\n' \"$pgid\"";
+        let request = serde_json::json!({"data": "x".repeat(LIMIT / 2)});
+        let outcome = run_args("/bin/sh", &["-c", script], Wrapper::Apps, "install",
+            &request, Duration::from_secs(5)).unwrap();
         let pgid: i32 = outcome.result["detail"].as_str().unwrap().trim().parse().unwrap();
         assert_eq!(pgid, nix::unistd::getpgrp().as_raw());
     }

@@ -19,3 +19,6 @@ avalonos-seed.conf
 /build-in/
 # Rust build output (rust-port 0.3.0)
 /rust/target/
+# Python bytecode
+testing/vm/__pycache__/
+*.pyc
