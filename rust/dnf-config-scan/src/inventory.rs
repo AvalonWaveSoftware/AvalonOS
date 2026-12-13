@@ -26,8 +26,14 @@ impl std::fmt::Display for InvError {
 }
 impl std::error::Error for InvError {}
 fn error(context: &str, e: impl std::fmt::Display) -> InvError { InvError(format!("{context}: {e}")) }
+fn push(out: &mut Vec<Finding>, id: String, severity: Severity, path: &Path, key: &str, expected: &str, actual: &str) {
+    out.push(Finding { id, severity, file: path.to_string_lossy().into_owned(), key: key.into(), expected: expected.into(), actual: actual.into() });
+}
+fn label(out: &mut Vec<Finding>, id: &'static str, severity: Severity, path: &Path, key: &str, expected: &str, actual: &str) {
+    push(out, id.to_owned(), severity, path, key, expected, actual);
+}
 fn finding(out: &mut Vec<Finding>, id: &str, severity: Severity, path: &Path, key: &str, expected: &str, actual: &str) {
-    out.push(Finding { id: id.into(), severity, file: path.to_string_lossy().into_owned(), key: key.into(), expected: expected.into(), actual: actual.into() });
+    push(out, super::reported_id(id), severity, path, key, expected, actual);
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 255 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
@@ -67,26 +73,26 @@ fn inventory_uid(root: &Path, uid: u32) -> Result<Vec<Finding>, InvError> {
     let mut overrides: Vec<(String, PathBuf)> = Vec::new();
     for (path, kind) in files {
         let meta = fs::symlink_metadata(&path).map_err(|e| error("metadata", e))?;
-        if meta.uid() != uid { finding(&mut out, "provenance", Severity::Fail, &path, "owner", "root", "wrong owner"); }
-        if !meta.file_type().is_symlink() && meta.mode() & 0o022 != 0 { finding(&mut out, "provenance", Severity::Fail, &path, "mode", "not group/world writable", "writable"); }
+        if meta.uid() != uid { label(&mut out, "provenance", Severity::Fail, &path, "owner", "root", "wrong owner"); }
+        if !meta.file_type().is_symlink() && meta.mode() & 0o022 != 0 { label(&mut out, "provenance", Severity::Fail, &path, "mode", "not group/world writable", "writable"); }
         let target = if meta.file_type().is_symlink() {
             let target = match fs::canonicalize(&path) {
                 Ok(p) => p,
-                Err(_) => { finding(&mut out, "provenance", Severity::Fail, &path, "symlink", "existing target inside inventory directories", "unresolved"); continue; }
+                Err(_) => { label(&mut out, "provenance", Severity::Fail, &path, "symlink", "existing target inside inventory directories", "unresolved"); continue; }
             };
             if !dirs.iter().any(|d| target.parent() == Some(d.as_path())) {
-                finding(&mut out, "provenance", Severity::Fail, &path, "symlink", "target inside inventory directories", "outside"); continue;
+                label(&mut out, "provenance", Severity::Fail, &path, "symlink", "target inside inventory directories", "outside"); continue;
             }
             if usr.as_ref().is_some_and(|u| target.starts_with(u)) {
-                finding(&mut out, "provenance", Severity::Warn, &path, "symlink", "regular file", "target in /usr");
+                label(&mut out, "provenance", Severity::Warn, &path, "symlink", "regular file", "target in /usr");
             }
             target
         } else { path.clone() };
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(&target).map_err(|e| error("open inventory file", e))?;
         let st = file.metadata().map_err(|e| error("fstat inventory file", e))?;
         if !st.is_file() { return Err(InvError("inventory entry is not a regular file".into())); }
-        if st.uid() != uid { finding(&mut out, "provenance", Severity::Fail, &path, "owner", "root", "wrong owner"); }
-        if st.mode() & 0o022 != 0 { finding(&mut out, "provenance", Severity::Fail, &path, "mode", "not group/world writable", "writable"); }
+        if st.uid() != uid { label(&mut out, "provenance", Severity::Fail, &path, "owner", "root", "wrong owner"); }
+        if st.mode() & 0o022 != 0 { label(&mut out, "provenance", Severity::Fail, &path, "mode", "not group/world writable", "writable"); }
         if st.len() > MAX_BYTES { return Err(InvError("file size limit".into())); }
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| error("read inventory file", e))?;
@@ -168,7 +174,8 @@ mod tests {
         assert!(f.iter().any(|x| x.id == "fedora" && x.key == "id" && x.severity == Severity::Fail));
         assert!(f.iter().any(|x| x.key == "gpgcheck" && x.severity == Severity::Fail));
         assert!(f.iter().any(|x| x.key == "baseurl" && x.severity == Severity::Warn && x.file.ends_with("custom.repo")));
-        assert!(f.iter().any(|x| x.id == "missing" && x.key == "id" && x.severity == Severity::Warn));
+        assert!(f.iter().any(|x| x.id == crate::reported_id("missing") && x.key == "id" && x.severity == Severity::Warn));
+        assert!(f.iter().all(|x| !x.id.contains("missing")));
     }
     #[test]
     fn permissions_ownership_and_links() {
@@ -180,7 +187,7 @@ mod tests {
         put(r, "outside", "[outside]\n");
         symlink(r.join("outside"), r.join("etc/yum.repos.d/escape")).expect("escape");
         let f = scan(r);
-        assert!(f.iter().any(|x| x.key == "mode" && x.severity == Severity::Fail));
+        assert!(f.iter().any(|x| x.id == "provenance" && x.key == "mode" && x.severity == Severity::Fail));
         assert!(f.iter().any(|x| x.key == "symlink" && x.severity == Severity::Warn));
         assert!(f.iter().any(|x| x.key == "symlink" && x.severity == Severity::Fail));
         let wrong = fs::metadata(r).expect("root metadata").uid().wrapping_add(1);
