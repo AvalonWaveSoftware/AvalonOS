@@ -110,6 +110,262 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
         self.assertIsNone(proof.parse_rc('baseline_rc=0x\n', 'baseline_rc'))
         self.assertEqual(proof.parse_sections('=== SECTION: boot_baseline ===\nbaseline_rc=0\n')['boot_baseline'], 'baseline_rc=0')
 
+    def _debugfs_banner(self):
+        return "debugfs 1.47.3 (8-Jul-2025)\n"
+
+    def _stat_stdout(self, kind, size):
+        return (
+            "Inode: 13   Type: %s    Mode:  0644   Flags: 0x80000\n"
+            "Generation: 0    Version: 0x00000000:00000000\n"
+            "User:     0   Group:     0   Project:     0   Size: %d\n"
+            % (kind, size)
+        )
+
+    def _checksum_stderr(self):
+        return (
+            self._debugfs_banner()
+            + "/tmp/proof.img: Block bitmap checksum does not match bitmap "
+            + "while reading allocation bitmaps\n"
+            + "stat: Filesystem not open\n"
+        )
+
+    def test_read_proof_classifies_absent_transient_and_oversized(self):
+        banner = self._debugfs_banner()
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            self.assertNotIn("-w", argv)
+            self.assertEqual(kwargs.get("timeout"), proof.DEBUGFS_READ_TIMEOUT)
+            request = argv[argv.index("-R") + 1]
+            if request == "stat /MISSING.done":
+                return subprocess.CompletedProcess(
+                    argv, 0, "", banner + "/MISSING.done: File not found by ext2_lookup \n",
+                )
+            if request == "stat /AUTOUPDATE.done":
+                return subprocess.CompletedProcess(argv, 0, "", self._checksum_stderr())
+            if request == "stat /HUGE.txt":
+                return subprocess.CompletedProcess(
+                    argv, 0, self._stat_stdout("regular", proof.MAX_EVIDENCE_BYTES + 1), banner,
+                )
+            if request == "stat /DIR.txt":
+                return subprocess.CompletedProcess(
+                    argv, 0, self._stat_stdout("directory", 1024), banner,
+                )
+            if request == "stat /OK.txt":
+                body = "rc=0\n"
+                return subprocess.CompletedProcess(argv, 0, self._stat_stdout("regular", len(body)), banner)
+            if request == "cat /OK.txt":
+                # File contents may mention the checksum warning; that is not an image fault.
+                return subprocess.CompletedProcess(
+                    argv, 0, "rc=0\n", banner,
+                )
+            raise AssertionError("unexpected debugfs request %r" % request)
+
+        with mock.patch.object(proof, "run_cmd", side_effect=fake_run):
+            self.assertIsNone(proof.read_proof("img", "MISSING.done"))
+            with self.assertRaises(proof.ProofImageInconsistent):
+                proof.read_proof("img", "AUTOUPDATE.done")
+            self.assertIsNone(proof.poll_proof("img", "AUTOUPDATE.done"))
+            with self.assertRaises(ValueError):
+                proof.read_proof("img", "HUGE.txt")
+            with self.assertRaises(ValueError):
+                proof.poll_proof("img", "HUGE.txt")
+            with self.assertRaises(ValueError):
+                proof.read_proof("img", "DIR.txt")
+            self.assertEqual(proof.read_proof("img", "OK.txt"), "rc=0\n")
+        cat_requests = [c[c.index("-R") + 1] for c in calls]
+        self.assertNotIn("cat /HUGE.txt", cat_requests)
+        self.assertNotIn("cat /DIR.txt", cat_requests)
+        self.assertNotIn("cat /AUTOUPDATE.done", cat_requests)
+        self.assertTrue(all("-w" not in c for c in calls))
+        self.assertTrue(all("-c" not in c for c in calls))
+
+    def test_read_proof_final_uses_debugfs_c_only_after_inconsistency(self):
+        banner = self._debugfs_banner()
+        body = "rc=0\n"
+
+        def fake_run(argv, **kwargs):
+            self.assertNotIn("-w", argv)
+            request = argv[argv.index("-R") + 1]
+            catastrophic = "-c" in argv
+            if not catastrophic:
+                return subprocess.CompletedProcess(argv, 0, "", self._checksum_stderr())
+            if request.startswith("stat /"):
+                return subprocess.CompletedProcess(argv, 0, self._stat_stdout("regular", len(body)), banner)
+            return subprocess.CompletedProcess(argv, 0, body, banner)
+
+        with mock.patch.object(proof, "run_cmd", side_effect=fake_run), \
+             mock.patch.object(proof, "log") as log_mock:
+            self.assertEqual(proof.read_proof_final("img", "AUTOUPDATE.done"), body)
+        message = log_mock.call_args[0][0]
+        self.assertIn("debugfs -c", message)
+        self.assertIn("AUTOUPDATE.done", message)
+
+    def test_wait_retries_transient_unreadable_then_succeeds(self):
+        vm = mock.Mock()
+        vm.alive.return_value = True
+        reads = {"n": 0}
+
+        def fake_read(_path, name, catastrophic=False):
+            self.assertFalse(catastrophic)
+            reads["n"] += 1
+            if reads["n"] <= 2:
+                raise proof.ProofImageInconsistent("bitmap checksum")
+            if name.endswith(".started"):
+                return "STARTED\n"
+            return "rc=0\n"
+
+        with mock.patch.object(proof, "read_proof", side_effect=fake_read), \
+             mock.patch.object(proof.time, "monotonic", side_effect=[0, 0, 0, 0, 1]), \
+             mock.patch.object(proof.time, "sleep") as sleep_mock, \
+             mock.patch.object(proof, "screen") as screen:
+            self.assertEqual(proof.wait_done(vm, "disk", "PREP_A.done", 1800), (True, ""))
+        screen.assert_not_called()
+        sleep_mock.assert_called_with(proof.PROOF_POLL_SECONDS)
+        self.assertGreaterEqual(reads["n"], 3)
+
+    def test_wait_retries_absent_marker_then_succeeds(self):
+        vm = mock.Mock()
+        vm.alive.return_value = True
+        answers = [None, None, "STARTED\n", None, "rc=0\n"]
+
+        def fake_read(_path, name, catastrophic=False):
+            self.assertFalse(catastrophic)
+            return answers.pop(0)
+
+        with mock.patch.object(proof, "read_proof", side_effect=fake_read), \
+             mock.patch.object(proof.time, "monotonic", side_effect=[0, 0, 0, 0, 1, 2]), \
+             mock.patch.object(proof.time, "sleep") as sleep_mock, \
+             mock.patch.object(proof, "screen"):
+            self.assertEqual(proof.wait_done(vm, "disk", "PREP_A.done", 1800), (True, ""))
+        self.assertEqual(answers, [])
+        self.assertGreaterEqual(sleep_mock.call_count, 1)
+        sleep_mock.assert_called_with(proof.PROOF_POLL_SECONDS)
+
+    def test_wait_oversized_marker_fails_without_polling_out(self):
+        vm = mock.Mock()
+        vm.alive.return_value = True
+
+        def fake_read(_path, name, catastrophic=False):
+            if name.endswith(".started"):
+                return "STARTED\n"
+            raise ValueError("invalid or oversized proof file %s" % name)
+
+        with mock.patch.object(proof, "read_proof", side_effect=fake_read), \
+             mock.patch.object(proof.time, "monotonic", return_value=0), \
+             mock.patch.object(proof.time, "sleep") as sleep_mock, \
+             mock.patch.object(proof, "screen"):
+            with self.assertRaises(ValueError):
+                proof.wait_done(vm, "disk", "AUTOUPDATE.done", 1800)
+        sleep_mock.assert_not_called()
+
+    def test_wait_times_out_while_image_stays_unreadable(self):
+        vm = mock.Mock()
+        vm.alive.return_value = True
+
+        def fake_read(_path, name, catastrophic=False):
+            if name.endswith(".started"):
+                return "STARTED\n"
+            raise proof.ProofImageInconsistent("bitmap checksum")
+
+        with mock.patch.object(proof, "read_proof", side_effect=fake_read), \
+             mock.patch.object(proof.time, "monotonic", side_effect=[0, 0, 0, 0, 1801]), \
+             mock.patch.object(proof.time, "sleep") as sleep_mock, \
+             mock.patch.object(proof, "screen") as screen:
+            self.assertEqual(
+                proof.wait_done(vm, "disk", "AUTOUPDATE.done", 1800),
+                (False, "timed out after 1800s waiting for AUTOUPDATE.done"),
+            )
+        screen.assert_called_once()
+        sleep_mock.assert_called_with(proof.PROOF_POLL_SECONDS)
+
+    def test_guest_finish_syncs_proof_mount_around_done_marker(self):
+        wrapped = proof.wrap_guest_script("printf 'evidence\\n' > \"$P/COLLECT.txt\"\n", "COLLECT")
+        finish = wrapped.split("trap finish EXIT", 1)[0]
+        pre, post = finish.split("COLLECT.done", 1)
+        self.assertIn("sync || rc=1", pre)
+        self.assertIn('sync -f "$P" || rc=1', pre)
+        self.assertIn("sync || rc=1", post)
+        self.assertIn('sync -f "$P" || rc=1', post)
+        with tempfile.TemporaryDirectory() as temp:
+            script = wrapped.replace("P=/mnt/aosproof", "P=" + temp)
+            script = script.replace("sync || rc=1", "printf 'sync\\n' >> \"$P/order\"")
+            script = script.replace('sync -f "$P" || rc=1', "printf 'syncf\\n' >> \"$P/order\"")
+            script = script.replace(
+                "printf 'rc=%s\\n' \"$rc\" > \"$P/COLLECT.done\" || rc=1",
+                "printf 'done\\n' >> \"$P/order\"\nprintf 'rc=%s\\n' \"$rc\" > \"$P/COLLECT.done\" || rc=1",
+            )
+            result = subprocess.run(["/bin/bash"], input=script, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(temp, "order").read_text(encoding="utf-8"), "sync\nsyncf\ndone\nsync\nsyncf\n")
+            self.assertEqual(Path(temp, "COLLECT.done").read_text(encoding="utf-8"), "rc=0\n")
+
+    def test_diagnostic_ausearch_and_baseline_are_byte_capped(self):
+        self.assertLessEqual(
+            proof.DIAG_AUSEARCH_CAP + 2 * proof.DIAG_BASELINE_CAP,
+            proof.MAX_EVIDENCE_BYTES,
+        )
+        mode = proof.build_diagnostic_sections(mode=True)
+        shared = proof.build_diagnostic_sections(mode=False)
+        self.assertIn("head -c %d" % proof.DIAG_AUSEARCH_CAP, mode)
+        self.assertIn("head -c %d" % proof.DIAG_AUSEARCH_CAP, shared)
+        self.assertIn("head -c %d" % proof.DIAG_BASELINE_CAP, mode)
+        self.assertNotIn("cat --", mode)
+        with tempfile.TemporaryDirectory() as temp:
+            alarm = Path(temp, "boot-baseline.alarm")
+            alarm.write_bytes(b"B" * (proof.DIAG_BASELINE_CAP + 5000))
+            script = (
+                "ausearch() { printf '%s'; return 1; }\n" % ("A" * (proof.DIAG_AUSEARCH_CAP + 4000))
+                + "journalctl() { return 0; }\n"
+                + "dnf5() { return 0; }\n"
+                + "getenforce() { echo Enforcing; return 0; }\n"
+                + "ls() { return 0; }\n"
+                + mode.replace("/var/lib/avalonos", temp)
+            )
+            result = subprocess.run(["/bin/bash"], input=script, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sections = proof.parse_sections(result.stdout)
+            self.assertEqual(sections["avc"].count("A"), proof.DIAG_AUSEARCH_CAP)
+            self.assertIn("ausearch_rc=1", sections["avc"])
+            self.assertIn("head_rc=0", sections["avc"])
+            self.assertEqual(sections["baseline_state"].count("B"), proof.DIAG_BASELINE_CAP)
+            self.assertLess(len(result.stdout.encode("utf-8")), proof.MAX_EVIDENCE_BYTES)
+
+    def test_live_debugfs_checksum_mismatch_retries_and_catastrophic_fallback(self):
+        if not (os.path.isfile(proof.DEBUGFS) and os.access(proof.DEBUGFS, os.X_OK)
+                and os.path.isfile(proof.MKE2FS) and os.access(proof.MKE2FS, os.X_OK)):
+            self.skipTest("debugfs or mke2fs is not installed")
+        with tempfile.TemporaryDirectory() as temp:
+            img = os.path.join(temp, "proof.img")
+            body = os.path.join(temp, "body")
+            Path(body).write_text("rc=0\n", encoding="ascii")
+            with open(img, "wb") as fh:
+                fh.truncate(8 * 1024 * 1024)
+            subprocess.run([proof.MKE2FS, "-q", "-t", "ext4", "-L", "AOSPROOF", "-O", "metadata_csum", img], check=True)
+            subprocess.run([proof.DEBUGFS, "-w", "-R", "write %s /AUTOUPDATE.done" % body, img], check=True, capture_output=True, text=True)
+            subprocess.run([proof.DEBUGFS, "-w", "-R", "mkdir /NOTREG", img], check=True, capture_output=True, text=True)
+            self.assertEqual(proof.read_proof(img, "AUTOUPDATE.done"), "rc=0\n")
+            self.assertIsNone(proof.read_proof(img, "NOTYET.done"))
+            with self.assertRaises(ValueError):
+                proof.read_proof(img, "NOTREG")
+            with mock.patch.object(proof, "log") as clean_log:
+                self.assertEqual(proof.read_proof_final(img, "AUTOUPDATE.done"), "rc=0\n")
+            self.assertFalse(any("debugfs -c" in str(call) for call in clean_log.call_args_list))
+            stats = subprocess.run([proof.DEBUGFS, "-R", "stats", img], capture_output=True, text=True, check=True)
+            block_size = int(re.search(r"Block size:\s+([0-9]+)", stats.stdout).group(1))
+            bitmap_at = int(re.search(r"block bitmap at ([0-9]+)", stats.stdout).group(1))
+            image = bytearray(Path(img).read_bytes())
+            image[bitmap_at * block_size + 16] ^= 0xFF
+            Path(img).write_bytes(image)
+            with self.assertRaises(proof.ProofImageInconsistent):
+                proof.read_proof(img, "AUTOUPDATE.done")
+            self.assertIsNone(proof.poll_proof(img, "AUTOUPDATE.done"))
+            with mock.patch.object(proof, "log") as fallback_log:
+                self.assertEqual(proof.read_proof_final(img, "AUTOUPDATE.done"), "rc=0\n")
+            self.assertIn("debugfs -c", fallback_log.call_args[0][0])
+            self.assertIsNone(proof.read_proof(img, "NOTYET.done", True))
+
 
 class UpdateAllEvidenceTests(unittest.TestCase):
     def sample_transcript(self, action_id=None, *, include_password=True, include_plan=True,

@@ -143,6 +143,15 @@ LIST_BOOTS_HEADER_RE = re.compile(r"^\s*IDX\s+BOOT\s+ID\b")
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
 MAX_JSON_BYTES = 65536
 MAX_PW_BYTES = 256
+# Host poll interval while a guest marker is absent or the mounted proof image
+# is transiently inconsistent. The wait itself is still bounded by the step timeout.
+PROOF_POLL_SECONDS = 5
+DEBUGFS_READ_TIMEOUT = 60
+# debugfs stat/stderr is metadata, not evidence. Reject anything larger before matching.
+_MAX_DEBUGFS_META = 65536
+# c33 diagnostics: one producer must not be able to push evidence over MAX_EVIDENCE_BYTES.
+DIAG_AUSEARCH_CAP = 262144
+DIAG_BASELINE_CAP = 65536
 
 # QMP US-layout keymaps covering all 95 printable ASCII characters (0x20..0x7e).
 SHIFTED_KEYS = {
@@ -766,22 +775,141 @@ def remove_proof_secret_files(path: str, names: tuple[str, ...] = UPDATEALL_PW_F
     return failures
 
 
-def read_proof(path: str, name: str) -> str | None:
-    """Read only a size-checked regular file from the proof image."""
+class ProofImageInconsistent(RuntimeError):
+    """debugfs could not read the proof image because it is transiently inconsistent.
+
+    A live guest mount often makes the on-disk block-bitmap checksum disagree with
+    the bitmap. That is not evidence that a marker is present or oversized.
+    """
+
+
+# debugfs prints one version banner on stderr for a clean read-only command.
+_DEBUGFS_BANNER_RE = re.compile(r"(?:debugfs [^\n]{0,120}\n)?\Z")
+# Fixed e2fsprogs strings. Alternation is linear and does not scan file contents.
+_INCONSISTENT_RE = re.compile(
+    r"checksum does not match|Filesystem not open|while reading allocation bitmaps|"
+    r"Corrupt group descriptor|bad block for (?:block|inode) bitmap"
+)
+_STAT_TYPE_RE = re.compile(r"\bType: ([A-Za-z][A-Za-z ]{0,24}?)\s{2}")
+_STAT_SIZE_RE = re.compile(
+    r"^User:\s+[0-9]+\s+Group:\s+[0-9]+\s+(?:Project:\s+[0-9]+\s+)?Size:\s+([0-9]{1,16})\s*$",
+    re.MULTILINE,
+)
+_NOT_FOUND = "File not found by ext2_lookup"
+
+
+def _debugfs_read_argv(request: str, image: str, *, catastrophic: bool) -> list[str]:
+    """Build a read-only debugfs argv. -c forces read-only catastrophic mode; -w is never passed."""
+    if not request or request.startswith("-") or "\n" in request or "\x00" in request:
+        raise ValueError("invalid debugfs request")
+    argv = [DEBUGFS]
+    if catastrophic:
+        argv.append("-c")
+    argv.extend(["-R", request, image])
+    if "-w" in argv:
+        raise RuntimeError("proof image reads must be read-only")
+    return argv
+
+
+def _run_debugfs(request: str, image: str, *, catastrophic: bool) -> subprocess.CompletedProcess:
+    try:
+        return run_cmd(
+            _debugfs_read_argv(request, image, catastrophic=catastrophic),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=DEBUGFS_READ_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ProofImageInconsistent("debugfs timed out reading the proof image") from exc
+
+
+def _reject_huge_meta(proc: subprocess.CompletedProcess, name: str) -> None:
+    if len(proc.stdout) > _MAX_DEBUGFS_META or len(proc.stderr) > _MAX_DEBUGFS_META:
+        raise ProofImageInconsistent(
+            "debugfs metadata for %s exceeded %d bytes" % (name, _MAX_DEBUGFS_META)
+        )
+
+
+def read_proof(path: str, name: str, catastrophic: bool = False) -> str | None:
+    """Read one size-checked regular file from the proof image.
+
+    Returns None when debugfs reports the file absent. Raises
+    ProofImageInconsistent when the image is transiently unreadable, including
+    a block-bitmap checksum mismatch that prevents stat from describing the
+    inode. Raises ValueError when the inode is present and not a regular file,
+    or when its size is above MAX_EVIDENCE_BYTES (the bytes are not read).
+    catastrophic=True passes debugfs -c and is only for one post-poweroff fallback.
+    """
     if not PROOF_NAME_RE.fullmatch(name):
         raise ValueError("invalid proof disk filename")
-    stat = run_cmd([DEBUGFS, "-R", "stat /%s" % name, path], capture_output=True, text=True, check=True)
-    if "File not found by ext2_lookup" in stat.stderr:
+    if not isinstance(catastrophic, bool):
+        raise ValueError("invalid debugfs mode")
+    stat = _run_debugfs("stat /%s" % name, path, catastrophic=catastrophic)
+    _reject_huge_meta(stat, name)
+    if _NOT_FOUND in stat.stdout or _NOT_FOUND in stat.stderr:
         return None
-    match = re.search(r"Type: regular.*?Size: ([0-9]+)", stat.stdout, re.S)
-    if not match or int(match.group(1)) > MAX_EVIDENCE_BYTES:
+    if _INCONSISTENT_RE.search(stat.stdout) or _INCONSISTENT_RE.search(stat.stderr):
+        raise ProofImageInconsistent(
+            "debugfs reported an inconsistent proof image while stating %s" % name
+        )
+    if stat.returncode != 0:
+        raise RuntimeError("debugfs failed to stat proof file %s (rc=%d)" % (name, stat.returncode))
+    if not _DEBUGFS_BANNER_RE.fullmatch(stat.stderr):
+        raise ProofImageInconsistent("debugfs stat stderr for %s was not a clean banner" % name)
+    type_match = _STAT_TYPE_RE.search(stat.stdout)
+    size_match = _STAT_SIZE_RE.search(stat.stdout)
+    if type_match is None or size_match is None:
+        raise ProofImageInconsistent("debugfs stat for %s had no file size" % name)
+    if type_match.group(1) != "regular":
         raise ValueError("invalid or oversized proof file %s" % name)
-    proc = run_cmd([DEBUGFS, "-R", "cat /%s" % name, path], capture_output=True, text=True, check=True)
-    if not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr):
-        raise RuntimeError("debugfs failed to read proof file")
-    if len(proc.stdout.encode("utf-8")) > MAX_EVIDENCE_BYTES:
+    size = int(size_match.group(1))
+    if size > MAX_EVIDENCE_BYTES:
+        raise ValueError("invalid or oversized proof file %s" % name)
+    proc = _run_debugfs("cat /%s" % name, path, catastrophic=catastrophic)
+    if len(proc.stderr) > _MAX_DEBUGFS_META:
+        raise ProofImageInconsistent(
+            "debugfs cat stderr for %s exceeded %d bytes" % (name, _MAX_DEBUGFS_META)
+        )
+    if _INCONSISTENT_RE.search(proc.stderr):
+        raise ProofImageInconsistent(
+            "debugfs reported an inconsistent proof image while reading %s" % name
+        )
+    if proc.returncode != 0 or not _DEBUGFS_BANNER_RE.fullmatch(proc.stderr):
+        raise RuntimeError("debugfs failed to read proof file %s" % name)
+    raw = proc.stdout
+    # stat already refused a larger inode. This catches a cat that exceeds the cap anyway.
+    if len(raw.encode("utf-8")) > MAX_EVIDENCE_BYTES:
         raise ValueError("proof file exceeded size limit")
-    return proc.stdout
+    return raw
+
+
+def poll_proof(path: str, name: str) -> str | None:
+    """Polling read. Absence and a transient inconsistent image are not ready.
+
+    A present regular file larger than MAX_EVIDENCE_BYTES still raises ValueError.
+    Callers sleep between polls (wait_done uses PROOF_POLL_SECONDS). This never
+    uses debugfs -c; a torn live image must not be accepted as a marker.
+    """
+    try:
+        return read_proof(path, name)
+    except ProofImageInconsistent as exc:
+        log("proof image transiently unreadable for %s (%s); retrying" % (name, exc))
+        return None
+
+
+def read_proof_final(path: str, name: str) -> str | None:
+    """Read after the VM is powered off.
+
+    Ordinary read-only debugfs runs first. Only a transient inconsistency retries
+    once with debugfs -c, which forces read-only catastrophic mode, and that
+    fallback is logged. Oversized and non-regular files still fail closed.
+    """
+    try:
+        return read_proof(path, name)
+    except ProofImageInconsistent:
+        log("proof image inconsistent after poweroff; debugfs -c read-only fallback for %s" % name)
+        return read_proof(path, name, True)
 
 
 def screen(vm: VM) -> None:
@@ -805,8 +933,8 @@ def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]
     while True:
         now = time.monotonic()
         if not seen:
-            seen = read_proof(proof, started) == "STARTED\n"
-        done = read_proof(proof, marker)
+            seen = poll_proof(proof, started) == "STARTED\n"
+        done = poll_proof(proof, marker)
         if done is not None:
             if not seen or not re.fullmatch(r"rc=[0-9]{1,3}\n", done):
                 screen(vm)
@@ -827,7 +955,7 @@ def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]
         if now >= next_shot:
             screen(vm)
             next_shot = now + 300
-        time.sleep(5)
+        time.sleep(PROOF_POLL_SECONDS)
 
 
 def run_guest(vm: VM, proof: str, script: str, marker: str, timeout: int) -> tuple[bool, str]:
@@ -857,7 +985,7 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
     vm.line("bash /mnt/aosproof/%s" % script)
     start_deadline = time.monotonic() + 60
     while time.monotonic() < start_deadline:
-        if read_proof(proof, started) == "STARTED\n":
+        if poll_proof(proof, started) == "STARTED\n":
             break
         if not vm.alive():
             screen(vm)
@@ -872,10 +1000,10 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
     prompt_seen = False
     prompt_deadline = time.monotonic() + prompt_wait_timeout
     while time.monotonic() < prompt_deadline:
-        if read_proof(proof, waiting) == "WAITING\n":
+        if poll_proof(proof, waiting) == "WAITING\n":
             prompt_seen = True
             break
-        if read_proof(proof, noprompt) == "NO_PROMPT\n" or read_proof(proof, marker) is not None:
+        if poll_proof(proof, noprompt) == "NO_PROMPT\n" or poll_proof(proof, marker) is not None:
             break
         if not vm.alive():
             screen(vm)
@@ -883,14 +1011,14 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
         time.sleep(0.5)
 
     prompt_shot_ok = False
-    if prompt_seen and read_proof(proof, marker) is None and read_proof(proof, waiting) == "WAITING\n" and vm.alive():
+    if prompt_seen and poll_proof(proof, marker) is None and poll_proof(proof, waiting) == "WAITING\n" and vm.alive():
         if prompt_png is not None:
             prompt_shot_ok = vm.shot(prompt_png)
         else:
             screen(vm)
         # Re-verify the PTY driver is still waiting at the verified prompt
         # after the screendump, then send a non-secret Enter ack (never pw).
-        if read_proof(proof, marker) is None and read_proof(proof, waiting) == "WAITING\n" and vm.alive():
+        if poll_proof(proof, marker) is None and poll_proof(proof, waiting) == "WAITING\n" and vm.alive():
             vm.keys(["ret"])
         else:
             prompt_seen = False
@@ -1412,8 +1540,9 @@ def build_mode_snapshot(phase: str) -> str:
 def build_diagnostic_sections(*, mode: bool) -> str:
     """Collect diagnostic evidence only; return codes do not affect proof verdicts."""
     shared = r'''  echo "=== SECTION: avc ==="
-  ausearch -m AVC,USER_AVC,SELINUX_ERR -ts recent -i 2>&1
-  echo "ausearch_rc=$?"
+  ausearch -m AVC,USER_AVC,SELINUX_ERR -ts recent -i 2>&1 | head -c __AUSEARCH_CAP__
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo "ausearch_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
   journalctl -b --no-pager -o short-iso _TRANSPORT=audit 2>&1 | grep -i -E 'avc|denied' | tail -100
   diagnostic_rc=("${PIPESTATUS[@]}")
   echo "audit_journal_rc=${diagnostic_rc[0]} grep_rc=${diagnostic_rc[1]} tail_rc=${diagnostic_rc[2]}"
@@ -1426,8 +1555,8 @@ def build_diagnostic_sections(*, mode: bool) -> str:
   echo "history_info_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
 '''
     if not mode:
-        return shared
-    return r'''  echo "=== SECTION: service_journal_verbose ==="
+        return shared.replace("__AUSEARCH_CAP__", str(DIAG_AUSEARCH_CAP))
+    return (r'''  echo "=== SECTION: service_journal_verbose ==="
   journalctl -b --no-pager -o short-iso -u avalonos-autoupdate.service 2>&1 | tail -400
   diagnostic_rc=("${PIPESTATUS[@]}")
   echo "service_journal_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
@@ -1450,13 +1579,14 @@ def build_diagnostic_sections(*, mode: bool) -> str:
   for diagnostic_file in /var/lib/avalonos/boot-baseline.alarm /var/lib/avalonos/boot-baseline.unreconciled; do
     if [ -e "$diagnostic_file" ] || [ -L "$diagnostic_file" ]; then
       echo "file=$diagnostic_file"
-      cat -- "$diagnostic_file" 2>&1
+      head -c __BASELINE_CAP__ -- "$diagnostic_file" 2>&1
+      echo
       echo "baseline_file_rc=$?"
     else
       echo "file=$diagnostic_file absent"
     fi
   done
-'''
+''').replace("__AUSEARCH_CAP__", str(DIAG_AUSEARCH_CAP)).replace("__BASELINE_CAP__", str(DIAG_BASELINE_CAP))
 
 
 def build_guest_mode_script(mode: str) -> str:
@@ -2671,7 +2801,7 @@ def wrap_guest_script(body: str, marker: str) -> str:
     return ("#!/bin/bash\nset -u\nexport PATH=/usr/sbin:/usr/bin LC_ALL=C\n"
             "P=/mnt/aosproof\n"
             "printf 'STARTED\\n' > \"$P/%s.started\" || exit 1\n"
-            "finish() { rc=$?; trap - EXIT; touch \"$P/%s.txt\" || rc=1; sync || rc=1; printf 'rc=%%s\\n' \"$rc\" > \"$P/%s.done\" || rc=1; sync || rc=1; exit \"$rc\"; }\n"
+            "finish() { rc=$?; trap - EXIT; touch \"$P/%s.txt\" || rc=1; sync || rc=1; sync -f \"$P\" || rc=1; printf 'rc=%%s\\n' \"$rc\" > \"$P/%s.done\" || rc=1; sync || rc=1; sync -f \"$P\" || rc=1; exit \"$rc\"; }\n"
             "trap finish EXIT\n%s\n") % (marker, evidence, marker, body)
 
 
@@ -3060,11 +3190,20 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         vm.combo("ctrl", "alt", "f1")
         time.sleep(6)
         shot_ok = vm.shot(os.path.join(out, "greeter-%s.png" % tag))
-        ev = read_proof(proof, "EVIDENCE.txt") or ""
-        checks = evaluate_boot_evidence(ev, got, shot_ok, expect_kernel_vr=expect_kernel_vr)
-        if not all(checks.values()):
+        try:
+            live_ev = read_proof(proof, "EVIDENCE.txt") or ""
+        except ProofImageInconsistent:
+            log("EVIDENCE.txt transiently unreadable while the guest is up; rereading after poweroff")
+            live_ev = ""
+        live_checks = evaluate_boot_evidence(live_ev, got, shot_ok, expect_kernel_vr=expect_kernel_vr)
+        if not all(live_checks.values()):
             screen(vm)
         vm.powerdown(90)
+        if vm.alive():
+            log("powerdown left the VM running; stopping before the final proof read")
+            vm.stop()
+        ev = read_proof_final(proof, "EVIDENCE.txt") or ""
+        checks = evaluate_boot_evidence(ev, got, shot_ok, expect_kernel_vr=expect_kernel_vr)
         note = ("FAIL: %s" % err_msg) if (not got and err_msg) else ""
         write_evidence_file(os.path.join(out, "evidence-%s.txt" % tag), ev, checks, note=note)
         ok = all(checks.values())
@@ -3241,7 +3380,7 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     ev = ""
     if proof_ready:
         try:
-            ev = mask_secret(read_proof(proof, "UPDATE_ALL.txt") or "", pw)
+            ev = mask_secret(read_proof_final(proof, "UPDATE_ALL.txt") or "", pw)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             read_err = "failed to read UPDATE_ALL.txt: %s" % type(exc).__name__
             err_msg = (err_msg + "; " + read_err) if err_msg else read_err
@@ -3305,7 +3444,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         raise
     finally:
         vm_a.stop()
-    ev_a = read_proof(proof, "PREP_A.txt") or ""
+    ev_a = read_proof_final(proof, "PREP_A.txt") or ""
     checks_a = evaluate_prep_a(ev_a, rc_a)
     write_evidence_file(
         os.path.join(out, "evidence-%s.txt" % tag_a),
@@ -3344,7 +3483,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         raise
     finally:
         vm_b.stop()
-    ev_b = read_proof(proof, "PREP_B.txt") or ""
+    ev_b = read_proof_final(proof, "PREP_B.txt") or ""
     checks_b = evaluate_prep_b(ev_b, rc_b)
     write_evidence_file(
         os.path.join(out, "evidence-%s.txt" % tag_b),
@@ -3436,7 +3575,7 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
     finally:
         vm.stop()
 
-    ev = read_proof(proof, "AUTOUPDATE.txt") or ""
+    ev = read_proof_final(proof, "AUTOUPDATE.txt") or ""
     checks = evaluate_mode_evidence(mode, ev, got, pkexec_shot_ok, reboot_exit_rc)
     note = ("FAIL: %s" % err_msg) if err_msg else ""
     write_evidence_file(os.path.join(out, "evidence-%s.txt" % tag), ev, checks, note=note)
