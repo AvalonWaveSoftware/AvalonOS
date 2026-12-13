@@ -66,6 +66,7 @@ fn private_dir(root: &Path, path: &Path) -> io::Result<()> {
         if m.file_type().is_symlink() { return Err(bad("insecure state directory: symlink")); }
         if !m.is_dir() { return Err(bad("insecure state directory: not a directory")); }
         if m.uid() != expected_uid { return Err(bad("insecure state directory: wrong owner")); }
+        if m.mode() & 0o022 != 0 { return Err(bad("insecure state directory: writable ancestor")); }
     }
     private_dir_with(path, expected_uid)
 }
@@ -240,7 +241,7 @@ fn log(dir: &Path, event: &str, paths: &[String]) -> io::Result<()> {
     };
     let line = format!("{{\"time\":{timestamp},\"event\":{},\"paths\":[{}]}}\n", quote(event), paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","));
     let mut f = OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir.join("boot-baseline.log"))?;
-    if !f.metadata()?.is_file() { return Err(bad("invalid log")); } f.write_all(line.as_bytes())?; f.sync_all()?; File::open(dir)?.sync_all()
+    if !f.metadata()?.is_file() { return Err(bad("invalid log")); } f.write_all(line.as_bytes())?; f.sync_all()?; OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)?.sync_all()
 }
 fn identity(root: &Path) -> io::Result<(String, String)> {
     let boot = String::from_utf8(open_read(&at(root, "/proc/sys/kernel/random/boot_id"), 128)?).map_err(|_| bad("invalid boot id"))?.trim().to_owned();

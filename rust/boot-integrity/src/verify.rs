@@ -120,10 +120,7 @@ fn marker(root: &Path) -> bool {
     marker_with_uid(root, 0)
 }
 fn marker_with_uid(root: &Path, uid: u32) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(path(root, "/var/lib/avalonos/hardening.ok")) else { return false };
-    if !matches!(file.metadata(), Ok(m) if m.is_file() && m.uid() == uid && m.mode() & 0o7777 == 0o600 && m.len() > 0 && m.len() <= 256) { return false; }
-    let mut bytes = Vec::new();
-    file.take(257).read_to_end(&mut bytes).is_ok() && boot_integrity::marker::valid(&bytes)
+    boot_integrity::marker::check(root, uid)
 }
 
 fn baseline(root: &Path, runner: &impl Runner) -> Result<&'static str, &'static str> {
@@ -275,7 +272,7 @@ mod tests {
         let d = tempfile::tempdir().expect("temp");
         let dir = path(d.path(), "/var/lib/avalonos");
         fs::create_dir_all(&dir).expect("mkdir");
-        boot_integrity::marker::write(d.path()).expect("write marker");
+        boot_integrity::atomic_write(&dir, "hardening.ok", boot_integrity::marker::render(1).as_bytes()).expect("write marker");
         let uid = fs::metadata(&dir).expect("metadata").uid();
         assert!(marker_with_uid(d.path(), uid));
         let p = dir.join("hardening.ok");

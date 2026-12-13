@@ -1,5 +1,7 @@
 //! Format and durable creation of the installation hardening marker.
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,16 +19,45 @@ pub fn valid(bytes: &[u8]) -> bool {
     !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
 }
 
+/// Check the opened file, including its owner, permissions and bounded contents.
+pub fn check(root: &Path, uid: u32) -> bool {
+    let Ok(file) = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(root.join("var/lib/avalonos/hardening.ok")) else { return false };
+    if !matches!(file.metadata(), Ok(m) if m.is_file() && m.uid() == uid && m.mode() & 0o7777 == 0o600 && m.len() > 0 && m.len() <= 256) { return false; }
+    let mut bytes = Vec::new();
+    file.take(257).read_to_end(&mut bytes).is_ok() && valid(&bytes)
+}
+
 pub fn write(root: &Path) -> io::Result<()> {
+    write_with_euid(root, nix::unistd::Uid::effective().as_raw())
+}
+
+fn write_with_euid(root: &Path, euid: u32) -> io::Result<()> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    if euid != 0 { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "marker writer must run as root")); }
+    let dir = crate::private_dir(root, Path::new("var/lib/avalonos"), 0)?;
+    let runtime = crate::private_dir(root, Path::new("run/avalonos"), 0)?;
+    let fd = openat(&runtime, "boot-baseline.lock", OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, Mode::from_bits_truncate(0o600)).map_err(io::Error::from)?;
+    let lock = std::fs::File::from(fd);
+    let meta = lock.metadata()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o7777 != 0o600 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid lock")); }
+    lock.lock()?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid system time"))?
-        .as_secs();
-    crate::atomic_write(&root.join("var/lib/avalonos"), "hardening.ok", render(time).as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid system time"))?.as_secs();
+    crate::atomic_write_at(&dir, "hardening.ok", render(time).as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_root_writer_is_refused() {
+        let d = tempfile::tempdir().expect("tempdir");
+        assert_eq!(write_with_euid(d.path(), 1).expect_err("refused").kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn format_is_strict_and_bounded() {

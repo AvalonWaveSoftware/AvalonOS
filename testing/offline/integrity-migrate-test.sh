@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 root=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
 unit="$root/packaging/integrity/systemd/avalonos-integrity-migrate.service"
 verify="$root/packaging/integrity/systemd/avalonos-hardening-verify.service"
@@ -58,7 +59,10 @@ bash "$tmp/test-body"
 [[ -f $TEST_STATE/integrity-migrate && ! -L $TEST_STATE/integrity-migrate ]]
 [[ $(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$TEST_STATE/integrity-migrate") == 0o600 ]]
 rm "$TEST_STATE/integrity-migrate"
-touch "$TEST_STATE/hardening.ok"
+# A planted content-valid 0644 marker prevents the posttrans stamp; recovery
+# must therefore repair this case even without a migration stamp.
+printf 'avalonos-hardening v1\ncreated=1\n' > "$TEST_STATE/hardening.ok"
+chmod 0644 "$TEST_STATE/hardening.ok"
 bash "$tmp/test-body"
 [[ ! -e $TEST_STATE/integrity-migrate ]]
 rm "$TEST_STATE/hardening.ok"
