@@ -105,11 +105,18 @@ SC_UPDATE_ALL_BIN = "/usr/libexec/avalonos/sc-update-all"
 DNF_CONFIG_SCAN_BIN = "/usr/libexec/avalonos/dnf-config-scan"
 UPDATEALL_WARN_FIXTURE_PATH = "/etc/dnf/repos.override.d/99-avalonos-proof-warn.repo"
 UPDATEALL_FIXTURE_HEADER = "TEST-ONLY fixture: forced WARN finding"
+UPDATEALL_POLKIT_ACTION = "org.avalonos.softwarecenter.update-all"
+UPDATEALL_PW_FILES = ("UA_PLAN.pw", "UA_REPLAN.pw", "UA_APPLY.pw")
 UPDATEALL_CONVERT_TIMEOUT = 900
 UPDATEALL_REMED_OVERALL_TIMEOUT = 420
 UPDATEALL_REMED_HOST_TIMEOUT = 900
-UPDATEALL_PKEXEC_POLL_STEPS = 60  # 60 * 0.5 s = 30 s max guest poll
-UPDATEALL_HOST_PROMPT_WAIT = 45   # exceeds guest 30 s poll window
+UPDATEALL_PKEXEC_PROMPT_TIMEOUT = 60  # guest PTY driver fail-closed prompt timeout
+UPDATEALL_PKEXEC_ACK_TIMEOUT = 30     # guest wait at .waiting for host screendump ack
+UPDATEALL_HOST_PROMPT_WAIT = 75       # exceeds guest 60 s prompt timeout
+UPDATEALL_PLAN_EXEC_TIMEOUT = 750     # bounded execution inside 900 s host wait
+UPDATEALL_APPLY_EXEC_TIMEOUT = 1650   # bounded execution inside 1800 s host wait
+QA_UID = 1000
+QA_GID = 1000
 
 ALL_STEP_NAMES = (
     "fresh_install",
@@ -661,6 +668,7 @@ def make_proof(path: str, out: str) -> None:
         "updateall-prep-apply.sh": wrap_guest_script(build_guest_updateall_prepare_apply_script(), "UA_PREP_APPLY"),
         "updateall-apply.sh": wrap_guest_script(build_guest_updateall_apply_script("UA_APPLY"), "UA_APPLY"),
         "updateall-collect.sh": wrap_guest_script(build_guest_updateall_script(), "UPDATE_ALL"),
+        "pkexec-pty-driver.py": build_guest_pkexec_pty_driver(),
     }
     with tempfile.TemporaryDirectory(prefix="vmproof-") as tmp:
         for name, body in scripts.items():
@@ -674,6 +682,87 @@ def make_proof(path: str, out: str) -> None:
                            capture_output=True, text=True, check=True)
             if not re.fullmatch(r"Allocated inode: [0-9]+\n", proc.stdout) or not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr):
                 raise RuntimeError("debugfs failed to write proof script")
+
+
+def write_proof_secret_files(path: str, pw: str, names: tuple[str, ...] = UPDATEALL_PW_FILES) -> None:
+    """Write 0600 qa-owned password files onto the unmounted proof image right before update_all (MSC41-C, FIO45-C)."""
+    if not pw or "\n" in pw or "\r" in pw or "\x00" in pw:
+        raise ValueError("invalid test password")
+    pw_bytes = (pw + "\n").encode("utf-8")
+    if len(pw_bytes) > MAX_PW_BYTES + 1:
+        raise ValueError("test password exceeds size limit")
+    for name in names:
+        if not PROOF_NAME_RE.fullmatch(name):
+            raise ValueError("invalid proof secret filename")
+    with tempfile.TemporaryDirectory(prefix="vmproof-pw-") as tmp:
+        source = os.path.join(tmp, "pw")
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", source):
+            raise ValueError("unsafe temporary path for debugfs")
+        fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(pw_bytes)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write on temporary password file")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            for name in names:
+                proc = run_cmd([DEBUGFS, "-w", "-R", "write %s /%s" % (source, name), path],
+                               capture_output=True, text=True, check=True)
+                if (not re.fullmatch(r"Allocated inode: [0-9]+\n", proc.stdout)
+                        or not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr)):
+                    raise RuntimeError("debugfs failed to write proof secret file %s" % name)
+                for field, value in (("mode", "0100600"), ("uid", str(QA_UID)), ("gid", str(QA_GID))):
+                    sif = run_cmd(
+                        [DEBUGFS, "-w", "-R", "set_inode_field /%s %s %s" % (name, field, value), path],
+                        capture_output=True, text=True, check=True,
+                    )
+                    if not re.fullmatch(r"(?:debugfs [^\n]*\n)?", sif.stderr):
+                        raise RuntimeError("debugfs failed to set %s on %s" % (field, name))
+        finally:
+            try:
+                zfd = os.open(source, os.O_WRONLY | os.O_NOFOLLOW)
+                try:
+                    os.write(zfd, b"\x00" * len(pw_bytes))
+                    os.fsync(zfd)
+                finally:
+                    os.close(zfd)
+            except OSError:
+                pass
+
+
+def remove_proof_secret_files(path: str, names: tuple[str, ...] = UPDATEALL_PW_FILES) -> list[str]:
+    """Delete any remaining proof password files after VM stop; return list of failure descriptions."""
+    failures: list[str] = []
+    if not os.path.isfile(path):
+        return failures
+    for name in names:
+        if not PROOF_NAME_RE.fullmatch(name):
+            failures.append("proof:%s (ValueError)" % name)
+            continue
+        try:
+            st = run_cmd([DEBUGFS, "-R", "stat /%s" % name, path],
+                         capture_output=True, text=True, check=True)
+            if "File not found by ext2_lookup" in st.stderr:
+                continue
+            rm_proc = run_cmd([DEBUGFS, "-w", "-R", "rm /%s" % name, path],
+                              capture_output=True, text=True, check=True)
+            if not re.fullmatch(r"(?:debugfs [^\n]*\n)?", rm_proc.stderr):
+                raise RuntimeError("debugfs rm failed for %s" % name)
+            verify = run_cmd([DEBUGFS, "-R", "stat /%s" % name, path],
+                             capture_output=True, text=True, check=True)
+            if "File not found by ext2_lookup" not in verify.stderr:
+                raise RuntimeError("proof secret file still present after rm: %s" % name)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            failures.append("proof:%s (%s)" % (name, type(exc).__name__))
+            log("FAIL: failed to remove proof secret %s: %s" % (name, type(exc).__name__))
+    return failures
 
 
 def read_proof(path: str, name: str) -> str | None:
@@ -750,10 +839,10 @@ def run_guest(vm: VM, proof: str, script: str, marker: str, timeout: int) -> tup
     return wait_done(vm, proof, marker, timeout)
 
 
-def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str, pw: str,
+def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
                      timeout: int, *, prompt_png: str | None = None,
                      prompt_wait_timeout: int = UPDATEALL_HOST_PROMPT_WAIT) -> tuple[bool, str, bool, bool]:
-    """Run a non-root guest script invoking pkexec on VT2, typing pw only after a pending prompt marker."""
+    """Run a non-root guest script using the PTY pkexec driver on VT2; screenshot at .waiting and ack without typing pw."""
     if not re.fullmatch(r"[a-z0-9-]+\.sh", script):
         raise ValueError("invalid guest script name")
     if not re.fullmatch(r"[A-Z_]+\.done", marker):
@@ -777,8 +866,8 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str, pw: str,
         screen(vm)
         return False, "guest script never started", False, False
 
-    # Wait for the guest to detect an active polkit tty prompt before taking
-    # the prompt screendump or typing the test password (MSC41-C).
+    # Wait for the guest PTY driver to verify the exact polkit action line and
+    # trailing Password: prompt before capturing the prompt screendump.
     prompt_seen = False
     prompt_deadline = time.monotonic() + prompt_wait_timeout
     while time.monotonic() < prompt_deadline:
@@ -798,16 +887,17 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str, pw: str,
             prompt_shot_ok = vm.shot(prompt_png)
         else:
             screen(vm)
-        # Re-verify the prompt marker is still active immediately before sending pw (MSC41-C).
+        # Re-verify the PTY driver is still waiting at the verified prompt
+        # after the screendump, then send a non-secret Enter ack (never pw).
         if read_proof(proof, marker) is None and read_proof(proof, waiting) == "WAITING\n" and vm.alive():
-            vm.line_secret(pw)
+            vm.keys(["ret"])
         else:
             prompt_seen = False
             prompt_shot_ok = False
-            log("polkit prompt closed before password entry for %s; password not typed" % base)
+            log("polkit prompt closed during screendump for %s; driver not released" % base)
     else:
         prompt_seen = False
-        log("no pending polkit prompt detected for %s; password not typed" % base)
+        log("no verified polkit prompt detected for %s" % base)
 
     got, err_msg = wait_done(vm, proof, marker, timeout)
     return got, err_msg, prompt_shot_ok, prompt_seen
@@ -912,6 +1002,47 @@ def parse_kv_value(text: str, key: str) -> str | None:
         if m:
             found = m.group(1)
     return found
+
+
+TRANSCRIPT_TAG_RE = re.compile(r"^--- (UA_PLAN|UA_REPLAN|UA_APPLY) ---$")
+POLKIT_AUTH_FOR_RE = re.compile(r"^==== AUTHENTICATING FOR (.+) ====$")
+POLKIT_PW_LINE_RE = re.compile(r"^Password:[ \t]*(?:\[REDACTED\][ \t]*)?$")
+
+
+def parse_prompt_transcripts(text: str) -> dict[str, str]:
+    """Parse labeled per-call transcripts from the prompt_transcript section; fail closed on duplicates."""
+    if not isinstance(text, str) or len(text) > MAX_EVIDENCE_BYTES or "\x00" in text:
+        return {}
+    out: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw_line in text.splitlines():
+        m = TRANSCRIPT_TAG_RE.match(raw_line.strip())
+        if m:
+            tag = m.group(1)
+            if tag in out:
+                return {}
+            current = tag
+            out[current] = []
+        elif current is not None:
+            out[current].append(raw_line)
+    return {k: "\n".join(v).strip() for k, v in out.items()}
+
+
+def validate_prompt_transcript(transcript: str, expected_action_id: str) -> bool:
+    """Verify a redacted PTY transcript has exactly the expected action line followed by a Password: prompt."""
+    if not isinstance(transcript, str) or not transcript or "\x00" in transcript:
+        return False
+    norm = transcript.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.split("\n")
+    action_indices: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        m = POLKIT_AUTH_FOR_RE.match(line)
+        if m:
+            action_indices.append((idx, m.group(1)))
+    if len(action_indices) != 1 or action_indices[0][1] != expected_action_id:
+        return False
+    action_idx = action_indices[0][0]
+    return any(POLKIT_PW_LINE_RE.match(line) for line in lines[action_idx + 1:])
 
 
 def parse_uname(text: str) -> str | None:
@@ -1233,6 +1364,15 @@ def build_guest_updateall_pre_script() -> str:
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
         "chown root:qa \"$P\"\n"
         "chmod 1775 \"$P\"\n"
+        "if [ -f \"$P/pkexec-pty-driver.py\" ] && [ ! -L \"$P/pkexec-pty-driver.py\" ]; then\n"
+        "  chmod 0644 \"$P/pkexec-pty-driver.py\"\n"
+        "fi\n"
+        "for pwf in UA_PLAN.pw UA_REPLAN.pw UA_APPLY.pw; do\n"
+        "  if [ -f \"$P/$pwf\" ] && [ ! -L \"$P/$pwf\" ]; then\n"
+        "    chown qa:qa \"$P/$pwf\"\n"
+        "    chmod 0600 \"$P/$pwf\"\n"
+        "  fi\n"
+        "done\n"
         "{\n"
         "  cat /proc/sys/kernel/random/boot_id > \"$P/UA_BOOT_BEFORE.txt\"\n"
         "  journalctl --list-boots --no-pager > \"$P/UA_LIST_BOOTS_BEFORE.txt\" 2>&1\n"
@@ -1248,50 +1388,701 @@ def build_guest_updateall_pre_script() -> str:
     )
 
 
-def _build_pkexec_poll_block(marker: str, prompt_key: str, rc_var: str, indent: str = "") -> str:
-    """Generate shell polling for a real pending polkit tty prompt after launching pkexec in background."""
+def build_guest_pkexec_pty_driver() -> str:
+    """Build the standalone guest-side Python 3 PTY driver for prompt-gated pkexec calls.
+
+    Uses only Python stdlib (pty/os/select/etc.), executes pkexec via os.execve with
+    an argv list (no shell), redirects stdin from the request JSON file while giving
+    pkexec a fresh controlling PTY for polkit's textual agent, verifies the exact
+    expected action id line and trailing 'Password:' prompt before writing the
+    password once, redacts the password from all output/transcripts, and fails closed
+    within bounded timeouts.
+    """
+    return r'''#!/usr/bin/env python3
+"""Prompt-gated PTY driver for AvalonOS update-all pkexec calls (test harness only)."""
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import pty
+import re
+import select
+import signal
+import stat
+import sys
+import termios
+import time
+
+MAX_PW_BYTES = 256
+MAX_TRANSCRIPT_BYTES = 65536
+ACTION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+KEY_RE = re.compile(r"^[a-z_]+$")
+AUTH_FOR_RE = re.compile(r"^==== AUTHENTICATING FOR (.+) ====$")
+PW_PROMPT_RE = re.compile(r"^Password:[ \t]*$")
+AUTH_END_LINES = frozenset((
+    "==== AUTHENTICATION COMPLETE ====",
+    "==== AUTHENTICATION FAILED ====",
+    "==== AUTHENTICATION CANCELED ====",
+))
+
+
+def sync_parent_dir(path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if not parent:
+        return
+    try:
+        dfd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+    if hasattr(os, "sync"):
+        try:
+            os.sync()
+        except OSError:
+            pass
+
+
+def write_text_file(path: str, content: str, *, sync_fs: bool = False) -> None:
+    data = content.encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        if sync_fs:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    if sync_fs:
+        sync_parent_dir(path)
+
+
+def unlink_sync(path: str, *, sync_fs: bool = False) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if sync_fs:
+        sync_parent_dir(path)
+
+
+def unlink_owned_pw(pw_path: str) -> None:
+    try:
+        st = os.lstat(pw_path)
+    except OSError:
+        return
+    if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+        unlink_sync(pw_path, sync_fs=True)
+
+
+def read_and_delete_pw(pw_path: str) -> str:
+    fd = -1
+    raw = b""
+    should_unlink = False
+    try:
+        fd = os.open(pw_path, os.O_RDONLY | os.O_NOFOLLOW)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("pw file is not a regular file")
+        if st.st_uid != os.geteuid():
+            raise ValueError("pw file owner mismatch")
+        should_unlink = True
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            raise ValueError("pw file mode is not 0600")
+        if st.st_size <= 0 or st.st_size > MAX_PW_BYTES + 2:
+            raise ValueError("pw file size out of bounds")
+        chunks = []
+        total = 0
+        while total <= MAX_PW_BYTES + 2:
+            chunk = os.read(fd, 512)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if should_unlink:
+            unlink_sync(pw_path, sync_fs=True)
+    text = raw.decode("utf-8").rstrip("\r\n")
+    if not text or len(text.encode("utf-8")) > MAX_PW_BYTES or "\n" in text or "\r" in text or "\x00" in text:
+        raise ValueError("invalid password content")
+    return text
+
+
+def redact_bytes(data: bytes, secret: str) -> bytes:
+    if not secret:
+        return data
+    sb = secret.encode("utf-8")
+    return data.replace(sb, b"[REDACTED]") if sb in data else data
+
+
+def redact_text(text: str, secret: str) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def check_prompt(text: str, expected_action_id: str) -> str:
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.split("\n")
+    actions = []
+    action_idx = -1
+    for idx, line in enumerate(lines):
+        m = AUTH_FOR_RE.match(line)
+        if m:
+            actions.append(m.group(1))
+            action_idx = idx
+    if any(a != expected_action_id for a in actions) or len(actions) > 1:
+        return "wrong_action"
+    if any(line in AUTH_END_LINES for line in lines):
+        return "auth_ended"
+    if len(actions) == 1 and action_idx >= 0:
+        after = lines[action_idx + 1:]
+        if after and PW_PROMPT_RE.match(after[-1]):
+            if any(line.startswith("Password:") for line in after[:-1]):
+                return "pending"
+            return "ready"
+    return "pending"
+
+
+def status_to_rc(status: int) -> int:
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            n = os.write(fd, view[written:])
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            raise
+        if n <= 0:
+            raise OSError("short write on pty")
+        written += n
+
+
+def append_bounded(buf: bytearray, chunk: bytes, current_total: int) -> bool:
+    rem = MAX_TRANSCRIPT_BYTES - current_total
+    if rem > 0:
+        buf.extend(chunk[:rem])
+    return len(chunk) > rem
+
+
+def drain_master(master_fd: int, buf: bytearray, existing_len: int, max_wait: float = 0.25) -> bool:
+    truncated = False
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        rem = max(0.0, deadline - time.monotonic())
+        try:
+            r, _, _ = select.select([master_fd], [], [], min(0.05, rem))
+        except OSError:
+            break
+        if not r:
+            break
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            break
+        if not chunk:
+            break
+        if append_bounded(buf, chunk, existing_len + len(buf)):
+            truncated = True
+    return truncated
+
+
+def terminate_child(pid: int, master_fd: int | None, slave_fd: int | None) -> tuple[int | None, int | None]:
+    if master_fd is not None:
+        try:
+            os.write(master_fd, b"\x03")
+        except OSError:
+            pass
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        wait_until = time.monotonic() + (3.0 if sig == signal.SIGTERM else 2.0)
+        while time.monotonic() < wait_until:
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    return master_fd, slave_fd
+            except ChildProcessError:
+                return master_fd, slave_fd
+            time.sleep(0.05)
+        if sig == signal.SIGTERM:
+            if slave_fd is not None:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+                slave_fd = None
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+                master_fd = None
+    return master_fd, slave_fd
+
+
+def parse_args(argv: list[str]) -> tuple[dict[str, object], list[str]]:
+    if "--" not in argv:
+        raise ValueError("missing -- command separator")
+    sep = argv.index("--")
+    opt_args = argv[:sep]
+    cmd_argv = argv[sep + 1:]
+    if not cmd_argv or not cmd_argv[0].startswith("/"):
+        raise ValueError("command must start with fixed absolute path")
+    opts: dict[str, object] = {
+        "prompt_timeout": 60.0,
+        "ack_timeout": 30.0,
+        "exec_timeout": 750.0,
+        "wait_ack": False,
+    }
+    i = 0
+    value_flags = {
+        "--action-id": "action_id",
+        "--pw-file": "pw_file",
+        "--req-file": "req_file",
+        "--out-file": "out_file",
+        "--err-file": "err_file",
+        "--waiting-file": "waiting_file",
+        "--noprompt-file": "noprompt_file",
+        "--prompt-file": "prompt_file",
+        "--prompt-key": "prompt_key",
+        "--transcript-file": "transcript_file",
+        "--prompt-timeout": "prompt_timeout",
+        "--ack-timeout": "ack_timeout",
+        "--exec-timeout": "exec_timeout",
+    }
+    while i < len(opt_args):
+        tok = opt_args[i]
+        if tok == "--wait-ack":
+            opts["wait_ack"] = True
+            i += 1
+        elif tok in value_flags:
+            if i + 1 >= len(opt_args):
+                raise ValueError("missing value for " + tok)
+            key = value_flags[tok]
+            val = opt_args[i + 1]
+            if key in ("prompt_timeout", "ack_timeout", "exec_timeout"):
+                fval = float(val)
+                if fval <= 0.0 or fval > 7200.0:
+                    raise ValueError("timeout out of bounds: " + key)
+                opts[key] = fval
+            else:
+                opts[key] = val
+            i += 2
+        else:
+            raise ValueError("unknown option: " + tok)
+    required = (
+        "action_id", "pw_file", "req_file", "out_file", "err_file",
+        "waiting_file", "noprompt_file", "prompt_file", "prompt_key", "transcript_file",
+    )
+    for req in required:
+        if req not in opts or not isinstance(opts[req], str) or not opts[req]:
+            raise ValueError("missing required option: " + req)
+    if not ACTION_ID_RE.fullmatch(str(opts["action_id"])):
+        raise ValueError("invalid action_id")
+    if not KEY_RE.fullmatch(str(opts["prompt_key"])):
+        raise ValueError("invalid prompt_key")
+    return opts, cmd_argv
+
+
+def main(argv: list[str]) -> int:
+    try:
+        opts, cmd_argv = parse_args(argv)
+    except ValueError as exc:
+        sys.stderr.write("pkexec-pty-driver: %s\n" % exc)
+        return 2
+
+    action_id = str(opts["action_id"])
+    pw_file = str(opts["pw_file"])
+    req_file = str(opts["req_file"])
+    out_file = str(opts["out_file"])
+    err_file = str(opts["err_file"])
+    waiting_file = str(opts["waiting_file"])
+    noprompt_file = str(opts["noprompt_file"])
+    prompt_file = str(opts["prompt_file"])
+    prompt_key = str(opts["prompt_key"])
+    transcript_file = str(opts["transcript_file"])
+    prompt_timeout = float(opts["prompt_timeout"])
+    ack_timeout = float(opts["ack_timeout"])
+    exec_timeout = float(opts["exec_timeout"])
+    wait_ack = bool(opts["wait_ack"])
+
+    pw = ""
+    master_fd: int | None = None
+    slave_fd: int | None = None
+    pid: int | None = None
+    pre_bytes = bytearray()
+    post_bytes = bytearray()
+    truncated = False
+
+    def record_failure(state: str, note: str = "") -> None:
+        unlink_sync(waiting_file, sync_fs=True)
+        write_text_file(noprompt_file, "NO_PROMPT\n", sync_fs=True)
+        write_text_file(prompt_file, "%s=%s\n" % (prompt_key, state), sync_fs=True)
+        raw = bytes(pre_bytes) + bytes(post_bytes)
+        txt = redact_text(redact_bytes(raw, pw).decode("utf-8", errors="replace"), pw)
+        if truncated:
+            txt += "\n[TRUNCATED]\n"
+        if note:
+            if txt and not txt.endswith("\n"):
+                txt += "\n"
+            txt += note + "\n"
+        write_text_file(transcript_file, txt, sync_fs=True)
+
+    try:
+        unlink_sync(waiting_file)
+        unlink_sync(noprompt_file)
+
+        try:
+            pw = read_and_delete_pw(pw_file)
+        except (OSError, ValueError):
+            record_failure("pw_file_error", "driver_error: pw_file_error")
+            return 2
+
+        try:
+            req_st = os.lstat(req_file)
+            if not stat.S_ISREG(req_st.st_mode):
+                raise ValueError("req file not regular")
+        except (OSError, ValueError):
+            record_failure("req_file_error", "driver_error: req_file_error")
+            return 2
+
+        master_fd, slave_fd = pty.openpty()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(master_fd)
+                os.setsid()
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+                fd0 = os.open(req_file, os.O_RDONLY | os.O_NOFOLLOW)
+                if not stat.S_ISREG(os.fstat(fd0).st_mode):
+                    os._exit(126)
+                fd1 = os.open(out_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+                fd2 = os.open(err_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+                os.dup2(fd0, 0)
+                os.dup2(fd1, 1)
+                os.dup2(fd2, 2)
+                for extra_fd in (fd0, fd1, fd2, slave_fd):
+                    if extra_fd > 2:
+                        os.close(extra_fd)
+                clean_env = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"}
+                os.execve(cmd_argv[0], cmd_argv, clean_env)
+            except OSError:
+                try:
+                    os.write(2, b"pkexec-pty-driver: exec failed\n")
+                except OSError:
+                    pass
+                os._exit(127)
+
+        # Phase 1: wait for exact action id line + trailing Password: prompt.
+        prompt_deadline = time.monotonic() + prompt_timeout
+        prompt_ready = False
+        while time.monotonic() < prompt_deadline:
+            rem = min(0.25, max(0.0, prompt_deadline - time.monotonic()))
+            try:
+                r, _, _ = select.select([master_fd], [], [], rem)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            if master_fd in r:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    chunk = b""
+                if chunk:
+                    if append_bounded(pre_bytes, chunk, len(pre_bytes)):
+                        truncated = True
+                    safe_chunk = redact_text(redact_bytes(chunk, pw).decode("utf-8", errors="replace"), pw)
+                    sys.stdout.write(safe_chunk)
+                    sys.stdout.flush()
+                    pre_text = pre_bytes.decode("utf-8", errors="replace")
+                    state = check_prompt(pre_text, action_id)
+                    if state == "ready":
+                        prompt_ready = True
+                        break
+                    if state in ("wrong_action", "auth_ended"):
+                        master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+                        pid = None
+                        record_failure(state, "driver_error: " + state)
+                        return 125
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                pid = None
+                if slave_fd is not None:
+                    os.close(slave_fd)
+                    slave_fd = None
+                if drain_master(master_fd, pre_bytes, len(pre_bytes)):
+                    truncated = True
+                record_failure("no_prompt", "driver_error: child exited before prompt")
+                return 126
+
+        if not prompt_ready:
+            master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+            pid = None
+            if master_fd is not None and slave_fd is not None:
+                os.close(slave_fd)
+                slave_fd = None
+                if drain_master(master_fd, pre_bytes, len(pre_bytes)):
+                    truncated = True
+            record_failure("prompt_timeout", "driver_error: prompt not seen within %ds" % int(prompt_timeout))
+            return 124
+
+        # Phase 2: write .waiting marker only after exact prompt seen, hold for
+        # host screendump ack if requested, then remove .waiting right before writing pw.
+        if wait_ack and os.isatty(0):
+            try:
+                termios.tcflush(0, termios.TCIFLUSH)
+            except termios.error:
+                pass
+        write_text_file(waiting_file, "WAITING\n", sync_fs=True)
+
+        if wait_ack:
+            ack_deadline = time.monotonic() + ack_timeout
+            acked = False
+            while time.monotonic() < ack_deadline:
+                rem = min(0.25, max(0.0, ack_deadline - time.monotonic()))
+                try:
+                    r, _, _ = select.select([master_fd, 0], [], [], rem)
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    raise
+                if master_fd in r:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        chunk = b""
+                    if chunk:
+                        if append_bounded(pre_bytes, chunk, len(pre_bytes)):
+                            truncated = True
+                    pre_text = pre_bytes.decode("utf-8", errors="replace")
+                    if check_prompt(pre_text, action_id) != "ready":
+                        master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+                        pid = None
+                        record_failure("prompt_lost", "driver_error: prompt changed while waiting")
+                        return 125
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    pid = None
+                    if slave_fd is not None:
+                        os.close(slave_fd)
+                        slave_fd = None
+                    if drain_master(master_fd, pre_bytes, len(pre_bytes)):
+                        truncated = True
+                    record_failure("prompt_closed", "driver_error: child exited while waiting")
+                    return 125
+                if 0 in r:
+                    try:
+                        ack_bytes = os.read(0, 64)
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        ack_bytes = b""
+                    if ack_bytes == b"":
+                        master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+                        pid = None
+                        record_failure("ack_eof", "driver_error: stdin closed before host ack")
+                        return 124
+                    if b"\n" in ack_bytes or b"\r" in ack_bytes:
+                        acked = True
+                        break
+            if not acked:
+                master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+                pid = None
+                record_failure("ack_timeout", "driver_error: host screendump ack timed out")
+                return 124
+
+        # Final re-verification immediately before removing .waiting and sending pw.
+        wpid, _ = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            pid = None
+            if slave_fd is not None:
+                os.close(slave_fd)
+                slave_fd = None
+            if drain_master(master_fd, pre_bytes, len(pre_bytes)):
+                truncated = True
+            record_failure("prompt_closed", "driver_error: child exited before password write")
+            return 125
+        r0, _, _ = select.select([master_fd], [], [], 0.0)
+        if master_fd in r0:
+            try:
+                extra = os.read(master_fd, 4096)
+            except OSError:
+                extra = b""
+            if extra:
+                if append_bounded(pre_bytes, extra, len(pre_bytes)):
+                    truncated = True
+            if check_prompt(pre_bytes.decode("utf-8", errors="replace"), action_id) != "ready":
+                master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+                pid = None
+                record_failure("prompt_lost", "driver_error: prompt lost right before password write")
+                return 125
+
+        unlink_sync(waiting_file, sync_fs=True)
+        write_all_fd(master_fd, (pw + "\n").encode("utf-8"))
+
+        # Phase 3: read PTY output until child exits (bounded time, bounded output).
+        exec_deadline = time.monotonic() + exec_timeout
+        exit_rc: int | None = None
+        while time.monotonic() < exec_deadline:
+            rem = min(0.25, max(0.0, exec_deadline - time.monotonic()))
+            try:
+                r, _, _ = select.select([master_fd], [], [], rem)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            if master_fd in r:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    chunk = b""
+                if chunk:
+                    if append_bounded(post_bytes, chunk, len(pre_bytes) + len(post_bytes)):
+                        truncated = True
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                pid = None
+                exit_rc = status_to_rc(status)
+                if slave_fd is not None:
+                    os.close(slave_fd)
+                    slave_fd = None
+                if drain_master(master_fd, post_bytes, len(pre_bytes)):
+                    truncated = True
+                break
+
+        if exit_rc is None:
+            master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+            pid = None
+            record_failure("exec_timeout", "driver_error: pkexec exceeded %ds" % int(exec_timeout))
+            return 124
+
+        safe_post = redact_text(redact_bytes(bytes(post_bytes), pw).decode("utf-8", errors="replace"), pw)
+        if safe_post:
+            sys.stdout.write(safe_post)
+            sys.stdout.flush()
+
+        full_raw = bytes(pre_bytes) + bytes(post_bytes)
+        full_text = redact_text(redact_bytes(full_raw, pw).decode("utf-8", errors="replace"), pw)
+        if truncated:
+            full_text += "\n[TRUNCATED]\n"
+        write_text_file(prompt_file, "%s=prompt_seen\n" % prompt_key, sync_fs=True)
+        write_text_file(transcript_file, full_text, sync_fs=True)
+        return exit_rc
+    except Exception as exc:
+        if pid is not None:
+            master_fd, slave_fd = terminate_child(pid, master_fd, slave_fd)
+            pid = None
+        try:
+            record_failure("driver_error", "driver_error: %s" % type(exc).__name__)
+        except OSError:
+            pass
+        return 2
+    finally:
+        pw = ""
+        unlink_sync(waiting_file, sync_fs=True)
+        unlink_owned_pw(pw_file)
+        if slave_fd is not None:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+        if master_fd is not None:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+
+
+def _build_pkexec_pty_invocation(
+    marker: str,
+    prompt_key: str,
+    rc_var: str,
+    req_name: str,
+    out_name: str,
+    err_name: str,
+    verb: str,
+    exec_timeout: int,
+    indent: str = "",
+) -> str:
+    """Generate the non-root shell invocation of pkexec-pty-driver.py for a single update_all call."""
     if not re.fullmatch(r"[A-Z_]+", marker):
         raise ValueError("invalid marker name")
     if not re.fullmatch(r"[a-z_]+", prompt_key) or not re.fullmatch(r"[a-z_]+", rc_var):
         raise ValueError("invalid shell identifier")
-    detect = (
-        "/usr/bin/pgrep -x pkttyagent >/dev/null 2>&1"
-        " || /usr/bin/pgrep -f '/polkit-agent-helper-1' >/dev/null 2>&1"
-    )
+    for fname in (req_name, out_name, err_name):
+        if not PROOF_NAME_RE.fullmatch(fname):
+            raise ValueError("invalid proof filename: %r" % (fname,))
+    if verb not in ("update-all-plan", "update-all"):
+        raise ValueError("invalid sc-update-all verb: %r" % (verb,))
     lines = [
-        "pk_pid=$!",
-        "waited=0",
-        "prompt_state=\"no_prompt\"",
-        "while [ \"$waited\" -lt %d ]; do" % UPDATEALL_PKEXEC_POLL_STEPS,
-        "  if " + detect + "; then",
-        "    /usr/bin/sleep 0.5",
-        "    if kill -0 \"$pk_pid\" 2>/dev/null && ( " + detect + " ); then",
-        "      printf 'WAITING\\n' > \"$P/%s.waiting\"" % marker,
-        "      /usr/bin/sync",
-        "      prompt_state=\"prompt_seen\"",
-        "      break",
-        "    fi",
-        "  fi",
-        "  if ! kill -0 \"$pk_pid\" 2>/dev/null; then",
-        "    break",
-        "  fi",
-        "  /usr/bin/sleep 0.5",
-        "  waited=$((waited + 1))",
-        "done",
-        "if [ \"$prompt_state\" != \"prompt_seen\" ]; then",
-        "  printf 'NO_PROMPT\\n' > \"$P/%s.noprompt\"" % marker,
-        "  /usr/bin/sync",
-        "fi",
-        "wait \"$pk_pid\"",
+        "/usr/bin/python3 \"$P/pkexec-pty-driver.py\" \\",
+        "  --action-id \"" + UPDATEALL_POLKIT_ACTION + "\" \\",
+        "  --pw-file \"$P/%s.pw\" \\" % marker,
+        "  --req-file \"$P/%s\" \\" % req_name,
+        "  --out-file \"$P/%s\" \\" % out_name,
+        "  --err-file \"$P/%s\" \\" % err_name,
+        "  --waiting-file \"$P/%s.waiting\" \\" % marker,
+        "  --noprompt-file \"$P/%s.noprompt\" \\" % marker,
+        "  --prompt-file \"$P/%s.prompt\" \\" % marker,
+        "  --prompt-key \"%s\" \\" % prompt_key,
+        "  --transcript-file \"$P/%s.transcript\" \\" % marker,
+        "  --prompt-timeout %d \\" % UPDATEALL_PKEXEC_PROMPT_TIMEOUT,
+        "  --ack-timeout %d \\" % UPDATEALL_PKEXEC_ACK_TIMEOUT,
+        "  --exec-timeout %d \\" % exec_timeout,
+        "  --wait-ack \\",
+        "  -- /usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" " + verb,
         "%s=$?" % rc_var,
-        "rm -f \"$P/%s.waiting\"" % marker,
-        "printf '%s=%%s\\n' \"$prompt_state\" > \"$P/%s.prompt\"" % (prompt_key, marker),
     ]
     return "".join(indent + ln + "\n" for ln in lines)
 
 
 def build_guest_updateall_plan_script(marker: str = "UA_PLAN") -> str:
-    """Build the non-root guest script that invokes pkexec sc-update-all update-all-plan."""
+    """Build the non-root guest script that invokes pkexec sc-update-all update-all-plan via PTY driver."""
     if marker not in ("UA_PLAN", "UA_REPLAN"):
         raise ValueError("invalid update-all plan marker")
     prompt_key = "replan_prompt_state" if marker == "UA_REPLAN" else "plan_prompt_state"
@@ -1299,11 +2090,14 @@ def build_guest_updateall_plan_script(marker: str = "UA_PLAN") -> str:
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
-        "rm -f \"$P/%s.waiting\" \"$P/%s.noprompt\" \"$P/%s.prompt\"\n" % (marker, marker, marker)
+        "rm -f \"$P/%s.waiting\" \"$P/%s.noprompt\" \"$P/%s.prompt\" \"$P/%s.transcript\"\n"
+        % (marker, marker, marker, marker)
         + "printf '{}' > \"$P/UA_PLAN_EMPTY.json\"\n"
-        "/usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" update-all-plan "
-        "< \"$P/UA_PLAN_EMPTY.json\" > \"$P/UA_PLAN.out\" 2> \"$P/UA_PLAN.err\" &\n"
-        + _build_pkexec_poll_block(marker, prompt_key, "plan_rc")
+        + _build_pkexec_pty_invocation(
+            marker, prompt_key, "plan_rc",
+            "UA_PLAN_EMPTY.json", "UA_PLAN.out", "UA_PLAN.err",
+            "update-all-plan", UPDATEALL_PLAN_EXEC_TIMEOUT,
+        )
         + "printf 'plan_rc=%s\\n' \"$plan_rc\" > \"$P/UA_PLAN.rc\"\n"
     )
 
@@ -1546,23 +2340,27 @@ def build_guest_updateall_prepare_apply_script() -> str:
 
 
 def build_guest_updateall_apply_script(marker: str = "UA_APPLY") -> str:
-    """Build the non-root guest script that invokes pkexec sc-update-all update-all."""
+    """Build the non-root guest script that invokes pkexec sc-update-all update-all via PTY driver."""
     if marker != "UA_APPLY":
         raise ValueError("invalid update-all apply marker")
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
-        "rm -f \"$P/UA_APPLY.waiting\" \"$P/UA_APPLY.noprompt\" \"$P/UA_APPLY.prompt\"\n"
+        "rm -f \"$P/UA_APPLY.waiting\" \"$P/UA_APPLY.noprompt\" \"$P/UA_APPLY.prompt\" \"$P/UA_APPLY.transcript\"\n"
         "if [ -f \"$P/UA_PLAN_REQ.json\" ]; then\n"
-        "  /usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" update-all "
-        "< \"$P/UA_PLAN_REQ.json\" > \"$P/UA_APPLY.out\" 2> \"$P/UA_APPLY.err\" &\n"
-        + _build_pkexec_poll_block("UA_APPLY", "apply_prompt_state", "update_rc", indent="  ")
+        + _build_pkexec_pty_invocation(
+            "UA_APPLY", "apply_prompt_state", "update_rc",
+            "UA_PLAN_REQ.json", "UA_APPLY.out", "UA_APPLY.err",
+            "update-all", UPDATEALL_APPLY_EXEC_TIMEOUT, indent="  ",
+        )
         + "else\n"
+        "  rm -f \"$P/UA_APPLY.pw\"\n"
         "  printf 'NO_PROMPT\\n' > \"$P/UA_APPLY.noprompt\"\n"
         "  /usr/bin/sync\n"
         "  printf 'apply_prompt_state=missing_plan\\n' > \"$P/UA_APPLY.prompt\"\n"
         "  printf 'missing UA_PLAN_REQ.json\\n' > \"$P/UA_APPLY.err\"\n"
+        "  printf 'driver_error: missing_plan\\n' > \"$P/UA_APPLY.transcript\"\n"
         "  update_rc=2\n"
         "fi\n"
         "printf 'update_rc=%s\\n' \"$update_rc\" > \"$P/UA_APPLY.rc\"\n"
@@ -1570,13 +2368,13 @@ def build_guest_updateall_apply_script(marker: str = "UA_APPLY") -> str:
 
 
 def build_guest_updateall_script() -> str:
-    """Build the guest script that removes any WARN fixture and collects Update all evidence."""
+    """Build the guest script that removes any WARN fixture/pw files and collects Update all evidence."""
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
         "FIXTURE_FILE=\"" + UPDATEALL_WARN_FIXTURE_PATH + "\"\n"
-        "rm -f \"$FIXTURE_FILE\"\n"
+        "rm -f \"$FIXTURE_FILE\" \"$P/UA_PLAN.pw\" \"$P/UA_REPLAN.pw\" \"$P/UA_APPLY.pw\"\n"
         "{\n"
         "  echo \"=== SECTION: boot_id_before ===\"\n"
         "  if [ -f \"$P/UA_BOOT_BEFORE.txt\" ]; then cat \"$P/UA_BOOT_BEFORE.txt\"; echo; fi\n"
@@ -1601,6 +2399,10 @@ def build_guest_updateall_script() -> str:
         "  if [ -f \"$P/UA_PLAN.prompt\" ]; then cat \"$P/UA_PLAN.prompt\"; else echo \"plan_prompt_state=not_run\"; fi\n"
         "  if [ -f \"$P/UA_REPLAN.prompt\" ]; then cat \"$P/UA_REPLAN.prompt\"; else echo \"replan_prompt_state=not_run\"; fi\n"
         "  if [ -f \"$P/UA_APPLY.prompt\" ]; then cat \"$P/UA_APPLY.prompt\"; else echo \"apply_prompt_state=not_run\"; fi\n"
+        "  echo \"=== SECTION: prompt_transcript ===\"\n"
+        "  if [ -f \"$P/UA_PLAN.transcript\" ]; then echo \"--- UA_PLAN ---\"; cat \"$P/UA_PLAN.transcript\"; echo; fi\n"
+        "  if [ -f \"$P/UA_REPLAN.transcript\" ]; then echo \"--- UA_REPLAN ---\"; cat \"$P/UA_REPLAN.transcript\"; echo; fi\n"
+        "  if [ -f \"$P/UA_APPLY.transcript\" ]; then echo \"--- UA_APPLY ---\"; cat \"$P/UA_APPLY.transcript\"; echo; fi\n"
         "  echo \"=== SECTION: plan_rc ===\"\n"
         "  if [ -f \"$P/UA_PLAN.rc\" ]; then cat \"$P/UA_PLAN.rc\"; echo; else echo \"plan_rc=-1\"; fi\n"
         "  echo \"=== SECTION: plan_json ===\"\n"
@@ -1764,7 +2566,26 @@ def evaluate_updateall_evidence(ev: str, got: bool, prompt_shot: bool,
             and latest_outcome == update_detail
             and latest_outcome.get("scan") == "warn"
         )
+    plan_prompt_state = parse_kv_value(sec.get("pkexec_prompt", ""), "plan_prompt_state")
+    replan_prompt_state = parse_kv_value(sec.get("pkexec_prompt", ""), "replan_prompt_state")
     apply_prompt_state = parse_kv_value(sec.get("pkexec_prompt", ""), "apply_prompt_state")
+    transcripts = parse_prompt_transcripts(sec.get("prompt_transcript", ""))
+    plan_transcript_ok = (
+        plan_prompt_state == "prompt_seen"
+        and validate_prompt_transcript(transcripts.get("UA_PLAN", ""), UPDATEALL_POLKIT_ACTION)
+    )
+    replan_transcript_ok = (
+        replan_prompt_state == "not_run"
+        or (
+            replan_prompt_state == "prompt_seen"
+            and validate_prompt_transcript(transcripts.get("UA_REPLAN", ""), UPDATEALL_POLKIT_ACTION)
+        )
+    )
+    apply_transcript_ok = (
+        apply_prompt_state == "prompt_seen"
+        and validate_prompt_transcript(transcripts.get("UA_APPLY", ""), UPDATEALL_POLKIT_ACTION)
+    )
+    prompt_transcript_ok = plan_transcript_ok and replan_transcript_ok and apply_transcript_ok
     before = parse_uuid(sec.get("boot_id_before", ""))
     after = parse_uuid(sec.get("boot_id_after", ""))
     boots_before = parse_list_boots(sec.get("list_boots_before", ""))
@@ -1783,7 +2604,8 @@ def evaluate_updateall_evidence(ev: str, got: bool, prompt_shot: bool,
             boots_before == boots_after and boots_after[-1][1] == before.replace("-", "")),
         "needs-restarting rc recorded": parse_rc(sec.get("needs_restarting", ""), "nr_rc") in (0, 1),
         "baseline verify rc 0": parse_rc(sec.get("boot_baseline", ""), "baseline_rc") == 0,
-        "pkexec prompt screendump": prompt_shot and apply_prompt_state == "prompt_seen",
+        "pkexec prompt transcript verified": prompt_transcript_ok,
+        "pkexec prompt screendump": prompt_shot and apply_transcript_ok,
         "final screendump": final_shot,
         "throwaway disk/VARS cleaned up": cleanup_ok,
     }
@@ -2080,11 +2902,6 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     copy_vm_name = "update-all"
     copy_vars = os.path.join(out, "%s-VARS.fd" % copy_vm_name)
 
-    if os.path.exists(copy_disk):
-        os.unlink(copy_disk)
-    if os.path.exists(copy_vars):
-        os.unlink(copy_vars)
-
     prompt_shot_ok = False
     final_shot_ok = False
     got = False
@@ -2094,6 +2911,10 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     cleanup_failures: list[str] = []
     vm: VM | None = None
     try:
+        for stale_path in (copy_disk, copy_vars):
+            if os.path.lexists(stale_path):
+                os.unlink(stale_path)
+
         log("%s: copying fresh disk to throwaway %s" % (name, os.path.basename(copy_disk)))
         try:
             run_cmd(
@@ -2112,6 +2933,7 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
 
             make_proof(proof, out)
             proof_ready = True
+            write_proof_secret_files(proof, pw)
             # -no-reboot guarantees any unexpected automatic reboot exits QEMU early.
             vm = VM(copy_vm_name, fw_pair, copy_disk, out, tag, ["-no-reboot"], proof, kit, mem_mb)
             vm.start()
@@ -2137,11 +2959,11 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                         err_msg = "initial stock dnf-config-scan failed closed (scan_rc=%s)" % stock_rc
                     else:
                         got_plan, err_plan, _, plan_prompt_seen = run_guest_pkexec(
-                            vm, proof, "updateall-plan.sh", "UA_PLAN.done", pw, 900,
+                            vm, proof, "updateall-plan.sh", "UA_PLAN.done", 900,
                             prompt_png=os.path.join(out, "pkexec-prompt-update-all-plan.png"),
                         )
                         if not plan_prompt_seen:
-                            prompt_notes.append("NOTE: no polkit prompt detected for UA_PLAN; password not typed")
+                            prompt_notes.append("NOTE: no verified polkit prompt detected for UA_PLAN")
                         if not got_plan:
                             err_msg = "update-all-plan failed: " + err_plan
                         else:
@@ -2157,10 +2979,10 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                                     err_msg = "empty-plan remediation failed: " + err_rem
                                 else:
                                     got_replan, err_replan, _, replan_prompt_seen = run_guest_pkexec(
-                                        vm, proof, "updateall-replan.sh", "UA_REPLAN.done", pw, 900,
+                                        vm, proof, "updateall-replan.sh", "UA_REPLAN.done", 900,
                                     )
                                     if not replan_prompt_seen:
-                                        prompt_notes.append("NOTE: no polkit prompt detected for UA_REPLAN; password not typed")
+                                        prompt_notes.append("NOTE: no verified polkit prompt detected for UA_REPLAN")
                                     if not got_replan:
                                         err_msg = "update-all re-plan failed: " + err_replan
 
@@ -2175,11 +2997,11 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                                 extract_rc = parse_rc(read_proof(proof, "UA_PLAN_EXTRACT.rc") or "", "extract_rc")
                                 if extract_rc == 0:
                                     got_apply, err_apply, prompt_shot_ok, apply_prompt_seen = run_guest_pkexec(
-                                        vm, proof, "updateall-apply.sh", "UA_APPLY.done", pw, 1800,
+                                        vm, proof, "updateall-apply.sh", "UA_APPLY.done", 1800,
                                         prompt_png=os.path.join(out, "pkexec-prompt-update-all.png"),
                                     )
                                     if not apply_prompt_seen:
-                                        prompt_notes.append("NOTE: no polkit prompt detected for UA_APPLY; password not typed")
+                                        prompt_notes.append("NOTE: no verified polkit prompt detected for UA_APPLY")
                                     if not got_apply:
                                         err_msg = "update-all apply failed: " + err_apply
                                 else:
@@ -2197,13 +3019,24 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                         final_shot_ok = vm.shot(os.path.join(out, "final-update-all.png"))
             if vm.alive():
                 vm.powerdown(90)
-    except Exception:
+    except Exception as exc:
         if vm is not None:
-            screen(vm)
-        raise
+            try:
+                screen(vm)
+            except Exception:
+                pass
+        safe_exc = mask_secret("exception: %r" % (exc,), pw)
+        log("update_all: FAIL (%s)" % safe_exc, pw)
+        err_msg = (err_msg + "; " + safe_exc) if err_msg else safe_exc
     finally:
         if vm is not None:
-            vm.stop()
+            try:
+                vm.stop()
+            except Exception as exc:
+                cleanup_failures.append("vm.stop (%s)" % type(exc).__name__)
+                log("FAIL: failed to stop throwaway VM: %s" % type(exc).__name__)
+        if proof_ready:
+            cleanup_failures.extend(remove_proof_secret_files(proof))
         for temp_path in (copy_disk, copy_vars):
             try:
                 if os.path.lexists(temp_path):
@@ -2218,7 +3051,13 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
         cleanup_err = "failed to remove throwaway artifact(s): " + ", ".join(cleanup_failures)
         err_msg = (err_msg + "; " + cleanup_err) if err_msg else cleanup_err
 
-    ev = (read_proof(proof, "UPDATE_ALL.txt") or "") if proof_ready else ""
+    ev = ""
+    if proof_ready:
+        try:
+            ev = mask_secret(read_proof(proof, "UPDATE_ALL.txt") or "", pw)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            read_err = "failed to read UPDATE_ALL.txt: %s" % type(exc).__name__
+            err_msg = (err_msg + "; " + read_err) if err_msg else read_err
     checks = evaluate_updateall_evidence(
         ev, got, prompt_shot_ok, final_shot_ok, cleanup_ok=cleanup_ok,
     )
@@ -2231,7 +3070,7 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
         notes.append(remediation_val)
     notes.extend(prompt_notes)
     if err_msg:
-        notes.append("FAIL: %s" % err_msg)
+        notes.append("FAIL: %s" % mask_secret(err_msg, pw))
     write_evidence_file(
         os.path.join(out, "evidence-update-all.txt"),
         ev,
@@ -2241,7 +3080,7 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     ok = all(checks.values()) and not err_msg
     res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
     if not ok and err_msg:
-        res["error"] = err_msg
+        res["error"] = mask_secret(err_msg, pw)
     return res
 
 

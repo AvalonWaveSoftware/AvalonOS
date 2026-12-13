@@ -72,10 +72,32 @@ class ProofTests(unittest.TestCase):
 
 
 class UpdateAllEvidenceTests(unittest.TestCase):
+    def sample_transcript(self, action_id=None, *, include_password=True, include_plan=True,
+                          include_replan=False, include_apply=True):
+        aid = proof.UPDATEALL_POLKIT_ACTION if action_id is None else action_id
+        body = (
+            "==== AUTHENTICATING FOR %s ====\n"
+            "Apply ALL available updates (system components and apps)\n"
+            "Authenticating as: qa\n"
+            % aid
+        )
+        if include_password:
+            body += "Password: \n==== AUTHENTICATION COMPLETE ===="
+        parts = []
+        if include_plan:
+            parts.append("--- UA_PLAN ---\n" + body)
+        if include_replan:
+            parts.append("--- UA_REPLAN ---\n" + body)
+        if include_apply:
+            parts.append("--- UA_APPLY ---\n" + body)
+        return "\n".join(parts)
+
     def evidence(self, *, stock=1, post_remed=None, scan=1, fixture="none",
                  update_scan="warn", history=True, history_before=0,
                  history_after=1, history_plan=None, history_scan=None,
-                 apply_prompt_state="prompt_seen", changed=False):
+                 plan_prompt_state="prompt_seen", replan_prompt_state="not_run",
+                 apply_prompt_state="prompt_seen", prompt_transcript=None,
+                 changed=False):
         before = "12345678-1234-1234-1234-123456789abc"
         after = "aaaaaaaa-1234-1234-1234-123456789abc" if changed else before
         if post_remed is None:
@@ -103,16 +125,21 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             "result": "ok",
             "outcome": hist_outcome,
         }
+        if prompt_transcript is None:
+            prompt_transcript = self.sample_transcript(
+                include_replan=(replan_prompt_state != "not_run"),
+            )
         sections = {
             "stock_dnf_config_scan": "scan_rc=%d" % stock,
             "scan_after_remediation": "scan_rc=%d" % post_remed,
             "dnf_config_scan": "scan_rc=%d" % scan,
             "fixture": fixture,
             "pkexec_prompt": (
-                "plan_prompt_state=prompt_seen\n"
-                "replan_prompt_state=not_run\n"
-                "apply_prompt_state=%s" % apply_prompt_state
+                "plan_prompt_state=%s\n"
+                "replan_prompt_state=%s\n"
+                "apply_prompt_state=%s" % (plan_prompt_state, replan_prompt_state, apply_prompt_state)
             ),
+            "prompt_transcript": prompt_transcript,
             "plan_rc": "plan_rc=0",
             "plan_json": json.dumps({"type": "result", "ok": True, "code": "ok", "detail": plan_detail}),
             "update_rc": "update_rc=0",
@@ -170,9 +197,28 @@ class UpdateAllEvidenceTests(unittest.TestCase):
         post_remed2_ev = evaluate(self.evidence(stock=1, post_remed=2, scan=1), True, True, True)
         self.assertFalse(post_remed2_ev["post-remediation scan pass or warn"])
 
-        # High 1: missing polkit prompt must fail closed even if screenshot flag were True.
+        # High 1 (r12): missing/wrong polkit prompt or transcript must fail closed even if screenshot flag is True.
         no_prompt_ev = evaluate(self.evidence(apply_prompt_state="no_prompt"), True, True, True)
         self.assertFalse(no_prompt_ev["pkexec prompt screendump"])
+        self.assertFalse(no_prompt_ev["pkexec prompt transcript verified"])
+
+        empty_tr_ev = evaluate(self.evidence(prompt_transcript=""), True, True, True)
+        self.assertFalse(empty_tr_ev["pkexec prompt transcript verified"])
+        self.assertFalse(empty_tr_ev["pkexec prompt screendump"])
+
+        wrong_action_tr = self.sample_transcript(action_id="org.freedesktop.policykit.exec")
+        wrong_action_ev = evaluate(self.evidence(prompt_transcript=wrong_action_tr), True, True, True)
+        self.assertFalse(wrong_action_ev["pkexec prompt transcript verified"])
+        self.assertFalse(wrong_action_ev["pkexec prompt screendump"])
+
+        no_pw_tr = self.sample_transcript(include_password=False)
+        no_pw_ev = evaluate(self.evidence(prompt_transcript=no_pw_tr), True, True, True)
+        self.assertFalse(no_pw_ev["pkexec prompt transcript verified"])
+        self.assertFalse(no_pw_ev["pkexec prompt screendump"])
+
+        no_plan_tr = self.sample_transcript(include_plan=False)
+        no_plan_ev = evaluate(self.evidence(prompt_transcript=no_plan_tr), True, True, True)
+        self.assertFalse(no_plan_ev["pkexec prompt transcript verified"])
 
         # Medium 2: throwaway cleanup failure must FAIL the cleanup check.
         bad_cleanup = evaluate(self.evidence(), True, True, True, cleanup_ok=False)
@@ -210,18 +256,42 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             shell_only = re.sub(r"<<'PYEOF'\n.*?\nPYEOF\n", "", raw, flags=re.S)
             self.assertIsNone(re.search(r'(?<!")\$P\b', shell_only), "%s has unquoted $P" % marker)
 
-        # High 1: pkexec scripts run pkexec in background and poll pgrep for waiting marker.
+        # High (r12): guest PTY driver compiles cleanly, is ASCII, uses stdlib pty/os/select only, no shell/subprocess/eval/pgrep.
+        driver_src = proof.build_guest_pkexec_pty_driver()
+        driver_src.encode("ascii")
+        compile(driver_src, "pkexec-pty-driver.py", "exec")
+        self.assertIn("import pty", driver_src)
+        self.assertIn("import select", driver_src)
+        self.assertIn("os.execve(", driver_src)
+        self.assertNotIn("shell=True", driver_src)
+        self.assertNotIn("import subprocess", driver_src)
+        self.assertNotIn("pgrep", driver_src)
+        self.assertNotIn("eval(", driver_src)
+        for forbidden in ("reboot", "shutdown", "poweroff", "halt", "kexec"):
+            self.assertIsNone(re.search(r"\b%s\b" % forbidden, driver_src.lower()))
+
+        # High (r12): pkexec scripts use the guest PTY driver instead of pgrep process polling.
         for script, marker in (
             (proof.build_guest_updateall_plan_script("UA_PLAN"), "UA_PLAN"),
             (proof.build_guest_updateall_plan_script("UA_REPLAN"), "UA_REPLAN"),
             (proof.build_guest_updateall_apply_script("UA_APPLY"), "UA_APPLY"),
         ):
-            self.assertIn("/usr/bin/pgrep -x pkttyagent", script)
-            self.assertIn("/usr/bin/sleep 0.5", script)
+            self.assertNotIn("pgrep", script)
+            self.assertIn('/usr/bin/python3 "$P/pkexec-pty-driver.py"', script)
+            self.assertIn('--action-id "%s"' % proof.UPDATEALL_POLKIT_ACTION, script)
+            self.assertIn('"$P/%s.pw"' % marker, script)
             self.assertIn('"$P/%s.waiting"' % marker, script)
             self.assertIn('"$P/%s.noprompt"' % marker, script)
             self.assertIn('"$P/%s.prompt"' % marker, script)
-            self.assertIn('wait "$pk_pid"', script)
+            self.assertIn('"$P/%s.transcript"' % marker, script)
+            self.assertIn("--prompt-timeout 60", script)
+            self.assertIn("--wait-ack", script)
+            self.assertIn('-- /usr/bin/pkexec "%s"' % proof.SC_UPDATE_ALL_BIN, script)
+
+        pre_script = proof.build_guest_updateall_pre_script()
+        self.assertIn("chown qa:qa", pre_script)
+        self.assertIn("chmod 0600", pre_script)
+        self.assertIn("pkexec-pty-driver.py", pre_script)
 
         # High 3: prepare-apply never overwrites initial UA_STOCK_SCAN.* files.
         prep_apply = proof.build_guest_updateall_prepare_apply_script()
@@ -232,10 +302,12 @@ class UpdateAllEvidenceTests(unittest.TestCase):
         self.assertIn('> "$P/UA_HISTORY_BEFORE.count"', prep_apply)
 
         collector = proof.build_guest_updateall_script()
+        for pwf in proof.UPDATEALL_PW_FILES:
+            self.assertIn('"$P/%s"' % pwf, collector)
         for section in (
             "boot_id_before", "list_boots_before", "stock_dnf_config_scan",
             "scan_after_remediation", "fixture", "dnf_config_scan", "pkexec_prompt",
-            "plan_rc", "plan_json", "plan_stderr", "plan_packages",
+            "prompt_transcript", "plan_rc", "plan_json", "plan_stderr", "plan_packages",
             "update_rc", "update_json", "update_stderr",
             "history_before", "history_after", "history_tail",
             "journal", "boot_id_after", "list_boots_after",
@@ -243,13 +315,13 @@ class UpdateAllEvidenceTests(unittest.TestCase):
         ):
             self.assertIn("=== SECTION: %s ===" % section, collector)
 
-    def test_run_guest_pkexec_types_password_only_when_waiting_marker_present(self):
-        # Case 1: waiting marker appears -> screenshot AFTER waiting, then password AFTER screenshot.
+    def test_run_guest_pkexec_screenshots_at_waiting_and_never_types_password(self):
+        # Case 1: waiting marker appears -> screenshot AFTER waiting, then non-secret ret ack AFTER screenshot, NEVER line_secret.
         events: list[str] = []
         vm = mock.Mock()
         vm.alive.return_value = True
         vm.shot.side_effect = lambda p: (events.append("shot"), True)[1]
-        vm.line_secret.side_effect = lambda s: events.append("secret")
+        vm.keys.side_effect = lambda ks: events.append("keys:" + ",".join(ks))
 
         waiting_polls = {"n": 0}
         def read_waiting(_proof, name):
@@ -268,13 +340,14 @@ class UpdateAllEvidenceTests(unittest.TestCase):
              mock.patch.object(proof, "wait_done", return_value=(True, "")), \
              mock.patch.object(proof.time, "sleep"):
             got, err, shot_ok, prompt_seen = proof.run_guest_pkexec(
-                vm, "proof", "updateall-apply.sh", "UA_APPLY.done", "secretpw", 60,
+                vm, "proof", "updateall-apply.sh", "UA_APPLY.done", 60,
                 prompt_png="/tmp/prompt.png",
             )
         self.assertEqual((got, err, shot_ok, prompt_seen), (True, "", True, True))
-        self.assertEqual(events, ["waiting", "shot", "secret"])
+        self.assertEqual(events, ["waiting", "shot", "keys:ret"])
+        vm.line_secret.assert_not_called()
 
-        # Case 2: auth cached (NO_PROMPT marker) -> neither screenshot nor password is sent.
+        # Case 2: NO_PROMPT marker -> neither screenshot nor ack nor password is sent.
         vm2 = mock.Mock()
         vm2.alive.return_value = True
         def read_noprompt(_proof, name):
@@ -287,14 +360,15 @@ class UpdateAllEvidenceTests(unittest.TestCase):
              mock.patch.object(proof, "wait_done", return_value=(True, "")), \
              mock.patch.object(proof.time, "sleep"):
             got, err, shot_ok, prompt_seen = proof.run_guest_pkexec(
-                vm2, "proof", "updateall-apply.sh", "UA_APPLY.done", "secretpw", 60,
+                vm2, "proof", "updateall-apply.sh", "UA_APPLY.done", 60,
                 prompt_png="/tmp/prompt.png",
             )
         self.assertEqual((got, err, shot_ok, prompt_seen), (True, "", False, False))
         vm2.shot.assert_not_called()
+        vm2.keys.assert_not_called()
         vm2.line_secret.assert_not_called()
 
-        # Case 3: waiting marker disappears between screenshot and password -> password NOT sent.
+        # Case 3: waiting marker disappears during screenshot -> ack NOT sent, prompt_seen=False.
         vm3 = mock.Mock()
         vm3.alive.return_value = True
         vm3.shot.return_value = True
@@ -304,86 +378,123 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 return "STARTED\n"
             if name == "UA_APPLY.waiting":
                 waiting_calls["n"] += 1
-                # Present during poll (1) and pre-shot check (2), gone before line_secret (3).
+                # Present during poll (1) and pre-shot check (2), gone before post-shot check (3).
                 return "WAITING\n" if waiting_calls["n"] <= 2 else None
             return None
         with mock.patch.object(proof, "read_proof", side_effect=read_race), \
              mock.patch.object(proof, "wait_done", return_value=(True, "")), \
              mock.patch.object(proof.time, "sleep"):
             got, err, shot_ok, prompt_seen = proof.run_guest_pkexec(
-                vm3, "proof", "updateall-apply.sh", "UA_APPLY.done", "secretpw", 60,
+                vm3, "proof", "updateall-apply.sh", "UA_APPLY.done", 60,
                 prompt_png="/tmp/prompt.png",
             )
         self.assertEqual((got, err, shot_ok, prompt_seen), (True, "", False, False))
+        vm3.keys.assert_not_called()
         vm3.line_secret.assert_not_called()
 
-        # Case 4: prompt wait deadline expires without marker -> password NOT sent.
+        # Case 4: prompt wait deadline expires without marker -> neither screenshot nor ack sent.
         vm4 = mock.Mock()
         vm4.alive.return_value = True
-        mono_vals = iter([0.0, 0.0, 0.0, 50.0])
+        mono_vals = iter([0.0, 0.0, 0.0, 80.0])
         with mock.patch.object(proof, "read_proof", side_effect=lambda _p, n: "STARTED\n" if n.endswith(".started") else None), \
              mock.patch.object(proof, "wait_done", return_value=(True, "")), \
              mock.patch.object(proof.time, "monotonic", side_effect=lambda: next(mono_vals, 100.0)), \
              mock.patch.object(proof.time, "sleep"):
             got, err, shot_ok, prompt_seen = proof.run_guest_pkexec(
-                vm4, "proof", "updateall-apply.sh", "UA_APPLY.done", "secretpw", 60,
-                prompt_png="/tmp/prompt.png", prompt_wait_timeout=45,
+                vm4, "proof", "updateall-apply.sh", "UA_APPLY.done", 60,
+                prompt_png="/tmp/prompt.png", prompt_wait_timeout=75,
             )
         self.assertEqual((got, err, shot_ok, prompt_seen), (True, "", False, False))
         vm4.shot.assert_not_called()
+        vm4.keys.assert_not_called()
         vm4.line_secret.assert_not_called()
 
-    def test_generated_pkexec_script_polls_pgrep_and_manages_waiting_marker(self):
-        wrapped = proof.wrap_guest_script(proof.build_guest_updateall_apply_script("UA_APPLY"), "UA_APPLY")
+    def _write_driver_and_req(self, tmp_path: Path, pw_text: str, pw_mode: int = 0o600):
+        driver = tmp_path / "pkexec-pty-driver.py"
+        driver.write_text(proof.build_guest_pkexec_pty_driver(), encoding="ascii")
+        driver.chmod(0o644)
+        pw_file = tmp_path / "UA_APPLY.pw"
+        pw_file.write_text(pw_text + "\n", encoding="utf-8")
+        pw_file.chmod(pw_mode)
+        req_file = tmp_path / "UA_PLAN_REQ.json"
+        req_file.write_text('{"rpm":[{"name":"tzdata"}],"flatpak":[]}', encoding="utf-8")
+        return driver, pw_file, req_file
+
+    def _driver_cmd(self, driver: Path, tmp_path: Path, fake_pkexec: Path, *,
+                    wait_ack: bool = False, prompt_timeout: float = 5.0,
+                    ack_timeout: float = 5.0, exec_timeout: float = 10.0):
+        argv = [
+            "/usr/bin/python3", str(driver),
+            "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+            "--pw-file", str(tmp_path / "UA_APPLY.pw"),
+            "--req-file", str(tmp_path / "UA_PLAN_REQ.json"),
+            "--out-file", str(tmp_path / "UA_APPLY.out"),
+            "--err-file", str(tmp_path / "UA_APPLY.err"),
+            "--waiting-file", str(tmp_path / "UA_APPLY.waiting"),
+            "--noprompt-file", str(tmp_path / "UA_APPLY.noprompt"),
+            "--prompt-file", str(tmp_path / "UA_APPLY.prompt"),
+            "--prompt-key", "apply_prompt_state",
+            "--transcript-file", str(tmp_path / "UA_APPLY.transcript"),
+            "--prompt-timeout", str(prompt_timeout),
+            "--ack-timeout", str(ack_timeout),
+            "--exec-timeout", str(exec_timeout),
+        ]
+        if wait_ack:
+            argv.append("--wait-ack")
+        argv.extend(["--", str(fake_pkexec), "/usr/libexec/avalonos/sc-update-all", "update-all"])
+        return argv
+
+    def test_pty_driver_happy_path_waiting_ack_stdin_json_and_pw_deletion(self):
+        secret = "ThrowAwayTestPw#42!"
         with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp, "bin")
-            fake_bin.mkdir()
-            # Case 1: pkttyagent present while pkexec waits -> WAITING written, then removed on exit.
-            flag = Path(tmp, "release")
-            fake_pkexec = fake_bin / "pkexec"
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            waiting_file = t / "UA_APPLY.waiting"
+            pw_seen_file = t / "pw_seen.txt"
+            fake_pkexec = t / "fake_pkexec.py"
             fake_pkexec.write_text(
-                "#!/bin/bash\n"
-                "i=0\n"
-                "while [ ! -f '%s' ] && [ \"$i\" -lt 50 ]; do /bin/sleep 0.05; i=$((i+1)); done\n"
-                "printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\"}\\n'\n"
-                "exit 0\n" % flag,
+                "#!/usr/bin/python3\n"
+                "import json, os, sys, termios\n"
+                "req = sys.stdin.read()\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(b'==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\\n')\n"
+                "    tty.write(b'Apply ALL available updates (system components and apps)\\n')\n"
+                "    tty.write(b'Authenticating as: qa\\n')\n"
+                "    tty.write(b'Password: ')\n"
+                "    old = termios.tcgetattr(tty.fileno())\n"
+                "    noecho = list(old)\n"
+                "    noecho[3] = noecho[3] & ~termios.ECHO\n"
+                "    termios.tcsetattr(tty.fileno(), termios.TCSANOW, noecho)\n"
+                "    try:\n"
+                "        line = tty.readline().decode('utf-8').strip()\n"
+                "    finally:\n"
+                "        termios.tcsetattr(tty.fileno(), termios.TCSANOW, old)\n"
+                "    waiting_still_present = os.path.exists(%r)\n"
+                "    with open(%r, 'w', encoding='utf-8') as fh:\n"
+                "        fh.write('got_pw=' + str(line == %r) + '\\n')\n"
+                "    tty.write(b'\\n==== AUTHENTICATION COMPLETE ====\\n')\n"
+                "print(json.dumps({'type':'result','ok':True,'code':'ok','stdin':json.loads(req),"
+                "'pw_ok': line == %r, 'waiting_removed_before_pw': not waiting_still_present,"
+                "'argv': sys.argv[1:]}))\n"
+                % (str(waiting_file), str(pw_seen_file), secret, secret),
                 encoding="utf-8",
             )
             fake_pkexec.chmod(0o755)
-            fake_pgrep = fake_bin / "pgrep"
-            fake_pgrep.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_pgrep.chmod(0o755)
-            fake_sleep = fake_bin / "sleep"
-            fake_sleep.write_text("#!/bin/bash\n/bin/sleep 0.02\n", encoding="utf-8")
-            fake_sleep.chmod(0o755)
-            fake_sync = fake_bin / "sync"
-            fake_sync.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_sync.chmod(0o755)
-
-            proof_dir = Path(tmp, "proof")
-            proof_dir.mkdir()
-            (proof_dir / "UA_PLAN_REQ.json").write_text('{"rpm":[],"flatpak":[]}', encoding="utf-8")
-            script = (
-                wrapped
-                .replace("PATH=/usr/sbin:/usr/bin", "PATH=/usr/sbin:/usr/bin:/bin")
-                .replace("P=/mnt/aosproof", "P=" + str(proof_dir))
-                .replace("/usr/bin/pkexec", str(fake_pkexec))
-                .replace("/usr/bin/pgrep", str(fake_pgrep))
-                .replace("/usr/bin/sleep", str(fake_sleep))
-                .replace("/usr/bin/sync", str(fake_sync))
-                .replace("sync || rc=1", ":")
-            )
-            script_path = Path(tmp, "run_apply.sh")
-            script_path.write_text(script, encoding="utf-8")
+            cmd = self._driver_cmd(driver, t, fake_pkexec, wait_ack=True)
             with subprocess.Popen(
-                ["/bin/bash", str(script_path)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as proc:
                 saw_waiting = False
                 for _ in range(100):
-                    if (proof_dir / "UA_APPLY.waiting").is_file():
-                        saw_waiting = (proof_dir / "UA_APPLY.waiting").read_text(encoding="utf-8") == "WAITING\n"
-                        flag.write_text("go\n", encoding="utf-8")
+                    if waiting_file.is_file():
+                        saw_waiting = waiting_file.read_text(encoding="utf-8") == "WAITING\n"
+                        # Password file must already be deleted right after driver read it,
+                        # and password must NOT have been written to pkexec while waiting.
+                        self.assertFalse(pw_file.exists())
+                        self.assertFalse(pw_seen_file.exists())
+                        assert proc.stdin is not None
+                        proc.stdin.write("\n")
+                        proc.stdin.flush()
                         break
                     if proc.poll() is not None:
                         break
@@ -392,17 +503,226 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 rc = proc.returncode
             self.assertEqual(rc, 0, stderr or stdout)
             self.assertTrue(saw_waiting)
-            self.assertFalse((proof_dir / "UA_APPLY.waiting").exists())
-            self.assertEqual((proof_dir / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=prompt_seen\n")
-            self.assertEqual((proof_dir / "UA_APPLY.rc").read_text(encoding="utf-8"), "update_rc=0\n")
+            self.assertFalse(waiting_file.exists())
+            self.assertFalse(pw_file.exists())
+            self.assertFalse((t / "UA_APPLY.noprompt").exists())
+            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=prompt_seen\n")
+            out_obj = json.loads((t / "UA_APPLY.out").read_text(encoding="utf-8"))
+            self.assertTrue(out_obj["pw_ok"])
+            self.assertTrue(out_obj["waiting_removed_before_pw"])
+            self.assertEqual(out_obj["stdin"], {"rpm": [{"name": "tzdata"}], "flatpak": []})
+            self.assertEqual(out_obj["argv"], ["/usr/libexec/avalonos/sc-update-all", "update-all"])
+            transcript = (t / "UA_APPLY.transcript").read_text(encoding="utf-8")
+            self.assertTrue(proof.validate_prompt_transcript(transcript, proof.UPDATEALL_POLKIT_ACTION))
+            self.assertNotIn(secret, transcript)
+            self.assertNotIn(secret, stdout)
+            self.assertNotIn(secret, stderr)
 
-            # Case 2: pgrep never matches (e.g. cached auth) -> NO_PROMPT written, WAITING never created.
-            fake_pgrep.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
-            res2 = subprocess.run(["/bin/bash"], input=script, text=True, capture_output=True, timeout=10)
-            self.assertEqual(res2.returncode, 0, res2.stderr)
-            self.assertFalse((proof_dir / "UA_APPLY.waiting").exists())
-            self.assertEqual((proof_dir / "UA_APPLY.noprompt").read_text(encoding="utf-8"), "NO_PROMPT\n")
-            self.assertEqual((proof_dir / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=no_prompt\n")
+    def test_pty_driver_refuses_wrong_action_and_does_not_write_password(self):
+        secret = "NeverSendThisPw!"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            got_input = t / "got_input"
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text(
+                "#!/usr/bin/python3\n"
+                "import select\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(b'==== AUTHENTICATING FOR org.freedesktop.policykit.exec ====\\n')\n"
+                "    tty.write(b'Authenticating as: qa\\nPassword: ')\n"
+                "    r, _, _ = select.select([tty.fileno()], [], [], 5.0)\n"
+                "    if r:\n"
+                "        data = tty.read(64)\n"
+                "        if data and data != b'\\x03':\n"
+                "            with open(%r, 'wb') as fh:\n"
+                "                fh.write(data)\n" % str(got_input),
+                encoding="utf-8",
+            )
+            fake_pkexec.chmod(0o755)
+            res = subprocess.run(
+                self._driver_cmd(driver, t, fake_pkexec, prompt_timeout=5.0),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 125)
+            self.assertFalse(got_input.exists())
+            self.assertFalse(pw_file.exists())
+            self.assertFalse((t / "UA_APPLY.waiting").exists())
+            self.assertEqual((t / "UA_APPLY.noprompt").read_text(encoding="utf-8"), "NO_PROMPT\n")
+            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=wrong_action\n")
+            transcript = (t / "UA_APPLY.transcript").read_text(encoding="utf-8")
+            self.assertNotIn(secret, transcript)
+            self.assertFalse(proof.validate_prompt_transcript(transcript, proof.UPDATEALL_POLKIT_ACTION))
+
+    def test_pty_driver_times_out_when_no_prompt_and_kills_child(self):
+        secret = "NeverSendTimeoutPw!"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            got_input = t / "got_input"
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text(
+                "#!/usr/bin/python3\n"
+                "import select\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(b'==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\\n')\n"
+                "    tty.write(b'Authenticating as: qa\\n')\n"
+                "    r, _, _ = select.select([tty.fileno()], [], [], 30.0)\n"
+                "    if r:\n"
+                "        data = tty.read(64)\n"
+                "        if data and data != b'\\x03':\n"
+                "            with open(%r, 'wb') as fh:\n"
+                "                fh.write(data)\n" % str(got_input),
+                encoding="utf-8",
+            )
+            fake_pkexec.chmod(0o755)
+            res = subprocess.run(
+                self._driver_cmd(driver, t, fake_pkexec, prompt_timeout=1.0),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 124)
+            self.assertFalse(got_input.exists())
+            self.assertFalse(pw_file.exists())
+            self.assertFalse((t / "UA_APPLY.waiting").exists())
+            self.assertEqual((t / "UA_APPLY.noprompt").read_text(encoding="utf-8"), "NO_PROMPT\n")
+            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=prompt_timeout\n")
+            transcript = (t / "UA_APPLY.transcript").read_text(encoding="utf-8")
+            self.assertNotIn(secret, transcript)
+
+    def test_pty_driver_redacts_echoed_password_from_transcript_and_stdout(self):
+        secret = "P@ss$w0rd.*[test]!"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text(
+                "#!/usr/bin/python3\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(b'==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\\n')\n"
+                "    tty.write(b'Authenticating as: qa\\nPassword: ')\n"
+                "    line = tty.readline().decode('utf-8').strip()\n"
+                "    tty.write(('DEBUG echoed: ' + line + '\\n==== AUTHENTICATION COMPLETE ====\\n').encode('utf-8'))\n"
+                "print('{\"type\":\"result\",\"ok\":true,\"code\":\"ok\"}')\n",
+                encoding="utf-8",
+            )
+            fake_pkexec.chmod(0o755)
+            res = subprocess.run(
+                self._driver_cmd(driver, t, fake_pkexec, wait_ack=False),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            self.assertFalse(pw_file.exists())
+            transcript = (t / "UA_APPLY.transcript").read_text(encoding="utf-8")
+            self.assertNotIn(secret, transcript)
+            self.assertNotIn(secret, res.stdout)
+            self.assertNotIn(secret, res.stderr)
+            self.assertIn("[REDACTED]", transcript)
+            self.assertTrue(proof.validate_prompt_transcript(transcript, proof.UPDATEALL_POLKIT_ACTION))
+
+    def test_pty_driver_rejects_bad_pw_mode_and_prompt_closed_while_waiting(self):
+        secret = "ModeCheckPw99"
+        # Sub-case A: 0644 password file is rejected before spawning pkexec, and deleted.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret, pw_mode=0o644)
+            ran = t / "ran"
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text("#!/usr/bin/python3\nopen(%r,'w').write('ran')\n" % str(ran), encoding="utf-8")
+            fake_pkexec.chmod(0o755)
+            res = subprocess.run(
+                self._driver_cmd(driver, t, fake_pkexec),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertFalse(ran.exists())
+            self.assertFalse(pw_file.exists())
+            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=pw_file_error\n")
+            self.assertNotIn(secret, (t / "UA_APPLY.transcript").read_text(encoding="utf-8"))
+
+        # Sub-case B: child cancels/exits while driver is paused at .waiting -> password never written.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret, pw_mode=0o600)
+            got_input = t / "got_input"
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text(
+                "#!/usr/bin/python3\n"
+                "import time\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(b'==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\\n')\n"
+                "    tty.write(b'Password: ')\n"
+                "    time.sleep(0.3)\n"
+                "    tty.write(b'\\n==== AUTHENTICATION CANCELED ====\\n')\n",
+                encoding="utf-8",
+            )
+            fake_pkexec.chmod(0o755)
+            with subprocess.Popen(
+                self._driver_cmd(driver, t, fake_pkexec, wait_ack=True, ack_timeout=5.0),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                # Keep stdin open without acking while fake_pkexec cancels and exits.
+                rc = proc.wait(timeout=10)
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                stdout = proc.stdout.read() if proc.stdout else ""
+                stderr = proc.stderr.read() if proc.stderr else ""
+            self.assertEqual(rc, 125, stderr or stdout)
+            self.assertFalse(got_input.exists())
+            self.assertFalse(pw_file.exists())
+            self.assertFalse((t / "UA_APPLY.waiting").exists())
+            self.assertEqual((t / "UA_APPLY.noprompt").read_text(encoding="utf-8"), "NO_PROMPT\n")
+            self.assertIn((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), (
+                "apply_prompt_state=prompt_lost\n",
+                "apply_prompt_state=prompt_closed\n",
+            ))
+            self.assertNotIn(secret, (t / "UA_APPLY.transcript").read_text(encoding="utf-8"))
+
+    def test_proof_secret_file_write_and_remove_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proof_img = os.path.join(tmp, "proof.img")
+            Path(proof_img).write_bytes(b"img")
+            recorded_cmds: list[list[str]] = []
+            observed_modes: list[int] = []
+
+            def fake_run_cmd(argv, **kwargs):
+                recorded_cmds.append(list(argv))
+                cmd_str = argv[3]
+                if cmd_str.startswith("write "):
+                    src_path = cmd_str.split()[1]
+                    observed_modes.append(os.stat(src_path).st_mode & 0o777)
+                    return subprocess.CompletedProcess(argv, 0, "Allocated inode: 42\n", "debugfs 1.47\n")
+                return subprocess.CompletedProcess(argv, 0, "", "debugfs 1.47\n")
+
+            with mock.patch.object(proof, "run_cmd", side_effect=fake_run_cmd):
+                proof.write_proof_secret_files(proof_img, "TestPw123!")
+
+            self.assertEqual(observed_modes, [0o600, 0o600, 0o600])
+            for name in proof.UPDATEALL_PW_FILES:
+                self.assertTrue(any(c[3] == "set_inode_field /%s mode 0100600" % name for c in recorded_cmds))
+                self.assertTrue(any(c[3] == "set_inode_field /%s uid 1000" % name for c in recorded_cmds))
+                self.assertTrue(any(c[3] == "set_inode_field /%s gid 1000" % name for c in recorded_cmds))
+
+            # Removal: UA_PLAN.pw already gone, UA_REPLAN.pw removed cleanly, UA_APPLY.pw fails rm.
+            state = {"UA_REPLAN.pw": True, "UA_APPLY.pw": True}
+            def fake_rm_cmd(argv, **kwargs):
+                cmd_str = argv[-2]
+                if cmd_str.startswith("stat /"):
+                    name = cmd_str[len("stat /"):]
+                    if state.get(name):
+                        return subprocess.CompletedProcess(argv, 0, "Type: regular Size: 10\n", "debugfs 1.47\n")
+                    return subprocess.CompletedProcess(argv, 0, "", "File not found by ext2_lookup\n")
+                if cmd_str.startswith("rm /"):
+                    name = cmd_str[len("rm /"):]
+                    if name == "UA_APPLY.pw":
+                        raise RuntimeError("rm blocked")
+                    state[name] = False
+                    return subprocess.CompletedProcess(argv, 0, "", "debugfs 1.47\n")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with mock.patch.object(proof, "run_cmd", side_effect=fake_rm_cmd):
+                failures = proof.remove_proof_secret_files(proof_img)
+            self.assertEqual(failures, ["proof:UA_APPLY.pw (RuntimeError)"])
+            self.assertFalse(state["UA_REPLAN.pw"])
 
     def test_remediation_script_refuses_initial_stock_rc_ge_2(self):
         wrapped = proof.wrap_guest_script(proof.build_guest_updateall_remediate_script(), "UA_REMED")
@@ -485,13 +805,17 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             Path(disk).write_bytes(b"qcow2-stub")
             Path(src_vars).write_bytes(b"vars-stub")
             fixture = proof.UPDATEALL_FIXTURE_HEADER
-            ev = self.evidence(stock=0, scan=1, fixture=fixture)
+            ev = self.evidence(
+                stock=0, scan=1, fixture=fixture,
+                replan_prompt_state="prompt_seen",
+            )
             ev += "=== SECTION: remediation ===\nTEST-ONLY empty-plan remediation: downgraded tzdata\n"
 
             plan_empty = '{"type":"result","ok":true,"code":"ok","detail":{"rpm":[],"flatpak":[]}}'
             plan_full = '{"type":"result","ok":true,"code":"ok","detail":{"rpm":[{"name":"tzdata"}],"flatpak":[]}}'
             plan_reads = {"count": 0}
             commands_typed: list[str] = []
+            keys_sent: list[list[str]] = []
 
             class StubVM:
                 def __init__(self, name, fw_pair, disk_path, out_dir, tag, extra, proof_path, kit, mem_mb):
@@ -511,6 +835,9 @@ class UpdateAllEvidenceTests(unittest.TestCase):
 
                 def line(self, text, *, secret=False):
                     commands_typed.append(text)
+
+                def keys(self, key_list):
+                    keys_sent.append(list(key_list))
 
                 def line_secret(self, secret_text):
                     commands_typed.append("<SECRET>")
@@ -558,6 +885,8 @@ class UpdateAllEvidenceTests(unittest.TestCase):
 
             with mock.patch.object(proof, "run_cmd", side_effect=fake_run_cmd) as run_cmd_mock, \
                  mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "write_proof_secret_files") as write_pw_mock, \
+                 mock.patch.object(proof, "remove_proof_secret_files", return_value=[]) as rm_pw_mock, \
                  mock.patch.object(proof, "VM", StubVM), \
                  mock.patch.object(proof, "vt2_login"), \
                  mock.patch.object(proof, "sudo_auth_vt"), \
@@ -572,6 +901,11 @@ class UpdateAllEvidenceTests(unittest.TestCase):
 
             self.assertEqual(res["status"], "PASS", res)
             self.assertTrue(all(res["checks"].values()))
+            # Host supplied password via proof disk helper and NEVER typed password via line_secret.
+            write_pw_mock.assert_called_once_with(proof_img, "pw")
+            rm_pw_mock.assert_called_once_with(proof_img)
+            self.assertNotIn("<SECRET>", commands_typed)
+            self.assertEqual(keys_sent, [["ret"], ["ret"], ["ret"]])
             # Verify qemu-img convert used argv list + timeout and throwaway files were deleted.
             run_cmd_mock.assert_called_once_with(
                 [proof.QEMU_IMG, "convert", "-O", "qcow2", disk, os.path.join(tmp, "update-all-fresh.qcow2")],
@@ -592,6 +926,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             ev_text = Path(tmp, "evidence-update-all.txt").read_text(encoding="utf-8")
             self.assertTrue(ev_text.startswith(fixture + "\n"))
             self.assertIn("CHECK scan warning rc 1: PASS", ev_text)
+            self.assertIn("CHECK pkexec prompt transcript verified: PASS", ev_text)
             self.assertIn("CHECK throwaway disk/VARS cleaned up: PASS", ev_text)
 
     def test_step_update_all_fails_closed_before_remediation_on_stock_rc_2(self):
@@ -607,6 +942,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 def start(self): pass
                 def alive(self): return not self.powered_down
                 def line(self, text, *, secret=False): commands_typed.append(text)
+                def keys(self, key_list): pass
                 def line_secret(self, s): commands_typed.append("<SECRET>")
                 def shot(self, path):
                     Path(path).write_bytes(b"\x89PNG" + b"0" * 1200)
@@ -629,6 +965,8 @@ class UpdateAllEvidenceTests(unittest.TestCase):
 
             with mock.patch.object(proof, "run_cmd", side_effect=fake_run_cmd), \
                  mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "write_proof_secret_files"), \
+                 mock.patch.object(proof, "remove_proof_secret_files", return_value=[]), \
                  mock.patch.object(proof, "VM", StubVM), \
                  mock.patch.object(proof, "vt2_login"), \
                  mock.patch.object(proof, "sudo_auth_vt"), \
@@ -665,6 +1003,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 def start(self): pass
                 def alive(self): return not self.powered_down
                 def line(self, text, *, secret=False): pass
+                def keys(self, key_list): pass
                 def line_secret(self, s): pass
                 def shot(self, path):
                     Path(path).write_bytes(b"\x89PNG" + b"0" * 1200)
@@ -704,6 +1043,8 @@ class UpdateAllEvidenceTests(unittest.TestCase):
 
             with mock.patch.object(proof, "run_cmd", side_effect=fake_run_cmd), \
                  mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "write_proof_secret_files"), \
+                 mock.patch.object(proof, "remove_proof_secret_files", return_value=[]), \
                  mock.patch.object(proof, "VM", StubVM), \
                  mock.patch.object(proof, "vt2_login"), \
                  mock.patch.object(proof, "sudo_auth_vt"), \
@@ -754,7 +1095,11 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             disk = os.path.join(tmp, "autoupdate-uefi.qcow2")
             Path(disk).write_bytes(b"qcow2-stub")
             secrets_typed: list[str] = []
-            ev = self.evidence(stock=1, post_remed=1, scan=1, fixture="none", apply_prompt_state="no_prompt")
+            ev = self.evidence(
+                stock=1, post_remed=1, scan=1, fixture="none",
+                apply_prompt_state="no_prompt",
+                prompt_transcript=self.sample_transcript(include_apply=False),
+            )
 
             class StubVM:
                 def __init__(self, *args, **kwargs):
@@ -762,6 +1107,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 def start(self): pass
                 def alive(self): return not self.powered_down
                 def line(self, text, *, secret=False): pass
+                def keys(self, key_list): pass
                 def line_secret(self, s): secrets_typed.append(s)
                 def shot(self, path):
                     Path(path).write_bytes(b"\x89PNG" + b"0" * 1200)
@@ -795,6 +1141,8 @@ class UpdateAllEvidenceTests(unittest.TestCase):
 
             with mock.patch.object(proof, "run_cmd", side_effect=fake_run_cmd), \
                  mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "write_proof_secret_files"), \
+                 mock.patch.object(proof, "remove_proof_secret_files", return_value=[]), \
                  mock.patch.object(proof, "VM", StubVM), \
                  mock.patch.object(proof, "vt2_login"), \
                  mock.patch.object(proof, "sudo_auth_vt"), \
@@ -811,8 +1159,9 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             self.assertEqual(secrets_typed, [])
             self.assertEqual(res["status"], "FAIL")
             self.assertFalse(res["checks"]["pkexec prompt screendump"])
+            self.assertFalse(res["checks"]["pkexec prompt transcript verified"])
             ev_text = Path(tmp, "evidence-update-all.txt").read_text(encoding="utf-8")
-            self.assertIn("no polkit prompt detected for UA_APPLY; password not typed", ev_text)
+            self.assertIn("no verified polkit prompt detected for UA_APPLY", ev_text)
             self.assertNotIn("SuperSecretPw!", ev_text)
 
     def test_step_update_all_deletes_throwaway_disk_on_failure(self):
@@ -826,12 +1175,72 @@ class UpdateAllEvidenceTests(unittest.TestCase):
 
             with mock.patch.object(proof, "run_cmd", side_effect=fake_run_cmd), \
                  mock.patch.object(proof, "make_proof", side_effect=RuntimeError("boom")):
-                with self.assertRaises(RuntimeError):
-                    proof.step_update_all(
-                        "autoupdate-uefi", ("/c", "/v"), disk, tmp, tmp, "qa", "pw",
-                        os.path.join(tmp, "proof.img"), 4096, 10,
-                    )
+                res = proof.step_update_all(
+                    "autoupdate-uefi", ("/c", "/v"), disk, tmp, tmp, "qa", "pw",
+                    os.path.join(tmp, "proof.img"), 4096, 10,
+                )
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("boom", res.get("error", ""))
+            self.assertTrue(res["checks"]["throwaway disk/VARS cleaned up"])
             self.assertFalse(os.path.exists(os.path.join(tmp, "update-all-fresh.qcow2")))
+            ev_text = Path(tmp, "evidence-update-all.txt").read_text(encoding="utf-8")
+            self.assertIn("CHECK throwaway disk/VARS cleaned up: PASS", ev_text)
+            self.assertIn("boom", ev_text)
+
+    def test_step_update_all_preserves_cleanup_failure_on_exception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = os.path.join(tmp, "autoupdate-uefi.qcow2")
+            src_vars = os.path.join(tmp, "autoupdate-uefi-VARS.fd")
+            proof_img = os.path.join(tmp, "proof.img")
+            Path(disk).write_bytes(b"qcow2-stub")
+            Path(src_vars).write_bytes(b"vars-stub")
+
+            def fake_run_cmd(argv, **kwargs):
+                Path(argv[5]).write_bytes(b"throwaway-copy")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            real_unlink = os.unlink
+            def failing_unlink(path):
+                if os.path.basename(path) == "update-all-fresh.qcow2":
+                    raise PermissionError("busy")
+                return real_unlink(path)
+
+            class FailingVM:
+                def __init__(self, *args, **kwargs):
+                    self.stopped = False
+                def start(self):
+                    raise RuntimeError("boom-mid-step SecretPw!")
+                def alive(self):
+                    return False
+                def stop(self):
+                    self.stopped = True
+
+            with mock.patch.object(proof, "run_cmd", side_effect=fake_run_cmd), \
+                 mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "write_proof_secret_files"), \
+                 mock.patch.object(proof, "remove_proof_secret_files", return_value=["proof:UA_APPLY.pw (RuntimeError)"]), \
+                 mock.patch.object(proof, "VM", FailingVM), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "read_proof", return_value=None), \
+                 mock.patch.object(proof.os, "unlink", side_effect=failing_unlink):
+                res = proof.step_update_all(
+                    "autoupdate-uefi", ("/c", "/v"), disk, tmp, tmp, "qa", "SecretPw!",
+                    proof_img, 4096, 10,
+                )
+
+            self.assertEqual(res["status"], "FAIL")
+            self.assertFalse(res["checks"]["throwaway disk/VARS cleaned up"])
+            err = res.get("error", "")
+            self.assertIn("boom-mid-step", err)
+            self.assertIn("update-all-fresh.qcow2 (PermissionError)", err)
+            self.assertIn("proof:UA_APPLY.pw (RuntimeError)", err)
+            self.assertNotIn("SecretPw!", err)
+            ev_text = Path(tmp, "evidence-update-all.txt").read_text(encoding="utf-8")
+            self.assertIn("CHECK throwaway disk/VARS cleaned up: FAIL", ev_text)
+            self.assertIn("boom-mid-step", ev_text)
+            self.assertIn("update-all-fresh.qcow2 (PermissionError)", ev_text)
+            self.assertIn("proof:UA_APPLY.pw (RuntimeError)", ev_text)
+            self.assertNotIn("SecretPw!", ev_text)
 
     def test_main_wiring_order_and_update_all_failure_does_not_block_later_steps(self):
         self.assertEqual(
