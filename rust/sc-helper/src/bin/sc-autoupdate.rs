@@ -1,0 +1,24 @@
+use sc_helper::autoupdate::{self, core};
+
+fn main() {
+    let caller = match if nix::unistd::geteuid().is_root() { core::privileged_entry() } else { Err(core::CoreError::Unauthorized) } {
+        Ok(caller) => caller,
+        Err(_) => { core::result(false, "unauthorized", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
+    };
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 || !["autoupdate-state", "autoupdate-set", "autoupdate-reset"].contains(&args[1].as_str()) {
+        core::result(false, "invalid-input", serde_json::json!({})); std::process::exit(core::EXIT_INVALID);
+    }
+    let request: serde_json::Value = match core::read_request(128 * 1024) {
+        Ok(value) => value,
+        Err(_) => { core::result(false, "invalid-input", serde_json::json!({})); std::process::exit(core::EXIT_INVALID); }
+    };
+    let root = std::path::Path::new("/");
+    let _lock = match core::HelperLock::acquire(root) {
+        Ok(lock) => lock,
+        Err(_) => { core::result(false, "lock-failed", serde_json::json!({})); std::process::exit(core::EXIT_FAIL); }
+    };
+    let (code, detail) = autoupdate::dispatch(root, &core::SystemRunner, &args[1], request, caller.uid);
+    core::result(code == core::EXIT_OK, if code == core::EXIT_OK { "ok" } else if code == core::EXIT_INVALID { "invalid-input" } else if code == core::EXIT_DRIFT { "drift" } else if detail.get("code").and_then(|v| v.as_str()) == Some("history-failed") { "history-failed" } else { "operation-failed" }, detail);
+    std::process::exit(code);
+}
