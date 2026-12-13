@@ -32,18 +32,39 @@ for build in 0 1; do
         for pattern in 'gpg --batch --show-keys --with-colons' 'primary_count' '"${PIN[$f]}"' '/usr/libexec/avalonos/dnf-config-scan' 'rpm --verifydb' 'for delay in 10 30 90' 'sleep "$delay"' 'dnf5 -y --setopt=install_weak_deps=False --setopt=skip_if_unavailable=0 --setopt=sslverify=1 upgrade' 'dnf5 check' 'if [ "$preflight" -eq 0 ]; then' 'if [ "$upgrade_rc" -ne 0 ]; then' '/var/lib/avalonos/upgrade-deferred' 'grubby --set-default' '/usr/libexec/avalonos/cis-apply'; do
             grep -Fq "$pattern" "$main" || fail "missing $pattern"
         done
-        [ "$(grep -Fxc '/usr/libexec/avalonos/dnf-config-scan' "$main")" -eq 1 ] || fail 'post-upgrade scan must be unconditional'
+        [ "$(grep -Fxc 'scan_ok' "$main")" -eq 1 ] || fail 'post-upgrade scan must be unconditional'
         [ "$(grep -Fxc 'audit_signatures' "$main")" -ge 2 ] || fail 'signature audits'
+        # Exercise the function extracted from the rendered kickstart with a stub.
+        awk '/^scan_ok\(\) \{$/ {p=1} p {print} p && /^\}$/ {exit}' "$main" > "$tmp/scan-function"
+        [ -s "$tmp/scan-function" ] || fail 'scan helper missing'
+        sed "s|/usr/libexec/avalonos/dnf-config-scan|$tmp/scanner|g" "$tmp/scan-function" > "$tmp/scan-test-function"
+        for code in 0 1 2 127; do
+            printf '#!/usr/bin/env bash\nexit %s\n' "$code" > "$tmp/scanner"
+            chmod 700 "$tmp/scanner"
+            if bash -c 'source "$1"; scan_ok' _ "$tmp/scan-test-function"; then
+                [ "$code" -le 1 ] || fail "scan helper accepted $code"
+            else
+                [ "$code" -gt 1 ] || fail "scan helper rejected $code"
+            fi
+            if [ "$code" -eq 1 ] || [ "$code" -eq 2 ]; then
+                result="$(bash -c 'set -e; source "$1"; scan_ok; echo continued' _ "$tmp/scan-test-function")" || result=failed
+                if [ "$code" -eq 1 ]; then
+                    [ "$result" = continued ] || fail 'WARN aborted set -e'
+                else
+                    [ "$result" = failed ] || fail 'FAIL continued under set -e'
+                fi
+            fi
+        done
         ! grep -Eq '^[[:space:]]*aide --init' "$main" "$hw" || fail 'early AIDE'
         grep -Fxq 'dracut -f --regenerate-all' "$hw" || fail 'dracut'
         grep -Fxq 'aide --init' "$final" || fail 'final AIDE'
         grep -Fxq '/usr/libexec/avalonos/hardening-verify --write-marker' "$final" || fail 'hardening marker'
         awk '
           /# 3\.1:/ {pre=NR} /gpg --batch --show-keys/ {key=NR}
-          /dnf-config-scan \|\| preflight=1/ {scan=NR} /rpm --verifydb \|\| preflight=1/ {db=NR}
+          /^scan_ok \|\| preflight=1$/ {scan=NR} /rpm --verifydb \|\| preflight=1/ {db=NR}
           /dnf5 -y .* upgrade/ {upgrade=NR} /^        rpm --verifydb$/ {verify=NR}
           /^        dnf5 check$/ {check=NR} /grubby --set-default/ {grub=NR}
-          /^\/usr\/libexec\/avalonos\/dnf-config-scan$/ {rescan=NR}
+          /^scan_ok$/ {rescan=NR}
           /^audit_signatures$/ {if (NR > rescan && rescan && !audit) audit=NR}
           /\/usr\/libexec\/avalonos\/cis-apply$/ {cis=NR}
           END {exit !(pre && pre<key && key<scan && scan<db && db<upgrade && upgrade<verify && verify<check && check<grub && grub<rescan && rescan<audit && audit<cis)}

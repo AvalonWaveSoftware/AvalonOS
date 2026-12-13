@@ -129,6 +129,11 @@ cp -a /tmp/avalonos-diskpick.log /mnt/sysimage/root/ 2>/dev/null || true
 
 %post --log=/root/avalonos-post.log --erroronfail
 set -euo pipefail
+scan_ok() {
+    local rc=0
+    /usr/libexec/avalonos/dnf-config-scan || rc=$?
+    [ "$rc" -le 1 ]
+}
 REPO=/var/lib/avalonos/repo
 [ -f "$REPO/repodata/repomd.xml" ] || { echo "AvalonOS: missing $REPO" >&2; exit 1; }
 
@@ -194,7 +199,7 @@ for f in "${!PIN[@]}"; do
     fp="$(printf '%s\n' "$key_info" | awk -F: '$1 == "pub" {want=1; next} want && $1 == "fpr" {print tolower($10); want=0}')"
     [ "$primary_count" = 1 ] && [ "$fp" = "${PIN[$f]}" ] || preflight=1
 done
-/usr/libexec/avalonos/dnf-config-scan || preflight=1
+scan_ok || preflight=1
 rpm --verifydb || preflight=1
 upgrade_rc=1
 if [ "$preflight" -eq 0 ]; then
@@ -220,7 +225,7 @@ newest_kernel="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' | sor
 [ -n "$newest_kernel" ] && [ -f "/boot/vmlinuz-$newest_kernel" ]
 grubby --set-default "/boot/vmlinuz-$newest_kernel"
 # 3.3: a package scriptlet must not weaken repository policy.
-/usr/libexec/avalonos/dnf-config-scan
+scan_ok
 audit_signatures
 echo "AvalonOS: avalonos RPMs installed; all packages still verified against pinned keys"
 rpm -q avalonos avalonos-session avalonos-greeter avalonos-firstboot avalonos-scap-l2
