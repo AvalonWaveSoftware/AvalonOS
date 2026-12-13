@@ -82,25 +82,33 @@ fn dispatch(effect: Effect, app: &mut App, worker: &Worker) -> bool {
     if worker.sender.send(command).is_err() { app.busy = false; app.loading = false; app.fail_rpm("Backend worker stopped."); app.fail_flatpak("Backend worker stopped."); app.set_status("Backend worker stopped."); }
     false
 }
+fn query_status_locked(app: &App) -> bool {
+    matches!(app.query, ui::Query::Unknown | ui::Query::Disagree)
+        && (app.status.contains("Pending updates are unknown.") || app.status.contains("Update lists disagree."))
+}
 fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
     match reply {
         Reply::Progress(message, progress) => { app.set_status(&message); app.progress = progress; },
         Reply::Rpm(rows, advisory) => { app.advisory_error = advisory; app.replace_rpm(rows); },
         Reply::RpmError(error) => app.fail_rpm(&error),
+        Reply::SystemQuery { query, rows, advisory, status } => app.apply_query(query, rows, advisory, &status),
         Reply::Flatpak(rows) => app.replace_flatpak(rows),
         Reply::FlatpakError(error) => app.fail_flatpak(&error),
         Reply::Restart(status) => {
             app.restart = if !status.error.is_empty() { format!("Restart status unknown: {}", ui::clean(&status.error)) } else if status.reboot_required { format!("Restart required: {}. AvalonOS never restarts automatically.", if status.reasons.is_empty() { "system updates".into() } else { status.reasons.join(", ") }) } else { String::new() };
-            if !status.error.is_empty() { app.set_status(&status.error); }
+            if !status.error.is_empty() && !query_status_locked(app) { app.set_status(&status.error); }
         },
         Reply::Loaded(message) => {
             app.loading = false;
             app.progress = Some(0.0);
-            if app.rpm_state == ui::RpmState::Loading {
-                app.fail_rpm(if message.is_empty() || message == "Updates loaded." { "No RPM update state received." } else { &message });
+            // Unknown and Disagree keep their status, including "Updates loaded."
+            if !query_status_locked(app) {
+                if message == "Updates loaded." && matches!(app.query, ui::Query::Ready | ui::Query::HelperOnly) {
+                    app.set_status(theme_warning.as_deref().unwrap_or(&message));
+                } else if message != "Updates loaded." {
+                    app.set_status(&message);
+                }
             }
-            if app.flatpak_state == ui::RpmState::Loading { app.fail_flatpak(if message.is_empty() || message == "Updates loaded." { "No Flatpak update state received." } else { &message }); }
-            app.set_status(if message == "Updates loaded." { theme_warning.as_deref().unwrap_or(&message) } else { &message });
         },
         Reply::Info(body) => if matches!(app.screen, Screen::Info(_)) { app.screen = Screen::Info(body); },
         Reply::Preview(preview) => {
@@ -335,6 +343,41 @@ mod tests {
         assert!(app.flatpak_selected.contains("flatpak"));
         apply_reply(&mut app, Reply::FlatpakDone(vec![]), &None);
         assert!(app.flatpak_selected.is_empty());
+    }
+    #[test]
+    fn loaded_does_not_overwrite_disagree_or_restore_rows() {
+        let mut app = App::default();
+        app.replace_rpm(vec![ui::Row { key: "openssl-libs.x86_64".into(), cells: vec!["openssl-libs".into()], security: true }]);
+        app.selected.insert("openssl-libs.x86_64".into());
+        apply_reply(&mut app, Reply::SystemQuery {
+            query: ui::Query::Disagree,
+            rows: vec![],
+            advisory: String::new(),
+            status: "Update lists disagree. Pending updates are unknown.".into(),
+        }, &Some("theme warning".into()));
+        assert!(app.rpm.is_empty() && app.selected.is_empty());
+        assert_eq!(app.query, ui::Query::Disagree);
+        assert_eq!(app.status, "Update lists disagree. Pending updates are unknown.");
+        apply_reply(&mut app, Reply::Loaded("Updates loaded.".into()), &Some("theme warning".into()));
+        assert!(!app.loading);
+        assert!(app.rpm.is_empty());
+        assert_eq!(app.status, "Update lists disagree. Pending updates are unknown.");
+        assert!(!app.status.contains("theme warning"));
+        assert!(!app.summary().contains("0 updates"));
+        assert_eq!(app.event(Event::Full), Effect::None);
+        assert!(matches!(app.screen, Screen::Main));
+        apply_reply(&mut app, Reply::SystemQuery {
+            query: ui::Query::Ready,
+            rows: vec![],
+            advisory: String::new(),
+            status: "Updates loaded.".into(),
+        }, &None);
+        apply_reply(&mut app, Reply::Loaded("Updates loaded.".into()), &Some("theme warning".into()));
+        assert_eq!(app.status, "theme warning");
+        assert!(app.summary().contains("0 updates"));
+        apply_reply(&mut app, Reply::Loaded("Flatpak: flatpak exploded".into()), &Some("theme warning".into()));
+        assert!(app.status.contains("flatpak exploded"));
+        assert!(app.rpm.is_empty());
     }
 }
 

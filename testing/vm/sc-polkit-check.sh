@@ -62,7 +62,10 @@ for _ in {1..50}; do pid=$(pgrep -P "$runner" -u qanw sleep | head -n1 || :); [[
 if [[ -z $pid ]]; then echo 'FAIL: start qanw sleep'; exit 1; fi
 for action in "${actions[@]}"; do
   info=$(pkaction --verbose --action-id "$action" 2>/dev/null) || info=''
-  for pair in 'implicit any:no' 'implicit inactive:no' 'implicit active:auth_admin'; do
+  # update-list is the read-only fixed argv. Every other action stays auth_admin.
+  expected_active=auth_admin
+  if [[ $action == org.avalonos.softwarecenter.update-list ]]; then expected_active=yes; fi
+  for pair in 'implicit any:no' 'implicit inactive:no' "implicit active:${expected_active}"; do
     key=${pair%%:*}; expected=${pair#*:}; label="$action $key=$expected"
     check bash -c 'printf "%s\n" "$1" | awk -F: -v k="$2" -v v="$3" '\''$1 ~ "^[[:space:]]*" k "[[:space:]]*$" {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if ($2 == v) ok=1} END {exit !ok}'\''' _ "$info" "$key" "$expected"
   done

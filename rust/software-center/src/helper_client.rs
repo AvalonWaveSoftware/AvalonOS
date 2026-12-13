@@ -3,19 +3,21 @@ use std::{env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::mpsc, thread, time::{Duration, Instant}};
 use crossterm::{execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 const LIMIT: usize = 1024 * 1024;
 const LINES: usize = 10_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Copy, Debug)]
-pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource, AutoUpdate }
+pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource, AutoUpdate, UpdateList }
 impl Wrapper {
     fn path(self) -> &'static str { match self {
         Self::Apps => "/usr/libexec/avalonos/sc-apps", Self::Docs => "/usr/libexec/avalonos/sc-docs",
         Self::UpdateAll => "/usr/libexec/avalonos/sc-update-all", Self::Source => "/usr/libexec/avalonos/sc-source",
         Self::CoreSource => "/usr/libexec/avalonos/sc-core-source",
         Self::AutoUpdate => "/usr/libexec/avalonos/sc-autoupdate",
+        Self::UpdateList => "/usr/libexec/avalonos/sc-update-list",
     } }
     fn accepts(self, verb: &str) -> bool { match self {
         Self::Apps => ["install", "remove", "update", "undo"].contains(&verb),
@@ -24,6 +26,7 @@ impl Wrapper {
         Self::Source => ["repo-list", "repo-add", "repo-edit", "repo-remove", "repo-enable", "repo-disable", "repo-undo", "remote-list", "remote-add", "remote-remove", "flathub-readd"].contains(&verb),
         Self::CoreSource => ["core-on", "core-off"].contains(&verb),
         Self::AutoUpdate => ["autoupdate-state", "autoupdate-set", "autoupdate-reset"].contains(&verb),
+        Self::UpdateList => verb == "list-updates",
     } }
 }
 #[cfg(test)]
@@ -350,9 +353,65 @@ pub fn call(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutco
     raw.map_err(ClientError::Terminal)?;
     outcome
 }
+
+const LIST_DETAIL_MAX: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateListPackage {
+    pub name: String,
+    pub arch: String,
+    pub installed_evr: String,
+    pub available_evr: String,
+    pub repo: String,
+    pub action: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateListBody { count: usize, packages: Vec<UpdateListPackage> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateListEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    ok: bool,
+    code: String,
+    detail: UpdateListBody,
+}
+
+fn parse_update_list(outcome: &HelperOutcome) -> Result<Vec<UpdateListPackage>, ()> {
+    if !outcome.success { return Err(()); }
+    let detail = outcome.result.get("detail").ok_or(())?;
+    if serde_json::to_vec(detail).map_err(|_| ())?.len() > LIST_DETAIL_MAX { return Err(()); }
+    let envelope: UpdateListEnvelope = serde_json::from_value(outcome.result.clone()).map_err(|_| ())?;
+    if envelope.kind != "result" || !envelope.ok || envelope.code != "ok" { return Err(()); }
+    if envelope.detail.count != envelope.detail.packages.len() || envelope.detail.packages.len() > 200 { return Err(()); }
+    let mut seen = std::collections::BTreeSet::new();
+    for package in &envelope.detail.packages {
+        if package.action != "upgrade" || package.name.is_empty() || package.arch.is_empty()
+            || package.installed_evr.is_empty() || package.available_evr.is_empty() || package.repo.is_empty()
+        { return Err(()); }
+        if !seen.insert((package.name.clone(), package.arch.clone(), package.available_evr.clone())) { return Err(()); }
+    }
+    Ok(envelope.detail.packages)
+}
+
+/// Read-only update list. No terminal switch: this runs on the worker thread.
+pub fn call_detached() -> Result<HelperOutcome, ClientError> {
+    run("/usr/bin/pkexec", "/usr/libexec/avalonos/sc-update-list", Wrapper::UpdateList, "list-updates", &json!({}), Duration::from_secs(180))
+}
+
+pub fn query_update_list() -> Result<Vec<UpdateListPackage>, ()> {
+    match call_detached() {
+        Ok(outcome) => parse_update_list(&outcome),
+        Err(_) => Err(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
     #[test] fn parses_protocol_and_rejects_bad_streams() {
         let input = b"{\"type\":\"progress\",\"msg\":\"working\"}\n{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":{}}\n";
         let (p, r) = parse_output(&input[..]).unwrap();
@@ -403,6 +462,51 @@ mod tests {
             &request, Duration::from_millis(200));
         assert!(matches!(result, Err(ClientError::Timeout)));
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    #[test] fn update_list_accepts_only_its_verb() {
+        assert_eq!(Wrapper::UpdateList.path(), "/usr/libexec/avalonos/sc-update-list");
+        assert!(Wrapper::UpdateList.accepts("list-updates"));
+        for verb in ["", "update-all", "update-all-plan", "list-updates ", "LIST-UPDATES", "install"] {
+            assert!(!Wrapper::UpdateList.accepts(verb), "unexpectedly accepted {verb}");
+            let result = run("/usr/bin/false", "/usr/libexec/avalonos/sc-update-list", Wrapper::UpdateList, verb, &json!({}), Duration::from_secs(2));
+            assert!(matches!(result, Err(ClientError::InvalidInput)));
+        }
+    }
+    #[test] fn update_list_deadline_is_timeout() {
+        let start = Instant::now();
+        let result = run_args("/bin/sh", &["-c", "/bin/sleep 5 & exit 0"], Wrapper::UpdateList, "list-updates", &json!({}), Duration::from_millis(200));
+        assert!(matches!(result, Err(ClientError::Timeout)));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    fn listed(detail: Value, success: bool) -> HelperOutcome {
+        HelperOutcome { progress: vec![], success, result: json!({"type":"result","ok":success,"code":"ok","detail":detail}) }
+    }
+    fn openssl_detail() -> Value {
+        json!({"count":1,"packages":[{"name":"openssl-libs","arch":"x86_64","installed_evr":"1:3.5.1-1.fc44","available_evr":"1:3.5.1-3.fc44","repo":"updates","action":"upgrade"}]})
+    }
+    #[test] fn update_list_parse_is_strict() {
+        let ok = parse_update_list(&listed(openssl_detail(), true)).unwrap();
+        assert_eq!(ok[0].available_evr, "1:3.5.1-3.fc44");
+        assert_eq!(ok[0].action, "upgrade");
+        let mut extra = openssl_detail();
+        extra["extra"] = json!(1);
+        assert!(parse_update_list(&listed(extra, true)).is_err());
+        let mut count = openssl_detail();
+        count["count"] = json!(2);
+        assert!(parse_update_list(&listed(count, true)).is_err());
+        let mut action = openssl_detail();
+        action["packages"][0]["action"] = json!("install");
+        assert!(parse_update_list(&listed(action, true)).is_err());
+        let mut dup = openssl_detail();
+        dup["packages"].as_array_mut().unwrap().push(dup["packages"][0].clone());
+        dup["count"] = json!(2);
+        assert!(parse_update_list(&listed(dup, true)).is_err());
+        assert!(parse_update_list(&listed(openssl_detail(), false)).is_err());
+        let mut envelope = listed(openssl_detail(), true);
+        envelope.result["bonus"] = json!(1);
+        assert!(parse_update_list(&envelope).is_err());
+        let huge = json!({"count":1,"packages":[{"name":"n".repeat(70_000),"arch":"x86_64","installed_evr":"1","available_evr":"2","repo":"updates","action":"upgrade"}]});
+        assert!(parse_update_list(&listed(huge, true)).is_err());
     }
     #[test] fn auth_errors_are_short_fixed_text() {
         assert_eq!(ClientError::AuthCancelled.to_string(), "Authentication was cancelled.");

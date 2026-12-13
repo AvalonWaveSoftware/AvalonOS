@@ -1,4 +1,7 @@
 //! Resolve and apply the reviewed system update transaction.
+// Included by both sc-update-all and sc-update-list. Each binary uses a
+// different subset, the same way core.rs does.
+#![allow(dead_code)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
@@ -217,6 +220,163 @@ pub fn dispatch(runner: &dyn Runner, root: &Path, uid: u32, verb: &str) -> i32 {
     }
 }
 
+const DETAIL_MAX: usize = 64 * 1024;
+const INSTALLED_QF: &str = "--queryformat=%{name}\\t%{arch}\\t%{evr}\\n";
+const UPGRADES_QF: &str = "--queryformat=%{name}\\t%{arch}\\t%{evr}\\t%{repoid}\\n";
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingPackage {
+    pub name: String,
+    pub arch: String,
+    pub installed_evr: String,
+    pub available_evr: String,
+    pub repo: String,
+    pub action: String,
+}
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingList { pub count: usize, pub packages: Vec<PendingPackage> }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRequest {}
+
+pub fn parse_list_request(bytes: &[u8]) -> Result<(), CoreError> {
+    if bytes.len() > 4096 { return Err(CoreError::Invalid("request too large")); }
+    let _: ListRequest = serde_json::from_slice(bytes)?;
+    Ok(())
+}
+
+pub fn list_failure(err: CoreError) -> (&'static str, &'static str, i32) {
+    match err {
+        CoreError::OutputLimit => ("output-limit", "output limit exceeded", core::EXIT_FAIL),
+        CoreError::Timeout => ("resolve-failed", "timed out", core::EXIT_FAIL),
+        CoreError::Unauthorized => ("unauthorized", "Caller authorization failed", core::EXIT_FAIL),
+        CoreError::Json(_) => ("invalid-input", "Invalid request", core::EXIT_INVALID),
+        CoreError::Invalid(msg) if msg == "request too large" || msg == "request limit" => ("invalid-input", "Invalid request", core::EXIT_INVALID),
+        _ => ("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL),
+    }
+}
+
+// RPM epoch/version/release comparison. Copied from the daemon join so an
+// installonly package keeps its newest installed EVR. A leading epoch is part
+// of the value: 1:1.0-1 is newer than 0:1.0-1 and is not equal to 2:1.0-1.
+fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    loop {
+        while i < a.len() && !a[i].is_ascii_alphanumeric() && a[i] != b'~' && a[i] != b'^' { i += 1; }
+        while j < b.len() && !b[j].is_ascii_alphanumeric() && b[j] != b'~' && b[j] != b'^' { j += 1; }
+        if a.get(i) == Some(&b'~') || b.get(j) == Some(&b'~') {
+            if a.get(i) != Some(&b'~') { return Ordering::Greater; }
+            if b.get(j) != Some(&b'~') { return Ordering::Less; }
+            i += 1; j += 1; continue;
+        }
+        if a.get(i) == Some(&b'^') || b.get(j) == Some(&b'^') {
+            if i == a.len() { return Ordering::Less; }
+            if j == b.len() { return Ordering::Greater; }
+            if a[i] != b'^' { return Ordering::Greater; }
+            if b[j] != b'^' { return Ordering::Less; }
+            i += 1; j += 1; continue;
+        }
+        if i == a.len() || j == b.len() { return (a.len() - i).cmp(&(b.len() - j)); }
+        let numeric = a[i].is_ascii_digit();
+        let (start_i, start_j) = (i, j);
+        while i < a.len() && if numeric { a[i].is_ascii_digit() } else { a[i].is_ascii_alphabetic() } { i += 1; }
+        while j < b.len() && if numeric { b[j].is_ascii_digit() } else { b[j].is_ascii_alphabetic() } { j += 1; }
+        if j == start_j { return if numeric { Ordering::Greater } else { Ordering::Less }; }
+        let (mut x, mut y) = (&a[start_i..i], &b[start_j..j]);
+        if numeric {
+            while x.first() == Some(&b'0') { x = &x[1..]; }
+            while y.first() == Some(&b'0') { y = &y[1..]; }
+            let cmp = x.len().cmp(&y.len()); if cmp != Ordering::Equal { return cmp; }
+        }
+        let cmp = x.cmp(y); if cmp != Ordering::Equal { return cmp; }
+    }
+}
+fn evrcmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parts(s: &str) -> (&str, &str, &str) {
+        let (epoch, vr) = s.split_once(':').unwrap_or(("0", s));
+        let (version, release) = vr.rsplit_once('-').unwrap_or((vr, ""));
+        (epoch, version, release)
+    }
+    let (ae, av, ar) = parts(a); let (be, bv, br) = parts(b);
+    rpmvercmp(ae, be).then_with(|| rpmvercmp(av, bv)).then_with(|| rpmvercmp(ar, br))
+}
+
+fn query_rows(text: &str, width: usize) -> Result<Vec<Vec<String>>, CoreError> {
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return Err(CoreError::Invalid("invalid command output"));
+    }
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() { continue; }
+        let fields: Vec<String> = line.split('\t').map(|s| s.trim().to_owned()).collect();
+        if fields.len() != width || fields.iter().any(|f| f.is_empty()) {
+            return Err(CoreError::Invalid("invalid command output"));
+        }
+        rows.push(fields);
+    }
+    Ok(rows)
+}
+fn valid_nevra_fields(name: &str, arch: &str, evr: &str) -> bool {
+    sc_helper::valid_names(&[name.to_owned()]) && token(arch, "", 64) && token(evr, ":~^", 255)
+}
+fn parse_installed(text: &str) -> Result<BTreeMap<(String, String), String>, CoreError> {
+    let mut map = BTreeMap::new();
+    for fields in query_rows(text, 3)? {
+        let (name, arch, evr) = (&fields[0], &fields[1], &fields[2]);
+        if !valid_nevra_fields(name, arch, evr) { return Err(CoreError::Invalid("invalid command output")); }
+        let key = (name.clone(), arch.clone());
+        let replace = match map.get(&key) {
+            Some(old) => evrcmp(evr, old).is_gt(),
+            None => true,
+        };
+        if replace { map.insert(key, evr.clone()); }
+    }
+    Ok(map)
+}
+fn parse_upgrades(text: &str) -> Result<BTreeMap<(String, String), (String, String)>, CoreError> {
+    let mut map = BTreeMap::new();
+    for fields in query_rows(text, 4)? {
+        let (name, arch, evr, repoid) = (&fields[0], &fields[1], &fields[2], &fields[3]);
+        if !valid_nevra_fields(name, arch, evr) || !repo(repoid) { return Err(CoreError::Invalid("invalid command output")); }
+        let key = (name.clone(), arch.clone());
+        if map.contains_key(&key) { return Err(CoreError::Invalid("duplicate EVR")); }
+        map.insert(key, (evr.clone(), repoid.clone()));
+    }
+    Ok(map)
+}
+fn finish_list(packages: Vec<PendingPackage>) -> Result<PendingList, CoreError> {
+    if packages.len() > MAX_ITEMS || packages.iter().any(|p| p.action != "upgrade") {
+        return Err(CoreError::Invalid("invalid update list"));
+    }
+    let list = PendingList { count: packages.len(), packages };
+    if list.count != list.packages.len() { return Err(CoreError::Invalid("invalid update list")); }
+    let bytes = serde_json::to_vec(&list)?;
+    if bytes.len() > DETAIL_MAX { return Err(CoreError::OutputLimit); }
+    Ok(list)
+}
+
+/// Pending RPM upgrades from the same solver as update-all, with repoquery EVRs.
+/// `dispatch` does not call this. The list binary does.
+pub fn list_pending(runner: &dyn Runner) -> Result<PendingList, CoreError> {
+    let plan = resolve(runner)?;
+    let installed = parse_installed(&output(runner, core::DNF5, dnf(&["repoquery", "--installed", INSTALLED_QF]), false)?)?;
+    let upgrades = parse_upgrades(&output(runner, core::DNF5, dnf(&["repoquery", "--upgrades", "--latest-limit=1", UPGRADES_QF]), false)?)?;
+    let mut seen = BTreeSet::new();
+    let mut packages = Vec::new();
+    for rpm in plan.rpm.iter().filter(|p| p.action == "upgrade") {
+        let key = (rpm.name.clone(), rpm.arch.clone());
+        if !seen.insert(key.clone()) { return Err(CoreError::Invalid("duplicate EVR")); }
+        let installed_evr = installed.get(&key).cloned().ok_or(CoreError::Invalid("missing installed package"))?;
+        let (available_evr, repo_id) = upgrades.get(&key).cloned().ok_or(CoreError::Invalid("missing upgrade"))?;
+        packages.push(PendingPackage { name: rpm.name.clone(), arch: rpm.arch.clone(), installed_evr, available_evr, repo: repo_id, action: "upgrade".into() });
+    }
+    finish_list(packages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,16 +389,17 @@ mod tests {
     impl CaptureLog { fn new() -> Self { Self(RefCell::new(Vec::new())) } }
     impl LogSink for CaptureLog { fn log(&self, message: &str) { self.0.borrow_mut().push(message.to_owned()); } }
     enum VerifyMode { Match, NevraMismatch, RepoMismatch, Empty, QueryFail }
-    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, fail_update: bool, scan_rc: i32, verify: VerifyMode, table: &'static str }
+    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, fail_update: bool, scan_rc: i32, verify: VerifyMode, table: String, installed_qf: String, upgrades_qf: String, fail_listing: bool }
     impl Runner for Fake {
         fn run(&self, prog: &'static str, argv: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push((prog.into(), argv.to_vec()));
             let is_update = prog == core::FLATPAK && argv.first().map(String::as_str) == Some("update");
             let is_verify = prog == core::DNF5 && argv.iter().any(|x| x == VERIFY_QF);
+            let listing_failed = prog == core::FLATPAK && argv.first().map(String::as_str) == Some("remote-ls") && self.fail_listing;
             if is_verify && matches!(self.verify, VerifyMode::QueryFail) {
                 return Ok(Output { status: ExitStatus::from_raw(1 << 8), stdout: vec![], stderr: vec![] });
             }
-            let text = if prog == core::DNF5 && argv.iter().any(|x| x == "--assumeno") { self.table.to_owned() }
+            let text = if prog == core::DNF5 && argv.iter().any(|x| x == "--assumeno") { self.table.clone() }
                 else if is_verify {
                     let target = argv.last().map(String::as_str).unwrap_or("");
                     match self.verify {
@@ -254,14 +415,16 @@ mod tests {
                         VerifyMode::QueryFail => String::new(),
                     }
                 }
+                else if prog == core::DNF5 && argv.iter().any(|x| x == "--upgrades") { self.upgrades_qf.clone() }
+                else if prog == core::DNF5 && argv.iter().any(|x| x == "--installed") && argv.iter().any(|x| x.contains("%{evr}")) { self.installed_qf.clone() }
                 else if prog == core::FLATPAK && argv.first().map(String::as_str) == Some("remote-ls") { format!("app/org.example.App/x86_64/stable\tflathub\t{}\n", "b".repeat(64)) }
                 else if argv.iter().any(|x| x == "--show-commit") { "a".repeat(64) }
                 else if argv.iter().any(|x| x == "-m") { "[Context]\nshared=network;\n".into() }
                 else { String::new() };
-            Ok(Output { status: ExitStatus::from_raw(if prog == core::SCAN { self.scan_rc << 8 } else if is_update && self.fail_update { 1 << 8 } else { 0 }), stdout: text.into_bytes(), stderr: vec![] })
+            Ok(Output { status: ExitStatus::from_raw(if prog == core::SCAN { self.scan_rc << 8 } else if is_update && self.fail_update || listing_failed { 1 << 8 } else { 0 }), stdout: text.into_bytes(), stderr: vec![] })
         }
     }
-    fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update, scan_rc: 0, verify: VerifyMode::Match, table: TABLE } }
+    fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update, scan_rc: 0, verify: VerifyMode::Match, table: TABLE.to_owned(), installed_qf: String::new(), upgrades_qf: String::new(), fail_listing: false } }
     fn apply(runner: &dyn Runner, reviewed: &Plan) -> Result<Option<Outcome>, CoreError> {
         Ok(apply_with_log(runner, reviewed, &CaptureLog::new())?.map(|r| r.outcome))
     }
@@ -348,7 +511,7 @@ Transaction Summary:"),
     }
     #[test] fn apply_uses_metadata_cacheonly_and_verifies_installed() {
         let mut f = fake(false);
-        f.table = "Package Arch Version Repository Size\nUpgrading:\n curl x86_64 0:8.18.0-17.fc44 updates 480.1 KiB\nTransaction Summary:\n";
+        f.table = "Package Arch Version Repository Size\nUpgrading:\n curl x86_64 0:8.18.0-17.fc44 updates 480.1 KiB\nTransaction Summary:\n".to_owned();
         let plan = resolve(&f).unwrap();
         let log = CaptureLog::new();
         let report = apply_with_log(&f, &plan, &log).unwrap().unwrap();
@@ -422,5 +585,132 @@ Transaction Summary:"),
         let new = metadata("[Context]\nshared=network;ipc;\n").unwrap();
         assert_eq!(new.difference(&old).cloned().collect::<Vec<_>>(), vec!["shared=ipc"]);
         assert!(serde_json::from_str::<Empty>("{\"extra\":1}").is_err());
+    }
+    fn short_failure(err: CoreError) {
+        let (code, detail, exit) = list_failure(err);
+        assert!(!code.is_empty());
+        assert!(!detail.contains('[') && !detail.contains("packages") && detail.len() < 80);
+        assert!(exit == core::EXIT_FAIL || exit == core::EXIT_INVALID);
+    }
+    #[test] fn list_request_rejects_extra_keys_and_oversize() {
+        assert!(parse_list_request(b"{}").is_ok());
+        assert!(parse_list_request(br#"{"extra":1}"#).is_err());
+        assert!(parse_list_request(&vec![b' '; 4097]).is_err());
+        short_failure(CoreError::Json(serde_json::from_str::<serde_json::Value>("").unwrap_err()));
+        short_failure(CoreError::Invalid("request too large"));
+    }
+    #[test] fn empty_plan_is_a_zero_list_and_still_queries() {
+        let mut f = fake(false);
+        f.table = "Nothing to do.\n".into();
+        let list = list_pending(&f).unwrap();
+        assert_eq!(list.count, 0);
+        assert!(list.packages.is_empty());
+        let calls = f.calls.borrow();
+        assert!(calls.iter().any(|(p, a)| p == core::DNF5 && a == &dnf(&["repoquery", "--installed", INSTALLED_QF])));
+        assert!(calls.iter().any(|(p, a)| p == core::DNF5 && a == &dnf(&["repoquery", "--upgrades", "--latest-limit=1", UPGRADES_QF])));
+    }
+    #[test] fn repoquery_evr_keeps_epoch_that_the_table_omits() {
+        let mut f = fake(false);
+        f.table = "Package Arch Version Repository Size\nUpgrading:\n openssl-libs x86_64 3.5.1-3.fc44 fedora 1.0 MiB\nTransaction Summary:\n".into();
+        f.installed_qf = "openssl-libs\tx86_64\t1:3.5.1-1.fc44\n".into();
+        f.upgrades_qf = "openssl-libs\tx86_64\t1:3.5.1-3.fc44\tupdates\n".into();
+        let list = list_pending(&f).unwrap();
+        assert_eq!(list.count, 1);
+        assert_eq!(list.packages[0].available_evr, "1:3.5.1-3.fc44");
+        assert_eq!(list.packages[0].installed_evr, "1:3.5.1-1.fc44");
+        assert_eq!(list.packages[0].repo, "updates");
+        assert_eq!(list.packages[0].action, "upgrade");
+        let calls = f.calls.borrow();
+        let installed = dnf(&["repoquery", "--installed", INSTALLED_QF]);
+        let upgrades = dnf(&["repoquery", "--upgrades", "--latest-limit=1", UPGRADES_QF]);
+        assert!(calls.iter().any(|(p, a)| p == core::DNF5 && a == &installed));
+        assert!(calls.iter().any(|(p, a)| p == core::DNF5 && a == &upgrades));
+        assert!(installed.iter().chain(upgrades.iter()).all(|arg| arg != "openssl-libs"));
+        assert!(calls.iter().filter(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "upgrade")).all(|(_, a)| a.iter().any(|x| x == "--assumeno")));
+    }
+    #[test] fn installonly_keeps_newest_installed_evr() {
+        let mut f = fake(false);
+        f.table = "Upgrading:\n kernel-core x86_64 0:6.17.7-300.fc44 updates 1 MiB\nTransaction Summary:\n".into();
+        f.installed_qf = "kernel-core\tx86_64\t0:6.17.4-300.fc44\nkernel-core\tx86_64\t0:6.17.7-300.fc44\n".into();
+        f.upgrades_qf = "kernel-core\tx86_64\t0:6.17.8-300.fc44\tupdates\n".into();
+        let list = list_pending(&f).unwrap();
+        assert_eq!(list.packages[0].installed_evr, "0:6.17.7-300.fc44");
+        f.installed_qf = "pkg\tx86_64\t0:1.0-1\npkg\tx86_64\t1:1.0-1\n".into();
+        f.table = "Upgrading:\n pkg x86_64 1:1.0-2 updates 1 KiB\nTransaction Summary:\n".into();
+        f.upgrades_qf = "pkg\tx86_64\t1:1.0-2\tupdates\n".into();
+        assert_eq!(list_pending(&f).unwrap().packages[0].installed_evr, "1:1.0-1");
+    }
+    #[test] fn duplicate_available_evr_and_a_miss_are_errors() {
+        let mut f = fake(false);
+        f.table = "Upgrading:\n openssl-libs x86_64 1:3.5.1-3.fc44 updates 1 MiB\nTransaction Summary:\n".into();
+        f.installed_qf = "openssl-libs\tx86_64\t1:3.5.1-1.fc44\n".into();
+        f.upgrades_qf = "openssl-libs\tx86_64\t1:3.5.1-3.fc44\tupdates\nopenssl-libs\tx86_64\t1:3.5.1-4.fc44\tupdates\n".into();
+        assert!(matches!(list_pending(&f), Err(CoreError::Invalid("duplicate EVR"))));
+        short_failure(CoreError::Invalid("duplicate EVR"));
+        f.upgrades_qf.clear();
+        assert!(matches!(list_pending(&f), Err(CoreError::Invalid(_))));
+        f.table = "Upgrading:\n openssl-libs x86_64 1:3.5.1-2.fc44 updates 1 MiB\n openssl-libs x86_64 1:3.5.1-3.fc44 updates 1 MiB\nTransaction Summary:\n".into();
+        f.upgrades_qf = "openssl-libs\tx86_64\t1:3.5.1-3.fc44\tupdates\n".into();
+        assert!(matches!(list_pending(&f), Err(CoreError::Invalid("duplicate EVR"))));
+    }
+    #[test] fn non_upgrade_rows_are_not_emitted() {
+        let mut f = fake(false);
+        f.table = "Upgrading:\n openssl-libs x86_64 1:3.5.1-3.fc44 updates 1 MiB\nInstalling:\n extra x86_64 1-1 updates 1 KiB\nTransaction Summary:\n".into();
+        f.installed_qf = "openssl-libs\tx86_64\t1:3.5.1-1.fc44\nextra\tx86_64\t1-1\n".into();
+        f.upgrades_qf = "openssl-libs\tx86_64\t1:3.5.1-3.fc44\tupdates\n".into();
+        let list = list_pending(&f).unwrap();
+        assert_eq!(list.count, 1);
+        assert_eq!(list.packages[0].name, "openssl-libs");
+        assert!(list.packages.iter().all(|p| p.action == "upgrade"));
+    }
+    #[test] fn over_two_hundred_rows_and_output_limit_fail_closed() {
+        let mut f = fake(false);
+        let mut table = String::from("Upgrading:\n");
+        for i in 0..201 { table.push_str(&format!(" pkg{i} x86_64 1-1 updates 1 KiB\n")); }
+        table.push_str("Transaction Summary:\n");
+        f.table = table;
+        assert!(list_pending(&f).is_err());
+        let packages: Vec<_> = (0..200).map(|i| PendingPackage {
+            name: format!("pkg{i:03}{}", "n".repeat(240)),
+            arch: "x86_64".into(),
+            installed_evr: "1:1.0-1".into(),
+            available_evr: format!("1:1.0-{}", i + 2),
+            repo: "updates".into(),
+            action: "upgrade".into(),
+        }).collect();
+        assert!(matches!(finish_list(packages), Err(CoreError::OutputLimit)));
+        short_failure(CoreError::OutputLimit);
+        short_failure(CoreError::Timeout);
+        struct Boom;
+        impl Runner for Boom {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                Err(CoreError::OutputLimit)
+            }
+        }
+        assert!(matches!(list_pending(&Boom), Err(CoreError::OutputLimit)));
+        struct Slow;
+        impl Runner for Slow {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                Err(CoreError::Timeout)
+            }
+        }
+        assert!(matches!(list_pending(&Slow), Err(CoreError::Timeout)));
+        struct BadUtf8;
+        impl Runner for BadUtf8 {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![0xff, 0xfe], stderr: vec![] })
+            }
+        }
+        assert!(list_pending(&BadUtf8).is_err());
+        short_failure(CoreError::Invalid("invalid command output"));
+    }
+    #[test] fn flatpak_listing_failure_fails_the_rpm_list() {
+        let mut f = fake(false);
+        f.fail_listing = true;
+        assert!(list_pending(&f).is_err());
+    }
+    #[test] fn dispatch_rejects_list_updates_verb() {
+        let f = fake(false);
+        assert_eq!(dispatch(&f, std::path::Path::new("/"), 0, "list-updates"), core::EXIT_INVALID);
     }
 }

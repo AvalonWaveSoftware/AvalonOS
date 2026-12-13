@@ -47,9 +47,14 @@ pub enum Event { Up, Down, Tab, Space, All, Security, Info, Update, Full, Refres
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RpmState { #[default] Loading, Loaded, Failed(String) }
 
+/// Cross-check of the daemon list and the read-only helper list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Query { #[default] Unknown, Ready, HelperOnly, Disagree }
+
 #[derive(Default)]
 pub struct App {
     pub rpm: Vec<Row>, pub flatpak: Vec<Row>, pub rpm_state: RpmState, pub flatpak_state: RpmState,
+    pub query: Query,
     pub selected: BTreeSet<String>, pub flatpak_selected: BTreeSet<String>,
     pub tab: Tab, pub cursor: usize, pub scroll: u16, pub screen: Screen,
     pub busy: bool, pub loading: bool, pub closing: bool,
@@ -69,6 +74,8 @@ impl App {
         self.selected.retain(|key| rows.iter().any(|row| &row.key == key));
         self.rpm = rows;
         self.rpm_state = RpmState::Loaded;
+        // HelperOnly keeps the helper list; every other replacement is the daemon list.
+        if self.query != Query::HelperOnly { self.query = Query::Ready; }
         self.clamp_cursor();
     }
     pub fn fail_rpm(&mut self, error: &str) {
@@ -85,6 +92,29 @@ impl App {
         self.flatpak.clear(); self.flatpak_selected.clear();
         self.flatpak_state = RpmState::Failed(single_line(error)); self.clamp_cursor();
     }
+    pub fn apply_query(&mut self, query: Query, rows: Vec<Row>, advisory: String, status: &str) {
+        match query {
+            Query::Ready => {
+                self.query = Query::Ready;
+                self.advisory_error = advisory;
+                self.replace_rpm(rows);
+                self.query = Query::Ready;
+                self.set_status(status);
+            }
+            Query::HelperOnly => {
+                self.query = Query::HelperOnly;
+                self.advisory_error = if advisory.is_empty() { "advisory data unavailable".into() } else { advisory };
+                self.replace_rpm(rows);
+                self.query = Query::HelperOnly;
+                self.set_status(status);
+            }
+            Query::Disagree | Query::Unknown => {
+                self.fail_rpm(status);
+                self.query = query;
+                self.set_status(status);
+            }
+        }
+    }
     fn rows(&self) -> &[Row] { match self.tab { Tab::System => &self.rpm, Tab::Flatpak => &self.flatpak } }
     fn clamp_cursor(&mut self) { self.cursor = self.cursor.min(self.rows().len().saturating_sub(1)); }
     pub fn summary(&self) -> String {
@@ -92,6 +122,9 @@ impl App {
             RpmState::Loading => return "Checking...".into(),
             RpmState::Failed(error) => return format!("Update check failed: update state unknown — {}", error),
             RpmState::Loaded => {}
+        }
+        if !matches!(self.query, Query::Ready | Query::HelperOnly) {
+            return "Update check failed. Pending updates are unknown.".into();
         }
         if self.advisory_error.is_empty() {
             format!("{} updates, {} security, {} selected", self.rpm.len(), self.rpm.iter().filter(|r| r.security).count(), self.selected.len())
@@ -127,7 +160,7 @@ impl App {
                 if keys.is_empty() { self.set_status("Select updates first."); }
                 else { self.busy = true; return if self.tab == Tab::System { Effect::PreviewSelected(keys) } else { Effect::UpdateFlatpak(keys) }; }
             },
-            Event::Full if !self.busy && !self.loading && !self.closing => { self.confirm_cancel = true; self.screen = Screen::ConfirmFull; },
+            Event::Full if !self.busy && !self.loading && !self.closing && self.rpm_state == RpmState::Loaded && matches!(self.query, Query::Ready | Query::HelperOnly) => { self.confirm_cancel = true; self.screen = Screen::ConfirmFull; },
             Event::Refresh if !self.busy && !self.loading && !self.closing => { self.loading = true; self.rpm_state = RpmState::Loading; self.flatpak_state = RpmState::Loading; return Effect::Refresh; },
             Event::Quit if !self.closing => { self.closing = true; return Effect::Quit; },
             _ => {}
@@ -302,6 +335,10 @@ mod tests {
     #[test]
     fn review_defaults_to_cancel_and_requires_explicit_selection() {
         let mut app = App::default();
+        assert_eq!(app.event(Event::Full), Effect::None);
+        assert!(matches!(app.screen, Screen::Main));
+        assert!(!app.summary().contains("0 updates"));
+        app.replace_rpm(vec![row("one", false)]);
         app.event(Event::Full);
         assert!(app.confirm_cancel);
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
@@ -380,6 +417,42 @@ mod tests {
         let rendered: String = (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
         assert!(rendered.contains("Sel  Package  Installed  Available  Repo  Type"));
         assert!(rendered.contains("package-40"));
+    }
+
+    #[test]
+    fn query_states_hide_counts_except_the_legal_zeros() {
+        let mut app = App::default();
+        assert_eq!(app.query, Query::Unknown);
+        assert!(!app.summary().contains("0 updates"));
+        app.rpm_state = RpmState::Loaded;
+        assert_eq!(app.summary(), "Update check failed. Pending updates are unknown.");
+        app.replace_rpm(vec![row("stale", true)]);
+        app.selected.insert("stale".into());
+        app.apply_query(Query::Disagree, vec![], String::new(), "Update lists disagree. Pending updates are unknown.");
+        assert!(app.rpm.is_empty() && app.selected.is_empty());
+        assert_eq!(app.query, Query::Disagree);
+        assert_eq!(app.status, "Update lists disagree. Pending updates are unknown.");
+        assert!(!app.summary().contains("0 updates"));
+        assert_eq!(app.event(Event::Full), Effect::None);
+        assert!(matches!(app.screen, Screen::Main));
+        app.apply_query(Query::Unknown, vec![row("hidden", false)], String::new(), "Update check failed. Pending updates are unknown.");
+        assert!(app.rpm.is_empty());
+        assert_eq!(app.event(Event::Full), Effect::None);
+        assert!(!app.summary().contains("0 updates"));
+        app.apply_query(Query::HelperOnly, vec![], String::new(), "Updates loaded.");
+        let summary = app.summary();
+        assert!(summary.contains("0 updates"));
+        assert!(summary.contains("advisory data unavailable"));
+        assert!(!summary.contains("0 security"));
+        assert_eq!(app.query, Query::HelperOnly);
+        app.event(Event::Full);
+        assert!(matches!(app.screen, Screen::ConfirmFull));
+        app.screen = Screen::Main;
+        app.apply_query(Query::Ready, vec![], String::new(), "Updates loaded.");
+        assert!(app.summary().contains("0 updates"));
+        assert!(app.summary().contains("0 security"));
+        app.event(Event::Full);
+        assert!(matches!(app.screen, Screen::ConfirmFull));
     }
 
 }

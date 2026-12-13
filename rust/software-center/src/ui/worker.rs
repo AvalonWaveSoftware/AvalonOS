@@ -1,15 +1,18 @@
 //! The worker owns the services, serializes daemon calls, and closes the
 //! session only after any in-flight call has returned.
-use std::{sync::mpsc::{self, Receiver, Sender}, thread::{self, JoinHandle}};
-use crate::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, dnf5daemon::Dnf5DaemonBackend, flatpak::FlatpakCliBackend, restart};
-use super::{Preview, PreviewItem, Row};
+use std::{collections::BTreeSet, sync::mpsc::{self, Receiver, Sender}, thread::{self, JoinHandle}};
+use crate::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, dnf5daemon::Dnf5DaemonBackend, flatpak::FlatpakCliBackend, helper_client::UpdateListPackage, restart};
+use super::{Preview, PreviewItem, Query, Row};
 
 pub enum Command { Load, Info(String), Preview(Vec<String>), FullPreview, Commit, Cancel, Flatpak(Vec<String>), Close }
 pub enum Reply {
-    Progress(String, Option<f64>), Rpm(Vec<Row>, String), RpmError(String), Flatpak(Vec<Row>), FlatpakError(String), Restart(RestartStatus),
+    Progress(String, Option<f64>), Rpm(Vec<Row>, String), RpmError(String),
+    SystemQuery { query: Query, rows: Vec<Row>, advisory: String, status: String },
+    Flatpak(Vec<Row>), FlatpakError(String), Restart(RestartStatus),
     Loaded(String), Info(String), Preview(TransactionPreview), Finished(String),
     RpmDone(Vec<Row>, String), FlatpakDone(Vec<Row>),
 }
+type UpdateLister = Box<dyn Fn(&Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, ()> + Send>;
 pub struct Worker { pub sender: Sender<Command>, pub receiver: Receiver<Reply>, thread: Option<JoinHandle<()>> }
 
 fn rpm_rows(items: Vec<UpdateItem>) -> Vec<Row> {
@@ -22,6 +25,43 @@ fn rpm_rows(items: Vec<UpdateItem>) -> Vec<Row> {
         };
         Row { key: u.key(), cells: vec![u.name, u.installed_evr, u.available_evr, u.repo_id, kind], security }
     }).collect()
+}
+fn helper_rows(list: &[UpdateListPackage]) -> Vec<Row> {
+    list.iter().map(|p| Row {
+        key: format!("{}.{}", p.name, p.arch),
+        cells: vec![p.name.clone(), p.installed_evr.clone(), p.available_evr.clone(), p.repo.clone(), String::new()],
+        security: false,
+    }).collect()
+}
+fn valid_helper_list(list: &[UpdateListPackage]) -> bool {
+    if list.len() > 200 { return false; }
+    let mut seen = BTreeSet::new();
+    list.iter().all(|p| p.action == "upgrade" && !p.name.is_empty() && !p.arch.is_empty() && !p.installed_evr.is_empty() && !p.available_evr.is_empty() && !p.repo.is_empty()
+        && seen.insert((p.name.clone(), p.arch.clone(), p.available_evr.clone())))
+}
+fn merge_system_query(daemon: &Result<(Vec<UpdateItem>, String), String>, helper: &Result<Vec<UpdateListPackage>, ()>) -> (Query, Vec<Row>, String, String) {
+    let unknown = (Query::Unknown, Vec::new(), String::new(), "Update check failed. Pending updates are unknown.".into());
+    let Ok(packages) = helper else { return unknown; };
+    if !valid_helper_list(packages) { return unknown; }
+    match daemon {
+        Err(_) => (Query::HelperOnly, helper_rows(packages), "advisory data unavailable".into(), "Updates loaded.".into()),
+        Ok((items, advisory)) => {
+            let daemon_set: BTreeSet<_> = items.iter().map(|u| (u.name.clone(), u.arch.clone(), u.available_evr.clone())).collect();
+            let helper_set: BTreeSet<_> = packages.iter().map(|p| (p.name.clone(), p.arch.clone(), p.available_evr.clone())).collect();
+            if daemon_set == helper_set && items.len() == daemon_set.len() && packages.len() == helper_set.len() {
+                (Query::Ready, rpm_rows(items.clone()), advisory.clone(), "Updates loaded.".into())
+            } else {
+                (Query::Disagree, Vec::new(), String::new(), "Update lists disagree. Pending updates are unknown.".into())
+            }
+        }
+    }
+}
+fn agreeing_helper(daemon: &Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, ()> {
+    let items = daemon.as_ref().map_err(|_| ())?;
+    Ok(items.iter().map(|u| UpdateListPackage {
+        name: u.name.clone(), arch: u.arch.clone(), installed_evr: u.installed_evr.clone(),
+        available_evr: u.available_evr.clone(), repo: u.repo_id.clone(), action: "upgrade".into(),
+    }).collect())
 }
 fn flatpak_rows(items: Vec<FlatpakUpdate>) -> Vec<Row> {
     items.into_iter().map(|u| Row { key: u.key(), cells: vec![u.name, u.branch, u.origin, u.installation, u.new_version], security: false }).collect()
@@ -72,7 +112,8 @@ impl Worker {
         let flatpak: Box<dyn FlatpakBackend + Send> = if demo { Box::new(FakeFlatpakBackend::new()) } else { Box::new(FlatpakCliBackend::new()) };
         let (tx, commands) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
-        let handle = thread::spawn(move || run(rpm, flatpak, demo, commands, replies));
+        let lister: UpdateLister = if demo { Box::new(agreeing_helper) } else { Box::new(|_| crate::helper_client::query_update_list()) };
+        let handle = thread::spawn(move || run(rpm, flatpak, demo, commands, replies, lister));
         Ok(Self { sender: tx, receiver: rx, thread: Some(handle) })
     }
     #[doc(hidden)]
@@ -83,7 +124,14 @@ impl Worker {
     pub fn with_flatpak(rpm: FakeBackend, flatpak: Box<dyn FlatpakBackend + Send>) -> Self {
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run(Box::new(rpm), flatpak, true, commands, replies));
+        let thread = thread::spawn(move || run(Box::new(rpm), flatpak, true, commands, replies, Box::new(agreeing_helper)));
+        Self { sender, receiver, thread: Some(thread) }
+    }
+    #[cfg(test)]
+    fn with_helper(rpm: FakeBackend, lister: UpdateLister) -> Self {
+        let (sender, commands) = mpsc::channel();
+        let (replies, receiver) = mpsc::channel();
+        let thread = thread::spawn(move || run(Box::new(rpm), Box::new(FakeFlatpakBackend::new()), true, commands, replies, lister));
         Self { sender, receiver, thread: Some(thread) }
     }
     pub fn close(&mut self) {
@@ -92,16 +140,16 @@ impl Worker {
     }
 }
 impl Drop for Worker { fn drop(&mut self) { self.close(); } }
-fn run(rpm: Box<dyn Backend + Send>, flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>) {
+fn run(rpm: Box<dyn Backend + Send>, flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>, lister: UpdateLister) {
     let notify: Box<dyn Fn(&RestartStatus) + Send> = if demo {
         Box::new(|_| {})
     } else {
         Box::new(restart::notify_reboot)
     };
-    run_with_notifier(rpm, flatpak, demo, commands, replies, notify);
+    run_with_notifier(rpm, flatpak, demo, commands, replies, notify, lister);
 }
 
-fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>, notify: Box<dyn Fn(&RestartStatus) + Send>) {
+fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>, notify: Box<dyn Fn(&RestartStatus) + Send>, lister: UpdateLister) {
     let progress_tx = replies.clone();
     let mut progress = move |message: &str, fraction: Option<f64>| { let _ = progress_tx.send(Reply::Progress(message.to_owned(), fraction)); };
     while let Ok(command) = commands.recv() {
@@ -114,16 +162,25 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
         match command {
             Command::Close => {},
             Command::Load => {
-                let mut problems = Vec::new();
-                match rpm.refresh(Some(&mut progress)).and_then(|()| rpm.list_updates()) {
-                    Ok(items) => { let err = Backend::advisory_error(&*rpm).to_owned(); let _ = replies.send(Reply::Rpm(rpm_rows(items), err.clone())); invalidate_rpm_on_panic = false; if !err.is_empty() { problems.push(if err.contains("advisory data unavailable") { err } else { "advisory data unavailable".into() }); } },
-                    Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); invalidate_rpm_on_panic = false; problems.push(message); },
+                let daemon_result = match rpm.refresh(Some(&mut progress)).and_then(|()| rpm.list_updates()) {
+                    Ok(items) => { let advisory = Backend::advisory_error(&*rpm).to_owned(); invalidate_rpm_on_panic = false; Ok((items, advisory)) }
+                    Err(error) => { invalidate_rpm_on_panic = false; Err(error.to_string()) }
+                };
+                let helper_input = daemon_result.as_ref().map(|(items, _)| items.clone()).map_err(Clone::clone);
+                let listed = lister(&helper_input);
+                let (query, rows, advisory, status) = merge_system_query(&daemon_result, &listed);
+                let loaded_query = query;
+                let _ = replies.send(Reply::SystemQuery { query, rows, advisory, status });
+                let mut flatpak_problem = None;
+                match flatpak.list_updates() {
+                    Ok(items) => { let _ = replies.send(Reply::Flatpak(flatpak_rows(items))); }
+                    Err(e) => { let message = format!("Flatpak: {}", e); let _ = replies.send(Reply::FlatpakError(message.clone())); flatpak_problem = Some(message); }
                 }
-                match flatpak.list_updates() { Ok(items) => { let _ = replies.send(Reply::Flatpak(flatpak_rows(items))); }, Err(e) => { let message = format!("Flatpak: {}", e); let _ = replies.send(Reply::FlatpakError(message.clone())); problems.push(message); } }
                 invalidate_flatpak_on_panic = false;
-                let status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() };
-                let _ = replies.send(Reply::Restart(status)); restart_sent = true;
-                let _ = replies.send(Reply::Loaded(if problems.is_empty() { "Updates loaded.".into() } else { problems.join("; ") }));
+                let restart_status = if demo { RestartStatus { reboot_required: true, reasons: vec!["kernel-core".into()], error: String::new() } } else { restart::check_restart() };
+                let _ = replies.send(Reply::Restart(restart_status)); restart_sent = true;
+                let loaded = if matches!(loaded_query, Query::Ready | Query::HelperOnly) { flatpak_problem.unwrap_or_else(|| "Updates loaded.".into()) } else { "Updates loaded.".into() };
+                let _ = replies.send(Reply::Loaded(loaded));
             }
             Command::Info(key) => { let body = match rpm.package_info(&key) { Ok(i) => info_body(i), Err(e) => e.to_string() }; let _ = replies.send(Reply::Info(body)); }
             Command::Preview(keys) => match rpm.preview_update(&keys) { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); } },
@@ -170,7 +227,7 @@ mod tests {
         worker.sender.send(Command::Load).unwrap();
         let (mut rpm, mut flatpak, mut restart) = (None, None, None);
         loop { match next(worker) {
-            Reply::Rpm(rows, _) => rpm = Some(rows), Reply::Flatpak(rows) => flatpak = Some(rows),
+            Reply::SystemQuery { rows, .. } => rpm = Some(rows), Reply::Flatpak(rows) => flatpak = Some(rows),
             Reply::Restart(status) => restart = Some(status), Reply::Loaded(_) => break, _ => {}
         }}
         (rpm.unwrap(), flatpak.unwrap(), restart.unwrap())
@@ -182,9 +239,13 @@ mod tests {
             match mode { 0 => fake.fail_refresh_at = Some(1), 1 => fake.fail_list_at = Some(1), _ => fake.panic_refresh = true }
             let mut worker = configured(fake);
             worker.sender.send(Command::Load).unwrap();
-            let mut error = None;
-            loop { match next(&worker) { Reply::RpmError(e) => error = Some(e), Reply::Loaded(_) => break, _ => {} } }
-            assert!(error.unwrap().contains(if mode == 2 { "panic" } else { "failure" }));
+            let (mut saw_unknown, mut saw_panic) = (false, false);
+            loop { match next(&worker) {
+                Reply::SystemQuery { query, rows, .. } => saw_unknown = query == Query::Unknown && rows.is_empty(),
+                Reply::RpmError(e) => saw_panic = e.contains("panic"),
+                Reply::Loaded(_) => break, _ => {}
+            } }
+            if mode == 2 { assert!(saw_panic && !saw_unknown); } else { assert!(saw_unknown && !saw_panic); }
             worker.close();
         }
     }
@@ -194,7 +255,10 @@ mod tests {
         let mut worker = configured(fake); let (rows, _, _) = load(&worker); assert!(!rows.is_empty());
         worker.sender.send(Command::Load).unwrap();
         let mut failed = false;
-        loop { match next(&worker) { Reply::RpmError(_) => failed = true, Reply::Loaded(_) => break, _ => {} } }
+        loop { match next(&worker) {
+            Reply::SystemQuery { query, rows, .. } => failed = query == Query::Unknown && rows.is_empty(),
+            Reply::Loaded(_) => break, _ => {}
+        } }
         assert!(failed); worker.close();
     }
     #[test]
@@ -208,7 +272,7 @@ mod tests {
         worker.sender.send(Command::Load).unwrap();
         let (mut rpm_count, mut rpm_error) = (None, None);
         let loaded = loop { match next(&worker) {
-            Reply::Rpm(rows, _) => rpm_count = Some(rows.len()),
+            Reply::SystemQuery { rows, .. } => rpm_count = Some(rows.len()),
             Reply::RpmError(e) => rpm_error = Some(e),
             Reply::Loaded(m) => break m,
             _ => {}
@@ -270,7 +334,7 @@ mod tests {
     fn configured(fake: FakeBackend) -> Worker {
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run(Box::new(fake), Box::new(FakeFlatpakBackend::new()), true, commands, replies));
+        let thread = thread::spawn(move || run(Box::new(fake), Box::new(FakeFlatpakBackend::new()), true, commands, replies, Box::new(agreeing_helper)));
         Worker { sender, receiver, thread: Some(thread) }
     }
     fn preview_and_commit(worker: &Worker, key: String) -> String {
@@ -302,14 +366,15 @@ mod tests {
         fake.fail_advisories = true;
         let mut worker = configured(fake);
         worker.sender.send(Command::Load).unwrap();
-        let (mut count, mut advisory) = (0, String::new());
+        let (mut count, mut advisory, mut query) = (0, String::new(), Query::Unknown);
         let status = loop { match next(&worker) {
-            Reply::Rpm(rows, error) => { count = rows.len(); advisory = error; },
+            Reply::SystemQuery { rows, advisory: error, query: q, .. } => { count = rows.len(); advisory = error; query = q; },
             Reply::Loaded(message) => break message, _ => {}
         } };
         assert_eq!(count, 5);
+        assert_eq!(query, Query::Ready);
         assert!(advisory.contains("advisory data unavailable"));
-        assert!(status.contains("advisory data unavailable"));
+        assert_eq!(status, "Updates loaded.");
         worker.close();
     }
     #[test]
@@ -349,6 +414,81 @@ mod tests {
         let mut remaining = None;
         loop { match next(&worker) { Reply::FlatpakDone(rows) => remaining = Some(rows), Reply::Finished(message) => { assert!(message.contains("Updated 1 Flatpak")); break; }, _ => {} } }
         assert!(remaining.unwrap().is_empty());
+        worker.close();
+    }
+    fn pkg(name: &str, available: &str) -> UpdateListPackage {
+        UpdateListPackage { name: name.into(), arch: "x86_64".into(), installed_evr: "1:3.5.1-1.fc44".into(), available_evr: available.into(), repo: "updates".into(), action: "upgrade".into() }
+    }
+    fn daemon_item(name: &str, available: &str, security: bool) -> UpdateItem {
+        UpdateItem { name: name.into(), arch: "x86_64".into(), available_evr: available.into(), repo_id: "updates".into(), advisories: if security { vec![crate::backend::Advisory { r#type: crate::backend::SECURITY.into(), ..Default::default() }] } else { vec![] }, ..UpdateItem::default() }
+    }
+    #[test]
+    fn merge_table_keeps_epochs_and_legal_zeros() {
+        let daemon = |evr: &str| Ok((vec![daemon_item("openssl-libs", evr, true)], String::new()));
+        let helper = |evr: &str| Ok(vec![pkg("openssl-libs", evr)]);
+        let (query, rows, _, status) = merge_system_query(&daemon("1:3.5.1-3.fc44"), &helper("1:3.5.1-3.fc44"));
+        assert_eq!(query, Query::Ready);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].security);
+        assert_eq!(status, "Updates loaded.");
+        let (query, rows, _, status) = merge_system_query(&daemon("3.5.1-3.fc44"), &helper("3.5.1-4.fc44"));
+        assert_eq!((query, rows.len(), status.as_str()), (Query::Disagree, 0, "Update lists disagree. Pending updates are unknown."));
+        let (query, rows, _, _) = merge_system_query(&daemon("3.5.1-3.fc44"), &helper("1:3.5.1-3.fc44"));
+        assert_eq!(query, Query::Disagree);
+        assert!(rows.is_empty());
+        let (query, _, _, _) = merge_system_query(&daemon("1:1.0-1"), &helper("2:1.0-1"));
+        assert_eq!(query, Query::Disagree);
+        let (query, rows, advisory, status) = merge_system_query(&Err("down".into()), &Ok(vec![]));
+        assert_eq!(query, Query::HelperOnly);
+        assert!(rows.is_empty());
+        assert_eq!(advisory, "advisory data unavailable");
+        assert_eq!(status, "Updates loaded.");
+        let (query, rows, _, _) = merge_system_query(&Ok((vec![], String::new())), &Ok(vec![]));
+        assert_eq!(query, Query::Ready);
+        assert!(rows.is_empty());
+        let (query, rows, _, _) = merge_system_query(&Ok((vec![], String::new())), &helper("1:1.0-1"));
+        assert_eq!(query, Query::Disagree);
+        assert!(rows.is_empty());
+        let (query, rows, _, _) = merge_system_query(&daemon("1:1.0-1"), &Ok(vec![]));
+        assert_eq!(query, Query::Disagree);
+        assert!(rows.is_empty());
+        let (query, rows, _, status) = merge_system_query(&daemon("1:1.0-1"), &Err(()));
+        assert_eq!(query, Query::Unknown);
+        assert!(rows.is_empty());
+        assert_eq!(status, "Update check failed. Pending updates are unknown.");
+        let dup = Ok(vec![pkg("openssl-libs", "1:3.5.1-3.fc44"), pkg("openssl-libs", "1:3.5.1-3.fc44")]);
+        assert_eq!(merge_system_query(&daemon("1:3.5.1-3.fc44"), &dup).0, Query::Unknown);
+        let mut install = pkg("openssl-libs", "1:3.5.1-3.fc44");
+        install.action = "install".into();
+        assert_eq!(merge_system_query(&daemon("1:3.5.1-3.fc44"), &Ok(vec![install])).0, Query::Unknown);
+    }
+    #[test]
+    fn injected_helper_disagreement_and_helper_only_do_not_spawn() {
+        let mut worker = Worker::with_helper(FakeBackend::new(), Box::new(|_| Ok(vec![pkg("openssl-libs", "1:3.5.1-4.fc44")])));
+        worker.sender.send(Command::Load).unwrap();
+        let (mut query, mut rows, mut loaded) = (Query::Unknown, 1, String::new());
+        loop { match next(&worker) {
+            Reply::SystemQuery { query: q, rows: r, .. } => { query = q; rows = r.len(); },
+            Reply::Loaded(message) => { loaded = message; break; },
+            _ => {}
+        } }
+        assert_eq!(query, Query::Disagree);
+        assert_eq!(rows, 0);
+        assert_eq!(loaded, "Updates loaded.");
+        worker.close();
+        let mut fake = FakeBackend::new();
+        fake.fail_refresh_at = Some(1);
+        let mut worker = Worker::with_helper(fake, Box::new(|daemon| { assert!(daemon.is_err()); Ok(vec![]) }));
+        worker.sender.send(Command::Load).unwrap();
+        let (mut query, mut rows, mut advisory) = (Query::Unknown, 1, String::new());
+        loop { match next(&worker) {
+            Reply::SystemQuery { query: q, rows: r, advisory: a, .. } => { query = q; rows = r.len(); advisory = a; },
+            Reply::Loaded(message) => { assert_eq!(message, "Updates loaded."); break; },
+            _ => {}
+        } }
+        assert_eq!(query, Query::HelperOnly);
+        assert_eq!(rows, 0);
+        assert_eq!(advisory, "advisory data unavailable");
         worker.close();
     }
 }
@@ -410,7 +550,7 @@ pub mod test_support {
         let flatpak = RecordingFlatpak { inner: FakeFlatpakBackend::new(), trace: Arc::clone(&trace) };
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run_with_notifier(Box::new(rpm), Box::new(flatpak), true, commands, replies, notify));
+        let thread = thread::spawn(move || run_with_notifier(Box::new(rpm), Box::new(flatpak), true, commands, replies, notify, Box::new(agreeing_helper)));
         (Worker { sender, receiver, thread: Some(thread) }, trace)
     }
 }
