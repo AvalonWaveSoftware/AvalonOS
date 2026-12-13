@@ -33,7 +33,14 @@ New package versions are picked up by `sudo dnf upgrade` and the Update Center.
 
 ## Installing updates
 
-After the one first-boot upgrade, AvalonOS does not install updates in the
-background. Open the Update Center from the launcher for system and Flatpak
-updates, or run `sudo dnf upgrade` for system packages. AvalonOS does not
-restart by itself after updates.
+After the one first-boot upgrade, automatic background updates are **off by
+default**. Open the Update Center (Software Center) from the launcher for
+system and Flatpak updates, or run `sudo dnf upgrade` for system packages.
+
+AvalonOS 0.4.5 adds an optional, user opt-in automatic update setting in
+**Software Center > More > Settings** (**Off**, **Security updates only**, or
+**All updates**); this restores an automatic patching option only when you
+explicitly enable it (the old automatic security-patching service was removed
+in 0.3.2). AvalonOS never restarts by itself after manual or automatic updates
+— you will be told when a restart is needed. See [[Automatic-Updates]] for
+details and how to undo an automatic update.

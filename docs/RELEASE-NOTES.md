@@ -1,3 +1,29 @@
+# AvalonOS 0.4.5 (draft, unreleased)
+
+- **Automatic updates (opt-in, off by default)** (Master Chief, Dec 12, 2026):
+  restores an automatic system patching option **only** as an explicit user
+  opt-in, off by default on both fresh installs and upgrades from 0.4.0 (the
+  old automatic security-patching service was removed in 0.3.2). Open
+  **Software Center > More > Settings** to choose between **Off** (default),
+  **Security updates only**, and **All updates**. Changing or resetting the
+  setting requires administrator approval (system password through polkit).
+  Settings also displays the last automatic run (time, result, and whether a
+  restart is pending) and shows `?` without guessing if state is unknown or
+  tampered.
+- **No automatic reboots (Master Chief decision):** automatic updates never
+  restart the system (`reboot=never` is enforced in shipped mode configs and
+  the distribution DNF automatic drop-in). When a restart is needed, AvalonOS
+  shows a pending-reboot notification instead.
+- **Same trust path and rollback:** automatic runs use `dnf5-plugin-automatic`
+  (`avalonos-autoupdate.timer` / `avalonos-autoupdate.service` via
+  `/usr/libexec/avalonos/autoupdate-run`) with the same signed repositories,
+  GPG checks, `dnf-config-scan` gate, config integrity checks, and
+  `boot-baseline` verification as manual updates. To undo an automatic update,
+  run `sudo dnf history undo <id>` in a terminal with admin rights (the boot
+  baseline re-records through the normal update path; use `hardening-recovery`
+  if the boot-integrity login gate shows). See `Automatic-Updates` and
+  `Updates` in the docs vault.
+
 # AvalonOS 0.3.2 (draft, unreleased)
 
 - **Update Center:** documented and regression-tested the existing limited, password-free helper shutdown rule (P-L54); behavior is unchanged.
