@@ -126,8 +126,8 @@ fn run(root: &Path, runner: &dyn Runner, dir: &File) -> bool {
             }
         }
     }
-    // dnf5 automatic does not provide a stable machine-readable transaction count.
-    let entry = serde_json::json!({"verb":"autoupdate", "mode":mode, "result":result, "reboot_pending":reboot_pending, "packages":0});
+    // The automatic emitter does not guarantee a parseable transaction table.
+    let entry = serde_json::json!({"verb":"autoupdate", "mode":mode, "result":result, "reboot_pending":reboot_pending});
     let logged = core::history_append(root, &entry).is_ok();
     if !logged { result = "failed"; }
     let time = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|v| v.as_secs());
@@ -205,6 +205,12 @@ mod tests {
         let (ok, s) = execute(&t, &f); assert!(ok); assert_eq!(s["result"], "ok"); assert_eq!(s["reboot_pending"], true);
         assert_eq!(fs::metadata(t.path().join("run/avalonos/autoupdate.status")).unwrap().mode() & 0o777, 0o644);
         let h = fs::read_to_string(t.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&h).unwrap()["mode"], "security");
+    }
+    #[test] fn unknown_package_count_is_omitted() {
+        let t = setup(); let f = fake();
+        let (ok, s) = execute(&t, &f); assert!(ok); assert!(s.get("packages").is_none());
+        let h = fs::read_to_string(t.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&h).unwrap().get("packages").is_none());
     }
     #[test] fn lock_contention() {
         let t = setup(); let d = runtime(t.path()).unwrap(); let first = lock(&d, owner(t.path())).unwrap();

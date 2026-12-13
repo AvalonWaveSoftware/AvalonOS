@@ -126,6 +126,8 @@ def extract_inline_preset(spec_text: str) -> str:
 def scan_forbidden(label: str, text: str, kind: str) -> None:
     lines = text.splitlines()
     for lineno, raw in enumerate(lines, 1):
+        if kind == "rust" and re.match(r"^\s*#\[cfg\(test\)\]", raw):
+            break
         line = raw
         if kind in ("ini", "unit", "preset"):
             stripped = raw.strip()
@@ -424,6 +426,12 @@ EOF
 pub fn is_forbidden_key(k: &str) -> bool {
     matches!(k, "reboot" | "reboot_command" | "upgrade_type" | "emit_via")
 }
+    #[cfg(test)]
+mod tests {
+    // reboot_command = /sbin/reboot
+    // reboot = 1
+    // shutdown
+}
 EOF
     cat > "$dst/rust/sc-helper/src/autoupdate.rs" <<'EOF'
 pub fn state() -> &'static str { "off" }
@@ -469,7 +477,9 @@ expect_bad_fixture "spec-post-systemctl-reboot" bash -c 'sed -i.bak "s|%systemd_
 expect_bad_fixture "spec-postun-with-restart" bash -c 'sed -i.bak "s|%systemd_postun avalonos-autoupdate.timer|%systemd_postun_with_restart avalonos-autoupdate.timer|" "$1/packaging/rpm/avalonos-rs.spec"' _
 expect_bad_fixture "preset-enables-timer" bash -c 'sed -i.bak "s|disable avalonos-autoupdate.timer|enable avalonos-autoupdate.timer|" "$1/packaging/rpm/avalonos-rs.spec"' _
 expect_bad_fixture "rust-shutdown" bash -c 'printf "fn bad() { let _ = std::process::Command::new(\"shutdown\"); }\n" >> "$1/rust/sc-helper/src/bin/autoupdate-run.rs"' _
-expect_bad_fixture "rust-kexec" bash -c 'printf "fn bad() { let _ = \"kexec\"; }\n" >> "$1/rust/sc-helper/src/autorun.rs"' _
+expect_bad_fixture "rust-kexec" bash -c 'printf "fn bad() { let _ = \"kexec\"; }\n" >> "$1/rust/sc-helper/src/bin/autoupdate-run.rs"' _
+expect_bad_fixture "rust-reboot-command-before-tests" bash -c 'printf "reboot_command = bad\n#[cfg(test)]\nmod tests {}\n" > "$1/rust/sc-helper/src/autorun.rs"' _
+expect_bad_fixture "rust-reboot-assignment-before-tests" bash -c 'printf "reboot = 1\n#[cfg(test)]\nmod tests {}\n" > "$1/rust/sc-helper/src/autorun.rs"' _
 expect_bad_fixture "notify-systemctl-poweroff" bash -c 'printf "# systemctl poweroff\n" >> "$1/overlay/usr/libexec/avalonos/update-center-notify"' _
 
 run_check "$ROOT" "$STRICT"
