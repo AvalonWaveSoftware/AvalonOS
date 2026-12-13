@@ -360,7 +360,7 @@ copy opens as an Obsidian vault starting at Welcome. Browse the
 
 **Overview**
 
-- [Welcome.md](docs/avalonos-docs-vault/Welcome.md) — documentation vault and its notes
+- [Welcome.md](docs/avalonos-docs-vault/Welcome.md) — Admin Reference Manual and its notes
 
 **Install and first boot**
 

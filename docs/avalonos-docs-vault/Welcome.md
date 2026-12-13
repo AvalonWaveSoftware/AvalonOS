@@ -1,6 +1,6 @@
 # AvalonOS Admin Reference Manual
 
-This is the AvalonOS documentation vault. A read-only copy ships on the
+This is the AvalonOS Admin Reference Manual. A read-only copy ships on the
 system at `/usr/share/avalonos/docs`. At first login, AvalonOS copies it
 to `~/AvalonOS-Docs` (it will not overwrite that folder if it already
 exists). You can edit the copy in Obsidian.
