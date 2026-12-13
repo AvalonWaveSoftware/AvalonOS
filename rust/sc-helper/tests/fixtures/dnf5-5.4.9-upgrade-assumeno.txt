@@ -1,0 +1,48 @@
+Package                                        Arch   Version           Repository                            Size
+Upgrading:
+ curl                                          x86_64 0:8.18.0-17.fc44  updates                          480.1 KiB
+   replacing curl                              x86_64 0:8.18.0-14.fc44  e33125d85c654555a7face5fa3ab1e20 480.0 KiB
+ dnf5                                          x86_64 0:5.4.9.0-1.fc44  updates                            3.8 MiB
+   replacing dnf5                              x86_64 0:5.4.8.0-2.fc44  e33125d85c654555a7face5fa3ab1e20   3.7 MiB
+ dnf5-plugins                                  x86_64 0:5.4.9.0-1.fc44  updates                            1.9 MiB
+   replacing dnf5-plugins                      x86_64 0:5.4.8.0-2.fc44  e33125d85c654555a7face5fa3ab1e20   1.9 MiB
+ fedora-release-common                         noarch 0:44-19           updates                           20.7 KiB
+   replacing fedora-release-common             noarch 0:44-18           e33125d85c654555a7face5fa3ab1e20  20.6 KiB
+ fedora-release-container                      noarch 0:44-19           updates                            0.0   B
+   replacing fedora-release-container          noarch 0:44-18           e33125d85c654555a7face5fa3ab1e20   0.0   B
+ fedora-release-identity-container             noarch 0:44-19           updates                            1.4 KiB
+   replacing fedora-release-identity-container noarch 0:44-18           e33125d85c654555a7face5fa3ab1e20   1.4 KiB
+ gnutls                                        x86_64 0:3.8.14-1.fc44   updates                            3.9 MiB
+   replacing gnutls                            x86_64 0:3.8.13-1.fc44   e33125d85c654555a7face5fa3ab1e20   3.8 MiB
+ krb5-libs                                     x86_64 0:1.22.3-1.fc44   updates                            2.4 MiB
+   replacing krb5-libs                         x86_64 0:1.22.2-4.fc44   e33125d85c654555a7face5fa3ab1e20   2.4 MiB
+ libcurl                                       x86_64 0:8.18.0-17.fc44  updates                            1.0 MiB
+   replacing libcurl                           x86_64 0:8.18.0-14.fc44  e33125d85c654555a7face5fa3ab1e20   1.0 MiB
+ libdnf5                                       x86_64 0:5.4.9.0-1.fc44  updates                            5.1 MiB
+   replacing libdnf5                           x86_64 0:5.4.8.0-2.fc44  e33125d85c654555a7face5fa3ab1e20   5.0 MiB
+ libdnf5-cli                                   x86_64 0:5.4.9.0-1.fc44  updates                            1.2 MiB
+   replacing libdnf5-cli                       x86_64 0:5.4.8.0-2.fc44  e33125d85c654555a7face5fa3ab1e20   1.1 MiB
+ librepo                                       x86_64 0:1.22.1-1.fc44   updates                          257.3 KiB
+   replacing librepo                           x86_64 0:1.22.0-1.fc44   e33125d85c654555a7face5fa3ab1e20 257.0 KiB
+ p11-kit                                       x86_64 0:0.26.6-1.fc44   updates                            2.7 MiB
+   replacing p11-kit                           x86_64 0:0.26.5-1.fc44   e33125d85c654555a7face5fa3ab1e20   2.6 MiB
+ p11-kit-trust                                 x86_64 0:0.26.6-1.fc44   updates                          478.3 KiB
+   replacing p11-kit-trust                     x86_64 0:0.26.5-1.fc44   e33125d85c654555a7face5fa3ab1e20 478.3 KiB
+ rpm-sequoia                                   x86_64 0:1.10.3-2.fc44   updates                            2.5 MiB
+   replacing rpm-sequoia                       x86_64 0:1.10.3-1.fc44   e33125d85c654555a7face5fa3ab1e20   2.4 MiB
+ tpm2-tss                                      x86_64 0:4.1.7-1.fc44    updates                            1.6 MiB
+   replacing tpm2-tss                          x86_64 0:4.1.6-1.fc44    e33125d85c654555a7face5fa3ab1e20   1.6 MiB
+ tzdata                                        noarch 0:2026f-1.fc44    updates                            1.3 MiB
+   replacing tzdata                            noarch 0:2026a-1.fc44    fedora                             1.2 MiB
+ vim-data                                      noarch 2:9.2.1302-3.fc44 updates                           10.2 KiB
+   replacing vim-data                          noarch 2:9.2.1302-2.fc44 e33125d85c654555a7face5fa3ab1e20  10.2 KiB
+ vim-minimal                                   x86_64 2:9.2.1302-3.fc44 updates                            1.8 MiB
+   replacing vim-minimal                       x86_64 2:9.2.1302-2.fc44 e33125d85c654555a7face5fa3ab1e20   1.8 MiB
+Installing weak dependencies:
+ libdnf5-plugin-expired-pgp-keys               x86_64 0:5.4.9.0-1.fc44  updates                          110.0 KiB
+
+Transaction Summary:
+ Installing:         1 package
+ Upgrading:         19 packages
+ Replacing:         19 packages
+

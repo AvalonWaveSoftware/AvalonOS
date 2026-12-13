@@ -2,11 +2,15 @@
 //! are checked before the shared repository policy gate is run.
 use crate::autoupdate::core::{self, CoreError, Runner};
 use nix::fcntl::{readlinkat, renameat};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::{ExitStatus, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LINK: &str = "50-avalonos-autoupdate.conf";
@@ -14,6 +18,9 @@ const SECURITY: &str = "/usr/share/avalonos/autoupdate/security.conf";
 const ALL: &str = "/usr/share/avalonos/autoupdate/all.conf";
 const DEPRECATED_AUTOMATIC: &str = "/etc/dnf/dnf5-plugins/automatic.conf";
 const LIMIT: u64 = 65536;
+const CHILD_TAIL_BYTES: usize = 2048;
+const CHILD_MAX_LINES: usize = 64;
+const CHILD_REDACT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const SHORT: Duration = Duration::from_secs(120);
 const LONG: Duration = Duration::from_secs(7200);
 const SECURITY_TEXT: &str = include_str!("../data/autoupdate/security.conf");
@@ -135,41 +142,784 @@ fn status(dir: &File, uid: u32, value: &serde_json::Value) -> Result<(), CoreErr
     }
     Err(CoreError::Invalid("status temp exhaustion"))
 }
-fn run(root: &Path, runner: &dyn Runner, dir: &File, stock: bool) -> bool {
-    let mut mode = "off"; let mut result = "refused"; let mut reboot_pending = false;
-    if let Ok(selected) = config(root) {
-        mode = selected;
-        if core::scan_gate(runner).is_ok() {
-            result = "failed";
-            let update = runner.run(core::DNF5, &["automatic".into(), "--downloadupdates".into(), "--installupdates".into()], None, LONG);
-            if matches!(update, Ok(ref out) if out.status.success()) {
-                let verify = runner.run(core::BOOT_BASELINE, &["verify".into()], None, SHORT);
-                if matches!(verify, Ok(ref out) if out.status.success()) {
-                    match runner.run(core::DNF5, &["needs-restarting".into(), "-r".into()], None, SHORT) {
-                        Ok(out) if out.status.code() == Some(0) => result = "ok",
-                        Ok(out) if out.status.code() == Some(1) => { reboot_pending = true; result = "ok"; },
-                        _ => (),
+fn static_reason(msg: &'static str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    for b in msg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('-');
+        } else {
+            out.push('?');
+        }
+    }
+    if out.is_empty() { "invalid".into() } else { out }
+}
+
+fn io_error_reason(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::NotFound => "not-found",
+        io::ErrorKind::PermissionDenied => "permission-denied",
+        io::ErrorKind::AlreadyExists => "already-exists",
+        io::ErrorKind::InvalidInput => "invalid-input",
+        io::ErrorKind::InvalidData => "invalid-data",
+        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::WriteZero => "write-zero",
+        io::ErrorKind::BrokenPipe => "broken-pipe",
+        io::ErrorKind::Interrupted => "interrupted",
+        io::ErrorKind::WouldBlock => "would-block",
+        _ => match e.raw_os_error() {
+            Some(libc::EISDIR) => "is-a-directory",
+            Some(libc::ENOTDIR) => "not-a-directory",
+            Some(libc::EROFS) => "read-only-filesystem",
+            Some(libc::ENOSPC) => "no-space",
+            Some(libc::ELOOP) => "symlink-loop",
+            _ => "io-error",
+        },
+    }
+}
+
+fn core_error_reason(err: &CoreError) -> String {
+    match err {
+        CoreError::Invalid(msg) => static_reason(msg),
+        CoreError::Io(e) => io_error_reason(e).into(),
+        CoreError::Unauthorized => "unauthorized".into(),
+        CoreError::Timeout => "timeout".into(),
+        CoreError::OutputLimit => "output-limit".into(),
+        CoreError::ScanFailed(_) => "scan-failed".into(),
+        CoreError::ScanError => "scan-error".into(),
+        CoreError::HistoryFailed => "history-failed".into(),
+        CoreError::Json(_) => "json-error".into(),
+    }
+}
+
+fn child_error_rc(err: &CoreError) -> &'static str {
+    match err {
+        CoreError::Timeout => "timeout",
+        CoreError::OutputLimit => "output-limit",
+        _ => "spawn",
+    }
+}
+
+fn non_child_error_rc(err: &CoreError) -> &'static str {
+    match err {
+        CoreError::Timeout => "timeout",
+        CoreError::OutputLimit => "output-limit",
+        _ => "none",
+    }
+}
+
+fn status_reason_rc(step: &'static str, status: ExitStatus) -> (&'static str, String) {
+    if let Some(sig) = status.signal() {
+        ("signal", format!("signal-{sig}"))
+    } else if let Some(code) = status.code() {
+        let reason = if step == "scan" {
+            if code == 2 { "scan-failed" } else { "scan-error" }
+        } else {
+            "nonzero-exit"
+        };
+        (reason, code.to_string())
+    } else {
+        ("unknown-status", "unknown".into())
+    }
+}
+
+fn tail_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn sanitize_line(line: &str) -> String {
+    line.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c as u32,
+                    0x061c | 0x200e..=0x200f | 0x2028..=0x202e | 0x2066..=0x206f
+                )
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn is_url_authority_terminator(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'<' | b'>'
+    )
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(rel) = input[i..].find("//") {
+            let Some(auth_start) = i.checked_add(rel).and_then(|v| v.checked_add(2)) else {
+                out.push_str(&input[i..]);
+                break;
+            };
+            out.push_str(&input[i..auth_start]);
+            let mut auth_end = auth_start;
+            while auth_end < bytes.len() && !is_url_authority_terminator(bytes[auth_end]) {
+                auth_end += 1;
+            }
+            let auth = &input[auth_start..auth_end];
+            if let Some(at) = auth.rfind('@') {
+                out.push_str("[REDACTED]@");
+                out.push_str(&auth[at + 1..]);
+            } else {
+                out.push_str(auth);
+            }
+            i = auth_end;
+        } else {
+            out.push_str(&input[i..]);
+            break;
+        }
+    }
+    out
+}
+
+fn redact_bare_credentials(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_url_authority_terminator(bytes[i]) {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !is_url_authority_terminator(bytes[i]) {
+            i += 1;
+        }
+        let tok = &input[start..i];
+        if let Some(at) = tok.rfind('@') {
+            let userinfo = &tok[..at];
+            let host = &tok[at + 1..];
+            if userinfo != "[REDACTED]"
+                && userinfo.find(':').is_some_and(|c| c > 0 && c + 1 < userinfo.len())
+            {
+                out.push_str("[REDACTED]@");
+                out.push_str(host);
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn is_header_secret_key(lower: &[u8]) -> bool {
+    matches!(
+        lower,
+        b"authorization"
+            | b"proxy-authorization"
+            | b"proxy_authorization"
+            | b"x-api-key"
+            | b"x-auth-token"
+            | b"cookie"
+            | b"set-cookie"
+    )
+}
+
+fn has_secret_suffix(lower: &[u8]) -> bool {
+    lower.ends_with(b"_password")
+        || lower.ends_with(b"-password")
+        || lower.ends_with(b"_passwd")
+        || lower.ends_with(b"-passwd")
+        || lower.ends_with(b"_passphrase")
+        || lower.ends_with(b"-passphrase")
+        || lower.ends_with(b"_secret")
+        || lower.ends_with(b"-secret")
+        || lower.ends_with(b"_token")
+        || lower.ends_with(b"-token")
+        || lower.ends_with(b"_apikey")
+        || lower.ends_with(b"-apikey")
+        || lower.ends_with(b"_api_key")
+        || lower.ends_with(b"-api-key")
+        || lower.ends_with(b"_private_key")
+        || lower.ends_with(b"-private-key")
+        || lower.ends_with(b"_credential")
+        || lower.ends_with(b"-credential")
+        || lower.ends_with(b"_credentials")
+        || lower.ends_with(b"-credentials")
+}
+
+fn classify_secret_key(ident: &[u8]) -> Option<bool> {
+    if ident.is_empty() {
+        return None;
+    }
+    let tail_start = ident.len().saturating_sub(64);
+    let tail = &ident[tail_start..];
+    let mut lower = [0u8; 64];
+    for (dst, &src) in lower.iter_mut().zip(tail.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let s = &lower[..tail.len()];
+    if ident.len() <= 64 {
+        if is_header_secret_key(s) {
+            return Some(true);
+        }
+        let exact_kv = matches!(
+            s,
+            b"password"
+                | b"passwd"
+                | b"passphrase"
+                | b"secret"
+                | b"token"
+                | b"apikey"
+                | b"api_key"
+                | b"api-key"
+                | b"private_key"
+                | b"private-key"
+                | b"credential"
+                | b"credentials"
+        );
+        if exact_kv {
+            return Some(false);
+        }
+    }
+    if has_secret_suffix(s) { Some(false) } else { None }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn skip_secret_value(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() {
+        return None;
+    }
+    let first = bytes[start];
+    if matches!(first, b',' | b';' | b'}' | b']' | b')' | b'&' | b' ' | b'\t' | b'\r') {
+        return None;
+    }
+    if first == b'"' || first == b'\'' {
+        let mut j = start + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1] < 0x80 {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == first {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(bytes.len());
+    }
+    let mut j = start;
+    while j < bytes.len()
+        && !matches!(
+            bytes[j],
+            b' ' | b'\t' | b'\r' | b',' | b';' | b'}' | b']' | b')' | b'&' | b'"' | b'\''
+        )
+    {
+        j += 1;
+    }
+    if j > start { Some(j) } else { None }
+}
+
+fn redact_headers_and_kv(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &bytes[start..i];
+            if ident.eq_ignore_ascii_case(b"bearer") && i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                let mut val_start = i;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
+                if let Some(val_end) = skip_secret_value(bytes, val_start) {
+                    out.push_str(&input[start..val_start]);
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
+            }
+            if let Some(is_header) = classify_secret_key(ident) {
+                let mut j = i;
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    j += 1;
+                }
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                    let sep = bytes[j];
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
                     }
+                    if is_header && sep == b':' {
+                        out.push_str(&input[start..j]);
+                        if j < bytes.len() {
+                            out.push_str("[REDACTED]");
+                        }
+                        break;
+                    }
+                    if let Some(val_end) = skip_secret_value(bytes, j) {
+                        out.push_str(&input[start..j]);
+                        out.push_str("[REDACTED]");
+                        i = val_end;
+                        continue;
+                    }
+                } else if ident.starts_with(b"--")
+                    && j > i
+                    && matches!(bytes[j - 1], b' ' | b'\t')
+                    && j < bytes.len()
+                    && bytes[j] != b'-'
+                {
+                    if let Some(val_end) = skip_secret_value(bytes, j) {
+                        out.push_str(&input[start..j]);
+                        out.push_str("[REDACTED]");
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&input[start..i]);
+        } else {
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+enum PemMarker {
+    None,
+    Begin,
+    End,
+    BeginAndEnd,
+    Ambiguous,
+}
+
+fn classify_pem_marker(line: &str) -> PemMarker {
+    if !contains_ascii_ci(line, b"----") {
+        return PemMarker::None;
+    }
+    let has_private_key = contains_ascii_ci(line, b"private key")
+        || contains_ascii_ci(line, b"secret key");
+    let has_private = has_private_key || contains_ascii_ci(line, b"private");
+    let has_begin = contains_ascii_ci(line, b"----begin");
+    let has_end = contains_ascii_ci(line, b"----end");
+    if has_begin && has_end && has_private {
+        PemMarker::BeginAndEnd
+    } else if has_begin && has_private {
+        PemMarker::Begin
+    } else if has_end && has_private {
+        PemMarker::End
+    } else if has_private_key {
+        PemMarker::Ambiguous
+    } else {
+        PemMarker::None
+    }
+}
+
+fn push_bounded_line(ring: &mut VecDeque<(String, bool)>, line: String, truncated: bool) {
+    if ring.len() >= CHILD_MAX_LINES {
+        let _ = ring.pop_front();
+    }
+    ring.push_back((line, truncated));
+}
+
+fn push_redacted_marker(ring: &mut VecDeque<(String, bool)>) {
+    if ring.back().map(|(s, _)| s.as_str()) != Some("[REDACTED]") {
+        push_bounded_line(ring, "[REDACTED]".into(), false);
+    }
+}
+
+fn redact_single_line(line: &str) -> String {
+    let step1 = redact_url_userinfo(line);
+    let step2 = redact_bare_credentials(&step1);
+    let step3 = redact_headers_and_kv(&step2);
+    sanitize_line(&step3)
+}
+
+fn prepare_child_lines(raw: &[u8]) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    // Fail closed if a stream exceeds the bounded capture cap: we cannot safely
+    // determine PEM or credential state from an arbitrary cut, so drop it.
+    if raw.len() > CHILD_REDACT_MAX_BYTES {
+        return Vec::new();
+    }
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let mut ring: VecDeque<(String, bool)> = VecDeque::with_capacity(CHILD_MAX_LINES);
+    let mut in_private_key = false;
+
+    for raw_line in trimmed.split(|&b| b == b'\n') {
+        let decoded = String::from_utf8_lossy(raw_line);
+        match classify_pem_marker(&decoded) {
+            PemMarker::BeginAndEnd => {
+                in_private_key = false;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::Begin => {
+                in_private_key = true;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::End => {
+                if !in_private_key {
+                    ring.clear();
+                }
+                in_private_key = false;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::Ambiguous => {
+                ring.clear();
+                in_private_key = true;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::None => {
+                if in_private_key {
+                    push_redacted_marker(&mut ring);
+                } else {
+                    let redacted = redact_single_line(&decoded);
+                    let truncated = redacted.len() > CHILD_TAIL_BYTES;
+                    let bounded = if truncated {
+                        tail_str(&redacted, CHILD_TAIL_BYTES).to_owned()
+                    } else {
+                        redacted
+                    };
+                    push_bounded_line(&mut ring, bounded, truncated);
                 }
             }
         }
     }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    while let Some((line, truncated)) = ring.pop_back() {
+        if truncated {
+            if kept.is_empty() {
+                kept.push(line);
+            }
+            break;
+        }
+        let needed = if kept.is_empty() {
+            line.len()
+        } else {
+            match used_bytes.checked_add(1).and_then(|v| v.checked_add(line.len())) {
+                Some(v) => v,
+                None => break,
+            }
+        };
+        if needed > CHILD_TAIL_BYTES {
+            break;
+        }
+        used_bytes = needed;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept
+}
+
+fn log_both(line: &str, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let _ = writeln!(stdout, "{line}");
+    let _ = writeln!(stderr, "{line}");
+}
+
+fn log_fail_line(step: &'static str, reason: &str, rc: &str, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let line = format!("AVALONOS_AUTOUPDATE_FAIL step={step} reason={reason} rc={rc}");
+    log_both(&line, stdout, stderr);
+}
+
+fn log_prepared_child_streams(
+    step: &'static str,
+    out_lines: &[String],
+    err_lines: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) {
+    let max_each = CHILD_MAX_LINES / 2;
+    let err_limit = if out_lines.len() < max_each {
+        CHILD_MAX_LINES.saturating_sub(out_lines.len())
+    } else {
+        max_each
+    };
+    let err_keep = err_lines.len().min(err_limit);
+    let out_limit = CHILD_MAX_LINES.saturating_sub(err_keep);
+    let out_keep = out_lines.len().min(out_limit);
+    let out_start = out_lines.len().saturating_sub(out_keep);
+    let err_start = err_lines.len().saturating_sub(err_keep);
+    for line in &out_lines[out_start..] {
+        let msg = format!("AVALONOS_AUTOUPDATE_CHILD step={step} stream=stdout: {line}");
+        log_both(&msg, stdout, stderr);
+    }
+    for line in &err_lines[err_start..] {
+        let msg = format!("AVALONOS_AUTOUPDATE_CHILD step={step} stream=stderr: {line}");
+        log_both(&msg, stdout, stderr);
+    }
+}
+
+fn log_child_streams(step: &'static str, out_bytes: &[u8], err_bytes: &[u8], stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let out_lines = prepare_child_lines(out_bytes);
+    let err_lines = prepare_child_lines(err_bytes);
+    log_prepared_child_streams(step, &out_lines, &err_lines, stdout, stderr);
+}
+
+fn log_child_status_failure(step: &'static str, status: ExitStatus, out_bytes: &[u8], err_bytes: &[u8], stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let (reason, rc) = status_reason_rc(step, status);
+    log_fail_line(step, reason, &rc, stdout, stderr);
+    log_child_streams(step, out_bytes, err_bytes, stdout, stderr);
+}
+
+fn log_captured_child_failure(step: &'static str, captured: &CapturedChild, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let (reason, rc) = status_reason_rc(step, captured.status);
+    log_fail_line(step, reason, &rc, stdout, stderr);
+    log_prepared_child_streams(step, &captured.stdout_lines, &captured.stderr_lines, stdout, stderr);
+}
+
+fn log_child_error_failure(step: &'static str, err: &CoreError, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let reason = core_error_reason(err);
+    let rc = child_error_rc(err);
+    log_fail_line(step, &reason, rc, stdout, stderr);
+}
+
+fn log_non_child_failure(step: &'static str, err: &CoreError, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let reason = core_error_reason(err);
+    let rc = non_child_error_rc(err);
+    log_fail_line(step, &reason, rc, stdout, stderr);
+}
+
+struct CapturedChild {
+    status: ExitStatus,
+    stdout_lines: Vec<String>,
+    stderr_lines: Vec<String>,
+}
+
+struct ScanCapture<'a> {
+    inner: &'a dyn Runner,
+    failed: RefCell<Option<CapturedChild>>,
+}
+
+impl Runner for ScanCapture<'_> {
+    fn run(&self, prog: &'static str, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+        let out = self.inner.run(prog, args, stdin, timeout)?;
+        if out.status.signal().is_some() || !matches!(out.status.code(), Some(0 | 1)) {
+            *self.failed.borrow_mut() = Some(CapturedChild {
+                status: out.status,
+                stdout_lines: prepare_child_lines(&out.stdout),
+                stderr_lines: prepare_child_lines(&out.stderr),
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn build_record(
+    mode: &'static str,
+    result: &'static str,
+    reboot_pending: bool,
+    stock: bool,
+    failed_step: Option<&'static str>,
+) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "verb": "autoupdate",
+        "mode": mode,
+        "result": result,
+        "reboot_pending": reboot_pending,
+    });
+    if stock && mode == "off" {
+        entry["reason"] = "stock-unit".into();
+    }
+    if let Some(step) = failed_step.filter(|_| result == "failed") {
+        entry["failed_step"] = step.into();
+    }
+    entry
+}
+
+fn write_status_record(
+    root: &Path,
+    dir: &File,
+    entry: &serde_json::Value,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> bool {
+    let Some(time) = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|v| v.as_secs()) else {
+        log_fail_line("status", "clock-error", "none", stdout, stderr);
+        return false;
+    };
+    let mut s = entry.clone();
+    s["time"] = time.into();
+    match status(dir, owner(root), &s) {
+        Ok(()) => true,
+        Err(err) => {
+            log_non_child_failure("status", &err, stdout, stderr);
+            false
+        }
+    }
+}
+
+fn run_with_logs(
+    root: &Path,
+    runner: &dyn Runner,
+    dir: &File,
+    stock: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> bool {
+    let mut mode = "off";
+    let mut result = "refused";
+    let mut reboot_pending = false;
+    let mut failed_step: Option<&'static str> = None;
+
+    match config(root) {
+        Ok(selected) => {
+            mode = selected;
+            let scan_capture = ScanCapture { inner: runner, failed: RefCell::new(None) };
+            match core::scan_gate(&scan_capture) {
+                Ok(_) => {
+                    result = "failed";
+                    match runner.run(
+                        core::DNF5,
+                        &["automatic".into(), "--downloadupdates".into(), "--installupdates".into()],
+                        None,
+                        LONG,
+                    ) {
+                        Ok(out) if out.status.success() => {
+                            match runner.run(core::BOOT_BASELINE, &["verify".into()], None, SHORT) {
+                                Ok(out) if out.status.success() => {
+                                    match runner.run(core::DNF5, &["needs-restarting".into(), "-r".into()], None, SHORT) {
+                                        Ok(out) if out.status.code() == Some(0) => {
+                                            result = "ok";
+                                        }
+                                        Ok(out) if out.status.code() == Some(1) => {
+                                            reboot_pending = true;
+                                            result = "ok";
+                                        }
+                                        Ok(out) => {
+                                            failed_step = Some("needs-restarting");
+                                            log_child_status_failure("needs-restarting", out.status, &out.stdout, &out.stderr, stdout, stderr);
+                                        }
+                                        Err(err) => {
+                                            failed_step = Some("needs-restarting");
+                                            log_child_error_failure("needs-restarting", &err, stdout, stderr);
+                                        }
+                                    }
+                                }
+                                Ok(out) => {
+                                    failed_step = Some("verify");
+                                    log_child_status_failure("verify", out.status, &out.stdout, &out.stderr, stdout, stderr);
+                                }
+                                Err(err) => {
+                                    failed_step = Some("verify");
+                                    log_child_error_failure("verify", &err, stdout, stderr);
+                                }
+                            }
+                        }
+                        Ok(out) => {
+                            failed_step = Some("update");
+                            log_child_status_failure("update", out.status, &out.stdout, &out.stderr, stdout, stderr);
+                        }
+                        Err(err) => {
+                            failed_step = Some("update");
+                            log_child_error_failure("update", &err, stdout, stderr);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(captured) = scan_capture.failed.borrow().as_ref() {
+                        log_captured_child_failure("scan", captured, stdout, stderr);
+                    } else {
+                        log_child_error_failure("scan", &err, stdout, stderr);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            log_non_child_failure("config", &err, stdout, stderr);
+        }
+    }
+
     // The automatic emitter does not guarantee a parseable transaction table.
-    let mut entry = serde_json::json!({"verb":"autoupdate", "mode":mode, "result":result, "reboot_pending":reboot_pending});
-    if stock && mode == "off" { entry["reason"] = "stock-unit".into(); }
-    let logged = core::history_append(root, &entry).is_ok();
-    if !logged { result = "failed"; }
-    let time = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|v| v.as_secs());
-    let saved = match time { Some(time) => { let mut s = entry.clone(); s["result"] = result.into(); s["time"] = time.into(); status(dir, owner(root), &s).is_ok() }, None => false };
-    if !saved { result = "failed"; }
-    let reason = if stock && mode == "off" && result == "refused" { " reason=stock-unit" } else { "" };
-    let journal = writeln!(io::stdout().lock(), "AVALONOS_AUTOUPDATE result={result}{reason} mode={mode} reboot_pending={reboot_pending}").is_ok();
+    // Persist runtime status before durable history so a status-write failure
+    // is never recorded as success in history.
+    let status_entry = build_record(mode, result, reboot_pending, stock, failed_step);
+    let mut saved = write_status_record(root, dir, &status_entry, stdout, stderr);
+    if !saved {
+        result = "failed";
+        if failed_step.is_none() {
+            failed_step = Some("status");
+        }
+    }
+    let prev_result = result;
+    let prev_failed_step = failed_step;
+    let history_entry = build_record(mode, result, reboot_pending, stock, failed_step);
+    let logged = match core::history_append(root, &history_entry) {
+        Ok(()) => true,
+        Err(err) => {
+            result = "failed";
+            if failed_step.is_none() {
+                failed_step = Some("history");
+            }
+            log_non_child_failure("history", &err, stdout, stderr);
+            false
+        }
+    };
+    if saved && (result != prev_result || failed_step != prev_failed_step) {
+        let updated_status = build_record(mode, result, reboot_pending, stock, failed_step);
+        saved = write_status_record(root, dir, &updated_status, stdout, stderr);
+    }
+    let reason_field = if stock && mode == "off" && result == "refused" {
+        Some("stock-unit")
+    } else if result == "failed" {
+        failed_step
+    } else {
+        None
+    };
+    let journal = match reason_field {
+        Some(r) => writeln!(stdout, "AVALONOS_AUTOUPDATE result={result} reason={r} mode={mode} reboot_pending={reboot_pending}").is_ok(),
+        None => writeln!(stdout, "AVALONOS_AUTOUPDATE result={result} mode={mode} reboot_pending={reboot_pending}").is_ok(),
+    };
     result == "ok" && logged && saved && journal
 }
-fn early_refusal() -> i32 {
-    let _ = writeln!(io::stdout().lock(), "AVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false");
+
+fn run(root: &Path, runner: &dyn Runner, dir: &File, stock: bool) -> bool {
+    run_with_logs(root, runner, dir, stock, &mut io::stdout().lock(), &mut io::stderr().lock())
+}
+
+fn early_refusal_with(reason: &str, rc: &str, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    log_fail_line("config", reason, rc, stdout, stderr);
+    let _ = writeln!(stdout, "AVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false");
     1
 }
+
+fn early_refusal(reason: &str, rc: &str) -> i32 {
+    early_refusal_with(reason, rc, &mut io::stdout().lock(), &mut io::stderr().lock())
+}
+
 fn parse_args(args: &[std::ffi::OsString]) -> Option<(bool, bool)> {
     match args {
         [_] => Some((false, false)),
@@ -178,23 +928,36 @@ fn parse_args(args: &[std::ffi::OsString]) -> Option<(bool, bool)> {
         _ => None,
     }
 }
+
 pub fn entry() -> i32 {
     let args: Vec<_> = std::env::args_os().collect();
-    let (manual, stock) = match parse_args(&args) { Some(args) => args, None => return early_refusal() };
-    if nix::unistd::geteuid().as_raw() != 0 || (!manual && std::env::var_os("INVOCATION_ID").is_none_or(|v| v.is_empty())) { return early_refusal(); }
+    let (manual, stock) = match parse_args(&args) {
+        Some(args) => args,
+        None => return early_refusal("invalid-args", "none"),
+    };
+    if nix::unistd::geteuid().as_raw() != 0 {
+        return early_refusal("not-root", "none");
+    }
+    if !manual && std::env::var_os("INVOCATION_ID").is_none_or(|v| v.is_empty()) {
+        return early_refusal("missing-invocation-id", "none");
+    }
     let root = Path::new("/");
-    let d = match runtime(root) { Ok(d) => d, Err(_) => return early_refusal() };
-    let _guard = match core::HelperLock::acquire(root) { Ok(g) => g, Err(_) => return early_refusal() };
+    let d = match runtime(root) {
+        Ok(d) => d,
+        Err(err) => return early_refusal(&core_error_reason(&err), non_child_error_rc(&err)),
+    };
+    let _guard = match core::HelperLock::acquire(root) {
+        Ok(g) => g,
+        Err(CoreError::Timeout) => return early_refusal("lock-timeout", "timeout"),
+        Err(err) => return early_refusal(&core_error_reason(&err), non_child_error_rc(&err)),
+    };
     if run(root, &core::SystemRunner, &d, stock) { 0 } else { 1 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::os::unix::fs::symlink;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{ExitStatus, Output};
     struct Fake { calls: RefCell<Vec<String>>, scan: i32, update: i32, verify: i32, reboot: i32 }
     impl Runner for Fake {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
@@ -351,5 +1114,526 @@ mod tests {
         fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
         symlink(&real_dir, &plugins).unwrap();
         assert!(config(t.path()).is_err());
+    }
+
+    enum StepOutcome {
+        Exit { status: i32, stdout: Vec<u8>, stderr: Vec<u8> },
+        Timeout,
+        OutputLimit,
+        SpawnNotFound,
+    }
+    impl StepOutcome {
+        fn ok() -> Self { Self::Exit { status: 0, stdout: vec![], stderr: vec![] } }
+        fn code(rc: i32, stdout: &[u8], stderr: &[u8]) -> Self {
+            Self::Exit { status: rc << 8, stdout: stdout.to_vec(), stderr: stderr.to_vec() }
+        }
+        fn signal(sig: i32, stdout: &[u8], stderr: &[u8]) -> Self {
+            Self::Exit { status: sig, stdout: stdout.to_vec(), stderr: stderr.to_vec() }
+        }
+        fn to_result(&self) -> Result<Output, CoreError> {
+            match self {
+                Self::Exit { status, stdout, stderr } => Ok(Output {
+                    status: ExitStatus::from_raw(*status),
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                }),
+                Self::Timeout => Err(CoreError::Timeout),
+                Self::OutputLimit => Err(CoreError::OutputLimit),
+                Self::SpawnNotFound => Err(CoreError::Io(io::Error::new(io::ErrorKind::NotFound, "missing"))),
+            }
+        }
+    }
+    struct Scripted {
+        calls: RefCell<Vec<String>>,
+        scan: StepOutcome,
+        update: StepOutcome,
+        verify: StepOutcome,
+        reboot: StepOutcome,
+    }
+    impl Scripted {
+        fn ok() -> Self {
+            Self {
+                calls: RefCell::new(vec![]),
+                scan: StepOutcome::ok(),
+                update: StepOutcome::ok(),
+                verify: StepOutcome::ok(),
+                reboot: StepOutcome::ok(),
+            }
+        }
+    }
+    impl Runner for Scripted {
+        fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+            self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+            if program == core::SCAN {
+                self.scan.to_result()
+            } else if program == core::BOOT_BASELINE {
+                self.verify.to_result()
+            } else if args.first().map(String::as_str) == Some("automatic") {
+                assert_eq!(timeout, LONG);
+                self.update.to_result()
+            } else {
+                self.reboot.to_result()
+            }
+        }
+    }
+    fn run_captured(t: &tempfile::TempDir, runner: &dyn Runner, stock: bool) -> (bool, String, String) {
+        let d = runtime(t.path()).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ok = run_with_logs(t.path(), runner, &d, stock, &mut out, &mut err);
+        (ok, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+    fn read_status(t: &tempfile::TempDir) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(t.path().join("run/avalonos-autoupdate/status.json")).unwrap()).unwrap()
+    }
+    fn read_history_last(t: &tempfile::TempDir) -> serde_json::Value {
+        let h = fs::read_to_string(t.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        serde_json::from_str(h.lines().last().unwrap()).unwrap()
+    }
+
+    #[test] fn success_output_is_unchanged() {
+        for reboot_rc in [0, 1] {
+            let t = setup();
+            let mut r = Scripted::ok();
+            r.scan = StepOutcome::code(1, b"warn: noisy scan\n", b"scan stderr\n");
+            r.update = StepOutcome::code(0, b"upgraded kernel\n", b"");
+            r.verify = StepOutcome::code(0, b"baseline ok\n", b"");
+            r.reboot = StepOutcome::code(reboot_rc, b"needs restart\n", b"");
+            let (ok, out, err) = run_captured(&t, &r, false);
+            assert!(ok);
+            let expected = format!("AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending={}\n", reboot_rc == 1);
+            assert_eq!(out, expected);
+            assert!(err.is_empty());
+            let s = read_status(&t);
+            assert_eq!(s["result"], "ok");
+            assert!(s.get("failed_step").is_none());
+            let h = read_history_last(&t);
+            assert_eq!(h["result"], "ok");
+            assert!(h.get("failed_step").is_none());
+        }
+    }
+
+    #[test] fn config_refusal_logs_static_reason() {
+        let t = setup();
+        let link = t.path().join("etc/dnf/automatic.conf.d").join(LINK);
+        fs::remove_file(&link).unwrap();
+        symlink("/tmp/bad", &link).unwrap();
+        let r = Scripted::ok();
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        assert!(r.calls.borrow().is_empty());
+        let expected_fail = "AVALONOS_AUTOUPDATE_FAIL step=config reason=invalid-mode rc=none";
+        assert_eq!(err, format!("{expected_fail}\n"));
+        assert_eq!(out, format!("{expected_fail}\nAVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false\n"));
+        let s = read_status(&t);
+        assert_eq!(s["result"], "refused");
+        assert!(s.get("failed_step").is_none());
+        let h = read_history_last(&t);
+        assert_eq!(h["result"], "refused");
+        assert!(h.get("failed_step").is_none());
+
+        fs::remove_file(&link).unwrap();
+        symlink(SECURITY, &link).unwrap();
+        fs::write(t.path().join("etc/dnf/automatic.conf"), "[commands]\nreboot=when-needed\n").unwrap();
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        assert_eq!(err, "AVALONOS_AUTOUPDATE_FAIL step=config reason=conflicting-config rc=none\n");
+        assert!(out.contains("AVALONOS_AUTOUPDATE_FAIL step=config reason=conflicting-config rc=none\n"));
+        assert!(out.ends_with("AVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false\n"));
+
+        fs::remove_file(t.path().join("etc/dnf/automatic.conf")).unwrap();
+        fs::remove_file(&link).unwrap();
+        let (ok, out, err) = run_captured(&t, &r, true);
+        assert!(!ok);
+        assert_eq!(err, "AVALONOS_AUTOUPDATE_FAIL step=config reason=not-found rc=none\n");
+        assert_eq!(out, "AVALONOS_AUTOUPDATE_FAIL step=config reason=not-found rc=none\nAVALONOS_AUTOUPDATE result=refused reason=stock-unit mode=off reboot_pending=false\n");
+        let s = read_status(&t);
+        assert_eq!(s["reason"], "stock-unit");
+        assert!(s.get("failed_step").is_none());
+
+        let mut eout = Vec::new();
+        let mut eerr = Vec::new();
+        assert_eq!(early_refusal_with("lock-timeout", "timeout", &mut eout, &mut eerr), 1);
+        assert_eq!(String::from_utf8(eerr).unwrap(), "AVALONOS_AUTOUPDATE_FAIL step=config reason=lock-timeout rc=timeout\n");
+        assert_eq!(
+            String::from_utf8(eout).unwrap(),
+            "AVALONOS_AUTOUPDATE_FAIL step=config reason=lock-timeout rc=timeout\nAVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false\n"
+        );
+    }
+
+    #[test] fn scan_failure_logs_step_rc_and_child_output() {
+        let t = setup();
+        let mut r = Scripted::ok();
+        r.scan = StepOutcome::code(2, b"FAIL: repo gpgcheck=0\n", b"scan aborted\n");
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        assert_eq!(r.calls.borrow().len(), 1);
+        let expected_diag = concat!(
+            "AVALONOS_AUTOUPDATE_FAIL step=scan reason=scan-failed rc=2\n",
+            "AVALONOS_AUTOUPDATE_CHILD step=scan stream=stdout: FAIL: repo gpgcheck=0\n",
+            "AVALONOS_AUTOUPDATE_CHILD step=scan stream=stderr: scan aborted\n",
+        );
+        assert_eq!(err, expected_diag);
+        assert_eq!(out, format!("{expected_diag}AVALONOS_AUTOUPDATE result=refused mode=security reboot_pending=false\n"));
+        assert_eq!(read_status(&t)["result"], "refused");
+        assert!(read_status(&t).get("failed_step").is_none());
+        assert!(read_history_last(&t).get("failed_step").is_none());
+
+        let mut r_sig = Scripted::ok();
+        r_sig.scan = StepOutcome::signal(9, b"", b"killed\n");
+        let (ok, out, err) = run_captured(&t, &r_sig, false);
+        assert!(!ok);
+        assert_eq!(
+            err,
+            "AVALONOS_AUTOUPDATE_FAIL step=scan reason=signal rc=signal-9\nAVALONOS_AUTOUPDATE_CHILD step=scan stream=stderr: killed\n"
+        );
+        assert!(out.ends_with("AVALONOS_AUTOUPDATE result=refused mode=security reboot_pending=false\n"));
+
+        let mut r_to = Scripted::ok();
+        r_to.scan = StepOutcome::Timeout;
+        let (ok, _out, err) = run_captured(&t, &r_to, false);
+        assert!(!ok);
+        assert_eq!(err, "AVALONOS_AUTOUPDATE_FAIL step=scan reason=timeout rc=timeout\n");
+    }
+
+    #[test] fn child_step_failures_log_and_record_failed_step() {
+        for (step, rc) in [("update", 1), ("verify", 75), ("needs-restarting", 2)] {
+            let t = setup();
+            let mut r = Scripted::ok();
+            let outcome = StepOutcome::code(rc, b"child out\n", b"child err\n");
+            match step {
+                "update" => r.update = outcome,
+                "verify" => r.verify = outcome,
+                "needs-restarting" => r.reboot = outcome,
+                _ => unreachable!(),
+            }
+            let (ok, out, err) = run_captured(&t, &r, false);
+            assert!(!ok);
+            let expected_diag = format!(
+                "AVALONOS_AUTOUPDATE_FAIL step={step} reason=nonzero-exit rc={rc}\n\
+                 AVALONOS_AUTOUPDATE_CHILD step={step} stream=stdout: child out\n\
+                 AVALONOS_AUTOUPDATE_CHILD step={step} stream=stderr: child err\n"
+            );
+            assert_eq!(err, expected_diag);
+            assert_eq!(
+                out,
+                format!("{expected_diag}AVALONOS_AUTOUPDATE result=failed reason={step} mode=security reboot_pending=false\n")
+            );
+            let s = read_status(&t);
+            assert_eq!(s["result"], "failed");
+            assert_eq!(s["failed_step"], step);
+            let h = read_history_last(&t);
+            assert_eq!(h["result"], "failed");
+            assert_eq!(h["failed_step"], step);
+        }
+
+        let cases: [(&str, StepOutcome, &str); 4] = [
+            ("update", StepOutcome::Timeout, "AVALONOS_AUTOUPDATE_FAIL step=update reason=timeout rc=timeout\n"),
+            ("verify", StepOutcome::OutputLimit, "AVALONOS_AUTOUPDATE_FAIL step=verify reason=output-limit rc=output-limit\n"),
+            ("needs-restarting", StepOutcome::SpawnNotFound, "AVALONOS_AUTOUPDATE_FAIL step=needs-restarting reason=not-found rc=spawn\n"),
+            ("verify", StepOutcome::signal(15, b"", b""), "AVALONOS_AUTOUPDATE_FAIL step=verify reason=signal rc=signal-15\n"),
+        ];
+        for (step, outcome, expected_err) in cases {
+            let t = setup();
+            let mut r = Scripted::ok();
+            match step {
+                "update" => r.update = outcome,
+                "verify" => r.verify = outcome,
+                "needs-restarting" => r.reboot = outcome,
+                _ => unreachable!(),
+            }
+            let (ok, out, err) = run_captured(&t, &r, false);
+            assert!(!ok);
+            assert_eq!(err, expected_err);
+            assert_eq!(
+                out,
+                format!("{expected_err}AVALONOS_AUTOUPDATE result=failed reason={step} mode=security reboot_pending=false\n")
+            );
+            assert_eq!(read_status(&t)["failed_step"], step);
+            assert_eq!(read_history_last(&t)["failed_step"], step);
+        }
+    }
+
+    #[test] fn history_and_status_failures_log_and_record_failed_step() {
+        let t = setup();
+        fs::remove_dir_all(t.path().join("var/lib/avalonos")).unwrap();
+        fs::write(t.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        let mut r = Scripted::ok();
+        r.reboot = StepOutcome::code(1, b"", b"");
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        assert_eq!(err, "AVALONOS_AUTOUPDATE_FAIL step=history reason=unsafe-directory rc=none\n");
+        assert_eq!(
+            out,
+            "AVALONOS_AUTOUPDATE_FAIL step=history reason=unsafe-directory rc=none\nAVALONOS_AUTOUPDATE result=failed reason=history mode=security reboot_pending=true\n"
+        );
+        let s = read_status(&t);
+        assert_eq!(s["result"], "failed");
+        assert_eq!(s["failed_step"], "history");
+        assert_eq!(s["reboot_pending"], true);
+
+        let t2 = setup();
+        let d2 = runtime(t2.path()).unwrap();
+        fs::create_dir(t2.path().join("run/avalonos-autoupdate/status.json")).unwrap();
+        let r2 = Scripted::ok();
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        assert!(!run_with_logs(t2.path(), &r2, &d2, false, &mut out2, &mut err2));
+        let err2 = String::from_utf8(err2).unwrap();
+        let out2 = String::from_utf8(out2).unwrap();
+        assert_eq!(err2, "AVALONOS_AUTOUPDATE_FAIL step=status reason=is-a-directory rc=none\n");
+        assert_eq!(
+            out2,
+            "AVALONOS_AUTOUPDATE_FAIL step=status reason=is-a-directory rc=none\nAVALONOS_AUTOUPDATE result=failed reason=status mode=security reboot_pending=false\n"
+        );
+        let h2_text = fs::read_to_string(t2.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        let h2_lines: Vec<&str> = h2_text.lines().collect();
+        assert_eq!(h2_lines.len(), 1);
+        let h2: serde_json::Value = serde_json::from_str(h2_lines[0]).unwrap();
+        assert_eq!(h2["result"], "failed");
+        assert_eq!(h2["failed_step"], "status");
+
+        let t3 = setup();
+        fs::remove_dir_all(t3.path().join("var/lib/avalonos")).unwrap();
+        fs::write(t3.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        let mut r3 = Scripted::ok();
+        r3.update = StepOutcome::code(1, b"", b"dnf failed\n");
+        let (ok, out3, err3) = run_captured(&t3, &r3, false);
+        assert!(!ok);
+        assert!(err3.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=nonzero-exit rc=1\n"));
+        assert!(err3.contains("AVALONOS_AUTOUPDATE_FAIL step=history reason=unsafe-directory rc=none\n"));
+        assert!(out3.ends_with("AVALONOS_AUTOUPDATE result=failed reason=update mode=security reboot_pending=false\n"));
+        assert_eq!(read_status(&t3)["failed_step"], "update");
+
+        let t4 = setup();
+        let d4 = runtime(t4.path()).unwrap();
+        fs::create_dir(t4.path().join("run/avalonos-autoupdate/status.json")).unwrap();
+        let mut r4 = Scripted::ok();
+        r4.verify = StepOutcome::code(75, b"", b"drift\n");
+        let mut out4 = Vec::new();
+        let mut err4 = Vec::new();
+        assert!(!run_with_logs(t4.path(), &r4, &d4, false, &mut out4, &mut err4));
+        let err4 = String::from_utf8(err4).unwrap();
+        let out4 = String::from_utf8(out4).unwrap();
+        assert!(err4.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=nonzero-exit rc=75\n"));
+        assert!(err4.contains("AVALONOS_AUTOUPDATE_FAIL step=status reason=is-a-directory rc=none\n"));
+        assert!(out4.ends_with("AVALONOS_AUTOUPDATE result=failed reason=verify mode=security reboot_pending=false\n"));
+        let h4 = read_history_last(&t4);
+        assert_eq!(h4["result"], "failed");
+        assert_eq!(h4["failed_step"], "verify");
+    }
+
+    #[test] fn child_output_is_tail_bounded_line_capped_and_sanitized() {
+        let t = setup();
+        let mut big_stdout = b"PREFIX_DROPPED\n".to_vec();
+        big_stdout.extend(std::iter::repeat_n(b'x', 2500));
+        big_stdout.extend_from_slice(b"TAIL_KEPT\n");
+        let mut r = Scripted::ok();
+        r.update = StepOutcome::code(1, &big_stdout, b"");
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        assert!(!out.contains("PREFIX_DROPPED"));
+        assert!(out.contains("TAIL_KEPT"));
+        let child_lines: Vec<&str> = err.lines().filter(|l| l.starts_with("AVALONOS_AUTOUPDATE_CHILD ")).collect();
+        assert_eq!(child_lines.len(), 1);
+        let payload = child_lines[0].strip_prefix("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: ").unwrap();
+        assert!(payload.len() <= CHILD_TAIL_BYTES);
+        assert!(payload.ends_with("TAIL_KEPT"));
+
+        let many_err: Vec<u8> = (0..100).map(|i| format!("line-{i:03}\n")).collect::<String>().into_bytes();
+        let mut r2 = Scripted::ok();
+        r2.verify = StepOutcome::code(1, b"", &many_err);
+        let (_ok, _out, err2) = run_captured(&t, &r2, false);
+        let child2: Vec<&str> = err2.lines().filter(|l| l.starts_with("AVALONOS_AUTOUPDATE_CHILD ")).collect();
+        assert_eq!(child2.len(), 64);
+        assert_eq!(child2[0], "AVALONOS_AUTOUPDATE_CHILD step=verify stream=stderr: line-036");
+        assert_eq!(child2[63], "AVALONOS_AUTOUPDATE_CHILD step=verify stream=stderr: line-099");
+
+        let many_out: Vec<u8> = (0..80).map(|i| format!("out-{i:02}\n")).collect::<String>().into_bytes();
+        let many_err2: Vec<u8> = (0..80).map(|i| format!("err-{i:02}\n")).collect::<String>().into_bytes();
+        let mut r3 = Scripted::ok();
+        r3.update = StepOutcome::code(1, &many_out, &many_err2);
+        let (_ok, _out, err3) = run_captured(&t, &r3, false);
+        let child3: Vec<&str> = err3.lines().filter(|l| l.starts_with("AVALONOS_AUTOUPDATE_CHILD ")).collect();
+        assert_eq!(child3.len(), 64);
+        assert_eq!(child3[0], "AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: out-48");
+        assert_eq!(child3[31], "AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: out-79");
+        assert_eq!(child3[32], "AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: err-48");
+        assert_eq!(child3[63], "AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: err-79");
+
+        let dirty = b"bad\x00\x07\x1b[31m\r\t\x7f\xc2\x85\xe2\x80\xa8\xe2\x80\xaeok\xff\n";
+        let mut r4 = Scripted::ok();
+        r4.update = StepOutcome::code(1, dirty, b"");
+        let (_ok, _out, err4) = run_captured(&t, &r4, false);
+        let child4: Vec<&str> = err4.lines().filter(|l| l.starts_with("AVALONOS_AUTOUPDATE_CHILD ")).collect();
+        assert_eq!(child4.len(), 1);
+        assert_eq!(
+            child4[0],
+            "AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: bad???[31m??????ok\u{fffd}"
+        );
+        assert!(!child4[0].chars().any(|c| c.is_control() || matches!(c as u32, 0x2028..=0x202e)));
+    }
+
+    #[test] fn child_output_redacts_secrets() {
+        let t = setup();
+        let url_cred = "aaaa:bbbb";
+        let auth_val = "cccccccc";
+        let proxy_val = "dddddddd";
+        let pw_val = "eeeeeeee";
+        let key_val = "ffffffff";
+        let tok_val = "gggggggg";
+        let pem_body_a = "hhhhhhhh";
+        let pem_body_b = "iiiiiiii";
+        let pem_begin = format!("{}BEGIN PRIVATE KEY{}", "-----", "-----");
+        let pem_end = format!("{}END PRIVATE KEY{}", "-----", "-----");
+        let stdout_data = format!(
+            "GET https://{url_cred}@mirror.example.com/repo\n\
+             {}: {} {auth_val}\n\
+             {}: Basic {proxy_val}\n\
+             {}={pw_val} {}=\"{key_val}\" url?{}={tok_val}&v=1\n\
+             Importing OpenPGP key 0x12345678:\n\
+             https://mirrors.fedoraproject.org/metalink?repo=fedora-44&arch=x86_64\n",
+            "Authorization", "Bearer", "Proxy-Authorization", "proxy_password", "api_key", "token"
+        );
+        let mut stderr_data = format!("{pem_begin}\n{pem_body_a}\n").into_bytes();
+        stderr_data.extend(std::iter::repeat_n(b'A', 2000));
+        stderr_data.extend_from_slice(format!("\n{pem_body_b}\n{pem_end}\nvisible error\n").as_bytes());
+        let mut r = Scripted::ok();
+        r.update = StepOutcome::code(1, stdout_data.as_bytes(), &stderr_data);
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        for val in ["bbbb", auth_val, proxy_val, pw_val, key_val, tok_val, pem_body_a, pem_body_b, "AAAA"] {
+            assert!(!out.contains(val), "stdout leaked redacted value {val}");
+            assert!(!err.contains(val), "stderr leaked redacted value {val}");
+        }
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: GET https://[REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: Authorization: [REDACTED]\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: Proxy-Authorization: [REDACTED]\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: proxy_password=[REDACTED] api_key=[REDACTED] url?token=[REDACTED]&v=1\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: Importing OpenPGP key 0x12345678:\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: https://mirrors.fedoraproject.org/metalink?repo=fedora-44&arch=x86_64\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: [REDACTED]\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: visible error\n"));
+    }
+
+    #[test] fn child_output_redacts_userinfo_delimiters_and_truncated_markers() {
+        let t = setup();
+        let semi_comma = "bb;cc,dd";
+        let quote_paren = "b'b)c;d,e";
+        let adj_cred = "ee;ff";
+        let split_url_secret = "jjjjjjjj";
+        let split_pw = "zzzzzzzz";
+        let split_tok = "tttttttt";
+        let pem_body = "kkkkkkkk";
+        let pem_begin = format!("{}BEGIN PRIVATE KEY{}", "-----", "-----");
+        let pem_trunc_right = format!("{}BEGIN RSA PRIVATE", "-----");
+        let pem_trunc_left = format!("GIN PRIVATE KEY{}", "-----");
+
+        let stdout_data = format!(
+            "GET https://aaaa:{semi_comma}@mirror.example.com/repo\n\
+             GET https://aa;bb,cc@mirror.example.com/repo\n\
+             ('https://aaaa:{quote_paren}@mirror.example.com/repo')\n\
+             https://ok.example.com,https://aaaa:{adj_cred}@mirror.example.com/repo\n\
+             //aaaa:{semi_comma}@mirror.example.com/repo\n\
+             aaaa:{semi_comma}@mirror.example.com/repo\n"
+        );
+        let mut stderr_data = format!("{pem_begin}\n").into_bytes();
+        stderr_data.extend(std::iter::repeat_n(b'K', 2500));
+        stderr_data.extend_from_slice(format!("\n{pem_body}\n").as_bytes());
+        let mut r = Scripted::ok();
+        r.update = StepOutcome::code(1, stdout_data.as_bytes(), &stderr_data);
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        for leaked in [semi_comma, quote_paren, adj_cred, "aa;bb,cc", pem_body, "KKKK"] {
+            assert!(!out.contains(leaked), "stdout leaked {leaked}");
+            assert!(!err.contains(leaked), "stderr leaked {leaked}");
+        }
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: GET https://[REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: ('https://[REDACTED]@mirror.example.com/repo')\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: https://ok.example.com,https://[REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: //[REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: [REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: [REDACTED]\n"));
+
+        // Redaction must happen before the 2048-byte tail cut so split schemes,
+        // secret field names, and long values cannot leak.
+        let mut split_url_line = format!("https://aaaa:{split_url_secret}@mirror.example.com/repo ").into_bytes();
+        split_url_line.extend(std::iter::repeat_n(b'x', 2015));
+        split_url_line.push(b'\n');
+        let split_url_lines = prepare_child_lines(&split_url_line);
+        assert_eq!(split_url_lines.len(), 1);
+        assert!(!split_url_lines[0].contains("jjjj"));
+        assert!(split_url_lines[0].contains("@mirror.example.com/repo "));
+        assert!(split_url_lines[0].len() <= CHILD_TAIL_BYTES);
+
+        let mut long_pw_line = format!("{}=", "password").into_bytes();
+        long_pw_line.extend(std::iter::repeat_n(b'z', 2500));
+        long_pw_line.extend_from_slice(split_pw.as_bytes());
+        let long_pw_lines = prepare_child_lines(&long_pw_line);
+        assert_eq!(long_pw_lines, vec!["password=[REDACTED]"]);
+
+        let mut long_hdr_line = format!("{}: {} ", "Authorization", "Bearer").into_bytes();
+        long_hdr_line.extend(std::iter::repeat_n(b't', 2500));
+        long_hdr_line.extend_from_slice(split_tok.as_bytes());
+        let long_hdr_lines = prepare_child_lines(&long_hdr_line);
+        assert_eq!(long_hdr_lines, vec!["Authorization: [REDACTED]"]);
+
+        // Truncated right and left private-key markers without an end marker.
+        let trunc_right = format!("{pem_trunc_right}\n{pem_body}\n");
+        let trunc_right_lines = prepare_child_lines(trunc_right.as_bytes());
+        assert_eq!(trunc_right_lines, vec!["[REDACTED]"]);
+
+        let trunc_left = format!("prior_secret\n{pem_trunc_left}\n{pem_body}\n");
+        let trunc_left_lines = prepare_child_lines(trunc_left.as_bytes());
+        assert_eq!(trunc_left_lines, vec!["[REDACTED]"]);
+
+        // ScanCapture must also redact before tail truncation.
+        let mut r_scan = Scripted::ok();
+        r_scan.scan = StepOutcome::code(2, stdout_data.as_bytes(), &stderr_data);
+        let (ok_scan, out_scan, err_scan) = run_captured(&t, &r_scan, false);
+        assert!(!ok_scan);
+        for leaked in [semi_comma, quote_paren, adj_cred, pem_body, "KKKK"] {
+            assert!(!out_scan.contains(leaked), "scan stdout leaked {leaked}");
+            assert!(!err_scan.contains(leaked), "scan stderr leaked {leaked}");
+        }
+        assert!(err_scan.contains("AVALONOS_AUTOUPDATE_CHILD step=scan stream=stderr: [REDACTED]\n"));
+
+        // Multi-byte UTF-8 boundary slicing stays valid and drops earlier lines.
+        let mut utf8_stream = b"EARLY_LINE\n".to_vec();
+        for _ in 0..700 {
+            utf8_stream.extend_from_slice("é".as_bytes());
+            utf8_stream.extend_from_slice("€".as_bytes());
+        }
+        utf8_stream.extend_from_slice(b"END\n");
+        let utf8_lines = prepare_child_lines(&utf8_stream);
+        assert_eq!(utf8_lines.len(), 1);
+        assert!(utf8_lines[0].len() <= CHILD_TAIL_BYTES);
+        assert!(utf8_lines[0].ends_with("END"));
+        assert!(!utf8_lines[0].contains("EARLY_LINE"));
+
+        // Over-cap stream drops the fragment fail-closed.
+        let oversized = vec![b'a'; CHILD_REDACT_MAX_BYTES + 1];
+        assert!(prepare_child_lines(&oversized).is_empty());
+    }
+
+    #[test] fn failure_logging_survives_broken_pipe() {
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let t = setup();
+        let d = runtime(t.path()).unwrap();
+        let mut r = Scripted::ok();
+        r.update = StepOutcome::code(1, b"out\n", b"err\n");
+        let mut err = Vec::new();
+        assert!(!run_with_logs(t.path(), &r, &d, false, &mut BrokenWriter, &mut err));
+        assert!(String::from_utf8(err).unwrap().contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=nonzero-exit rc=1\n"));
+
+        let mut out = Vec::new();
+        assert!(!run_with_logs(t.path(), &r, &d, false, &mut out, &mut BrokenWriter));
+        assert!(String::from_utf8(out).unwrap().contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=nonzero-exit rc=1\n"));
     }
 }
