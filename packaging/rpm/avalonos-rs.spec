@@ -150,6 +150,7 @@ cd rust
 
 %changelog
 * Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Allow SELinux RPM scriptlet transitions during automatic updates.
 - Software Center opt-in automatic updates: Off, Security only, or All;
   polkit auth_admin authorization and no automatic reboots.
 - Accept validated dnf5 replacing rows in Software Center transaction previews.
