@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 pub mod autoupdate;
 pub mod autorun;
+pub mod rpm_parse;
 mod confusables;
 mod readonly;
 

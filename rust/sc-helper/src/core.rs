@@ -195,19 +195,25 @@ pub fn write_then_scan<R: Runner>(root: &Path, runner: &R, path: &Path, bytes: &
     let old = previous(&target)?;
     let mode = old.as_ref().map_or(0o644, |(_, mode)| *mode);
     replace(&target, bytes, mode)?;
-    let scan = runner.run(SCAN, &[], None, Duration::from_secs(120));
-    if matches!(&scan, Ok(output) if output.status.success()) { return Ok(()); }
+    struct Capture<'a, R> { runner: &'a R, findings: std::cell::RefCell<Option<String>> }
+    impl<R: Runner> Runner for Capture<'_, R> {
+        fn run(&self, prog: &'static str, args: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+            let output = self.runner.run(prog, args, input, timeout)?;
+            if output.status.code() == Some(2) && output.status.signal().is_none() {
+                let mut findings = output.stdout.clone(); findings.extend_from_slice(&output.stderr);
+                *self.findings.borrow_mut() = Some(String::from_utf8_lossy(&findings).into_owned());
+            }
+            Ok(output)
+        }
+    }
+    let capture = Capture { runner, findings: std::cell::RefCell::new(None) };
+    let scan = scan_gate(&capture);
+    if scan.is_ok() { return Ok(()); }
     match old {
         Some((data, mode)) => replace(&target, &data, mode)?,
         None => { fs::remove_file(&target)?; File::open(target.parent().ok_or(CoreError::Invalid("missing parent"))?)?.sync_all()?; }
     }
-    match scan {
-        Ok(output) if output.status.code() == Some(2) => {
-            let mut findings = output.stdout; findings.extend_from_slice(&output.stderr);
-            Err(CoreError::ScanFailed(String::from_utf8_lossy(&findings).into_owned()))
-        }
-        Ok(_) => Err(CoreError::ScanError), Err(e) => Err(e),
-    }
+    match capture.findings.into_inner() { Some(findings) => Err(CoreError::ScanFailed(findings)), None => scan.map(|_| ()) }
 }
 pub fn history_append(root: &Path, entry: &serde_json::Value) -> Result<(), CoreError> {
     let mut line = serde_json::to_vec(entry)?;
@@ -285,6 +291,11 @@ mod tests {
             assert!(matches!(scan_gate(&ScanStatus(status)), Err(CoreError::ScanError)));
         }
     }
+    #[test] fn scan_warning_keeps_written_config() {
+        let d = tempfile::tempdir().unwrap(); let path = Path::new("/config");
+        assert!(write_then_scan(d.path(), &ScanStatus(1 << 8), path, b"new").is_ok());
+        assert_eq!(fs::read(d.path().join("config")).unwrap(), b"new");
+    }
     #[test] fn scan_rollback() {
         let d = tempfile::tempdir().unwrap(); let path = Path::new("/config");
         fs::write(d.path().join("config"), b"old").unwrap();
@@ -292,6 +303,17 @@ mod tests {
         assert_eq!(fs::read(d.path().join("config")).unwrap(), b"old");
         fs::remove_file(d.path().join("config")).unwrap();
         assert!(write_then_scan(d.path(), &Fake, path, b"new").is_err()); assert!(!d.path().join("config").exists());
+    }
+    #[test] fn scan_rollback_on_fatal_exit_and_signal() {
+        for status in [3 << 8, 127 << 8, 9] {
+            let d = tempfile::tempdir().unwrap(); let path = Path::new("/config");
+            fs::write(d.path().join("config"), b"old").unwrap();
+            assert!(matches!(write_then_scan(d.path(), &ScanStatus(status), path, b"new"), Err(CoreError::ScanError)));
+            assert_eq!(fs::read(d.path().join("config")).unwrap(), b"old");
+            fs::remove_file(d.path().join("config")).unwrap();
+            assert!(matches!(write_then_scan(d.path(), &ScanStatus(status), path, b"new"), Err(CoreError::ScanError)));
+            assert!(!d.path().join("config").exists());
+        }
     }
     #[test] fn history() {
         let d = tempfile::tempdir().unwrap(); fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap();

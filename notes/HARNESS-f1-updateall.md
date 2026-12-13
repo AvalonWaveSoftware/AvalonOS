@@ -1,0 +1,29 @@
+# f1-updateall harness notes (updated for f1b-fix recheck)
+
+- **P-M14**: `rust/sc-helper/src/updateall.rs:74-83` emits newline-delimited `dnf5 repoquery` fields (`--queryformat=%{name}\n` and `--queryformat=%{from_repo}\n`) and refuses any `avalonos-sc-*` row unless every installed instance has `from_repo == p.repo`. Regression: `third_party_origins_are_allowlisted_per_instance`.
+- **P-L68**:
+  - `rust/sc-helper/src/apps.rs:75-83` rejects preview `remove`/`replace` rows (including different-name `replacing` subrows, with multi-`replacing` subrows preserved by `rust/sc-helper/src/rpm_parse.rs:48-58`). Same-name upgrade subrows remain normal upgrades.
+  - `overlay/etc/dnf/protected.d/avalonos.conf:1-18` lists literal core AvalonOS package names from `packaging/rpm/*.spec` (`avalonos`, `avalonos-branding`, `avalonos-cis`, `avalonos-desktop-config`, `avalonos-desktop-tools`, `avalonos-dnf-config`, `avalonos-firstboot`, `avalonos-greeter`, `avalonos-hw`, `avalonos-integrity`, `avalonos-network`, `avalonos-rs`, `avalonos-scap-l2`, `avalonos-session`, `avalonos-software-center`) plus `dnf5`, `rpm`, `systemd` — no globs (DNF5 ignores globs in `protected.d`) and no `kernel-core` (DNF protects the running kernel and listing `kernel-core` could block removing old kernels).
+  - `packaging/rpm/avalonos.spec:659-663` declares `%dir %attr(0755,root,root) %{_sysconfdir}/dnf/protected.d` and `%attr(0644,root,root) %config(noreplace) %{_sysconfdir}/dnf/protected.d/avalonos.conf` in `%files dnf-config`, satisfying `scripts/check-packaged-dirs.sh --tree` and `rpm -V`.
+  - Regressions: `preview_rejects_removal_and_obsoletes` (asserting exact `"protected"` / `"replaces-system-package"` error codes including multi-`replacing` subrows), `preserves_obsoleted_names`, and `testing/offline/protected-packaging-test.py:1-94` (wired into `testing/offline/run-gates.sh:51`).
+- **P-L70**:
+  - `rust/sc-helper/src/updateall.rs:155-156` passes `--setopt=cacheonly=metadata` (not `--cacheonly`, which sets `cacheonly=all` and blocks RPM downloads) when applying pinned NEVRAs.
+  - `rust/sc-helper/src/updateall.rs:112-140` adds `verify_installed()`, querying `dnf5 repoquery --installed --queryformat=%{full_nevra}\t%{nevra}\t%{from_repo}\n -- <nevra>` for every planned RPM after `dnf5 upgrade` succeeds and requiring exact NEVRA (supporting both epoch-prefixed `full_nevra` and epoch-0 `nevra`) and exact `from_repo == p.repo`.
+  - On any mismatch or verification query failure (`updateall.rs:160-170`, `182-197`), `apply_with_log` fails closed (stops before Flatpak updates, marks RPMs/Flatpaks failed, emits a sanitized single-line diagnostic to stderr and `/run/systemd/journal/socket` with `SYSLOG_IDENTIFIER=sc-update-all`), and `apply_and_record` writes `"result": "failed"` to history, emits `result` JSON `ok=false, code="failed"`, and returns `EXIT_FAIL`.
+  - Regressions: `apply_uses_metadata_cacheonly_and_verifies_installed`, `post_transaction_mismatch_fails_closed_and_logs`, `write_log_sanitizes_control_characters`.
+- **P-L71**: `rust/sc-helper/src/rpm_parse.rs:23,27,33` accepts real DNF5 `"Nothing to do."` (with trailing period) as well as `"Nothing to do"` only as a standalone line with no transaction table, column header, section, or summary; exact 5-column header matching (`["Package", "Arch", "Version", "Repository", "Size"]`) continues rejecting header spoofs. Updated fake in `rust/sc-helper/src/apps.rs:193` to `"Nothing to do.\n"`. Regression: `rejects_header_spoofs_and_ambiguous_empty_output`.
+- **P-L72**: `rust/sc-helper/src/apps.rs:147` now invokes `core::scan_gate(r)` before `exact_names` and `replacement_check` (so `dnf5` is never executed when `scan_gate` fails on RPM install/update), and `rust/sc-helper/src/core.rs:193-217` gates config writes with `core::scan_gate` (rc `0`/`1` proceed; rc `>=2`/`127`/signal roll back). Regressions: `scan_gate_controls_install_and_update` (covering both `rpm` and `flatpak`, asserting `SCAN` runs first and `DNF5`/`FLATPAK` never run on fatal scan status), `scan_warning_keeps_written_config`, `scan_rollback`, and `scan_rollback_on_fatal_exit_and_signal` (`core.rs:307-317`, covering rc `3`, `127`, and signal `9`).
+- **B14**: `rust/sc-helper/src/rpm_parse.rs:1` is now exposed directly as `pub mod rpm_parse;` from `rust/sc-helper/src/lib.rs:7` instead of `#[path]` inclusion in `sc-apps.rs` and `sc-update-all.rs`, eliminating duplicate compilation across binaries.
+- **B15**: `rust/sc-helper/src/rpm_parse.rs:22` validates separate-unit numeric fields as ASCII digits with at most one decimal point between digits. Regression: `separate_unit_requires_numeric_size`.
+
+## Test results
+
+- `cd rust && cargo test --offline`: **not run** — `cargo` and `rustc` are not installed on this host; Rust edits and tests must be compiled and executed on a Rust/Fedora build host.
+- `PYTHONDONTWRITEBYTECODE=1 python3 testing/offline/protected-packaging-test.py -v`: **PASS** (3 tests run, 0 failures, rc 0).
+- `bash scripts/check-packaged-dirs.sh --tree .`: **PASS** (`ok   tree . (2940 declared dirs)`, rc 0).
+- `bash -n scripts/check-packaged-dirs.sh testing/offline/run-gates.sh testing/offline/dnf-policy-gen-test.sh testing/offline/autoupdate-noreboot-gate.sh testing/offline/autoupdate-guard-test.sh`: **PASS** (rc 0).
+- `bash testing/offline/rust-no-unsafe-gate.sh`: **PASS** (rc 0).
+- `bash testing/offline/autoupdate-noreboot-gate.sh`: **PASS** (rc 0).
+- `LC_ALL=C bash testing/offline/dnf-policy-gen-test.sh`: **PASS** (rc 0).
+- `cd testing/vm && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -q test_autoupdate_proof`: 47 run, 3 failures, 1 skipped on this macOS host (pre-existing macOS PATH/env differences: `/bin/bash` lacking `rm`/`sync` in restricted guest-script PATH and HTTPS probe; `REVIEW-rf1.md` confirmed 47/47 pass on Fedora).
+- `git diff --check`: **PASS** (rc 0).

@@ -657,6 +657,8 @@ fi
 
 
 %files dnf-config
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/protected.d
+%attr(0644,root,root) %config(noreplace) %{_sysconfdir}/dnf/protected.d/avalonos.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d
 %attr(0644,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
 

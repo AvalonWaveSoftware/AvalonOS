@@ -48,6 +48,7 @@ run_gate() {
 run_gate test-key-input-test.sh bash "$root/testing/offline/test-key-input-test.sh"
 run_gate rpmlint-all-test.sh "$root/testing/offline/rpmlint-all-test.sh" "$repo"
 run_gate check-packaged-dirs "$root/scripts/check-packaged-dirs.sh" --tree
+run_gate protected-packaging-test.py python3 "$root/testing/offline/protected-packaging-test.py"
 run_gate release-repo-url-gate.sh "$root/testing/offline/release-repo-url-gate.sh" "$repo"
 run_gate release-repo-url-gate-reverse.sh "$root/testing/offline/release-repo-url-gate-reverse.sh"
 run_gate rpm-install-gate.sh "$root/testing/offline/rpm-install-gate.sh" --repo "$repo"
