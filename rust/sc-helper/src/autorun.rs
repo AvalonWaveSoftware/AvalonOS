@@ -3,6 +3,7 @@
 use crate::autoupdate::core::{self, CoreError, Runner};
 use nix::fcntl::{readlinkat, renameat};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -19,6 +20,7 @@ const DEPRECATED_AUTOMATIC: &str = "/etc/dnf/dnf5-plugins/automatic.conf";
 const LIMIT: u64 = 65536;
 const CHILD_TAIL_BYTES: usize = 2048;
 const CHILD_MAX_LINES: usize = 64;
+const CHILD_REDACT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const SHORT: Duration = Duration::from_secs(120);
 const LONG: Duration = Duration::from_secs(7200);
 const SECURITY_TEXT: &str = include_str!("../data/autoupdate/security.conf");
@@ -222,9 +224,15 @@ fn status_reason_rc(step: &'static str, status: ExitStatus) -> (&'static str, St
     }
 }
 
-fn tail_slice(bytes: &[u8]) -> &[u8] {
-    let start = bytes.len().saturating_sub(CHILD_TAIL_BYTES);
-    &bytes[start..]
+fn tail_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 fn sanitize_line(line: &str) -> String {
@@ -251,27 +259,29 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
     haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+fn is_url_authority_terminator(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'<' | b'>'
+    )
+}
+
 fn redact_url_userinfo(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if let Some(rel) = input[i..].find("://") {
-            let Some(scheme_end) = i.checked_add(rel).and_then(|v| v.checked_add(3)) else {
+        if let Some(rel) = input[i..].find("//") {
+            let Some(auth_start) = i.checked_add(rel).and_then(|v| v.checked_add(2)) else {
                 out.push_str(&input[i..]);
                 break;
             };
-            out.push_str(&input[i..scheme_end]);
-            let mut auth_end = scheme_end;
-            while auth_end < bytes.len()
-                && !matches!(
-                    bytes[auth_end],
-                    b'/' | b'?' | b'#' | b' ' | b'\t' | b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b',' | b';'
-                )
-            {
+            out.push_str(&input[i..auth_start]);
+            let mut auth_end = auth_start;
+            while auth_end < bytes.len() && !is_url_authority_terminator(bytes[auth_end]) {
                 auth_end += 1;
             }
-            let auth = &input[scheme_end..auth_end];
+            let auth = &input[auth_start..auth_end];
             if let Some(at) = auth.rfind('@') {
                 out.push_str("[REDACTED]@");
                 out.push_str(&auth[at + 1..]);
@@ -283,6 +293,37 @@ fn redact_url_userinfo(input: &str) -> String {
             out.push_str(&input[i..]);
             break;
         }
+    }
+    out
+}
+
+fn redact_bare_credentials(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_url_authority_terminator(bytes[i]) {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !is_url_authority_terminator(bytes[i]) {
+            i += 1;
+        }
+        let tok = &input[start..i];
+        if let Some(at) = tok.rfind('@') {
+            let userinfo = &tok[..at];
+            let host = &tok[at + 1..];
+            if userinfo != "[REDACTED]"
+                && userinfo.find(':').is_some_and(|c| c > 0 && c + 1 < userinfo.len())
+            {
+                out.push_str("[REDACTED]@");
+                out.push_str(host);
+                continue;
+            }
+        }
+        out.push_str(tok);
     }
     out
 }
@@ -300,47 +341,64 @@ fn is_header_secret_key(lower: &[u8]) -> bool {
     )
 }
 
+fn has_secret_suffix(lower: &[u8]) -> bool {
+    lower.ends_with(b"_password")
+        || lower.ends_with(b"-password")
+        || lower.ends_with(b"_passwd")
+        || lower.ends_with(b"-passwd")
+        || lower.ends_with(b"_passphrase")
+        || lower.ends_with(b"-passphrase")
+        || lower.ends_with(b"_secret")
+        || lower.ends_with(b"-secret")
+        || lower.ends_with(b"_token")
+        || lower.ends_with(b"-token")
+        || lower.ends_with(b"_apikey")
+        || lower.ends_with(b"-apikey")
+        || lower.ends_with(b"_api_key")
+        || lower.ends_with(b"-api-key")
+        || lower.ends_with(b"_private_key")
+        || lower.ends_with(b"-private-key")
+        || lower.ends_with(b"_credential")
+        || lower.ends_with(b"-credential")
+        || lower.ends_with(b"_credentials")
+        || lower.ends_with(b"-credentials")
+}
+
 fn classify_secret_key(ident: &[u8]) -> Option<bool> {
-    if ident.is_empty() || ident.len() > 64 {
+    if ident.is_empty() {
         return None;
     }
+    let tail_start = ident.len().saturating_sub(64);
+    let tail = &ident[tail_start..];
     let mut lower = [0u8; 64];
-    for (dst, &src) in lower.iter_mut().zip(ident.iter()) {
+    for (dst, &src) in lower.iter_mut().zip(tail.iter()) {
         *dst = src.to_ascii_lowercase();
     }
-    let s = &lower[..ident.len()];
-    if is_header_secret_key(s) {
-        return Some(true);
+    let s = &lower[..tail.len()];
+    if ident.len() <= 64 {
+        if is_header_secret_key(s) {
+            return Some(true);
+        }
+        let exact_kv = matches!(
+            s,
+            b"password"
+                | b"passwd"
+                | b"passphrase"
+                | b"secret"
+                | b"token"
+                | b"apikey"
+                | b"api_key"
+                | b"api-key"
+                | b"private_key"
+                | b"private-key"
+                | b"credential"
+                | b"credentials"
+        );
+        if exact_kv {
+            return Some(false);
+        }
     }
-    let is_kv = matches!(
-        s,
-        b"password"
-            | b"passwd"
-            | b"passphrase"
-            | b"secret"
-            | b"token"
-            | b"apikey"
-            | b"api_key"
-            | b"api-key"
-            | b"private_key"
-            | b"private-key"
-            | b"credential"
-            | b"credentials"
-    ) || s.ends_with(b"_password")
-        || s.ends_with(b"-password")
-        || s.ends_with(b"_passwd")
-        || s.ends_with(b"-passwd")
-        || s.ends_with(b"_passphrase")
-        || s.ends_with(b"-passphrase")
-        || s.ends_with(b"_secret")
-        || s.ends_with(b"-secret")
-        || s.ends_with(b"_token")
-        || s.ends_with(b"-token")
-        || s.ends_with(b"_apikey")
-        || s.ends_with(b"-apikey")
-        || s.ends_with(b"_api_key")
-        || s.ends_with(b"-api-key");
-    if is_kv { Some(false) } else { None }
+    if has_secret_suffix(s) { Some(false) } else { None }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -352,7 +410,7 @@ fn skip_secret_value(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     let first = bytes[start];
-    if matches!(first, b',' | b';' | b'}' | b']' | b')' | b'&' | b' ' | b'\t') {
+    if matches!(first, b',' | b';' | b'}' | b']' | b')' | b'&' | b' ' | b'\t' | b'\r') {
         return None;
     }
     if first == b'"' || first == b'\'' {
@@ -371,7 +429,10 @@ fn skip_secret_value(bytes: &[u8], start: usize) -> Option<usize> {
     }
     let mut j = start;
     while j < bytes.len()
-        && !matches!(bytes[j], b' ' | b'\t' | b',' | b';' | b'}' | b']' | b')' | b'&' | b'"' | b'\'')
+        && !matches!(
+            bytes[j],
+            b' ' | b'\t' | b'\r' | b',' | b';' | b'}' | b']' | b')' | b'&' | b'"' | b'\''
+        )
     {
         j += 1;
     }
@@ -389,9 +450,9 @@ fn redact_headers_and_kv(input: &str) -> String {
                 i += 1;
             }
             let ident = &bytes[start..i];
-            if ident.eq_ignore_ascii_case(b"bearer") && i < bytes.len() && bytes[i] == b' ' {
+            if ident.eq_ignore_ascii_case(b"bearer") && i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 let mut val_start = i;
-                while val_start < bytes.len() && bytes[val_start] == b' ' {
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
                     val_start += 1;
                 }
                 if let Some(val_end) = skip_secret_value(bytes, val_start) {
@@ -406,13 +467,13 @@ fn redact_headers_and_kv(input: &str) -> String {
                 if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
                     j += 1;
                 }
-                while j < bytes.len() && bytes[j] == b' ' {
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
                 if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
                     let sep = bytes[j];
                     j += 1;
-                    while j < bytes.len() && bytes[j] == b' ' {
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
                     }
                     if is_header && sep == b':' {
@@ -422,6 +483,18 @@ fn redact_headers_and_kv(input: &str) -> String {
                         }
                         break;
                     }
+                    if let Some(val_end) = skip_secret_value(bytes, j) {
+                        out.push_str(&input[start..j]);
+                        out.push_str("[REDACTED]");
+                        i = val_end;
+                        continue;
+                    }
+                } else if ident.starts_with(b"--")
+                    && j > i
+                    && matches!(bytes[j - 1], b' ' | b'\t')
+                    && j < bytes.len()
+                    && bytes[j] != b'-'
+                {
                     if let Some(val_end) = skip_secret_value(bytes, j) {
                         out.push_str(&input[start..j]);
                         out.push_str("[REDACTED]");
@@ -442,40 +515,134 @@ fn redact_headers_and_kv(input: &str) -> String {
     out
 }
 
+enum PemMarker {
+    None,
+    Begin,
+    End,
+    BeginAndEnd,
+    Ambiguous,
+}
+
+fn classify_pem_marker(line: &str) -> PemMarker {
+    if !contains_ascii_ci(line, b"----") {
+        return PemMarker::None;
+    }
+    let has_private_key = contains_ascii_ci(line, b"private key")
+        || contains_ascii_ci(line, b"secret key");
+    let has_private = has_private_key || contains_ascii_ci(line, b"private");
+    let has_begin = contains_ascii_ci(line, b"----begin");
+    let has_end = contains_ascii_ci(line, b"----end");
+    if has_begin && has_end && has_private {
+        PemMarker::BeginAndEnd
+    } else if has_begin && has_private {
+        PemMarker::Begin
+    } else if has_end && has_private {
+        PemMarker::End
+    } else if has_private_key {
+        PemMarker::Ambiguous
+    } else {
+        PemMarker::None
+    }
+}
+
+fn push_bounded_line(ring: &mut VecDeque<(String, bool)>, line: String, truncated: bool) {
+    if ring.len() >= CHILD_MAX_LINES {
+        let _ = ring.pop_front();
+    }
+    ring.push_back((line, truncated));
+}
+
+fn push_redacted_marker(ring: &mut VecDeque<(String, bool)>) {
+    if ring.back().map(|(s, _)| s.as_str()) != Some("[REDACTED]") {
+        push_bounded_line(ring, "[REDACTED]".into(), false);
+    }
+}
+
+fn redact_single_line(line: &str) -> String {
+    let step1 = redact_url_userinfo(line);
+    let step2 = redact_bare_credentials(&step1);
+    let step3 = redact_headers_and_kv(&step2);
+    sanitize_line(&step3)
+}
+
 fn prepare_child_lines(raw: &[u8]) -> Vec<String> {
     if raw.is_empty() {
         return Vec::new();
     }
-    let tail = tail_slice(raw);
-    let text = String::from_utf8_lossy(tail);
-    let trimmed = text.strip_suffix('\n').unwrap_or(&text);
-    let mut lines: Vec<String> = trimmed.split('\n').map(sanitize_line).collect();
-    let mut in_private_key = false;
-    let mut idx = 0usize;
-    while idx < lines.len() {
-        let has_key = contains_ascii_ci(&lines[idx], b"private key");
-        let is_begin = has_key && contains_ascii_ci(&lines[idx], b"-----begin");
-        let is_end = has_key && contains_ascii_ci(&lines[idx], b"-----end");
-        if is_begin {
-            in_private_key = !is_end;
-            lines[idx] = "[REDACTED]".into();
-        } else if is_end {
-            if !in_private_key {
-                for prev in &mut lines[..=idx] {
-                    *prev = "[REDACTED]".into();
-                }
-            } else {
-                lines[idx] = "[REDACTED]".into();
-                in_private_key = false;
-            }
-        } else if in_private_key {
-            lines[idx] = "[REDACTED]".into();
-        } else {
-            lines[idx] = redact_headers_and_kv(&redact_url_userinfo(&lines[idx]));
-        }
-        idx += 1;
+    // Fail closed if a stream exceeds the bounded capture cap: we cannot safely
+    // determine PEM or credential state from an arbitrary cut, so drop it.
+    if raw.len() > CHILD_REDACT_MAX_BYTES {
+        return Vec::new();
     }
-    lines
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let mut ring: VecDeque<(String, bool)> = VecDeque::with_capacity(CHILD_MAX_LINES);
+    let mut in_private_key = false;
+
+    for raw_line in trimmed.split(|&b| b == b'\n') {
+        let decoded = String::from_utf8_lossy(raw_line);
+        match classify_pem_marker(&decoded) {
+            PemMarker::BeginAndEnd => {
+                in_private_key = false;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::Begin => {
+                in_private_key = true;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::End => {
+                if !in_private_key {
+                    ring.clear();
+                }
+                in_private_key = false;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::Ambiguous => {
+                ring.clear();
+                in_private_key = true;
+                push_redacted_marker(&mut ring);
+            }
+            PemMarker::None => {
+                if in_private_key {
+                    push_redacted_marker(&mut ring);
+                } else {
+                    let redacted = redact_single_line(&decoded);
+                    let truncated = redacted.len() > CHILD_TAIL_BYTES;
+                    let bounded = if truncated {
+                        tail_str(&redacted, CHILD_TAIL_BYTES).to_owned()
+                    } else {
+                        redacted
+                    };
+                    push_bounded_line(&mut ring, bounded, truncated);
+                }
+            }
+        }
+    }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    while let Some((line, truncated)) = ring.pop_back() {
+        if truncated {
+            if kept.is_empty() {
+                kept.push(line);
+            }
+            break;
+        }
+        let needed = if kept.is_empty() {
+            line.len()
+        } else {
+            match used_bytes.checked_add(1).and_then(|v| v.checked_add(line.len())) {
+                Some(v) => v,
+                None => break,
+            }
+        };
+        if needed > CHILD_TAIL_BYTES {
+            break;
+        }
+        used_bytes = needed;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept
 }
 
 fn log_both(line: &str, stdout: &mut dyn Write, stderr: &mut dyn Write) {
@@ -488,9 +655,13 @@ fn log_fail_line(step: &'static str, reason: &str, rc: &str, stdout: &mut dyn Wr
     log_both(&line, stdout, stderr);
 }
 
-fn log_child_streams(step: &'static str, out_bytes: &[u8], err_bytes: &[u8], stdout: &mut dyn Write, stderr: &mut dyn Write) {
-    let out_lines = prepare_child_lines(out_bytes);
-    let err_lines = prepare_child_lines(err_bytes);
+fn log_prepared_child_streams(
+    step: &'static str,
+    out_lines: &[String],
+    err_lines: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) {
     let max_each = CHILD_MAX_LINES / 2;
     let err_limit = if out_lines.len() < max_each {
         CHILD_MAX_LINES.saturating_sub(out_lines.len())
@@ -512,10 +683,22 @@ fn log_child_streams(step: &'static str, out_bytes: &[u8], err_bytes: &[u8], std
     }
 }
 
+fn log_child_streams(step: &'static str, out_bytes: &[u8], err_bytes: &[u8], stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let out_lines = prepare_child_lines(out_bytes);
+    let err_lines = prepare_child_lines(err_bytes);
+    log_prepared_child_streams(step, &out_lines, &err_lines, stdout, stderr);
+}
+
 fn log_child_status_failure(step: &'static str, status: ExitStatus, out_bytes: &[u8], err_bytes: &[u8], stdout: &mut dyn Write, stderr: &mut dyn Write) {
     let (reason, rc) = status_reason_rc(step, status);
     log_fail_line(step, reason, &rc, stdout, stderr);
     log_child_streams(step, out_bytes, err_bytes, stdout, stderr);
+}
+
+fn log_captured_child_failure(step: &'static str, captured: &CapturedChild, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    let (reason, rc) = status_reason_rc(step, captured.status);
+    log_fail_line(step, reason, &rc, stdout, stderr);
+    log_prepared_child_streams(step, &captured.stdout_lines, &captured.stderr_lines, stdout, stderr);
 }
 
 fn log_child_error_failure(step: &'static str, err: &CoreError, stdout: &mut dyn Write, stderr: &mut dyn Write) {
@@ -532,8 +715,8 @@ fn log_non_child_failure(step: &'static str, err: &CoreError, stdout: &mut dyn W
 
 struct CapturedChild {
     status: ExitStatus,
-    stdout_tail: Vec<u8>,
-    stderr_tail: Vec<u8>,
+    stdout_lines: Vec<String>,
+    stderr_lines: Vec<String>,
 }
 
 struct ScanCapture<'a> {
@@ -547,11 +730,55 @@ impl Runner for ScanCapture<'_> {
         if out.status.signal().is_some() || !matches!(out.status.code(), Some(0 | 1)) {
             *self.failed.borrow_mut() = Some(CapturedChild {
                 status: out.status,
-                stdout_tail: tail_slice(&out.stdout).to_vec(),
-                stderr_tail: tail_slice(&out.stderr).to_vec(),
+                stdout_lines: prepare_child_lines(&out.stdout),
+                stderr_lines: prepare_child_lines(&out.stderr),
             });
         }
         Ok(out)
+    }
+}
+
+fn build_record(
+    mode: &'static str,
+    result: &'static str,
+    reboot_pending: bool,
+    stock: bool,
+    failed_step: Option<&'static str>,
+) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "verb": "autoupdate",
+        "mode": mode,
+        "result": result,
+        "reboot_pending": reboot_pending,
+    });
+    if stock && mode == "off" {
+        entry["reason"] = "stock-unit".into();
+    }
+    if let Some(step) = failed_step.filter(|_| result == "failed") {
+        entry["failed_step"] = step.into();
+    }
+    entry
+}
+
+fn write_status_record(
+    root: &Path,
+    dir: &File,
+    entry: &serde_json::Value,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> bool {
+    let Some(time) = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|v| v.as_secs()) else {
+        log_fail_line("status", "clock-error", "none", stdout, stderr);
+        return false;
+    };
+    let mut s = entry.clone();
+    s["time"] = time.into();
+    match status(dir, owner(root), &s) {
+        Ok(()) => true,
+        Err(err) => {
+            log_non_child_failure("status", &err, stdout, stderr);
+            false
+        }
     }
 }
 
@@ -624,7 +851,7 @@ fn run_with_logs(
                 }
                 Err(err) => {
                     if let Some(captured) = scan_capture.failed.borrow().as_ref() {
-                        log_child_status_failure("scan", captured.status, &captured.stdout_tail, &captured.stderr_tail, stdout, stderr);
+                        log_captured_child_failure("scan", captured, stdout, stderr);
                     } else {
                         log_child_error_failure("scan", &err, stdout, stderr);
                     }
@@ -637,12 +864,20 @@ fn run_with_logs(
     }
 
     // The automatic emitter does not guarantee a parseable transaction table.
-    let mut entry = serde_json::json!({"verb":"autoupdate", "mode":mode, "result":result, "reboot_pending":reboot_pending});
-    if stock && mode == "off" { entry["reason"] = "stock-unit".into(); }
-    if let Some(step) = failed_step.filter(|_| result == "failed") {
-        entry["failed_step"] = step.into();
+    // Persist runtime status before durable history so a status-write failure
+    // is never recorded as success in history.
+    let status_entry = build_record(mode, result, reboot_pending, stock, failed_step);
+    let mut saved = write_status_record(root, dir, &status_entry, stdout, stderr);
+    if !saved {
+        result = "failed";
+        if failed_step.is_none() {
+            failed_step = Some("status");
+        }
     }
-    let logged = match core::history_append(root, &entry) {
+    let prev_result = result;
+    let prev_failed_step = failed_step;
+    let history_entry = build_record(mode, result, reboot_pending, stock, failed_step);
+    let logged = match core::history_append(root, &history_entry) {
         Ok(()) => true,
         Err(err) => {
             result = "failed";
@@ -653,36 +888,10 @@ fn run_with_logs(
             false
         }
     };
-    let time = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|v| v.as_secs());
-    let saved = match time {
-        Some(time) => {
-            let mut s = entry.clone();
-            s["result"] = result.into();
-            if let Some(step) = failed_step.filter(|_| result == "failed") {
-                s["failed_step"] = step.into();
-            }
-            s["time"] = time.into();
-            match status(dir, owner(root), &s) {
-                Ok(()) => true,
-                Err(err) => {
-                    result = "failed";
-                    if failed_step.is_none() {
-                        failed_step = Some("status");
-                    }
-                    log_non_child_failure("status", &err, stdout, stderr);
-                    false
-                }
-            }
-        }
-        None => {
-            result = "failed";
-            if failed_step.is_none() {
-                failed_step = Some("status");
-            }
-            log_fail_line("status", "clock-error", "none", stdout, stderr);
-            false
-        }
-    };
+    if saved && (result != prev_result || failed_step != prev_failed_step) {
+        let updated_status = build_record(mode, result, reboot_pending, stock, failed_step);
+        saved = write_status_record(root, dir, &updated_status, stdout, stderr);
+    }
     let reason_field = if stock && mode == "off" && result == "refused" {
         Some("stock-unit")
     } else if result == "failed" {
@@ -1177,9 +1386,12 @@ mod tests {
             out2,
             "AVALONOS_AUTOUPDATE_FAIL step=status reason=is-a-directory rc=none\nAVALONOS_AUTOUPDATE result=failed reason=status mode=security reboot_pending=false\n"
         );
-        let h2 = read_history_last(&t2);
-        assert_eq!(h2["result"], "ok");
-        assert!(h2.get("failed_step").is_none());
+        let h2_text = fs::read_to_string(t2.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        let h2_lines: Vec<&str> = h2_text.lines().collect();
+        assert_eq!(h2_lines.len(), 1);
+        let h2: serde_json::Value = serde_json::from_str(h2_lines[0]).unwrap();
+        assert_eq!(h2["result"], "failed");
+        assert_eq!(h2["failed_step"], "status");
 
         let t3 = setup();
         fs::remove_dir_all(t3.path().join("var/lib/avalonos")).unwrap();
@@ -1192,6 +1404,23 @@ mod tests {
         assert!(err3.contains("AVALONOS_AUTOUPDATE_FAIL step=history reason=unsafe-directory rc=none\n"));
         assert!(out3.ends_with("AVALONOS_AUTOUPDATE result=failed reason=update mode=security reboot_pending=false\n"));
         assert_eq!(read_status(&t3)["failed_step"], "update");
+
+        let t4 = setup();
+        let d4 = runtime(t4.path()).unwrap();
+        fs::create_dir(t4.path().join("run/avalonos-autoupdate/status.json")).unwrap();
+        let mut r4 = Scripted::ok();
+        r4.verify = StepOutcome::code(75, b"", b"drift\n");
+        let mut out4 = Vec::new();
+        let mut err4 = Vec::new();
+        assert!(!run_with_logs(t4.path(), &r4, &d4, false, &mut out4, &mut err4));
+        let err4 = String::from_utf8(err4).unwrap();
+        let out4 = String::from_utf8(out4).unwrap();
+        assert!(err4.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=nonzero-exit rc=75\n"));
+        assert!(err4.contains("AVALONOS_AUTOUPDATE_FAIL step=status reason=is-a-directory rc=none\n"));
+        assert!(out4.ends_with("AVALONOS_AUTOUPDATE result=failed reason=verify mode=security reboot_pending=false\n"));
+        let h4 = read_history_last(&t4);
+        assert_eq!(h4["result"], "failed");
+        assert_eq!(h4["failed_step"], "verify");
     }
 
     #[test] fn child_output_is_tail_bounded_line_capped_and_sanitized() {
@@ -1285,6 +1514,106 @@ mod tests {
         assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: https://mirrors.fedoraproject.org/metalink?repo=fedora-44&arch=x86_64\n"));
         assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: [REDACTED]\n"));
         assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: visible error\n"));
+    }
+
+    #[test] fn child_output_redacts_userinfo_delimiters_and_truncated_markers() {
+        let t = setup();
+        let semi_comma = "bb;cc,dd";
+        let quote_paren = "b'b)c;d,e";
+        let adj_cred = "ee;ff";
+        let split_url_secret = "jjjjjjjj";
+        let split_pw = "zzzzzzzz";
+        let split_tok = "tttttttt";
+        let pem_body = "kkkkkkkk";
+        let pem_begin = format!("{}BEGIN PRIVATE KEY{}", "-----", "-----");
+        let pem_trunc_right = format!("{}BEGIN RSA PRIVATE", "-----");
+        let pem_trunc_left = format!("GIN PRIVATE KEY{}", "-----");
+
+        let stdout_data = format!(
+            "GET https://aaaa:{semi_comma}@mirror.example.com/repo\n\
+             GET https://aa;bb,cc@mirror.example.com/repo\n\
+             ('https://aaaa:{quote_paren}@mirror.example.com/repo')\n\
+             https://ok.example.com,https://aaaa:{adj_cred}@mirror.example.com/repo\n\
+             //aaaa:{semi_comma}@mirror.example.com/repo\n\
+             aaaa:{semi_comma}@mirror.example.com/repo\n"
+        );
+        let mut stderr_data = format!("{pem_begin}\n").into_bytes();
+        stderr_data.extend(std::iter::repeat_n(b'K', 2500));
+        stderr_data.extend_from_slice(format!("\n{pem_body}\n").as_bytes());
+        let mut r = Scripted::ok();
+        r.update = StepOutcome::code(1, stdout_data.as_bytes(), &stderr_data);
+        let (ok, out, err) = run_captured(&t, &r, false);
+        assert!(!ok);
+        for leaked in [semi_comma, quote_paren, adj_cred, "aa;bb,cc", pem_body, "KKKK"] {
+            assert!(!out.contains(leaked), "stdout leaked {leaked}");
+            assert!(!err.contains(leaked), "stderr leaked {leaked}");
+        }
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: GET https://[REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: ('https://[REDACTED]@mirror.example.com/repo')\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: https://ok.example.com,https://[REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: //[REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stdout: [REDACTED]@mirror.example.com/repo\n"));
+        assert!(err.contains("AVALONOS_AUTOUPDATE_CHILD step=update stream=stderr: [REDACTED]\n"));
+
+        // Redaction must happen before the 2048-byte tail cut so split schemes,
+        // secret field names, and long values cannot leak.
+        let mut split_url_line = format!("https://aaaa:{split_url_secret}@mirror.example.com/repo ").into_bytes();
+        split_url_line.extend(std::iter::repeat_n(b'x', 2015));
+        split_url_line.push(b'\n');
+        let split_url_lines = prepare_child_lines(&split_url_line);
+        assert_eq!(split_url_lines.len(), 1);
+        assert!(!split_url_lines[0].contains("jjjj"));
+        assert!(split_url_lines[0].contains("@mirror.example.com/repo "));
+        assert!(split_url_lines[0].len() <= CHILD_TAIL_BYTES);
+
+        let mut long_pw_line = format!("{}=", "password").into_bytes();
+        long_pw_line.extend(std::iter::repeat_n(b'z', 2500));
+        long_pw_line.extend_from_slice(split_pw.as_bytes());
+        let long_pw_lines = prepare_child_lines(&long_pw_line);
+        assert_eq!(long_pw_lines, vec!["password=[REDACTED]"]);
+
+        let mut long_hdr_line = format!("{}: {} ", "Authorization", "Bearer").into_bytes();
+        long_hdr_line.extend(std::iter::repeat_n(b't', 2500));
+        long_hdr_line.extend_from_slice(split_tok.as_bytes());
+        let long_hdr_lines = prepare_child_lines(&long_hdr_line);
+        assert_eq!(long_hdr_lines, vec!["Authorization: [REDACTED]"]);
+
+        // Truncated right and left private-key markers without an end marker.
+        let trunc_right = format!("{pem_trunc_right}\n{pem_body}\n");
+        let trunc_right_lines = prepare_child_lines(trunc_right.as_bytes());
+        assert_eq!(trunc_right_lines, vec!["[REDACTED]"]);
+
+        let trunc_left = format!("prior_secret\n{pem_trunc_left}\n{pem_body}\n");
+        let trunc_left_lines = prepare_child_lines(trunc_left.as_bytes());
+        assert_eq!(trunc_left_lines, vec!["[REDACTED]"]);
+
+        // ScanCapture must also redact before tail truncation.
+        let mut r_scan = Scripted::ok();
+        r_scan.scan = StepOutcome::code(2, stdout_data.as_bytes(), &stderr_data);
+        let (ok_scan, out_scan, err_scan) = run_captured(&t, &r_scan, false);
+        assert!(!ok_scan);
+        for leaked in [semi_comma, quote_paren, adj_cred, pem_body, "KKKK"] {
+            assert!(!out_scan.contains(leaked), "scan stdout leaked {leaked}");
+            assert!(!err_scan.contains(leaked), "scan stderr leaked {leaked}");
+        }
+        assert!(err_scan.contains("AVALONOS_AUTOUPDATE_CHILD step=scan stream=stderr: [REDACTED]\n"));
+
+        // Multi-byte UTF-8 boundary slicing stays valid and drops earlier lines.
+        let mut utf8_stream = b"EARLY_LINE\n".to_vec();
+        for _ in 0..700 {
+            utf8_stream.extend_from_slice("é".as_bytes());
+            utf8_stream.extend_from_slice("€".as_bytes());
+        }
+        utf8_stream.extend_from_slice(b"END\n");
+        let utf8_lines = prepare_child_lines(&utf8_stream);
+        assert_eq!(utf8_lines.len(), 1);
+        assert!(utf8_lines[0].len() <= CHILD_TAIL_BYTES);
+        assert!(utf8_lines[0].ends_with("END"));
+        assert!(!utf8_lines[0].contains("EARLY_LINE"));
+
+        // Over-cap stream drops the fragment fail-closed.
+        let oversized = vec![b'a'; CHILD_REDACT_MAX_BYTES + 1];
+        assert!(prepare_child_lines(&oversized).is_empty());
     }
 
     #[test] fn failure_logging_survives_broken_pipe() {

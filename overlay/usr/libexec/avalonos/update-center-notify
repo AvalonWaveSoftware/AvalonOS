@@ -3,13 +3,16 @@
 from __future__ import annotations
 import json
 import os
+import re
 import stat
 import subprocess
 
-_STATUS_ALLOWED_KEYS = frozenset({"verb", "mode", "result", "reboot_pending", "packages", "time"})
+_STATUS_ALLOWED_KEYS = frozenset({"verb", "mode", "result", "reboot_pending", "packages", "time", "failed_step"})
 _STATUS_MODES = frozenset({"off", "security", "all"})
 _STATUS_RESULTS = frozenset({"ok", "failed", "refused"})
 _MAX_STATUS_BYTES = 8192
+_MAX_FAILED_STEP_LEN = 32
+_FAILED_STEP_RE = re.compile(r"[a-z_-]{1,32}", re.ASCII)
 
 
 def _read_autoupdate_status(path: str, test_hooks: bool) -> dict | None:
@@ -67,6 +70,15 @@ def _read_autoupdate_status(path: str, test_hooks: bool) -> dict | None:
     if "time" in data:
         ts = data["time"]
         if isinstance(ts, bool) or not isinstance(ts, int) or not 0 <= ts <= 2**64 - 1:
+            return None
+    if "failed_step" in data:
+        step = data["failed_step"]
+        if (
+            data["result"] != "failed"
+            or not isinstance(step, str)
+            or len(step) > _MAX_FAILED_STEP_LEN
+            or not _FAILED_STEP_RE.fullmatch(step)
+        ):
             return None
     return data
 
