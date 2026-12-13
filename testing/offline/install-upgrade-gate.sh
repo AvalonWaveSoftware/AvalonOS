@@ -38,7 +38,40 @@ root=$(cd "$root" && pwd -P)
 if [[ $new == *','* || $old == *','* || $root == *','* ]]; then
     record 'mount paths contain no commas' false; finish; exit 1
 fi
+case "${AVALONOS_GATE_ALLOW_TAG:-0}" in
+    0|1) ;;
+    *) record 'AVALONOS_GATE_ALLOW_TAG must be 0 or 1' false; finish; exit 1 ;;
+esac
+digest_file="$root/testing/offline/fixtures/fedora44.digest"
+if [[ ! -f $digest_file || -L $digest_file || ! -r $digest_file ]]; then
+    record 'fedora44 digest fixture exists' false; finish; exit 1
+fi
+FEDORA44_DIGEST=
+if ! IFS= read -r FEDORA44_DIGEST < "$digest_file" && [[ -z $FEDORA44_DIGEST ]]; then
+    record 'read fedora44 digest fixture' false; finish; exit 1
+fi
+if [[ -n $(awk 'NR > 1 && $0 != "" { print; exit 0 }' "$digest_file") ]]; then
+    record 'fedora44 digest fixture has a single line' false; finish; exit 1
+fi
+if [[ $FEDORA44_DIGEST == 'sha256:REPLACE_BY_ARCHITECT' ]]; then
+    if [[ ${AVALONOS_GATE_ALLOW_TAG:-0} == 1 ]]; then
+        printf 'WARNING: %s has placeholder digest; allowing mutable tag registry.fedoraproject.org/fedora:44 (AVALONOS_GATE_ALLOW_TAG=1)\n' "$digest_file" >&2
+        fedora44_image='registry.fedoraproject.org/fedora:44'
+    else
+        printf 'ERROR: %s still has placeholder digest (pin a sha256 digest, or set AVALONOS_GATE_ALLOW_TAG=1 for local dev)\n' "$digest_file" >&2
+        record 'fedora44 image digest pinned' false; finish; exit 1
+    fi
+elif [[ $FEDORA44_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    fedora44_image="registry.fedoraproject.org/fedora:44@${FEDORA44_DIGEST}"
+else
+    printf 'ERROR: invalid digest in %s (expected sha256:<64 lowercase hex>)\n' "$digest_file" >&2
+    record 'fedora44 image digest valid' false; finish; exit 1
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/install-upgrade-gate.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
+if [[ $work == *','* ]]; then
+    record 'work mount path contains no commas' false; finish; exit 1
+fi
 # Extract only the two marker commands, and require exactly one of each in
 # the final post section. Preserve the commands exactly as written.
 extract_marker() {
@@ -103,7 +136,7 @@ start_container() {
         --mount "type=bind,src=$new,dst=/gate-new,ro=true" \
         --mount "type=bind,src=$old,dst=/gate-old,ro=true" \
         --mount "type=bind,src=$work,dst=/gate-input,ro=true" \
-        registry.fedoraproject.org/fedora:44 /usr/bin/sleep infinity) || return 1
+        "$fedora44_image" /usr/bin/sleep infinity) || return 1
     containers+=("$id")
     podman start "$id" >/dev/null
 }
@@ -189,11 +222,17 @@ verify_hardening() {
     inside "$id" /usr/bin/bash -c '
         set -euo pipefail
         f=/run/avalonos/hardening.failed
-        if [[ ! -s $f ]]; then printf "missing hardening failure report\n" >&2; return 1; fi
+        if [[ ! -f $f || -L $f || ! -s $f ]]; then printf "missing hardening failure report\n" >&2; exit 1; fi
         /usr/bin/cat "$f"
-        if /usr/bin/grep -Eiq "dnf config scan|hardening marker|boot baseline|insecure state directory" "$f"; then return 1; fi
+        rc=0
+        /usr/bin/grep -Eiq "dnf config scan|hardening marker|boot baseline|insecure state directory" "$f" || rc=$?
+        if (( rc == 0 )); then exit 1; fi
+        if (( rc != 1 )); then printf "grep error (%s) checking forbidden hardening failures\n" "$rc" >&2; exit 1; fi
         # Accept only known container limitations; unexpected failures fail closed.
-        if /usr/bin/grep -Ev "^(rpm verification could not run|rpm verification reported an error|invalid rpm output|rpm reported a changed or missing file|rpm verification failed|boot identity or time unavailable)$" "$f"; then return 1; fi
+        rc=0
+        /usr/bin/grep -Ev "^(rpm verification could not run|rpm verification reported an error|invalid rpm output|rpm reported a changed or missing file|rpm verification failed|boot identity or time unavailable)$" "$f" || rc=$?
+        if (( rc == 0 )); then exit 1; fi
+        if (( rc != 1 )); then printf "grep error (%s) checking allowed hardening failures\n" "$rc" >&2; exit 1; fi
     '
 }
 state_check() {
