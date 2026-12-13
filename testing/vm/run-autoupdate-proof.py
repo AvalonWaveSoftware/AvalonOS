@@ -1256,7 +1256,7 @@ def _build_pkexec_poll_block(marker: str, prompt_key: str, rc_var: str, indent: 
         raise ValueError("invalid shell identifier")
     detect = (
         "/usr/bin/pgrep -x pkttyagent >/dev/null 2>&1"
-        " || /usr/bin/pgrep -P \"$pk_pid\" -f '/polkit-agent-helper-1' >/dev/null 2>&1"
+        " || /usr/bin/pgrep -f '/polkit-agent-helper-1' >/dev/null 2>&1"
     )
     lines = [
         "pk_pid=$!",
