@@ -265,6 +265,7 @@ mod tests {
         assert_eq!(fs::metadata(t.path().join("run/avalonos-autoupdate/status.json")).unwrap().mode() & 0o7777, 0o644);
     }
     #[test] fn strict_overrides_and_distribution() {
+        assert_eq!(DIST_TEXT, "[base]\nuser_agent=avalonos-automatic\n\n[commands]\nreboot=never\n\n[emitters]\nemit_via=stdio\n");
         for text in ["[base]\nplugins=0", "[command]\nx=y", "[commands]\nunknown=yes", "[emitters]\nemit_via=email", "[commands]\nreboot=when-needed"] { assert!(overrides(text).is_err()); }
         assert!(overrides("[commands]\nreboot=never\n[emitters]\nemit_no_updates=yes").is_ok());
         let t = setup();

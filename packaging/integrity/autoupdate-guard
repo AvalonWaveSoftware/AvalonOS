@@ -10,6 +10,7 @@ export PATH=/usr/sbin:/usr/bin
 export LC_ALL=C
 
 readonly AVALONOS_AUTOUPDATE_RUNNER='/usr/libexec/avalonos/autoupdate-run'
+readonly AVALONOS_AUTOUPDATE_MARKER='avalonos-automatic'
 readonly AVALONOS_GUARD_LOG_TAG='avalonos-autoupdate-guard'
 readonly AVALONOS_GUARD_LOG_PRI='authpriv.warning'
 
@@ -22,6 +23,7 @@ autoupdate_guard_log() {
 #   0  - readable, non-empty, not an automatic invocation (allow)
 #   10 - automatic invocation via exact argv element "automatic"
 #   11 - automatic invocation via basename(argv0) matching *automatic*
+#   12 - first non-option argument is an alias attached to automatic
 #   1  - unreadable, empty, malformed, or oversized (fail closed)
 autoupdate_guard_classify_cmdline() {
     local cmdline_file="$1"
@@ -29,7 +31,7 @@ autoupdate_guard_classify_cmdline() {
     local tok=""
     local read_rc=0
     local max_args=65536
-    local count=0
+    local count=0 bytes=0
 
     if [[ -z "$cmdline_file" || ! -f "$cmdline_file" ]]; then
         return 1
@@ -42,7 +44,12 @@ autoupdate_guard_classify_cmdline() {
     while true; do
         tok=""
         read_rc=0
-        IFS= read -r -d '' -u 3 tok 2>/dev/null || read_rc=$?
+        IFS= read -r -d '' -n $((1048577 - bytes)) -u 3 tok 2>/dev/null || read_rc=$?
+        bytes=$(( bytes + ${#tok} + (read_rc == 0 ? 1 : 0) ))
+        if (( bytes > 1048576 )); then
+            exec 3<&-
+            return 1
+        fi
         if (( read_rc == 0 )); then
             count=$(( count + 1 ))
             if (( count > max_args )); then
@@ -52,12 +59,8 @@ autoupdate_guard_classify_cmdline() {
             argv+=("$tok")
         else
             if [[ -n "$tok" ]]; then
-                count=$(( count + 1 ))
-                if (( count > max_args )); then
-                    exec 3<&-
-                    return 1
-                fi
-                argv+=("$tok")
+                exec 3<&-
+                return 1
             fi
             break
         fi
@@ -84,7 +87,41 @@ autoupdate_guard_classify_cmdline() {
         fi
     done
 
+    local first=""
+    for arg in "${argv[@]:1}"; do
+        if [[ "$arg" != -* ]]; then first="$arg"; break; fi
+    done
+    if [[ "$first" =~ ^[a-zA-Z0-9_.-]+$ ]] && autoupdate_guard_alias_is_automatic "$first" "${2:-/}"; then
+        return 12
+    fi
     return 0
+}
+
+# Best-effort scan of DNF5 alias sections. The marker remains the primary signal.
+autoupdate_guard_alias_is_automatic() {
+    local wanted="$1" root="$2" dir file line section="" bytes rc
+    for dir in etc/dnf/dnf5-aliases.d usr/share/dnf5/aliases.d root/.config/dnf5/aliases.d; do
+        for file in "${root%/}/$dir/"*.conf; do
+            [[ -f "$file" && -r "$file" ]] || continue
+            if ! exec 4<"$file" 2>/dev/null; then continue; fi
+            section=""; bytes=0
+            while true; do
+                line=""; rc=0
+                IFS= read -r -n $((1048577 - bytes)) -u 4 line || rc=$?
+                bytes=$((bytes + ${#line} + 1))
+                if (( bytes > 1048576 )); then break; fi
+                if [[ "$line" =~ ^[[:space:]]*\[([^][]+)\][[:space:]]*([\#\;].*)?$ ]]; then
+                    section="${BASH_REMATCH[1]}"
+                elif [[ "$section" == "$wanted" && "$line" =~ ^[[:space:]]*attached_command[[:space:]]*=.*automatic ]]; then
+                    exec 4<&-
+                    return 0
+                fi
+                if (( rc != 0 )); then break; fi
+            done
+            exec 4<&-
+        done
+    done
+    return 1
 }
 
 # Parse PPid and Uid lines from a /proc/<pid>/status file in a single pass.
@@ -143,7 +180,7 @@ autoupdate_guard_decide_classified() {
         0)
             return 0
             ;;
-        10|11)
+        10|11|12|13)
             ;;
         *)
             autoupdate_guard_log 'refused dnf automatic transaction: unreadable parent cmdline'
@@ -157,19 +194,15 @@ autoupdate_guard_decide_classified() {
         return 0
     fi
 
-    if (( cls_rc == 10 )); then
-        autoupdate_guard_log 'refused dnf automatic transaction (subcommand: automatic): caller is not /usr/libexec/avalonos/autoupdate-run'
-    else
-        autoupdate_guard_log 'refused dnf automatic transaction (argv0: automatic): caller is not /usr/libexec/avalonos/autoupdate-run'
-    fi
+    autoupdate_guard_log 'refused dnf automatic transaction: caller is not /usr/libexec/avalonos/autoupdate-run'
     return 1
 }
 
 # Decide whether a dnf transaction should be allowed.
-# Args: (argv_file, gp_exe, gp_uid, dnf_uid)
+# Args: (argv_file, gp_exe, gp_uid, dnf_uid, optional marker, optional fixture root)
 # Returns 0 to allow, 1 to deny (fail closed).
 autoupdate_guard_decide() {
-    if (( $# != 4 )); then
+    if (( $# < 4 || $# > 6 )); then
         autoupdate_guard_log 'refused dnf automatic transaction: internal argument error'
         return 1
     fi
@@ -180,7 +213,8 @@ autoupdate_guard_decide() {
     local dnf_uid="$4"
 
     local cls_rc=0
-    autoupdate_guard_classify_cmdline "$cmdline_file" || cls_rc=$?
+    autoupdate_guard_classify_cmdline "$cmdline_file" "${6:-/}" || cls_rc=$?
+    if (( cls_rc == 0 )) && [[ "${5:-}" == "$AVALONOS_AUTOUPDATE_MARKER" ]]; then cls_rc=13; fi
     autoupdate_guard_decide_classified "$cls_rc" "$gp_exe" "$gp_uid" "$dnf_uid"
 }
 
@@ -193,10 +227,11 @@ autoupdate_guard_main() {
 
     local cls_rc=0
     autoupdate_guard_classify_cmdline "/proc/${dnf_pid}/cmdline" || cls_rc=$?
+    if (( cls_rc == 0 )) && [[ "${1:-}" == "$AVALONOS_AUTOUPDATE_MARKER" ]]; then cls_rc=13; fi
     if (( cls_rc == 0 )); then
         return 0
     fi
-    if (( cls_rc != 10 && cls_rc != 11 )); then
+    if (( cls_rc != 10 && cls_rc != 11 && cls_rc != 12 && cls_rc != 13 )); then
         autoupdate_guard_decide_classified "$cls_rc" "" "" ""
         return 1
     fi
@@ -226,4 +261,4 @@ if [[ "${AVALONOS_GUARD_SOURCE_ONLY:-0}" == "1" && "${BASH_SOURCE[0]}" != "$0" ]
     return 0
 fi
 
-autoupdate_guard_main
+autoupdate_guard_main "$@"

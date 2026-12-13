@@ -210,7 +210,7 @@ dist = root / "rust/sc-helper/data/autoupdate/50-avalonos.conf"
 if dist.is_file():
     lines = [line.strip().lower() for line in dist.read_text(encoding="utf-8").splitlines()
              if line.strip() and not line.strip().startswith(("#", ";"))]
-    if lines != ["[commands]", "reboot=never", "[emitters]", "emit_via=stdio"]:
+    if lines != ["[base]", "user_agent=avalonos-automatic", "[commands]", "reboot=never", "[emitters]", "emit_via=stdio"]:
         fail("distribution automatic config must contain the exact fallback settings in their sections")
 
 # Scan configs
@@ -232,8 +232,8 @@ for rel in STOCK_DROPINS:
         txt = p.read_text(encoding="utf-8", errors="strict")
         scan_forbidden(rel, txt, "unit")
         lines = [line.strip() for line in txt.splitlines() if line.strip() and not line.strip().startswith(("#", ";"))]
-        if lines != ["[Service]", "ExecStart=", "ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit", "TimeoutStartSec=7500"]:
-            fail(f"{rel}: expected Service section, ExecStart reset, exact stock-unit command, and 7500 second timeout")
+        if lines != ["[Service]", "ExecStart=", "ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit", "TimeoutStartSec=7800"]:
+            fail(f"{rel}: expected Service section, ExecStart reset, exact stock-unit command, and 7800 second timeout")
 
 # Scan units
 for rel in (
@@ -246,6 +246,12 @@ for rel in (
     if p.is_file():
         txt = p.read_text(encoding="utf-8", errors="strict")
         scan_forbidden(rel, txt, "unit")
+
+service = root / "rust/sc-helper/data/systemd/avalonos-autoupdate.service"
+if service.is_file():
+    timeouts = [line.strip() for line in service.read_text(encoding="utf-8").splitlines() if line.strip().startswith("TimeoutStartSec=")]
+    if timeouts != ["TimeoutStartSec=7800"]:
+        fail("avalonos-autoupdate.service must have TimeoutStartSec=7800")
 
 path_unit = root / "overlay/usr/lib/systemd/user/avalonos-update-center-notify.path"
 if path_unit.is_file():
@@ -407,6 +413,9 @@ emit_no_updates = yes
 EOF
 
     cat > "$dst/rust/sc-helper/data/autoupdate/50-avalonos.conf" <<'EOF'
+[base]
+user_agent=avalonos-automatic
+
 [commands]
 reboot=never
 
@@ -423,6 +432,7 @@ Type=oneshot
 ExecStart=/usr/libexec/avalonos/autoupdate-run
 SyslogIdentifier=avalonos-autoupdate
 Nice=19
+TimeoutStartSec=7800
 EOF
 
     cat > "$dst/rust/sc-helper/data/systemd/avalonos-autoupdate.timer" <<'EOF'
@@ -444,7 +454,7 @@ EOF
 [Service]
 ExecStart=
 ExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit
-TimeoutStartSec=7500
+TimeoutStartSec=7800
 EOF
     done
 
@@ -501,9 +511,11 @@ for unit in dnf5-automatic dnf-automatic; do
     expect_bad_fixture "missing-$unit-dropin" bash -c 'rm "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "missing-$unit-reset" bash -c 'printf "[Service]\nExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "missing-$unit-timeout" bash -c 'sed -i.bak "/TimeoutStartSec=/d" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
-    expect_bad_fixture "short-$unit-timeout" bash -c 'sed -i.bak "s/7500/90/" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
+    expect_bad_fixture "short-$unit-timeout" bash -c 'sed -i.bak "s/7800/90/" "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
     expect_bad_fixture "wrong-$unit-command" bash -c 'printf "[Service]\nExecStart=\nExecStart=/usr/bin/dnf5 automatic\n" > "$2/rust/sc-helper/data/systemd/$1.service.d/50-avalonos.conf"' _ "$unit"
 done
+expect_bad_fixture "short-avalonos-timeout" bash -c 'sed -i.bak "s/7800/7500/" "$1/rust/sc-helper/data/systemd/avalonos-autoupdate.service"' _
+expect_bad_fixture "distribution-missing-marker" bash -c 'sed -i.bak "/user_agent=/d" "$1/rust/sc-helper/data/autoupdate/50-avalonos.conf"' _
 expect_bad_fixture "distribution-wrong-section" bash -c 'sed -i.bak "s/\[commands\]/[wrong]/" "$1/rust/sc-helper/data/autoupdate/50-avalonos.conf"' _
 expect_bad_fixture "distribution-missing-emitter" bash -c 'sed -i.bak "/emit_via=/d" "$1/rust/sc-helper/data/autoupdate/50-avalonos.conf"' _
 expect_bad_fixture "reboot-when-changed" bash -c 'sed -i.bak "s/reboot = never/reboot = when-changed/" "$1/rust/sc-helper/data/autoupdate/security.conf"' _

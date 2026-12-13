@@ -33,7 +33,7 @@ first_action="$(printf '%s\n%s\n' "$(basename "$BASELINE_ACTIONS")" "$(basename 
 pass "actions filename sorts before avalonos-boot-baseline.actions"
 
 # Exact action line and raise_error=1 check.
-expected_action='pre_transaction:::raise_error=1:/usr/libexec/avalonos/autoupdate-guard'
+expected_action='pre_transaction:::raise_error=1:/usr/libexec/avalonos/autoupdate-guard ${conf.user_agent}'
 actual_actions="$(grep -v -E '^[[:space:]]*(#|$)' "$ACTIONS" || true)"
 [[ "$actual_actions" == "$expected_action" ]] \
     || fail "actions file content mismatch: got [$actual_actions], want [$expected_action]"
@@ -104,7 +104,7 @@ write_cmdline() {
 expect_allow() {
     local name="$1" cmdline="$2" gp_exe="$3" gp_uid="$4" dnf_uid="$5"
     LOG_MSGS=()
-    if ! autoupdate_guard_decide "$cmdline" "$gp_exe" "$gp_uid" "$dnf_uid"; then
+    if ! autoupdate_guard_decide "$cmdline" "$gp_exe" "$gp_uid" "$dnf_uid" "${6:-}" "${7:-/}"; then
         fail "$name: expected allow (rc=0), got deny"
     fi
     if (( ${#LOG_MSGS[@]} != 0 )); then
@@ -117,7 +117,7 @@ expect_deny() {
     local name="$1" cmdline="$2" gp_exe="$3" gp_uid="$4" dnf_uid="$5"
     LOG_MSGS=()
     local rc=0
-    autoupdate_guard_decide "$cmdline" "$gp_exe" "$gp_uid" "$dnf_uid" || rc=$?
+    autoupdate_guard_decide "$cmdline" "$gp_exe" "$gp_uid" "$dnf_uid" "${6:-}" "${7:-/}" || rc=$?
     if (( rc == 0 )); then
         fail "$name: expected deny (nonzero), got allow"
     fi
@@ -157,6 +157,27 @@ expect_allow "argv0 dnf-automatic with gp autoupdate-run" "$tmp/dnf-automatic-ar
 
 write_cmdline "$tmp/dnf-automatic-bare" dnf-automatic
 expect_deny "bare argv0 dnf-automatic with gp bash" "$tmp/dnf-automatic-bare" /usr/bin/bash 0 0
+
+# Marker applies even when argv resembles a manual invocation.
+expect_deny "marker with untrusted parent" "$tmp/manual-install" /usr/bin/bash 0 0 avalonos-automatic
+expect_allow "marker with runner" "$tmp/manual-install" "$RUNNER" 0 0 avalonos-automatic
+expect_deny "marker with non-root dnf" "$tmp/manual-install" "$RUNNER" 0 1000 avalonos-automatic
+expect_allow "unsubstituted marker falls back" "$tmp/manual-install" /usr/bin/bash 0 0 '${conf.user_agent}'
+expect_deny "unsubstituted marker retains argv detection" "$tmp/dnf5-automatic" /usr/bin/bash 0 0 '${conf.user_agent}'
+mkdir -p "$tmp/aliases/etc/dnf/dnf5-aliases.d" "$tmp/aliases/usr/share/dnf5/aliases.d" "$tmp/aliases/root/.config/dnf5/aliases.d"
+write_cmdline "$tmp/alias-cmd" /usr/bin/dnf5 --assumeyes scheduled --installupdates
+for alias_dir in etc/dnf/dnf5-aliases.d usr/share/dnf5/aliases.d root/.config/dnf5/aliases.d; do
+    printf "[scheduled]\nattached_command = 'automatic'\n" > "$tmp/aliases/$alias_dir/test.conf"
+    expect_deny "automatic alias in $alias_dir" "$tmp/alias-cmd" /usr/bin/bash 0 0 "" "$tmp/aliases"
+    expect_allow "automatic alias with runner in $alias_dir" "$tmp/alias-cmd" "$RUNNER" 0 0 "" "$tmp/aliases"
+    rm "$tmp/aliases/$alias_dir/test.conf"
+done
+expect_allow "unmatched alias" "$tmp/alias-cmd" /usr/bin/bash 0 0 "" "$tmp/aliases"
+printf '/usr/bin/dnf5\0install' > "$tmp/truncated-cmdline"
+expect_deny "unterminated token" "$tmp/truncated-cmdline" "$RUNNER" 0 0
+expect_deny "unterminated token with marker" "$tmp/truncated-cmdline" "$RUNNER" 0 0 avalonos-automatic
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"x" * 1048576 + b"\0")' "$tmp/oversized-cmdline"
+expect_deny "oversized cmdline" "$tmp/oversized-cmdline" "$RUNNER" 0 0
 
 # Unreadable / missing / empty / directory cmdline must fail closed.
 expect_deny "missing cmdline file" "$tmp/does-not-exist" "$RUNNER" 0 0

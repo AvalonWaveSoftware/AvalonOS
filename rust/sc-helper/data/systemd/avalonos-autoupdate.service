@@ -11,7 +11,7 @@ ExecStart=/usr/libexec/avalonos/autoupdate-run
 SyslogIdentifier=avalonos-autoupdate
 Nice=19
 # Allow the two-hour update plus the scan and baseline checks.
-TimeoutStartSec=7500
+TimeoutStartSec=7800
 # The runner and package manager start as root and need no privilege gain.
 NoNewPrivileges=yes
 # Isolate transient package-manager files from other services.

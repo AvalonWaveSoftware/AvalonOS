@@ -1,2 +1,2 @@
 # Refuse dnf5/dnf automatic transactions not started by /usr/libexec/avalonos/autoupdate-run.
-pre_transaction:::raise_error=1:/usr/libexec/avalonos/autoupdate-guard
+pre_transaction:::raise_error=1:/usr/libexec/avalonos/autoupdate-guard ${conf.user_agent}
