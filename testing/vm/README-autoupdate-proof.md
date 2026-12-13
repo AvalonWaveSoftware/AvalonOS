@@ -7,7 +7,7 @@
 3. **Automatic updates never reboot the system**: `boot_id` and `journalctl --list-boots` stay unchanged, `uname -r` stays on `6.19.10-300.fc44`, `dnf5 needs-restarting -r` exits `1`, and `/run/avalonos-autoupdate/status.json` records `reboot_pending: true`.
 4. After an explicit manual reboot (`sudo systemctl reboot`), the VM boots cleanly into kernel `7.3.8-200.fc44` with `greetd` active, `/run/avalonos/hardening.verified` valid, no `/run/avalonos/hardening.failed`, and `boot-baseline verify` rc `0`.
 
-The driver runs completely headless (`-display none`), never invokes `sudo` on the host, and uses fixed absolute tool paths (`/usr/bin/qemu-system-x86_64`, `/usr/bin/qemu-img`, `/usr/sbin/mke2fs`, `/usr/sbin/debugfs`).
+The driver runs completely headless (`-display none`), never invokes `sudo` on the host, and uses fixed absolute tool paths (`/usr/bin/qemu-system-x86_64`, `/usr/bin/qemu-img`, `/usr/sbin/mke2fs`, `/usr/sbin/debugfs`, `/usr/bin/openssl`).
 
 ## Host Prerequisites (Fedora)
 
@@ -17,6 +17,7 @@ The driver runs completely headless (`-display none`), never invokes `sudo` on t
   - `/usr/bin/qemu-img`
   - `/usr/sbin/mke2fs`
   - `/usr/sbin/debugfs`
+  - `/usr/bin/openssl`
 - OVMF UEFI firmware installed in one of the standard Fedora paths (`/usr/share/OVMF/OVMF_CODE_4M.fd` or `/usr/share/edk2/ovmf/OVMF_CODE.fd`, with matching `OVMF_VARS*.fd`).
 - Python 3 (standard library only; no third-party packages).
 - Network access from the guest (via QEMU user-mode NAT) to the Fedora 44 repository for the PREP downgrade step (`kernel-core-6.19.10-300.fc44`).
@@ -39,12 +40,14 @@ By default `--kit` is the directory containing `run-autoupdate-proof.py`. It mus
 
 ## Local Repository Layout (`--repo-dir`)
 
-For the `security` mode proof, the driver starts a threaded Python `http.server` bound strictly to `127.0.0.1:18080` (reachable inside the QEMU guest as `http://10.0.2.2:18080/repo/44/x86_64/`), where the TEST build's `avalonos` repository already points.
+TEST and release builds use the same production HTTPS URL. The driver creates a two-day throwaway TEST CA and server certificate, then serves the local repository with TLS 1.2 or later on `127.0.0.1:18443`. QEMU guest forwarding maps `10.0.2.100:443` to that listener. During manual PREP, the guest installs the TEST CA into its trust anchors and adds a TEST-ONLY `/etc/hosts` entry for `avalonwavesoftware.github.io`; it probes the production HTTPS path with `curl` and records the return code in PREP evidence. These trust and hosts changes are only for the proof VM. The RPM repository URL and the DNF configuration scanner remain unchanged.
+
+The private keys are generated under a mode 0700 `<out>/tls` directory with mode 0600 and removed after the server loads them. The public `tls/ca.pem` is retained as evidence. The output directory must not already contain `tls`.
 
 The repository at `--repo-dir` must contain signed `kernel*-7.3.8-200.fc44*` packages and `repodata/updateinfo.xml` with a security advisory covering them. Either directory layout is accepted:
 
 - **Webroot layout (recommended):** `<repo-dir>/repo/44/x86_64/repodata/repomd.xml`
-- **Flat repository layout:** `<repo-dir>/repodata/repomd.xml` (automatically mapped at `/repo/44/x86_64/`)
+- **Flat repository layout:** `<repo-dir>/repodata/repomd.xml` (automatically mapped at `/AvalonOS/repo/44/x86_64/`)
 
 ## Usage
 
@@ -61,12 +64,12 @@ python3 testing/vm/run-autoupdate-proof.py \
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--kit DIR` | Script directory | Path to the VM proof kit (`iso/f`, `boot/f`, `seed/`). |
-| `--repo-dir DIR` | Auto-detected in `--kit` | Local repository directory served on `127.0.0.1:18080`. |
+| `--repo-dir DIR` | Auto-detected in `--kit` | Local HTTPS repository served on `127.0.0.1:18443`. |
 | `--out DIR` | `<kit>/out-autoupdate-<timestamp>` | Output directory for evidence, screenshots, `RESULT.json`, and `SHA256SUMS`. |
 | `--install-timeout SEC` | `3600` | Timeout in seconds for the fresh UEFI installation (1–86400). |
 | `--keep-disks` | off | Retain `*.qcow2` disk images after the run (deleted by default). |
 
-Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `1024..65536`), `VM_REPO_PORT` (default `18080`, range `1024..65535`), `VM_BOOT_WAIT` (seconds, default `150`, range `10..900`).
+Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `1024..65536`), `VM_BOOT_WAIT` (seconds, default `150`, range `10..900`).
 
 ### Exit Codes
 
@@ -94,6 +97,7 @@ Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `
 
 ## Output Artifacts (`--out`)
 
+- `tls/ca.pem`: Public TEST CA certificate used by the proof VM.
 - `RESULT.json`: Overall `PASS`/`FAIL` and per-step `PASS`/`FAIL`/`SKIP` status with full check lists.
 - `SHA256SUMS`: SHA-256 digests of all saved evidence, screenshots, logs, and `RESULT.json` (excludes `.qcow2`, `.fd`, `.sock`, `.img`, and `SHA256SUMS` itself).
 - `evidence-fresh.txt`, `evidence-prep-*.txt`, `evidence-autoupdate-{security,all}.txt`, `evidence-post-{security,all}.txt`: Structured guest output plus per-check `PASS`/`FAIL` summary.

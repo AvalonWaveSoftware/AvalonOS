@@ -17,7 +17,7 @@ Flow (single UEFI VM, disk under --out):
      Boot, VT2 login as qa, enable mode 'security' via polkit
      (pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set with JSON stdin),
      screenshot the pkttyagent prompt before entering the test password,
-     run avalonos-autoupdate.service (against host HTTP --repo-dir serving
+     run avalonos-autoupdate.service (against host HTTPS --repo-dir serving
      updateinfo.xml for kernel 7.3.8-200), prove kernel 7.3.8-200 is installed
      with NO automatic reboot (boot_id unchanged, list-boots unchanged,
      needs-restarting rc=1, status.json reboot_pending=true, baseline rc=0),
@@ -52,6 +52,8 @@ import posixpath
 import re
 import shutil
 import socket
+import ssl
+import tempfile
 import subprocess
 import sys
 import threading
@@ -63,7 +65,8 @@ QEMU_BIN = "/usr/bin/qemu-system-x86_64"
 QEMU_IMG = "/usr/bin/qemu-img"
 MKE2FS = "/usr/sbin/mke2fs"
 DEBUGFS = "/usr/sbin/debugfs"
-REQUIRED_TOOLS = (QEMU_BIN, QEMU_IMG, MKE2FS, DEBUGFS)
+OPENSSL = "/usr/bin/openssl"
+REQUIRED_TOOLS = (QEMU_BIN, QEMU_IMG, MKE2FS, DEBUGFS, OPENSSL)
 
 OVMF_PATHS = (
     ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
@@ -118,7 +121,7 @@ UNSHIFTED_KEYS = {
 }
 
 DEFAULT_VM_MEM_MB = 4096
-DEFAULT_HTTP_PORT = 18080
+HTTPS_PORT = 18443
 DEFAULT_BOOT_WAIT = 150
 
 
@@ -224,6 +227,9 @@ def make_repo_handler(root_dir: str, layout: str):
             if "\x00" in decoded:
                 return os.path.join(real_root, ".__invalid__")
             norm = posixpath.normpath(decoded)
+            if not norm.startswith("/AvalonOS/repo/"):
+                return os.path.join(real_root, ".__invalid__")
+            norm = norm[len("/AvalonOS"):]
             if layout == "flat":
                 if norm == "/repo/44/x86_64":
                     norm = "/"
@@ -242,9 +248,9 @@ def make_repo_handler(root_dir: str, layout: str):
 
 
 class LocalRepoServer:
-    """Threaded HTTP server bound strictly to 127.0.0.1 for guest 10.0.2.2 access."""
+    """Threaded TLS server bound strictly to loopback."""
 
-    def __init__(self, repo_dir: str, port: int):
+    def __init__(self, repo_dir: str, port: int, cert: str, key: str):
         layout = detect_repo_layout(repo_dir)
         if layout is None:
             raise ValueError("invalid --repo-dir layout")
@@ -257,6 +263,14 @@ class LocalRepoServer:
             daemon_threads = True
 
         self.srv = Server(("127.0.0.1", port), handler)
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(cert, key)
+            self.srv.socket = context.wrap_socket(self.srv.socket, server_side=True)
+        except Exception:
+            self.srv.server_close()
+            raise
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
 
     def start(self) -> None:
@@ -300,6 +314,55 @@ def read_test_password(kit: str) -> str:
     return pw
 
 
+def make_tls_server(repo_dir: str, out: str) -> LocalRepoServer:
+    """Generate short-lived proof credentials; private keys never leave the private temp directory."""
+    tls_dir = os.path.join(out, "tls")
+    os.mkdir(tls_dir, 0o700)
+    os.chmod(tls_dir, 0o700)
+    ca_cert = os.path.join(tls_dir, "ca.pem")
+    with tempfile.TemporaryDirectory(prefix="private-", dir=tls_dir) as private:
+        ca_key = os.path.join(private, "ca.key")
+        server_key = os.path.join(private, "server.key")
+        csr = os.path.join(private, "server.csr")
+        cert = os.path.join(private, "server.pem")
+        ext = os.path.join(private, "extensions.cnf")
+        with open(ext, "w", encoding="ascii") as fh:
+            fh.write("subjectAltName=DNS:avalonwavesoftware.github.io\nextendedKeyUsage=serverAuth\n")
+        old_umask = os.umask(0o077)
+        try:
+            run_cmd([OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                     "-nodes", "-keyout", ca_key, "-out", ca_cert, "-days", "2",
+                     "-subj", "/CN=AvalonOS VM proof TEST CA", "-addext", "basicConstraints=critical,CA:TRUE"],
+                    check=True, capture_output=True)
+            run_cmd([OPENSSL, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                     "-nodes", "-keyout", server_key, "-out", csr,
+                     "-subj", "/CN=avalonwavesoftware.github.io"], check=True, capture_output=True)
+            run_cmd([OPENSSL, "x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key,
+                     "-CAcreateserial", "-out", cert, "-days", "2", "-extfile", ext],
+                    check=True, capture_output=True)
+            os.chmod(ca_key, 0o600)
+            os.chmod(server_key, 0o600)
+            return LocalRepoServer(repo_dir, HTTPS_PORT, cert, server_key)
+        finally:
+            os.umask(old_umask)
+
+
+def setup_guest_tls(vm: "VM", out: str) -> None:
+    with open(os.path.join(out, "tls", "ca.pem"), encoding="ascii") as fh:
+        pem = fh.read(16385)
+    if len(pem) > 16384 or not re.fullmatch(r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n", pem):
+        raise ValueError("invalid generated CA certificate")
+    script = ("cat > /tmp/avalonos-vmproof-ca.pem <<'EOFCA'\n" + pem + "EOFCA\n"
+              "rc=0\n"
+              "sudo cp /tmp/avalonos-vmproof-ca.pem /etc/pki/ca-trust/source/anchors/avalonos-vmproof-test-ca.pem && sudo update-ca-trust || rc=$?\n"
+              "if [ $rc -eq 0 ]; then echo '10.0.2.100 avalonwavesoftware.github.io' | sudo tee -a /etc/hosts >/dev/null || rc=$?; fi\n"
+              "echo TEST-ONLY VM CA and hosts changes > /tmp/avalonos-vmproof-tls-result\n"
+              "echo setup_rc=$rc >> /tmp/avalonos-vmproof-tls-result\n"
+              "if [ $rc -eq 0 ]; then curl --noproxy '*' -fsS https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/repodata/repomd.xml -o /dev/null; echo curl_rc=$? >> /tmp/avalonos-vmproof-tls-result; else echo curl_rc=99 >> /tmp/avalonos-vmproof-tls-result; fi\n")
+    send_script(vm, "/tmp/avalonos-vmproof-tls.sh", script)
+    vm.line("bash /tmp/avalonos-vmproof-tls.sh")
+
+
 class VM:
     """Headless UEFI KVM virtual machine driven via QMP."""
 
@@ -325,7 +388,7 @@ class VM:
             "-smp", "2",
             "-device", "virtio-vga",
             "-display", "none",
-            "-netdev", "user,id=n0",
+            "-netdev", "user,id=n0,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:18443",
             "-device", "virtio-net-pci,netdev=n0",
             "-qmp", "unix:%s,server=on,wait=off" % self.qmp,
             "-serial", "file:%s" % self.ser,
@@ -761,13 +824,17 @@ export LC_ALL=C
 P=/mnt/aosproof; mkdir -p "$P"
 mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPROOF"{print $1; exit}')" "$P"
 {
+  echo "=== SECTION: vm_tls ==="
+  cat /tmp/avalonos-vmproof-tls-result
   echo "=== SECTION: uname_before ==="
   uname -r
   echo "=== SECTION: kernel_core_before ==="
   rpm -q kernel-core
   echo "=== SECTION: install_619 ==="
-  /usr/bin/dnf5 -y install kernel-core-6.19.10-300.fc44 kernel-modules-core-6.19.10-300.fc44 kernel-modules-6.19.10-300.fc44
-  echo "install_rc=$?"
+  if grep -qx "curl_rc=0" /tmp/avalonos-vmproof-tls-result; then
+    /usr/bin/dnf5 -y install kernel-core-6.19.10-300.fc44 kernel-modules-core-6.19.10-300.fc44 kernel-modules-6.19.10-300.fc44
+    echo "install_rc=$?"
+  else echo "install_rc=99"; fi
   echo "=== SECTION: grubby_set_default ==="
   /usr/sbin/grubby --set-default /boot/vmlinuz-6.19.10-300.fc44.x86_64
   echo "grubby_rc=$?"
@@ -788,6 +855,8 @@ export LC_ALL=C
 P=/mnt/aosproof; mkdir -p "$P"
 mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPROOF"{print $1; exit}')" "$P"
 {
+  echo "=== SECTION: vm_tls ==="
+  cat /tmp/avalonos-vmproof-tls-result
   echo "=== SECTION: uname_before ==="
   uname -r
   echo "=== SECTION: kernel_core_before ==="
@@ -945,6 +1014,7 @@ def evaluate_prep_a(ev: str, exit_rc: int | None) -> dict[str, bool]:
     rpms_after = parse_rpm_lines(sec.get("kernel_core_after", ""))
     return {
         "prep_a evidence present": bool(sec),
+        "TEST-ONLY VM HTTPS probe rc 0": parse_rc(sec.get("vm_tls", ""), "curl_rc") == 0,
         "kernel 6.19 installed": install_rc == 0 and has_kernel_vr(rpms_after, OLD_KERNEL_VR),
         "grubby set-default rc 0": grubby_rc == 0 and default_k == OLD_KERNEL_VMLINUZ,
         "manual reboot clean exit": exit_rc == 0,
@@ -1176,6 +1246,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
     time.sleep(boot_wait)
     try:
         vt2_login(vm_a, user, pw, auth_sudo=True)
+        setup_guest_tls(vm_a, out)
         script_a = GUEST_PREP_SET_619_INSTALL if install_619 else GUEST_PREP_SET_619_EXISTING
         send_script(vm_a, "/tmp/prep-a.sh", script_a)
         vm_a.line("sudo bash /tmp/prep-a.sh")
@@ -1377,7 +1448,7 @@ def build_arg_parser(default_kit: str) -> argparse.ArgumentParser:
     ap.add_argument(
         "--repo-dir",
         default=None,
-        help="Local repository directory served on 127.0.0.1:18080 (webroot with repo/44/x86_64/ or flat repo dir)",
+        help="Local HTTPS repository served on 127.0.0.1:18443 (webroot with repo/44/x86_64/ or flat repo dir)",
     )
     ap.add_argument(
         "--install-timeout",
@@ -1404,7 +1475,6 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         mem_mb = parse_bounded_env_int("VM_MEM", DEFAULT_VM_MEM_MB, 1024, 65536)
-        http_port = parse_bounded_env_int("VM_REPO_PORT", DEFAULT_HTTP_PORT, 1024, 65535)
         boot_wait = parse_bounded_env_int("VM_BOOT_WAIT", DEFAULT_BOOT_WAIT, 10, 900)
     except ValueError as exc:
         log("FAIL: %s" % exc)
@@ -1427,14 +1497,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        repo_srv = LocalRepoServer(repo_dir, http_port)
-    except OSError as exc:
-        log("FAIL: could not bind local repo HTTP server on 127.0.0.1:%d: %s" % (http_port, exc))
+        os.makedirs(out, exist_ok=True)
+        repo_srv = make_tls_server(repo_dir, out)
+        repo_srv.start()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        log("FAIL: could not start local HTTPS repository: %s" % exc)
         return 2
-
-    os.makedirs(out, exist_ok=True)
-    repo_srv.start()
-    log("serving --repo-dir (%s layout) on 127.0.0.1:%d" % (repo_srv.layout, http_port))
+    log("serving --repo-dir (%s layout) on 127.0.0.1:%d" % (repo_srv.layout, HTTPS_PORT))
 
     vm_name = "autoupdate-uefi"
     user = "qa"

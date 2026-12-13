@@ -45,19 +45,16 @@ policy_value() {
 }
 valid_url() {
     local url=$1 prefix
-    if [[ $mode == release ]]; then prefix='https://avalonwavesoftware.github.io/AvalonOS/repo/'
-    else prefix='http://10.0.2.2:18080/repo/'; fi
+    prefix='https://avalonwavesoftware.github.io/AvalonOS/repo/'
     [[ $url == "$prefix"* && $url =~ ^[A-Za-z0-9_./:\$-]+$ ]]
 }
 # Called once per extracted payload. Global counts enforce exactly one of each
 # required file across the complete RPM set.
 check_tree() {
     local tree=$1 rc=0 value file
-    if [[ $mode == release ]]; then
-        grep -arEl '10\.0\.2\.2|127\.0\.0\.1:18080' "$tree" >/dev/null 2>&1 || rc=$?
-        if (( rc == 1 )); then ok 'payload has no test endpoints'
-        else bad 'payload contains test endpoints or could not be scanned'; fi
-    fi
+    grep -arEl '10\.0\.2\.2|127\.0\.0\.1:18080' "$tree" >/dev/null 2>&1 || rc=$?
+    if (( rc == 1 )); then ok 'payload has no test endpoints'
+    else bad 'payload contains test endpoints or could not be scanned'; fi
     file=$tree/etc/yum.repos.d/avalonos.repo
     if [[ -e $file || -L $file ]]; then
         ((repo_count+=1))
@@ -88,8 +85,7 @@ if [[ ${1-} == --self-test ]]; then
     for kind in release test; do
         /bin/mkdir -p "$tmp/$kind/etc/yum.repos.d" "$tmp/$kind/usr/share/avalonos"
         mode=$kind
-        if [[ $kind == release ]]; then url='https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/'
-        else url='http://10.0.2.2:18080/repo/$releasever/$basearch/'; fi
+        url='https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/'
         printf '[avalonos]\nbaseurl=%s\ngpgcheck=1\nrepo_gpgcheck=1\nsslverify=1\n' "$url" > "$tmp/$kind/etc/yum.repos.d/avalonos.repo"
         printf 'avalonos.baseurl=%s\n' "$url" > "$tmp/$kind/usr/share/avalonos/dnf-policy.v1"
         fail=0; repo_count=0; policy_count=0; repo_url=; policy_url=
@@ -98,10 +94,13 @@ if [[ ${1-} == --self-test ]]; then
     done
     # Negative controls cover a leaked endpoint, a missing policy URL, a
     # mismatched URL, and duplicate or weakened repo settings.
+    for mode in release test; do
+        printf '%s\n' '127.0.0.1:18080' > "$tmp/release/leak"
+        fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
+        /bin/rm -- "$tmp/release/leak"
+        if valid_url 'http://10.0.2.2:18080/repo/$releasever/$basearch/'; then exit 1; fi
+    done
     mode=release
-    printf '%s\n' '127.0.0.1:18080' > "$tmp/release/leak"
-    fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
-    /bin/rm -- "$tmp/release/leak"
     printf '%s\n' 'avalonos.priority=99' > "$tmp/release/usr/share/avalonos/dnf-policy.v1"
     fail=0; check_tree "$tmp/release" > /dev/null; (( fail == 0 )) || exit 1
     printf '%s\n' 'avalonos.baseurl=http://avalonwavesoftware.github.io/AvalonOS/repo/' > "$tmp/release/usr/share/avalonos/dnf-policy.v1"
@@ -134,10 +133,8 @@ for rpmfile in "${rpms[@]}"; do
     else bad 'RPM name query'; fi
     if rpm -qp --nosignature --scripts -- "$rpmfile" > "$tmp/scripts"; then
         rc=0
-        if [[ $mode == release ]]; then
-            grep -aEq '10\.0\.2\.2|127\.0\.0\.1:18080' "$tmp/scripts" || rc=$?
-            if (( rc == 1 )); then ok 'scriptlets have no test endpoints'; else bad 'scriptlets contain test endpoints or could not be scanned'; fi
-        else ok 'scriptlets readable'; fi
+        grep -aEq '10\.0\.2\.2|127\.0\.0\.1:18080' "$tmp/scripts" || rc=$?
+        if (( rc == 1 )); then ok 'scriptlets have no test endpoints'; else bad 'scriptlets contain test endpoints or could not be scanned'; fi
     else bad 'scriptlets readable'; fi
     /bin/mkdir "$tmp/tree"
     if rpm2cpio "$rpmfile" > "$tmp/payload.cpio" && (cd "$tmp/tree" && cpio -id --quiet --no-absolute-filenames < "$tmp/payload.cpio"); then

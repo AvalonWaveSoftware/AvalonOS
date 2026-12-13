@@ -106,8 +106,8 @@ four_assertions() {
     local test_dir=$2
     assert_gate 'release set in release mode' zero "$release_dir"
     assert_gate 'TEST set with --test-build' zero "$test_dir" --test-build
-    assert_gate 'TEST set in release mode' failtext "$test_dir"
-    assert_gate 'release set with --test-build' nonzero "$release_dir" --test-build
+    assert_gate 'TEST set with testseed in release mode' failtext "$test_dir"
+    assert_gate 'release set with --test-build' zero "$release_dir" --test-build
 }
 
 finish() {
@@ -230,7 +230,7 @@ EOF
 run_synthetic() {
     local release_url='https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/'
     local test_url='http://10.0.2.2:18080/repo/$releasever/$basearch/'
-    local stage release_repo test_repo leak_repo weak_repo
+    local stage release_repo test_repo http_repo leak_repo weak_repo
     local release_file test_file weak_file policy_file leak_file
     rpmbuild_bin=$(command -v rpmbuild 2>/dev/null) || {
         printf '%s\n' 'SKIP: rpmbuild missing'
@@ -244,9 +244,10 @@ run_synthetic() {
     stage="${tmp}/stage"
     release_repo="${tmp}/repos/release"
     test_repo="${tmp}/repos/test"
+    http_repo="${tmp}/repos/http"
     leak_repo="${tmp}/repos/leak"
     weak_repo="${tmp}/repos/gpgcheck0"
-    mkdir -p -- "$stage" "$release_repo" "$test_repo" "$leak_repo" "$weak_repo" \
+    mkdir -p -- "$stage" "$release_repo" "$test_repo" "$http_repo" "$leak_repo" "$weak_repo" \
         "${tmp}/top/BUILD" "${tmp}/top/BUILDROOT" "${tmp}/top/RPMS" \
         "${tmp}/top/SOURCES" "${tmp}/top/SPECS" "${tmp}/top/SRPMS" || exit 1
     release_file="${stage}/avalonos.repo.release"
@@ -284,11 +285,11 @@ run_synthetic() {
         die 'FAIL leak fixture string missing'
     fi
     build_one avalonos-integrity /usr/share/avalonos/dnf-policy.v1 "$policy_file" \
-        "$release_repo" "$test_repo" "$leak_repo" "$weak_repo"
+        "$release_repo" "$test_repo" "$http_repo" "$leak_repo" "$weak_repo"
     build_one avalonos /etc/yum.repos.d/avalonos.repo "$release_file" \
-        "$release_repo" "$leak_repo"
+        "$release_repo" "$test_repo" "$leak_repo"
     build_one avalonos /etc/yum.repos.d/avalonos.repo "$test_file" \
-        "$test_repo"
+        "$http_repo"
     build_one avalonos /etc/yum.repos.d/avalonos.repo "$weak_file" \
         "$weak_repo"
     build_one avalonos-extra /usr/share/avalonos/fixture.txt "$leak_file" \
@@ -297,9 +298,16 @@ run_synthetic() {
     count_rpms "$test_repo" 2
     count_rpms "$leak_repo" 3
     count_rpms "$weak_repo" 2
-    four_assertions "$release_repo" "$test_repo"
+    assert_gate 'production set in release mode' zero "$release_repo"
+    assert_gate 'production set in TEST mode' zero "$test_repo" --test-build
+    assert_gate 'production set in release mode (TEST fixture)' zero "$test_repo"
+    assert_gate 'production set in TEST mode (release fixture)' zero "$release_repo" --test-build
+    assert_gate 'HTTP TEST set in release mode' failtext "$http_repo"
+    assert_gate 'HTTP TEST set in TEST mode' failtext "$http_repo" --test-build
     assert_gate 'release set with 10.0.2.2 in another RPM' failtext "$leak_repo"
     assert_gate 'release set with gpgcheck=0' failtext "$weak_repo"
+    assert_gate 'TEST mode with leaked endpoint' failtext "$leak_repo" --test-build
+    assert_gate 'TEST mode with gpgcheck=0' failtext "$weak_repo" --test-build
 }
 
 if (( $# == 0 )); then
