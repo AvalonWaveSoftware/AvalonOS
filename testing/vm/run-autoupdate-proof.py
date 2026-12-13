@@ -105,6 +105,11 @@ SC_UPDATE_ALL_BIN = "/usr/libexec/avalonos/sc-update-all"
 DNF_CONFIG_SCAN_BIN = "/usr/libexec/avalonos/dnf-config-scan"
 UPDATEALL_WARN_FIXTURE_PATH = "/etc/dnf/repos.override.d/99-avalonos-proof-warn.repo"
 UPDATEALL_FIXTURE_HEADER = "TEST-ONLY fixture: forced WARN finding"
+UPDATEALL_CONVERT_TIMEOUT = 900
+UPDATEALL_REMED_OVERALL_TIMEOUT = 420
+UPDATEALL_REMED_HOST_TIMEOUT = 900
+UPDATEALL_PKEXEC_POLL_STEPS = 60  # 60 * 0.5 s = 30 s max guest poll
+UPDATEALL_HOST_PROMPT_WAIT = 45   # exceeds guest 30 s poll window
 
 ALL_STEP_NAMES = (
     "fresh_install",
@@ -650,11 +655,11 @@ def make_proof(path: str, out: str) -> None:
         "mode-security.sh": wrap_guest_script(build_guest_mode_script("security"), "AUTOUPDATE"),
         "mode-all.sh": wrap_guest_script(build_guest_mode_script("all"), "AUTOUPDATE"),
         "updateall-pre.sh": wrap_guest_script(build_guest_updateall_pre_script(), "UA_PRE"),
-        "updateall-plan.sh": wrap_guest_script(build_guest_updateall_plan_script(), "UA_PLAN"),
+        "updateall-plan.sh": wrap_guest_script(build_guest_updateall_plan_script("UA_PLAN"), "UA_PLAN"),
         "updateall-remediate.sh": wrap_guest_script(build_guest_updateall_remediate_script(), "UA_REMED"),
-        "updateall-replan.sh": wrap_guest_script(build_guest_updateall_plan_script(), "UA_REPLAN"),
+        "updateall-replan.sh": wrap_guest_script(build_guest_updateall_plan_script("UA_REPLAN"), "UA_REPLAN"),
         "updateall-prep-apply.sh": wrap_guest_script(build_guest_updateall_prepare_apply_script(), "UA_PREP_APPLY"),
-        "updateall-apply.sh": wrap_guest_script(build_guest_updateall_apply_script(), "UA_APPLY"),
+        "updateall-apply.sh": wrap_guest_script(build_guest_updateall_apply_script("UA_APPLY"), "UA_APPLY"),
         "updateall-collect.sh": wrap_guest_script(build_guest_updateall_script(), "UPDATE_ALL"),
     }
     with tempfile.TemporaryDirectory(prefix="vmproof-") as tmp:
@@ -746,13 +751,17 @@ def run_guest(vm: VM, proof: str, script: str, marker: str, timeout: int) -> tup
 
 
 def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str, pw: str,
-                     timeout: int, *, prompt_png: str | None = None) -> tuple[bool, str, bool]:
-    """Run a non-root guest script invoking pkexec on VT2, capture the polkit prompt, and wait for completion."""
+                     timeout: int, *, prompt_png: str | None = None,
+                     prompt_wait_timeout: int = UPDATEALL_HOST_PROMPT_WAIT) -> tuple[bool, str, bool, bool]:
+    """Run a non-root guest script invoking pkexec on VT2, typing pw only after a pending prompt marker."""
     if not re.fullmatch(r"[a-z0-9-]+\.sh", script):
         raise ValueError("invalid guest script name")
     if not re.fullmatch(r"[A-Z_]+\.done", marker):
         raise ValueError("invalid marker")
-    started = marker[:-5] + ".started"
+    base = marker[:-5]
+    started = base + ".started"
+    waiting = base + ".waiting"
+    noprompt = base + ".noprompt"
     vm.line("clear")
     time.sleep(1)
     vm.line("bash /mnt/aosproof/%s" % script)
@@ -762,22 +771,46 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str, pw: str,
             break
         if not vm.alive():
             screen(vm)
-            return False, "VM exited unexpectedly before starting %s" % script, False
+            return False, "VM exited unexpectedly before starting %s" % script, False, False
         time.sleep(1)
     else:
         screen(vm)
-        return False, "guest script never started", False
-    time.sleep(5)
+        return False, "guest script never started", False, False
+
+    # Wait for the guest to detect an active polkit tty prompt before taking
+    # the prompt screendump or typing the test password (MSC41-C).
+    prompt_seen = False
+    prompt_deadline = time.monotonic() + prompt_wait_timeout
+    while time.monotonic() < prompt_deadline:
+        if read_proof(proof, waiting) == "WAITING\n":
+            prompt_seen = True
+            break
+        if read_proof(proof, noprompt) == "NO_PROMPT\n" or read_proof(proof, marker) is not None:
+            break
+        if not vm.alive():
+            screen(vm)
+            return False, "VM exited unexpectedly while waiting for polkit prompt (%s)" % script, False, False
+        time.sleep(0.5)
+
     prompt_shot_ok = False
-    if prompt_png is not None:
-        prompt_shot_ok = vm.shot(prompt_png)
+    if prompt_seen and read_proof(proof, marker) is None and read_proof(proof, waiting) == "WAITING\n" and vm.alive():
+        if prompt_png is not None:
+            prompt_shot_ok = vm.shot(prompt_png)
+        else:
+            screen(vm)
+        # Re-verify the prompt marker is still active immediately before sending pw (MSC41-C).
+        if read_proof(proof, marker) is None and read_proof(proof, waiting) == "WAITING\n" and vm.alive():
+            vm.line_secret(pw)
+        else:
+            prompt_seen = False
+            prompt_shot_ok = False
+            log("polkit prompt closed before password entry for %s; password not typed" % base)
     else:
-        screen(vm)
-    # Only type the password if pkexec is still awaiting authentication (MSC41-C).
-    if read_proof(proof, marker) is None and vm.alive():
-        vm.line_secret(pw)
+        prompt_seen = False
+        log("no pending polkit prompt detected for %s; password not typed" % base)
+
     got, err_msg = wait_done(vm, proof, marker, timeout)
-    return got, err_msg, prompt_shot_ok
+    return got, err_msg, prompt_shot_ok, prompt_seen
 
 
 def firstboot_tui(vm: VM, user: str, pw: str, tz: bool = True) -> None:
@@ -868,6 +901,16 @@ def parse_rc(text: str, key: str) -> int | None:
         m = pat.match(ln.strip())
         if m:
             found = int(m.group(1))
+    return found
+
+
+def parse_kv_value(text: str, key: str) -> str | None:
+    pat = re.compile(r"^%s=([A-Za-z0-9._-]+)$" % re.escape(key))
+    found = None
+    for ln in text.splitlines():
+        m = pat.match(ln.strip())
+        if m:
+            found = m.group(1)
     return found
 
 
@@ -1205,16 +1248,63 @@ def build_guest_updateall_pre_script() -> str:
     )
 
 
-def build_guest_updateall_plan_script() -> str:
+def _build_pkexec_poll_block(marker: str, prompt_key: str, rc_var: str, indent: str = "") -> str:
+    """Generate shell polling for a real pending polkit tty prompt after launching pkexec in background."""
+    if not re.fullmatch(r"[A-Z_]+", marker):
+        raise ValueError("invalid marker name")
+    if not re.fullmatch(r"[a-z_]+", prompt_key) or not re.fullmatch(r"[a-z_]+", rc_var):
+        raise ValueError("invalid shell identifier")
+    detect = (
+        "/usr/bin/pgrep -x pkttyagent >/dev/null 2>&1"
+        " || /usr/bin/pgrep -P \"$pk_pid\" -f '/polkit-agent-helper-1' >/dev/null 2>&1"
+    )
+    lines = [
+        "pk_pid=$!",
+        "waited=0",
+        "prompt_state=\"no_prompt\"",
+        "while [ \"$waited\" -lt %d ]; do" % UPDATEALL_PKEXEC_POLL_STEPS,
+        "  if " + detect + "; then",
+        "    /usr/bin/sleep 0.5",
+        "    if kill -0 \"$pk_pid\" 2>/dev/null && ( " + detect + " ); then",
+        "      printf 'WAITING\\n' > \"$P/%s.waiting\"" % marker,
+        "      /usr/bin/sync",
+        "      prompt_state=\"prompt_seen\"",
+        "      break",
+        "    fi",
+        "  fi",
+        "  if ! kill -0 \"$pk_pid\" 2>/dev/null; then",
+        "    break",
+        "  fi",
+        "  /usr/bin/sleep 0.5",
+        "  waited=$((waited + 1))",
+        "done",
+        "if [ \"$prompt_state\" != \"prompt_seen\" ]; then",
+        "  printf 'NO_PROMPT\\n' > \"$P/%s.noprompt\"" % marker,
+        "  /usr/bin/sync",
+        "fi",
+        "wait \"$pk_pid\"",
+        "%s=$?" % rc_var,
+        "rm -f \"$P/%s.waiting\"" % marker,
+        "printf '%s=%%s\\n' \"$prompt_state\" > \"$P/%s.prompt\"" % (prompt_key, marker),
+    ]
+    return "".join(indent + ln + "\n" for ln in lines)
+
+
+def build_guest_updateall_plan_script(marker: str = "UA_PLAN") -> str:
     """Build the non-root guest script that invokes pkexec sc-update-all update-all-plan."""
+    if marker not in ("UA_PLAN", "UA_REPLAN"):
+        raise ValueError("invalid update-all plan marker")
+    prompt_key = "replan_prompt_state" if marker == "UA_REPLAN" else "plan_prompt_state"
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
-        "printf '{}' | /usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" update-all-plan "
-        "> \"$P/UA_PLAN.out\" 2> \"$P/UA_PLAN.err\"\n"
-        "plan_rc=$?\n"
-        "printf 'plan_rc=%s\\n' \"$plan_rc\" > \"$P/UA_PLAN.rc\"\n"
+        "rm -f \"$P/%s.waiting\" \"$P/%s.noprompt\" \"$P/%s.prompt\"\n" % (marker, marker, marker)
+        + "printf '{}' > \"$P/UA_PLAN_EMPTY.json\"\n"
+        "/usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" update-all-plan "
+        "< \"$P/UA_PLAN_EMPTY.json\" > \"$P/UA_PLAN.out\" 2> \"$P/UA_PLAN.err\" &\n"
+        + _build_pkexec_poll_block(marker, prompt_key, "plan_rc")
+        + "printf 'plan_rc=%s\\n' \"$plan_rc\" > \"$P/UA_PLAN.rc\"\n"
     )
 
 
@@ -1224,14 +1314,29 @@ def build_guest_updateall_remediate_script() -> str:
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "remed_rc=1\n"
         "{\n"
+        "  stock_rc=\"\"\n"
+        "  if [ -f \"$P/UA_STOCK_SCAN.rc\" ]; then\n"
+        "    stock_rc=$(/usr/bin/sed -n 's/^scan_rc=\\([0-9][0-9]*\\)$/\\1/p' \"$P/UA_STOCK_SCAN.rc\" | /usr/bin/head -n 1)\n"
+        "  fi\n"
+        "  if [ \"$stock_rc\" != \"0\" ] && [ \"$stock_rc\" != \"1\" ]; then\n"
+        "    msg=\"REFUSED: initial stock dnf-config-scan rc=${stock_rc:-missing} is not 0 or 1\"\n"
+        "    printf '%s\\n' \"$msg\" > \"$P/UA_REMEDIATION.txt\"\n"
+        "    printf '%s\\n' \"$msg\"\n"
+        "    exit 1\n"
+        "  fi\n"
         "  /usr/bin/python3 - \"$P/UA_REMEDIATION.txt\" <<'PYEOF'\n"
         "import fnmatch\n"
         "import subprocess\n"
         "import sys\n"
+        "import time\n"
         "\n"
         "out_path = sys.argv[1]\n"
         "env = {\"PATH\": \"/usr/sbin:/usr/bin\", \"LC_ALL\": \"C\"}\n"
+        + ("overall_budget = %d.0\n" % UPDATEALL_REMED_OVERALL_TIMEOUT)
+        + "deadline = time.monotonic() + overall_budget\n"
+        "timed_out = False\n"
         "preferred = [\n"
         "    \"tzdata\", \"nano\", \"less\", \"file\", \"which\", \"diffutils\",\n"
         "    \"sed\", \"grep\", \"gzip\", \"tar\", \"curl\", \"vim-minimal\",\n"
@@ -1245,36 +1350,64 @@ def build_guest_updateall_remediate_script() -> str:
         "    \"authselect*\", \"openssh*\", \"NetworkManager*\", \"ca-certificates*\",\n"
         ")\n"
         "\n"
-        "def run(argv, timeout=300):\n"
-        "    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout, check=False)\n"
+        "def remaining():\n"
+        "    return max(0.0, deadline - time.monotonic())\n"
         "\n"
-        "def installed_nevra(pkg):\n"
-        "    p = run([\"/usr/bin/rpm\", \"-q\", \"--\", pkg], timeout=30)\n"
-        "    if p.returncode != 0:\n"
+        "def run(argv, max_timeout=180.0, *, allow_grace=False):\n"
+        "    global timed_out\n"
+        "    rem = remaining()\n"
+        "    if not allow_grace:\n"
+        "        if rem < 1.0:\n"
+        "            timed_out = True\n"
+        "            return None\n"
+        "        eff = min(float(max_timeout), rem)\n"
+        "    else:\n"
+        "        eff = min(float(max_timeout), max(rem, 15.0))\n"
+        "    try:\n"
+        "        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=eff, check=False)\n"
+        "    except subprocess.TimeoutExpired:\n"
+        "        if remaining() < 1.0:\n"
+        "            timed_out = True\n"
+        "        return None\n"
+        "\n"
+        "def installed_nevra(pkg, *, allow_grace=False):\n"
+        "    p = run([\"/usr/bin/rpm\", \"-q\", \"--\", pkg], max_timeout=30.0, allow_grace=allow_grace)\n"
+        "    if p is None or p.returncode != 0:\n"
         "        return None\n"
         "    lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]\n"
         "    return lines[0] if len(lines) == 1 else None\n"
         "\n"
         "def try_downgrade(pkg):\n"
+        "    global timed_out\n"
+        "    if remaining() < 15.0:\n"
+        "        timed_out = True\n"
+        "        return None\n"
         "    before = installed_nevra(pkg)\n"
         "    if not before:\n"
+        "        return None\n"
+        "    if remaining() < 15.0:\n"
+        "        timed_out = True\n"
         "        return None\n"
         "    p = run([\n"
         "        \"/usr/bin/dnf5\", \"-y\",\n"
         "        \"--setopt=skip_if_unavailable=0\",\n"
         "        \"--setopt=sslverify=1\",\n"
         "        \"downgrade\", \"--\", pkg,\n"
-        "    ], timeout=300)\n"
-        "    if p.returncode != 0:\n"
+        "    ], max_timeout=180.0)\n"
+        "    if p is None or p.returncode != 0:\n"
         "        return None\n"
-        "    after = installed_nevra(pkg)\n"
+        "    after = installed_nevra(pkg, allow_grace=True)\n"
         "    if after and after != before:\n"
         "        return \"TEST-ONLY empty-plan remediation: downgraded %s from %s to %s\" % (pkg, before, after)\n"
         "    return None\n"
         "\n"
         "def build_fallback_candidates():\n"
-        "    inst = run([\"/usr/bin/dnf5\", \"repoquery\", \"--installed\", \"--queryformat=%{name}\\t%{from_repo}\\n\"], timeout=120)\n"
-        "    if inst.returncode != 0:\n"
+        "    global timed_out\n"
+        "    if remaining() < 20.0:\n"
+        "        timed_out = True\n"
+        "        return []\n"
+        "    inst = run([\"/usr/bin/dnf5\", \"repoquery\", \"--installed\", \"--queryformat=%{name}\\t%{from_repo}\\n\"], max_timeout=90.0)\n"
+        "    if inst is None or inst.returncode != 0:\n"
         "        return []\n"
         "    from_updates = set()\n"
         "    for ln in inst.stdout.splitlines():\n"
@@ -1283,8 +1416,11 @@ def build_guest_updateall_remediate_script() -> str:
         "            from_updates.add(parts[0])\n"
         "    if not from_updates:\n"
         "        return []\n"
-        "    avail = run([\"/usr/bin/dnf5\", \"repoquery\", \"--available\", \"--repo=fedora\", \"--queryformat=%{name}\\n\"], timeout=120)\n"
-        "    if avail.returncode != 0:\n"
+        "    if remaining() < 20.0:\n"
+        "        timed_out = True\n"
+        "        return []\n"
+        "    avail = run([\"/usr/bin/dnf5\", \"repoquery\", \"--available\", \"--repo=fedora\", \"--queryformat=%{name}\\n\"], max_timeout=90.0)\n"
+        "    if avail is None or avail.returncode != 0:\n"
         "        return []\n"
         "    in_fedora = {ln.strip() for ln in avail.stdout.splitlines() if ln.strip()}\n"
         "    cands = sorted(from_updates & in_fedora)\n"
@@ -1293,22 +1429,37 @@ def build_guest_updateall_remediate_script() -> str:
         "\n"
         "result = None\n"
         "for pkg in preferred:\n"
+        "    if remaining() < 15.0:\n"
+        "        timed_out = True\n"
+        "        break\n"
         "    result = try_downgrade(pkg)\n"
         "    if result:\n"
         "        break\n"
         "\n"
-        "if not result:\n"
+        "if not result and not timed_out:\n"
         "    for pkg in build_fallback_candidates():\n"
+        "        if remaining() < 15.0:\n"
+        "            timed_out = True\n"
+        "            break\n"
         "        result = try_downgrade(pkg)\n"
         "        if result:\n"
         "            break\n"
         "\n"
-        "msg = result or \"FAILED: no downgradable package found in configured repos\"\n"
+        "if result:\n"
+        "    msg = result\n"
+        "elif timed_out:\n"
+        "    msg = \"FAILED: remediation exceeded %ds overall deadline\" % int(overall_budget)\n"
+        "else:\n"
+        "    msg = \"FAILED: no downgradable package found in configured repos\"\n"
         "with open(out_path, \"w\", encoding=\"utf-8\") as fh:\n"
         "    fh.write(msg + \"\\n\")\n"
         "print(msg)\n"
+        "if not result:\n"
+        "    sys.exit(1)\n"
         "PYEOF\n"
+        "  remed_rc=$?\n"
         "} > \"$P/UA_REMED.txt\" 2>&1\n"
+        "exit \"$remed_rc\"\n"
     )
 
 
@@ -1357,15 +1508,19 @@ def build_guest_updateall_prepare_apply_script() -> str:
         "    chown qa:qa \"$P/UA_PLAN_REQ.json\"\n"
         "    chmod 0644 \"$P/UA_PLAN_REQ.json\"\n"
         "  fi\n"
-        "  \"" + DNF_CONFIG_SCAN_BIN + "\" --diagnose > \"$P/UA_STOCK_SCAN.out\" 2>&1\n"
-        "  stock_rc=$?\n"
-        "  printf 'scan_rc=%s\\n' \"$stock_rc\" > \"$P/UA_STOCK_SCAN.rc\"\n"
+        "  stock_rc=\"\"\n"
+        "  if [ -f \"$P/UA_STOCK_SCAN.rc\" ]; then\n"
+        "    stock_rc=$(/usr/bin/sed -n 's/^scan_rc=\\([0-9][0-9]*\\)$/\\1/p' \"$P/UA_STOCK_SCAN.rc\" | /usr/bin/head -n 1)\n"
+        "  fi\n"
+        "  \"" + DNF_CONFIG_SCAN_BIN + "\" --diagnose > \"$P/UA_PRE_APPLY_SCAN.out\" 2>&1\n"
+        "  pre_apply_rc=$?\n"
+        "  printf 'scan_rc=%s\\n' \"$pre_apply_rc\" > \"$P/UA_PRE_APPLY_SCAN.rc\"\n"
         "  FIXTURE_FILE=\"" + UPDATEALL_WARN_FIXTURE_PATH + "\"\n"
-        "  if [ \"$stock_rc\" -eq 1 ]; then\n"
+        "  if [ \"$stock_rc\" = \"1\" ] && [ \"$pre_apply_rc\" -eq 1 ]; then\n"
         "    printf 'none\\n' > \"$P/UA_FIXTURE.txt\"\n"
-        "    cp \"$P/UA_STOCK_SCAN.out\" \"$P/UA_SCAN.out\"\n"
-        "    printf 'scan_rc=%s\\n' \"$stock_rc\" > \"$P/UA_SCAN.rc\"\n"
-        "  elif [ \"$stock_rc\" -eq 0 ]; then\n"
+        "    cp \"$P/UA_PRE_APPLY_SCAN.out\" \"$P/UA_SCAN.out\"\n"
+        "    printf 'scan_rc=%s\\n' \"$pre_apply_rc\" > \"$P/UA_SCAN.rc\"\n"
+        "  elif [ \"$stock_rc\" = \"0\" ] && [ \"$pre_apply_rc\" -eq 0 ]; then\n"
         "    mkdir -p -m 0755 /etc/dnf/repos.override.d\n"
         "    printf '[avalonos-proof-warn-fixture]\\nenabled=0\\n' > \"$FIXTURE_FILE\"\n"
         "    chown root:root \"$FIXTURE_FILE\"\n"
@@ -1376,25 +1531,37 @@ def build_guest_updateall_prepare_apply_script() -> str:
         "    printf 'scan_rc=%s\\n' \"$scan_rc\" > \"$P/UA_SCAN.rc\"\n"
         "  else\n"
         "    printf 'none\\n' > \"$P/UA_FIXTURE.txt\"\n"
-        "    cp \"$P/UA_STOCK_SCAN.out\" \"$P/UA_SCAN.out\"\n"
-        "    printf 'scan_rc=%s\\n' \"$stock_rc\" > \"$P/UA_SCAN.rc\"\n"
+        "    cp \"$P/UA_PRE_APPLY_SCAN.out\" \"$P/UA_SCAN.out\"\n"
+        "    printf 'scan_rc=%s\\n' \"$pre_apply_rc\" > \"$P/UA_SCAN.rc\"\n"
         "  fi\n"
-        "  printf 'extract_rc=%s stock_rc=%s\\n' \"$extract_rc\" \"$stock_rc\"\n"
+        "  if [ -f \"" + SC_HISTORY_PATH + "\" ]; then\n"
+        "    if ! hist_before=$(/usr/bin/awk 'END{print NR+0}' \"" + SC_HISTORY_PATH + "\"); then hist_before=-1; fi\n"
+        "  else\n"
+        "    hist_before=0\n"
+        "  fi\n"
+        "  printf 'history_count_before=%s\\n' \"${hist_before:--1}\" > \"$P/UA_HISTORY_BEFORE.count\"\n"
+        "  printf 'extract_rc=%s stock_rc=%s pre_apply_rc=%s hist_before=%s\\n' \"$extract_rc\" \"${stock_rc:-missing}\" \"$pre_apply_rc\" \"$hist_before\"\n"
         "} > \"$P/UA_PREP_APPLY.txt\" 2>&1\n"
     )
 
 
-def build_guest_updateall_apply_script() -> str:
+def build_guest_updateall_apply_script(marker: str = "UA_APPLY") -> str:
     """Build the non-root guest script that invokes pkexec sc-update-all update-all."""
+    if marker != "UA_APPLY":
+        raise ValueError("invalid update-all apply marker")
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
+        "rm -f \"$P/UA_APPLY.waiting\" \"$P/UA_APPLY.noprompt\" \"$P/UA_APPLY.prompt\"\n"
         "if [ -f \"$P/UA_PLAN_REQ.json\" ]; then\n"
         "  /usr/bin/pkexec \"" + SC_UPDATE_ALL_BIN + "\" update-all "
-        "< \"$P/UA_PLAN_REQ.json\" > \"$P/UA_APPLY.out\" 2> \"$P/UA_APPLY.err\"\n"
-        "  update_rc=$?\n"
-        "else\n"
+        "< \"$P/UA_PLAN_REQ.json\" > \"$P/UA_APPLY.out\" 2> \"$P/UA_APPLY.err\" &\n"
+        + _build_pkexec_poll_block("UA_APPLY", "apply_prompt_state", "update_rc", indent="  ")
+        + "else\n"
+        "  printf 'NO_PROMPT\\n' > \"$P/UA_APPLY.noprompt\"\n"
+        "  /usr/bin/sync\n"
+        "  printf 'apply_prompt_state=missing_plan\\n' > \"$P/UA_APPLY.prompt\"\n"
         "  printf 'missing UA_PLAN_REQ.json\\n' > \"$P/UA_APPLY.err\"\n"
         "  update_rc=2\n"
         "fi\n"
@@ -1422,11 +1589,18 @@ def build_guest_updateall_script() -> str:
         "  echo \"=== SECTION: stock_dnf_config_scan ===\"\n"
         "  if [ -f \"$P/UA_STOCK_SCAN.rc\" ]; then cat \"$P/UA_STOCK_SCAN.rc\"; echo; else echo \"scan_rc=-1\"; fi\n"
         "  if [ -f \"$P/UA_STOCK_SCAN.out\" ]; then tail -n 30 \"$P/UA_STOCK_SCAN.out\"; echo; fi\n"
+        "  echo \"=== SECTION: scan_after_remediation ===\"\n"
+        "  if [ -f \"$P/UA_PRE_APPLY_SCAN.rc\" ]; then cat \"$P/UA_PRE_APPLY_SCAN.rc\"; echo; else echo \"scan_rc=-1\"; fi\n"
+        "  if [ -f \"$P/UA_PRE_APPLY_SCAN.out\" ]; then tail -n 30 \"$P/UA_PRE_APPLY_SCAN.out\"; echo; fi\n"
         "  echo \"=== SECTION: fixture ===\"\n"
         "  if [ -f \"$P/UA_FIXTURE.txt\" ]; then cat \"$P/UA_FIXTURE.txt\"; echo; else echo \"none\"; fi\n"
         "  echo \"=== SECTION: dnf_config_scan ===\"\n"
         "  if [ -f \"$P/UA_SCAN.rc\" ]; then cat \"$P/UA_SCAN.rc\"; echo; else echo \"scan_rc=-1\"; fi\n"
         "  if [ -f \"$P/UA_SCAN.out\" ]; then tail -n 30 \"$P/UA_SCAN.out\"; echo; fi\n"
+        "  echo \"=== SECTION: pkexec_prompt ===\"\n"
+        "  if [ -f \"$P/UA_PLAN.prompt\" ]; then cat \"$P/UA_PLAN.prompt\"; else echo \"plan_prompt_state=not_run\"; fi\n"
+        "  if [ -f \"$P/UA_REPLAN.prompt\" ]; then cat \"$P/UA_REPLAN.prompt\"; else echo \"replan_prompt_state=not_run\"; fi\n"
+        "  if [ -f \"$P/UA_APPLY.prompt\" ]; then cat \"$P/UA_APPLY.prompt\"; else echo \"apply_prompt_state=not_run\"; fi\n"
         "  echo \"=== SECTION: plan_rc ===\"\n"
         "  if [ -f \"$P/UA_PLAN.rc\" ]; then cat \"$P/UA_PLAN.rc\"; echo; else echo \"plan_rc=-1\"; fi\n"
         "  echo \"=== SECTION: plan_json ===\"\n"
@@ -1441,8 +1615,17 @@ def build_guest_updateall_script() -> str:
         "  if [ -f \"$P/UA_APPLY.out\" ]; then cat \"$P/UA_APPLY.out\"; echo; fi\n"
         "  echo \"=== SECTION: update_stderr ===\"\n"
         "  if [ -f \"$P/UA_APPLY.err\" ]; then cat \"$P/UA_APPLY.err\"; echo; fi\n"
+        "  echo \"=== SECTION: history_before ===\"\n"
+        "  if [ -f \"$P/UA_HISTORY_BEFORE.count\" ]; then cat \"$P/UA_HISTORY_BEFORE.count\"; echo; else echo \"history_count_before=-1\"; fi\n"
+        "  echo \"=== SECTION: history_after ===\"\n"
+        "  if [ -f \"" + SC_HISTORY_PATH + "\" ]; then\n"
+        "    if ! hist_after=$(/usr/bin/awk 'END{print NR+0}' \"" + SC_HISTORY_PATH + "\"); then hist_after=-1; fi\n"
+        "    printf 'history_count_after=%s\\n' \"${hist_after:--1}\"\n"
+        "  else\n"
+        "    printf 'history_count_after=0\\n'\n"
+        "  fi\n"
         "  echo \"=== SECTION: history_tail ===\"\n"
-        "  tail -n 5 \"" + SC_HISTORY_PATH + "\" 2>&1 || true\n"
+        "  if [ -f \"" + SC_HISTORY_PATH + "\" ]; then tail -n 5 \"" + SC_HISTORY_PATH + "\" 2>&1; fi\n"
         "  echo\n"
         "  echo \"=== SECTION: journal ===\"\n"
         "  journalctl -b --no-pager -o short-iso -t sc-autoupdate -t sc-update-all -t pkexec -t polkitd 2>&1 | tail -n 100 || true\n"
@@ -1538,14 +1721,16 @@ def is_empty_updateall_plan(plan_rc_text: str, plan_out_text: str) -> bool:
 
 
 def evaluate_updateall_evidence(ev: str, got: bool, prompt_shot: bool,
-                                final_shot: bool) -> dict[str, bool]:
+                                final_shot: bool, *,
+                                cleanup_ok: bool = True) -> dict[str, bool]:
     """Evaluate bounded, structured Update all evidence without trusting guest JSON."""
     sec = parse_sections(ev)
     scan = parse_rc(sec.get("dnf_config_scan", ""), "scan_rc")
     stock_scan = parse_rc(sec.get("stock_dnf_config_scan", ""), "scan_rc")
+    post_remed_scan = parse_rc(sec.get("scan_after_remediation", ""), "scan_rc")
     fixture = sec.get("fixture", "").strip()
     fixture_ok = (fixture == "none" and stock_scan == 1 or
-                  fixture == "TEST-ONLY fixture: forced WARN finding" and stock_scan == 0)
+                  fixture == UPDATEALL_FIXTURE_HEADER and stock_scan == 0)
     plan = parse_json_object(sec.get("plan_json", ""))
     detail = plan.get("detail") if plan else None
     plan_ok = (plan is not None and plan.get("type") == "result" and
@@ -1557,29 +1742,50 @@ def evaluate_updateall_evidence(ev: str, got: bool, prompt_shot: bool,
     lines = output.splitlines()
     records = [parse_json_object(line) for line in lines]
     results = [record for record in records if record and record.get("type") == "result"]
+    update_detail = results[0].get("detail") if len(results) == 1 else None
+    update_scan_warn = isinstance(update_detail, dict) and update_detail.get("scan") == "warn"
     result_ok = (bool(records) and all(record is not None for record in records) and
                  len(results) == 1 and results[0].get("ok") is True and
-                 results[0].get("code") == "ok")
+                 results[0].get("code") == "ok" and update_scan_warn)
+    history_before = parse_rc(sec.get("history_before", ""), "history_count_before")
+    history_after = parse_rc(sec.get("history_after", ""), "history_count_after")
     history = parse_history_lines(sec.get("history_tail", ""))
+    history_ok = False
+    if (history_before is not None and history_before >= 0 and
+            history_after is not None and history_after == history_before + 1 and
+            history is not None and len(history) >= 1 and plan_ok and result_ok):
+        latest = history[-1]
+        latest_outcome = latest.get("outcome")
+        history_ok = (
+            latest.get("verb") == "update-all"
+            and latest.get("result") == "ok"
+            and latest.get("plan") == detail
+            and isinstance(latest_outcome, dict)
+            and latest_outcome == update_detail
+            and latest_outcome.get("scan") == "warn"
+        )
+    apply_prompt_state = parse_kv_value(sec.get("pkexec_prompt", ""), "apply_prompt_state")
     before = parse_uuid(sec.get("boot_id_before", ""))
     after = parse_uuid(sec.get("boot_id_after", ""))
     boots_before = parse_list_boots(sec.get("list_boots_before", ""))
     boots_after = parse_list_boots(sec.get("list_boots_after", ""))
     return {
         "guest collected evidence": got,
+        "initial stock scan pass or warn": stock_scan in (0, 1),
+        "post-remediation scan pass or warn": post_remed_scan in (0, 1),
         "stock scan and fixture recorded": fixture_ok,
-        "scan warning rc 1": scan == 1,
+        "scan warning rc 1": scan == 1 and update_scan_warn,
         "plan rc 0 and nonempty plan": parse_rc(sec.get("plan_rc", ""), "plan_rc") == 0 and plan_ok,
         "update-all rc 0 and JSON ok": parse_rc(sec.get("update_rc", ""), "update_rc") == 0 and result_ok,
-        "history update-all result ok": history is not None and any(
-            item.get("verb") == "update-all" and item.get("result") == "ok" for item in history),
+        "history update-all result ok": history_ok,
         "boot_id unchanged": before is not None and before == after,
         "no new boot in list-boots": (before is not None and boots_before is not None and
             boots_before == boots_after and boots_after[-1][1] == before.replace("-", "")),
         "needs-restarting rc recorded": parse_rc(sec.get("needs_restarting", ""), "nr_rc") in (0, 1),
         "baseline verify rc 0": parse_rc(sec.get("boot_baseline", ""), "baseline_rc") == 0,
-        "pkexec prompt screendump": prompt_shot,
+        "pkexec prompt screendump": prompt_shot and apply_prompt_state == "prompt_seen",
         "final screendump": final_shot,
+        "throwaway disk/VARS cleaned up": cleanup_ok,
     }
 
 
@@ -1882,90 +2088,115 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     prompt_shot_ok = False
     final_shot_ok = False
     got = False
+    proof_ready = False
     err_msg = ""
+    prompt_notes: list[str] = []
+    cleanup_failures: list[str] = []
     vm: VM | None = None
     try:
         log("%s: copying fresh disk to throwaway %s" % (name, os.path.basename(copy_disk)))
-        run_cmd([QEMU_IMG, "convert", "-O", "qcow2", disk, copy_disk], check=True)
-        if os.path.isfile(src_vars):
-            shutil.copyfile(src_vars, copy_vars)
+        try:
+            run_cmd(
+                [QEMU_IMG, "convert", "-O", "qcow2", disk, copy_disk],
+                check=True,
+                timeout=UPDATEALL_CONVERT_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            err_msg = "qemu-img convert timed out after %ds" % UPDATEALL_CONVERT_TIMEOUT
+        except RuntimeError as exc:
+            err_msg = "qemu-img convert failed: %s" % exc
 
-        make_proof(proof, out)
-        # -no-reboot guarantees any unexpected automatic reboot exits QEMU early.
-        vm = VM(copy_vm_name, fw_pair, copy_disk, out, tag, ["-no-reboot"], proof, kit, mem_mb)
-        vm.start()
-        log("%s: booting throwaway copy (%s); waiting %ds" % (name, tag, boot_wait))
-        time.sleep(boot_wait)
+        if not err_msg:
+            if os.path.isfile(src_vars):
+                shutil.copyfile(src_vars, copy_vars)
 
-        vt2_login(vm, user, pw, auth_sudo=True)
-        screen(vm)
+            make_proof(proof, out)
+            proof_ready = True
+            # -no-reboot guarantees any unexpected automatic reboot exits QEMU early.
+            vm = VM(copy_vm_name, fw_pair, copy_disk, out, tag, ["-no-reboot"], proof, kit, mem_mb)
+            vm.start()
+            log("%s: booting throwaway copy (%s); waiting %ds" % (name, tag, boot_wait))
+            time.sleep(boot_wait)
 
-        got_tls, err_tls = run_guest(vm, proof, "tls.sh", "TLS.done", 300)
-        if not got_tls:
-            err_msg = "TLS setup failed: " + err_tls
-        else:
-            sudo_auth_vt(vm, pw)
-            vm.line("sudo bash /mnt/aosproof/updateall-pre.sh")
+            vt2_login(vm, user, pw, auth_sudo=True)
             screen(vm)
-            got_pre, err_pre = wait_done(vm, proof, "UA_PRE.done", 300)
-            if not got_pre:
-                err_msg = "update-all pre-check failed: " + err_pre
+
+            got_tls, err_tls = run_guest(vm, proof, "tls.sh", "TLS.done", 300)
+            if not got_tls:
+                err_msg = "TLS setup failed: " + err_tls
             else:
-                got_plan, err_plan, _ = run_guest_pkexec(
-                    vm, proof, "updateall-plan.sh", "UA_PLAN.done", pw, 900,
-                    prompt_png=os.path.join(out, "pkexec-prompt-update-all-plan.png"),
-                )
-                if not got_plan:
-                    err_msg = "update-all-plan failed: " + err_plan
-                else:
-                    plan_rc_text = read_proof(proof, "UA_PLAN.rc") or ""
-                    plan_out_text = read_proof(proof, "UA_PLAN.out") or ""
-                    if is_empty_updateall_plan(plan_rc_text, plan_out_text):
-                        log("%s: update-all plan is empty; creating test-only available update and re-planning" % name)
-                        sudo_auth_vt(vm, pw)
-                        vm.line("sudo bash /mnt/aosproof/updateall-remediate.sh")
-                        screen(vm)
-                        got_rem, err_rem = wait_done(vm, proof, "UA_REMED.done", 600)
-                        if not got_rem:
-                            err_msg = "empty-plan remediation failed: " + err_rem
-                        else:
-                            got_replan, err_replan, _ = run_guest_pkexec(
-                                vm, proof, "updateall-replan.sh", "UA_REPLAN.done", pw, 900,
-                            )
-                            if not got_replan:
-                                err_msg = "update-all re-plan failed: " + err_replan
-
-                if not err_msg:
-                    sudo_auth_vt(vm, pw)
-                    vm.line("sudo bash /mnt/aosproof/updateall-prep-apply.sh")
-                    screen(vm)
-                    got_prep, err_prep = wait_done(vm, proof, "UA_PREP_APPLY.done", 300)
-                    if not got_prep:
-                        err_msg = "update-all prepare-apply failed: " + err_prep
-                    else:
-                        extract_rc = parse_rc(read_proof(proof, "UA_PLAN_EXTRACT.rc") or "", "extract_rc")
-                        if extract_rc == 0:
-                            got_apply, err_apply, prompt_shot_ok = run_guest_pkexec(
-                                vm, proof, "updateall-apply.sh", "UA_APPLY.done", pw, 1800,
-                                prompt_png=os.path.join(out, "pkexec-prompt-update-all.png"),
-                            )
-                            if not got_apply:
-                                err_msg = "update-all apply failed: " + err_apply
-                        else:
-                            err_msg = "update-all plan was invalid or empty (extract_rc=%s)" % extract_rc
-
-            if vm.alive():
                 sudo_auth_vt(vm, pw)
-                vm.line("sudo bash /mnt/aosproof/updateall-collect.sh")
+                vm.line("sudo bash /mnt/aosproof/updateall-pre.sh")
                 screen(vm)
-                got, err_col = wait_done(vm, proof, "UPDATE_ALL.done", 300)
-                if not got and not err_msg:
-                    err_msg = "update-all evidence collection failed: " + err_col
+                got_pre, err_pre = wait_done(vm, proof, "UA_PRE.done", 300)
+                if not got_pre:
+                    err_msg = "update-all pre-check failed: " + err_pre
+                else:
+                    stock_rc = parse_rc(read_proof(proof, "UA_STOCK_SCAN.rc") or "", "scan_rc")
+                    if stock_rc not in (0, 1):
+                        err_msg = "initial stock dnf-config-scan failed closed (scan_rc=%s)" % stock_rc
+                    else:
+                        got_plan, err_plan, _, plan_prompt_seen = run_guest_pkexec(
+                            vm, proof, "updateall-plan.sh", "UA_PLAN.done", pw, 900,
+                            prompt_png=os.path.join(out, "pkexec-prompt-update-all-plan.png"),
+                        )
+                        if not plan_prompt_seen:
+                            prompt_notes.append("NOTE: no polkit prompt detected for UA_PLAN; password not typed")
+                        if not got_plan:
+                            err_msg = "update-all-plan failed: " + err_plan
+                        else:
+                            plan_rc_text = read_proof(proof, "UA_PLAN.rc") or ""
+                            plan_out_text = read_proof(proof, "UA_PLAN.out") or ""
+                            if is_empty_updateall_plan(plan_rc_text, plan_out_text):
+                                log("%s: update-all plan is empty; creating test-only available update and re-planning" % name)
+                                sudo_auth_vt(vm, pw)
+                                vm.line("sudo bash /mnt/aosproof/updateall-remediate.sh")
+                                screen(vm)
+                                got_rem, err_rem = wait_done(vm, proof, "UA_REMED.done", UPDATEALL_REMED_HOST_TIMEOUT)
+                                if not got_rem:
+                                    err_msg = "empty-plan remediation failed: " + err_rem
+                                else:
+                                    got_replan, err_replan, _, replan_prompt_seen = run_guest_pkexec(
+                                        vm, proof, "updateall-replan.sh", "UA_REPLAN.done", pw, 900,
+                                    )
+                                    if not replan_prompt_seen:
+                                        prompt_notes.append("NOTE: no polkit prompt detected for UA_REPLAN; password not typed")
+                                    if not got_replan:
+                                        err_msg = "update-all re-plan failed: " + err_replan
+
+                        if not err_msg:
+                            sudo_auth_vt(vm, pw)
+                            vm.line("sudo bash /mnt/aosproof/updateall-prep-apply.sh")
+                            screen(vm)
+                            got_prep, err_prep = wait_done(vm, proof, "UA_PREP_APPLY.done", 300)
+                            if not got_prep:
+                                err_msg = "update-all prepare-apply failed: " + err_prep
+                            else:
+                                extract_rc = parse_rc(read_proof(proof, "UA_PLAN_EXTRACT.rc") or "", "extract_rc")
+                                if extract_rc == 0:
+                                    got_apply, err_apply, prompt_shot_ok, apply_prompt_seen = run_guest_pkexec(
+                                        vm, proof, "updateall-apply.sh", "UA_APPLY.done", pw, 1800,
+                                        prompt_png=os.path.join(out, "pkexec-prompt-update-all.png"),
+                                    )
+                                    if not apply_prompt_seen:
+                                        prompt_notes.append("NOTE: no polkit prompt detected for UA_APPLY; password not typed")
+                                    if not got_apply:
+                                        err_msg = "update-all apply failed: " + err_apply
+                                else:
+                                    err_msg = "update-all plan was invalid or empty (extract_rc=%s)" % extract_rc
+
                 if vm.alive():
-                    time.sleep(2)
-                    final_shot_ok = vm.shot(os.path.join(out, "final-update-all.png"))
-        if vm.alive():
-            vm.powerdown(90)
+                    sudo_auth_vt(vm, pw)
+                    vm.line("sudo bash /mnt/aosproof/updateall-collect.sh")
+                    screen(vm)
+                    got, err_col = wait_done(vm, proof, "UPDATE_ALL.done", 300)
+                    if not got and not err_msg:
+                        err_msg = "update-all evidence collection failed: " + err_col
+                    if vm.alive():
+                        time.sleep(2)
+                        final_shot_ok = vm.shot(os.path.join(out, "final-update-all.png"))
+            if vm.alive():
+                vm.powerdown(90)
     except Exception:
         if vm is not None:
             screen(vm)
@@ -1975,13 +2206,22 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
             vm.stop()
         for temp_path in (copy_disk, copy_vars):
             try:
-                if os.path.exists(temp_path):
+                if os.path.lexists(temp_path):
                     os.unlink(temp_path)
             except OSError as exc:
-                log("WARNING: failed to remove throwaway %s: %s" % (os.path.basename(temp_path), type(exc).__name__))
+                artifact = os.path.basename(temp_path)
+                cleanup_failures.append("%s (%s)" % (artifact, type(exc).__name__))
+                log("FAIL: failed to remove throwaway %s: %s" % (artifact, type(exc).__name__))
 
-    ev = read_proof(proof, "UPDATE_ALL.txt") or ""
-    checks = evaluate_updateall_evidence(ev, got, prompt_shot_ok, final_shot_ok)
+    cleanup_ok = not cleanup_failures
+    if cleanup_failures:
+        cleanup_err = "failed to remove throwaway artifact(s): " + ", ".join(cleanup_failures)
+        err_msg = (err_msg + "; " + cleanup_err) if err_msg else cleanup_err
+
+    ev = (read_proof(proof, "UPDATE_ALL.txt") or "") if proof_ready else ""
+    checks = evaluate_updateall_evidence(
+        ev, got, prompt_shot_ok, final_shot_ok, cleanup_ok=cleanup_ok,
+    )
     sec = parse_sections(ev)
     notes: list[str] = []
     if sec.get("fixture", "").strip() == UPDATEALL_FIXTURE_HEADER:
@@ -1989,6 +2229,7 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     remediation_val = sec.get("remediation", "").strip()
     if remediation_val and remediation_val != "none":
         notes.append(remediation_val)
+    notes.extend(prompt_notes)
     if err_msg:
         notes.append("FAIL: %s" % err_msg)
     write_evidence_file(
