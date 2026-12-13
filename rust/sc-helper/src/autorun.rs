@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const LINK: &str = "50-avalonos-autoupdate.conf";
 const SECURITY: &str = "/usr/share/avalonos/autoupdate/security.conf";
 const ALL: &str = "/usr/share/avalonos/autoupdate/all.conf";
+const DEPRECATED_AUTOMATIC: &str = "/etc/dnf/dnf5-plugins/automatic.conf";
 const LIMIT: u64 = 65536;
 const SHORT: Duration = Duration::from_secs(120);
 const LONG: Duration = Duration::from_secs(7200);
@@ -80,6 +81,19 @@ fn config(root: &Path) -> Result<&'static str, CoreError> {
     if read_file(&root.join(target.trim_start_matches('/')), uid)? != expected { return Err(CoreError::Invalid("modified selected config")); }
     match read_file(Path::new(&at_path(&dnf, "automatic.conf")), uid) {
         Ok(text) => overrides(&text)?,
+        Err(CoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let (dep_dir, dep_file) = DEPRECATED_AUTOMATIC
+        .strip_prefix("/etc/dnf/")
+        .and_then(|s| s.split_once('/'))
+        .ok_or(CoreError::Invalid("invalid deprecated config path"))?;
+    match dir(Path::new(&at_path(&dnf, dep_dir)), uid) {
+        Ok(plugins) => match read_file(Path::new(&at_path(&plugins, dep_file)), uid) {
+            Ok(text) => overrides(&text)?,
+            Err(CoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        },
         Err(CoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
@@ -273,6 +287,69 @@ mod tests {
         assert!(config(t.path()).is_err());
         fs::remove_file(t.path().join("usr/share/dnf5/dnf5-plugins/automatic.conf.d/extra.conf")).unwrap();
         fs::write(t.path().join("usr/share/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf"), "[base]\nplugins=0").unwrap();
+        assert!(config(t.path()).is_err());
+    }
+    #[test] fn deprecated_automatic_conf_checked() {
+        let t = setup();
+        // Absent /etc/dnf/dnf5-plugins directory is allowed.
+        assert_eq!(config(t.path()).unwrap(), "security");
+
+        let plugins = t.path().join("etc/dnf/dnf5-plugins");
+        let dep = plugins.join("automatic.conf");
+        fs::create_dir(&plugins).unwrap();
+        fs::set_permissions(&plugins, fs::Permissions::from_mode(0o755)).unwrap();
+        // Present directory with absent automatic.conf is allowed.
+        assert_eq!(config(t.path()).unwrap(), "security");
+
+        // Safe allowlisted content with 0644 mode is allowed.
+        fs::write(&dep, "[commands]\nreboot=never\n").unwrap();
+        fs::set_permissions(&dep, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(config(t.path()).unwrap(), "security");
+
+        // reboot != never is refused, logged, and never invokes dnf5.
+        fs::write(&dep, "[commands]\nreboot=when-needed\n").unwrap();
+        fs::set_permissions(&dep, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(config(t.path()).is_err());
+        let f = fake();
+        let (ok, s) = execute(&t, &f);
+        assert!(!ok);
+        assert_eq!(s["result"], "refused");
+        assert!(f.calls.borrow().is_empty());
+
+        // reboot_command, [base] user_agent, and non-allowlisted sections are refused.
+        for bad in [
+            "[commands]\nreboot_command=/sbin/reboot\n",
+            "[base]\nuser_agent=manual\n",
+            "[base]\nuser_agent=avalonos-automatic\n",
+            "[other]\nkey=value\n",
+        ] {
+            fs::write(&dep, bad).unwrap();
+            fs::set_permissions(&dep, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(config(t.path()).is_err(), "expected refusal for {bad:?}");
+        }
+
+        // Group-writable deprecated file is refused even with safe content.
+        fs::write(&dep, "[commands]\nreboot=never\n").unwrap();
+        fs::set_permissions(&dep, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(config(t.path()).is_err());
+
+        // Symlink deprecated file is refused (O_NOFOLLOW).
+        let target = t.path().join("etc/dnf/safe-target.conf");
+        fs::write(&target, "[commands]\nreboot=never\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(&dep).unwrap();
+        symlink(&target, &dep).unwrap();
+        assert!(config(t.path()).is_err());
+
+        // Group-writable or symlinked /etc/dnf/dnf5-plugins directory is refused.
+        fs::remove_file(&dep).unwrap();
+        fs::set_permissions(&plugins, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(config(t.path()).is_err());
+        fs::remove_dir(&plugins).unwrap();
+        let real_dir = t.path().join("etc/dnf/real-plugins");
+        fs::create_dir(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&real_dir, &plugins).unwrap();
         assert!(config(t.path()).is_err());
     }
 }

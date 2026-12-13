@@ -281,6 +281,20 @@ for rel in [
     if p.is_file():
         scan_forbidden(rel, p.read_text(encoding="utf-8", errors="strict"), "rust")
 
+# Runner must check deprecated /etc/dnf/dnf5-plugins/automatic.conf in non-test code.
+runner_sources = [
+    root / rel
+    for rel in ("rust/sc-helper/src/autorun.rs", "rust/sc-helper/src/bin/autoupdate-run.rs")
+    if (root / rel).is_file()
+]
+if runner_sources:
+    runner_non_test = "\n".join(
+        re.split(r"(?m)^\s*#\[cfg\(test\)\]", p.read_text(encoding="utf-8", errors="strict"), maxsplit=1)[0]
+        for p in runner_sources
+    )
+    if "/etc/dnf/dnf5-plugins/automatic.conf" not in runner_non_test:
+        fail("runner source must reference /etc/dnf/dnf5-plugins/automatic.conf outside #[cfg(test)]")
+
 # Scan presets
 preset_texts = []
 p80 = root / "packaging/rpm/80-avalonos.preset"
@@ -469,6 +483,7 @@ EOF
     cp "$ROOT/packaging/rpm/avalonos.spec" "$dst/packaging/rpm/avalonos.spec"
 
     cat > "$dst/rust/sc-helper/src/autorun.rs" <<'EOF'
+const DEPRECATED_AUTOMATIC: &str = "/etc/dnf/dnf5-plugins/automatic.conf";
 pub fn is_forbidden_key(k: &str) -> bool {
     matches!(k, "reboot" | "reboot_command" | "upgrade_type" | "emit_via")
 }
@@ -537,6 +552,8 @@ expect_bad_fixture "rust-shutdown" bash -c 'printf "fn bad() { let _ = std::proc
 expect_bad_fixture "rust-kexec" bash -c 'printf "fn bad() { let _ = \"kexec\"; }\n" >> "$1/rust/sc-helper/src/bin/autoupdate-run.rs"' _
 expect_bad_fixture "rust-reboot-command-before-tests" bash -c 'printf "reboot_command = bad\n#[cfg(test)]\nmod tests {}\n" > "$1/rust/sc-helper/src/autorun.rs"' _
 expect_bad_fixture "rust-reboot-assignment-before-tests" bash -c 'printf "reboot = 1\n#[cfg(test)]\nmod tests {}\n" > "$1/rust/sc-helper/src/autorun.rs"' _
+expect_bad_fixture "runner-missing-deprecated-conf" bash -c 'sed -i.bak "/dnf5-plugins\/automatic\.conf/d" "$1/rust/sc-helper/src/autorun.rs"' _
+expect_bad_fixture "runner-deprecated-conf-only-in-tests" bash -c 'printf "pub fn ok() {}\n#[cfg(test)]\nmod tests { const P: &str = \"/etc/dnf/dnf5-plugins/automatic.conf\"; }\n" > "$1/rust/sc-helper/src/autorun.rs"' _
 expect_bad_fixture "notify-systemctl-poweroff" bash -c 'printf "# systemctl poweroff\n" >> "$1/overlay/usr/libexec/avalonos/update-center-notify"' _
 
 run_check "$ROOT" "$STRICT"

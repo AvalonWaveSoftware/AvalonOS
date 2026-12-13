@@ -11,6 +11,7 @@ export LC_ALL=C
 
 readonly AVALONOS_AUTOUPDATE_RUNNER='/usr/libexec/avalonos/autoupdate-run'
 readonly AVALONOS_AUTOUPDATE_MARKER='avalonos-automatic'
+readonly AVALONOS_DEFAULT_UA_PREFIX='libdnf ('
 readonly AVALONOS_GUARD_LOG_TAG='avalonos-autoupdate-guard'
 readonly AVALONOS_GUARD_LOG_PRI='authpriv.warning'
 
@@ -20,11 +21,11 @@ autoupdate_guard_log() {
 }
 
 # Read a NUL-separated /proc/<pid>/cmdline file once and classify it:
-#   0  - readable, non-empty, not an automatic invocation (allow)
+#   0  - readable, non-empty, not an explicit automatic argv invocation
 #   10 - automatic invocation via exact argv element "automatic"
 #   11 - automatic invocation via basename(argv0) matching *automatic*
-#   12 - first non-option argument is an alias attached to automatic
 #   1  - unreadable, empty, malformed, or oversized (fail closed)
+# Populates DNF_ARGV array on return 0.
 autoupdate_guard_classify_cmdline() {
     local cmdline_file="$1"
     local -a argv=()
@@ -32,6 +33,8 @@ autoupdate_guard_classify_cmdline() {
     local read_rc=0
     local max_args=65536
     local count=0 bytes=0
+
+    DNF_ARGV=()
 
     if [[ -z "$cmdline_file" || ! -f "$cmdline_file" ]]; then
         return 1
@@ -80,48 +83,827 @@ autoupdate_guard_classify_cmdline() {
         return 11
     fi
 
-    local arg
-    for arg in "${argv[@]}"; do
-        if [[ "$arg" == "automatic" ]]; then
+    # Note: matching any exact argv element "automatic" intentionally refuses
+    # edge cases like "dnf5 install automatic" (accepted fail-closed tradeoff).
+    local i
+    for (( i = 0; i < ${#argv[@]}; i++ )); do
+        if [[ "${argv[i]}" == "automatic" ]]; then
             return 10
         fi
     done
 
-    local first=""
-    for arg in "${argv[@]:1}"; do
-        if [[ "$arg" != -* ]]; then first="$arg"; break; fi
+    for (( i = 0; i < ${#argv[@]}; i++ )); do
+        DNF_ARGV+=("${argv[i]}")
     done
-    if [[ "$first" =~ ^[a-zA-Z0-9_.-]+$ ]] && autoupdate_guard_alias_is_automatic "$first" "${2:-/}"; then
-        return 12
+    return 0
+}
+
+# Read a NUL-separated /proc/<pid>/environ file once (bounded to 1 MiB / 65536 entries).
+# Sets OUT_XDG_CONFIG_HOME and OUT_HOME using first-match POSIX getenv() semantics.
+# Returns 0 on valid read, 1 on unreadable, malformed, or oversized input (fail closed).
+autoupdate_guard_parse_environ() {
+    local environ_file="$1"
+    OUT_XDG_CONFIG_HOME=""
+    OUT_HOME=""
+
+    local entry=""
+    local read_rc=0
+    local max_entries=65536
+    local count=0 bytes=0
+    local seen_xdg=0 seen_home=0
+
+    if [[ -z "$environ_file" || ! -f "$environ_file" ]]; then
+        return 1
+    fi
+    if ! exec 3<"$environ_file" 2>/dev/null; then
+        return 1
+    fi
+
+    while true; do
+        entry=""
+        read_rc=0
+        IFS= read -r -d '' -n $((1048577 - bytes)) -u 3 entry 2>/dev/null || read_rc=$?
+        bytes=$(( bytes + ${#entry} + (read_rc == 0 ? 1 : 0) ))
+        if (( bytes > 1048576 )); then
+            exec 3<&-
+            return 1
+        fi
+        if (( read_rc == 0 )); then
+            count=$(( count + 1 ))
+            if (( count > max_entries )); then
+                exec 3<&-
+                return 1
+            fi
+            if (( ! seen_xdg )) && [[ "$entry" == XDG_CONFIG_HOME=* ]]; then
+                seen_xdg=1
+                OUT_XDG_CONFIG_HOME="${entry#XDG_CONFIG_HOME=}"
+            elif (( ! seen_home )) && [[ "$entry" == HOME=* ]]; then
+                seen_home=1
+                OUT_HOME="${entry#HOME=}"
+            fi
+        else
+            if [[ -n "$entry" ]]; then
+                exec 3<&-
+                return 1
+            fi
+            break
+        fi
+    done
+    exec 3<&-
+    return 0
+}
+
+# Encode Unicode scalar value (1 <= cp <= 0x10FFFF, non-surrogate) to UTF-8 in OUT_UTF8.
+autoupdate_guard_encode_utf8() {
+    local cp="$1"
+    local o1="" o2="" o3="" o4=""
+    OUT_UTF8=""
+    if (( cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) )); then
+        return 1
+    fi
+    if (( cp <= 0x7F )); then
+        printf -v o1 '%03o' "$cp"
+        printf -v OUT_UTF8 '%b' "\\0$o1"
+    elif (( cp <= 0x7FF )); then
+        printf -v o1 '%03o' $(( 0xC0 | (cp >> 6) ))
+        printf -v o2 '%03o' $(( 0x80 | (cp & 0x3F) ))
+        printf -v OUT_UTF8 '%b' "\\0$o1\\0$o2"
+    elif (( cp <= 0xFFFF )); then
+        printf -v o1 '%03o' $(( 0xE0 | (cp >> 12) ))
+        printf -v o2 '%03o' $(( 0x80 | ((cp >> 6) & 0x3F) ))
+        printf -v o3 '%03o' $(( 0x80 | (cp & 0x3F) ))
+        printf -v OUT_UTF8 '%b' "\\0$o1\\0$o2\\0$o3"
+    else
+        printf -v o1 '%03o' $(( 0xF0 | (cp >> 18) ))
+        printf -v o2 '%03o' $(( 0x80 | ((cp >> 12) & 0x3F) ))
+        printf -v o3 '%03o' $(( 0x80 | ((cp >> 6) & 0x3F) ))
+        printf -v o4 '%03o' $(( 0x80 | (cp & 0x3F) ))
+        printf -v OUT_UTF8 '%b' "\\0$o1\\0$o2\\0$o3\\0$o4"
     fi
     return 0
 }
 
-# Best-effort scan of DNF5 alias sections. The marker remains the primary signal.
-autoupdate_guard_alias_is_automatic() {
-    local wanted="$1" root="$2" dir file line section="" bytes rc
-    for dir in etc/dnf/dnf5-aliases.d usr/share/dnf5/aliases.d root/.config/dnf5/aliases.d; do
-        for file in "${root%/}/$dir/"*.conf; do
-            [[ -f "$file" && -r "$file" ]] || continue
-            if ! exec 4<"$file" 2>/dev/null; then continue; fi
-            section=""; bytes=0
-            while true; do
-                line=""; rc=0
-                IFS= read -r -n $((1048577 - bytes)) -u 4 line || rc=$?
-                bytes=$((bytes + ${#line} + 1))
-                if (( bytes > 1048576 )); then break; fi
-                if [[ "$line" =~ ^[[:space:]]*\[([^][]+)\][[:space:]]*([\#\;].*)?$ ]]; then
-                    section="${BASH_REMATCH[1]}"
-                elif [[ "$section" == "$wanted" && "$line" =~ ^[[:space:]]*attached_command[[:space:]]*=.*automatic ]]; then
-                    exec 4<&-
+# Check whether alias command path TOML_PATH[0..len-2] occurs in order in DNF_ARGV[1..].
+autoupdate_guard_path_matches_argv() {
+    local plen=$(( ${#TOML_PATH[@]} - 1 ))
+    if (( plen <= 0 )); then
+        return 1
+    fi
+    local arg_len=${#DNF_ARGV[@]}
+    local pi=0 ai=1
+    while (( pi < plen && ai < arg_len )); do
+        if [[ "${DNF_ARGV[ai]}" == "${TOML_PATH[pi]}" ]]; then
+            pi=$(( pi + 1 ))
+        fi
+        ai=$(( ai + 1 ))
+    done
+    (( pi == plen ))
+}
+
+autoupdate_guard_toml_skip_ws() {
+    local re=$'^[ \t]+'
+    local chunk=""
+    while (( TOML_POS < TOML_LEN )); do
+        chunk="${TOML_SRC:TOML_POS:256}"
+        if [[ "$chunk" =~ $re ]]; then
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+        else
+            break
+        fi
+    done
+}
+
+autoupdate_guard_toml_skip_comment() {
+    local re=$'^[^\n]+'
+    local chunk=""
+    while (( TOML_POS < TOML_LEN )); do
+        chunk="${TOML_SRC:TOML_POS:256}"
+        if [[ "$chunk" =~ $re ]]; then
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+        else
+            break
+        fi
+    done
+}
+
+autoupdate_guard_toml_skip_ws_and_comments() {
+    local re=$'^[ \t\r\n]+'
+    local chunk=""
+    while (( TOML_POS < TOML_LEN )); do
+        chunk="${TOML_SRC:TOML_POS:256}"
+        if [[ "$chunk" =~ $re ]]; then
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+        elif [[ "${TOML_SRC:TOML_POS:1}" == '#' ]]; then
+            TOML_POS=$(( TOML_POS + 1 ))
+            autoupdate_guard_toml_skip_comment
+        else
+            break
+        fi
+    done
+}
+
+autoupdate_guard_toml_expect_eol() {
+    autoupdate_guard_toml_skip_ws
+    if (( TOML_POS >= TOML_LEN )); then
+        return 0
+    fi
+    if [[ "${TOML_SRC:TOML_POS:1}" == '#' ]]; then
+        TOML_POS=$(( TOML_POS + 1 ))
+        autoupdate_guard_toml_skip_comment
+    fi
+    if (( TOML_POS >= TOML_LEN )); then
+        return 0
+    fi
+    if [[ "${TOML_SRC:TOML_POS:2}" == $'\r\n' ]]; then
+        TOML_POS=$(( TOML_POS + 2 ))
+        return 0
+    fi
+    if [[ "${TOML_SRC:TOML_POS:1}" == $'\n' ]]; then
+        TOML_POS=$(( TOML_POS + 1 ))
+        return 0
+    fi
+    return 1
+}
+
+autoupdate_guard_toml_parse_basic_string() {
+    local ml=0
+    TOML_STR=""
+    if [[ "${TOML_SRC:TOML_POS:3}" == '"""' ]]; then
+        ml=1
+        TOML_POS=$(( TOML_POS + 3 ))
+        if [[ "${TOML_SRC:TOML_POS:2}" == $'\r\n' ]]; then
+            TOML_POS=$(( TOML_POS + 2 ))
+        elif [[ "${TOML_SRC:TOML_POS:1}" == $'\n' ]]; then
+            TOML_POS=$(( TOML_POS + 1 ))
+        fi
+    else
+        TOML_POS=$(( TOML_POS + 1 ))
+    fi
+
+    local plain_re='^[^"\\[:cntrl:]]+'
+    local q_re='^"+'
+    local hex4_re='^[0-9A-Fa-f]{4}$'
+    local hex8_re='^[0-9A-Fa-f]{8}$'
+    local ws_re=$'^[ \t\r\n]+'
+    local chunk="" ch="" esc="" hex="" qchunk=""
+    local qlen=0 extra=0 cp=0
+
+    while (( TOML_POS < TOML_LEN )); do
+        chunk="${TOML_SRC:TOML_POS:256}"
+        if [[ "$chunk" =~ $plain_re ]]; then
+            TOML_STR+="${BASH_REMATCH[0]}"
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+            continue
+        fi
+        ch="${TOML_SRC:TOML_POS:1}"
+        if [[ "$ch" == '"' ]]; then
+            if (( ml == 0 )); then
+                TOML_POS=$(( TOML_POS + 1 ))
+                return 0
+            fi
+            qchunk="${TOML_SRC:TOML_POS:8}"
+            if [[ "$qchunk" =~ $q_re ]]; then
+                qlen=${#BASH_REMATCH[0]}
+                if (( qlen < 3 )); then
+                    TOML_STR+="${BASH_REMATCH[0]}"
+                    TOML_POS=$(( TOML_POS + qlen ))
+                    continue
+                elif (( qlen <= 5 )); then
+                    extra=$(( qlen - 3 ))
+                    if (( extra > 0 )); then
+                        TOML_STR+="${BASH_REMATCH[0]:0:extra}"
+                    fi
+                    TOML_POS=$(( TOML_POS + qlen ))
                     return 0
+                else
+                    return 1
                 fi
-                if (( rc != 0 )); then break; fi
-            done
-            exec 4<&-
-        done
+            fi
+            return 1
+        elif [[ "$ch" == '\' ]]; then
+            TOML_POS=$(( TOML_POS + 1 ))
+            if (( TOML_POS >= TOML_LEN )); then
+                return 1
+            fi
+            esc="${TOML_SRC:TOML_POS:1}"
+            TOML_POS=$(( TOML_POS + 1 ))
+            case "$esc" in
+                '"') TOML_STR+='"' ;;
+                '\') TOML_STR+='\' ;;
+                b)   TOML_STR+=$'\b' ;;
+                f)   TOML_STR+=$'\f' ;;
+                n)   TOML_STR+=$'\n' ;;
+                r)   TOML_STR+=$'\r' ;;
+                t)   TOML_STR+=$'\t' ;;
+                u)
+                    hex="${TOML_SRC:TOML_POS:4}"
+                    if (( ${#hex} != 4 )) || [[ ! "$hex" =~ $hex4_re ]]; then
+                        return 1
+                    fi
+                    TOML_POS=$(( TOML_POS + 4 ))
+                    cp=$(( 16#$hex ))
+                    autoupdate_guard_encode_utf8 "$cp" || return 1
+                    TOML_STR+="$OUT_UTF8"
+                    ;;
+                U)
+                    hex="${TOML_SRC:TOML_POS:8}"
+                    if (( ${#hex} != 8 )) || [[ ! "$hex" =~ $hex8_re ]]; then
+                        return 1
+                    fi
+                    TOML_POS=$(( TOML_POS + 8 ))
+                    cp=$(( 16#$hex ))
+                    autoupdate_guard_encode_utf8 "$cp" || return 1
+                    TOML_STR+="$OUT_UTF8"
+                    ;;
+                ' '|$'\t'|$'\r'|$'\n')
+                    if (( ml == 0 )); then
+                        return 1
+                    fi
+                    TOML_POS=$(( TOML_POS - 1 ))
+                    autoupdate_guard_toml_skip_ws
+                    if [[ "${TOML_SRC:TOML_POS:2}" == $'\r\n' ]]; then
+                        TOML_POS=$(( TOML_POS + 2 ))
+                    elif [[ "${TOML_SRC:TOML_POS:1}" == $'\n' ]]; then
+                        TOML_POS=$(( TOML_POS + 1 ))
+                    else
+                        return 1
+                    fi
+                    while (( TOML_POS < TOML_LEN )); do
+                        chunk="${TOML_SRC:TOML_POS:256}"
+                        if [[ "$chunk" =~ $ws_re ]]; then
+                            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+                        else
+                            break
+                        fi
+                    done
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+        elif [[ "$ch" == $'\t' ]]; then
+            TOML_STR+=$'\t'
+            TOML_POS=$(( TOML_POS + 1 ))
+        elif [[ "$ch" == $'\n' ]]; then
+            if (( ml == 0 )); then
+                return 1
+            fi
+            TOML_STR+=$'\n'
+            TOML_POS=$(( TOML_POS + 1 ))
+        elif [[ "$ch" == $'\r' ]]; then
+            if (( ml == 0 )) || [[ "${TOML_SRC:TOML_POS:2}" != $'\r\n' ]]; then
+                return 1
+            fi
+            TOML_STR+=$'\r\n'
+            TOML_POS=$(( TOML_POS + 2 ))
+        else
+            return 1
+        fi
     done
     return 1
+}
+
+autoupdate_guard_toml_parse_literal_string() {
+    local ml=0
+    TOML_STR=""
+    if [[ "${TOML_SRC:TOML_POS:3}" == "'''" ]]; then
+        ml=1
+        TOML_POS=$(( TOML_POS + 3 ))
+        if [[ "${TOML_SRC:TOML_POS:2}" == $'\r\n' ]]; then
+            TOML_POS=$(( TOML_POS + 2 ))
+        elif [[ "${TOML_SRC:TOML_POS:1}" == $'\n' ]]; then
+            TOML_POS=$(( TOML_POS + 1 ))
+        fi
+    else
+        TOML_POS=$(( TOML_POS + 1 ))
+    fi
+
+    local plain_re="^[^'[:cntrl:]]+"
+    local q_re="^'+"
+    local chunk="" ch="" qchunk=""
+    local qlen=0 extra=0
+
+    while (( TOML_POS < TOML_LEN )); do
+        chunk="${TOML_SRC:TOML_POS:256}"
+        if [[ "$chunk" =~ $plain_re ]]; then
+            TOML_STR+="${BASH_REMATCH[0]}"
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+            continue
+        fi
+        ch="${TOML_SRC:TOML_POS:1}"
+        if [[ "$ch" == "'" ]]; then
+            if (( ml == 0 )); then
+                TOML_POS=$(( TOML_POS + 1 ))
+                return 0
+            fi
+            qchunk="${TOML_SRC:TOML_POS:8}"
+            if [[ "$qchunk" =~ $q_re ]]; then
+                qlen=${#BASH_REMATCH[0]}
+                if (( qlen < 3 )); then
+                    TOML_STR+="${BASH_REMATCH[0]}"
+                    TOML_POS=$(( TOML_POS + qlen ))
+                    continue
+                elif (( qlen <= 5 )); then
+                    extra=$(( qlen - 3 ))
+                    if (( extra > 0 )); then
+                        TOML_STR+="${BASH_REMATCH[0]:0:extra}"
+                    fi
+                    TOML_POS=$(( TOML_POS + qlen ))
+                    return 0
+                else
+                    return 1
+                fi
+            fi
+            return 1
+        elif [[ "$ch" == $'\t' ]]; then
+            TOML_STR+=$'\t'
+            TOML_POS=$(( TOML_POS + 1 ))
+        elif [[ "$ch" == $'\n' ]]; then
+            if (( ml == 0 )); then
+                return 1
+            fi
+            TOML_STR+=$'\n'
+            TOML_POS=$(( TOML_POS + 1 ))
+        elif [[ "$ch" == $'\r' ]]; then
+            if (( ml == 0 )) || [[ "${TOML_SRC:TOML_POS:2}" != $'\r\n' ]]; then
+                return 1
+            fi
+            TOML_STR+=$'\r\n'
+            TOML_POS=$(( TOML_POS + 2 ))
+        else
+            return 1
+        fi
+    done
+    return 1
+}
+
+autoupdate_guard_toml_parse_key_segment() {
+    local ch=""
+    local bare_re='^[A-Za-z0-9_-]+'
+    local chunk=""
+    TOML_STR=""
+    if (( TOML_POS >= TOML_LEN )); then
+        return 1
+    fi
+    ch="${TOML_SRC:TOML_POS:1}"
+    if [[ "$ch" == '"' ]]; then
+        if [[ "${TOML_SRC:TOML_POS:3}" == '"""' ]]; then
+            return 1
+        fi
+        autoupdate_guard_toml_parse_basic_string
+        return $?
+    elif [[ "$ch" == "'" ]]; then
+        if [[ "${TOML_SRC:TOML_POS:3}" == "'''" ]]; then
+            return 1
+        fi
+        autoupdate_guard_toml_parse_literal_string
+        return $?
+    fi
+    while (( TOML_POS < TOML_LEN )); do
+        chunk="${TOML_SRC:TOML_POS:256}"
+        if [[ "$chunk" =~ $bare_re ]]; then
+            TOML_STR+="${BASH_REMATCH[0]}"
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+        else
+            break
+        fi
+    done
+    [[ -n "$TOML_STR" ]]
+}
+
+autoupdate_guard_toml_parse_key_path() {
+    TOML_KEYS=()
+    while true; do
+        autoupdate_guard_toml_skip_ws
+        autoupdate_guard_toml_parse_key_segment || return 1
+        TOML_KEYS+=("$TOML_STR")
+        autoupdate_guard_toml_skip_ws
+        if (( TOML_POS < TOML_LEN )) && [[ "${TOML_SRC:TOML_POS:1}" == '.' ]]; then
+            TOML_POS=$(( TOML_POS + 1 ))
+        else
+            break
+        fi
+    done
+    (( ${#TOML_KEYS[@]} > 0 ))
+}
+
+autoupdate_guard_toml_parse_value() {
+    local depth="$1"
+    local in_array="$2"
+    local is_attached="$3"
+    if (( depth > 32 )); then
+        return 1
+    fi
+
+    autoupdate_guard_toml_skip_ws
+    if (( TOML_POS >= TOML_LEN )); then
+        return 1
+    fi
+
+    local ch="${TOML_SRC:TOML_POS:1}"
+    if [[ "$ch" == '"' || "$ch" == "'" ]]; then
+        if [[ "$ch" == '"' ]]; then
+            autoupdate_guard_toml_parse_basic_string || return 1
+        else
+            autoupdate_guard_toml_parse_literal_string || return 1
+        fi
+        if (( is_attached == 1 )); then
+            if [[ "$TOML_STR" == "automatic" ]]; then
+                if (( ${#TOML_PATH[@]} <= 1 )); then
+                    return 1
+                fi
+                if autoupdate_guard_path_matches_argv; then
+                    TOML_MATCHED=1
+                fi
+            fi
+        fi
+        return 0
+    fi
+
+    if (( is_attached == 1 )); then
+        # Non-string attached_command is invalid for DNF5 aliases; fail closed.
+        return 1
+    fi
+
+    if [[ "$ch" == '[' ]]; then
+        TOML_POS=$(( TOML_POS + 1 ))
+        while true; do
+            autoupdate_guard_toml_skip_ws_and_comments
+            if (( TOML_POS >= TOML_LEN )); then
+                return 1
+            fi
+            if [[ "${TOML_SRC:TOML_POS:1}" == ']' ]]; then
+                TOML_POS=$(( TOML_POS + 1 ))
+                return 0
+            fi
+            autoupdate_guard_toml_parse_value $(( depth + 1 )) 1 0 || return 1
+            autoupdate_guard_toml_skip_ws_and_comments
+            if (( TOML_POS >= TOML_LEN )); then
+                return 1
+            fi
+            ch="${TOML_SRC:TOML_POS:1}"
+            if [[ "$ch" == ',' ]]; then
+                TOML_POS=$(( TOML_POS + 1 ))
+            elif [[ "$ch" == ']' ]]; then
+                TOML_POS=$(( TOML_POS + 1 ))
+                return 0
+            else
+                return 1
+            fi
+        done
+    fi
+
+    if [[ "$ch" == '{' ]]; then
+        TOML_POS=$(( TOML_POS + 1 ))
+        local saved_len=0 klen=0 ki=0 sub_attached=0
+        while true; do
+            autoupdate_guard_toml_skip_ws_and_comments
+            if (( TOML_POS >= TOML_LEN )); then
+                return 1
+            fi
+            if [[ "${TOML_SRC:TOML_POS:1}" == '}' ]]; then
+                TOML_POS=$(( TOML_POS + 1 ))
+                return 0
+            fi
+            autoupdate_guard_toml_parse_key_path || return 1
+            autoupdate_guard_toml_skip_ws
+            if (( TOML_POS >= TOML_LEN )) || [[ "${TOML_SRC:TOML_POS:1}" != '=' ]]; then
+                return 1
+            fi
+            TOML_POS=$(( TOML_POS + 1 ))
+
+            saved_len=${#TOML_PATH[@]}
+            klen=${#TOML_KEYS[@]}
+            for (( ki = 0; ki < klen; ki++ )); do
+                TOML_PATH+=("${TOML_KEYS[ki]}")
+            done
+            sub_attached=0
+            if (( in_array == 0 )) && [[ "${TOML_PATH[$(( ${#TOML_PATH[@]} - 1 ))]}" == "attached_command" ]]; then
+                sub_attached=1
+            fi
+            local val_rc=0
+            autoupdate_guard_toml_parse_value $(( depth + 1 )) "$in_array" "$sub_attached" || val_rc=$?
+            while (( ${#TOML_PATH[@]} > saved_len )); do
+                unset "TOML_PATH[$(( ${#TOML_PATH[@]} - 1 ))]"
+            done
+            if (( val_rc != 0 )); then
+                return 1
+            fi
+            if (( TOML_MATCHED == 1 )); then
+                return 0
+            fi
+
+            autoupdate_guard_toml_skip_ws_and_comments
+            if (( TOML_POS >= TOML_LEN )); then
+                return 1
+            fi
+            ch="${TOML_SRC:TOML_POS:1}"
+            if [[ "$ch" == ',' ]]; then
+                TOML_POS=$(( TOML_POS + 1 ))
+            elif [[ "$ch" == '}' ]]; then
+                TOML_POS=$(( TOML_POS + 1 ))
+                return 0
+            else
+                return 1
+            fi
+        done
+    fi
+
+    # Primitive scalar (boolean, integer, float, or RFC 3339 date/time).
+    local tok=""
+    local tok_re='^[A-Za-z0-9_.:+-]+'
+    local date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    local time_sp_re='^ [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})?'
+    local chunk=""
+    while (( TOML_POS < TOML_LEN )); do
+        chunk="${TOML_SRC:TOML_POS:256}"
+        if [[ "$chunk" =~ $tok_re ]]; then
+            tok+="${BASH_REMATCH[0]}"
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+        else
+            break
+        fi
+    done
+    if [[ -z "$tok" ]]; then
+        return 1
+    fi
+    if [[ "$tok" =~ $date_re ]]; then
+        chunk="${TOML_SRC:TOML_POS:64}"
+        if [[ "$chunk" =~ $time_sp_re ]]; then
+            tok+="${BASH_REMATCH[0]}"
+            TOML_POS=$(( TOML_POS + ${#BASH_REMATCH[0]} ))
+        fi
+    fi
+
+    local hex_re='^0x[0-9A-Fa-f][0-9A-Fa-f_]*$'
+    local oct_re='^0o[0-7][0-7_]*$'
+    local bin_re='^0b[01][01_]*$'
+    local num_re='^[+-]?([0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9][0-9_]*)?|inf|nan)$'
+    local dt_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}([Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})?)?$'
+    local tm_re='^[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$'
+    if [[ "$tok" == "true" || "$tok" == "false" ]] \
+        || [[ "$tok" =~ $hex_re || "$tok" =~ $oct_re || "$tok" =~ $bin_re ]] \
+        || [[ "$tok" =~ $num_re || "$tok" =~ $dt_re || "$tok" =~ $tm_re ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# Parse TOML_SRC as a DNF5 alias file.
+# Returns:
+#   0  - valid TOML, no alias matching DNF_ARGV points to "automatic"
+#   12 - alias matching DNF_ARGV points to "automatic"
+#   1  - TOML syntax or schema error (fail closed)
+autoupdate_guard_parse_toml() {
+    TOML_POS=0
+    TOML_LEN=${#TOML_SRC}
+    TOML_PATH=()
+    TOML_KEYS=()
+    TOML_STR=""
+    TOML_MATCHED=0
+
+    local ch="" is_aot=0 saved_len=0 klen=0 ki=0 is_attached=0 val_rc=0
+
+    while true; do
+        autoupdate_guard_toml_skip_ws_and_comments
+        if (( TOML_POS >= TOML_LEN )); then
+            break
+        fi
+        ch="${TOML_SRC:TOML_POS:1}"
+        if [[ "$ch" == '[' ]]; then
+            is_aot=0
+            if [[ "${TOML_SRC:TOML_POS:2}" == '[[' ]]; then
+                is_aot=1
+                TOML_POS=$(( TOML_POS + 2 ))
+            else
+                TOML_POS=$(( TOML_POS + 1 ))
+            fi
+            autoupdate_guard_toml_parse_key_path || return 1
+            autoupdate_guard_toml_skip_ws
+            if (( is_aot == 1 )); then
+                if [[ "${TOML_SRC:TOML_POS:2}" != ']]' ]]; then
+                    return 1
+                fi
+                TOML_POS=$(( TOML_POS + 2 ))
+            else
+                if [[ "${TOML_SRC:TOML_POS:1}" != ']' ]]; then
+                    return 1
+                fi
+                TOML_POS=$(( TOML_POS + 1 ))
+            fi
+            autoupdate_guard_toml_expect_eol || return 1
+            TOML_PATH=()
+            klen=${#TOML_KEYS[@]}
+            for (( ki = 0; ki < klen; ki++ )); do
+                TOML_PATH+=("${TOML_KEYS[ki]}")
+            done
+        else
+            autoupdate_guard_toml_parse_key_path || return 1
+            autoupdate_guard_toml_skip_ws
+            if (( TOML_POS >= TOML_LEN )) || [[ "${TOML_SRC:TOML_POS:1}" != '=' ]]; then
+                return 1
+            fi
+            TOML_POS=$(( TOML_POS + 1 ))
+
+            saved_len=${#TOML_PATH[@]}
+            klen=${#TOML_KEYS[@]}
+            for (( ki = 0; ki < klen; ki++ )); do
+                TOML_PATH+=("${TOML_KEYS[ki]}")
+            done
+            is_attached=0
+            if [[ "${TOML_PATH[$(( ${#TOML_PATH[@]} - 1 ))]}" == "attached_command" ]]; then
+                is_attached=1
+            fi
+            val_rc=0
+            autoupdate_guard_toml_parse_value 0 0 "$is_attached" || val_rc=$?
+            while (( ${#TOML_PATH[@]} > saved_len )); do
+                unset "TOML_PATH[$(( ${#TOML_PATH[@]} - 1 ))]"
+            done
+            if (( val_rc != 0 )); then
+                return 1
+            fi
+            if (( TOML_MATCHED == 1 )); then
+                return 12
+            fi
+            autoupdate_guard_toml_expect_eol || return 1
+        fi
+    done
+    return 0
+}
+
+# Scan DNF5 alias directories (system, host, and XDG/HOME from dnf's environ).
+# Fails CLOSED (returns nonzero) on unreadable/oversized/malformed files or environ.
+# Returns 0 if all alias files parse cleanly and none match DNF_ARGV -> automatic.
+autoupdate_guard_scan_aliases() {
+    local root="$1"
+    local environ_file="${2:-}"
+    local user_dir=""
+
+    if [[ -n "$environ_file" ]]; then
+        local OUT_XDG_CONFIG_HOME=""
+        local OUT_HOME=""
+        autoupdate_guard_parse_environ "$environ_file" || return 1
+        if [[ -n "$OUT_XDG_CONFIG_HOME" ]]; then
+            if [[ "$OUT_XDG_CONFIG_HOME" != /* ]]; then
+                return 1
+            fi
+            user_dir="${OUT_XDG_CONFIG_HOME%/}/dnf5/aliases.d"
+        elif [[ -n "$OUT_HOME" ]]; then
+            if [[ "$OUT_HOME" != /* ]]; then
+                return 1
+            fi
+            user_dir="${OUT_HOME%/}/.config/dnf5/aliases.d"
+        else
+            user_dir="${root%/}/root/.config/dnf5/aliases.d"
+        fi
+    else
+        user_dir="${root%/}/root/.config/dnf5/aliases.d"
+    fi
+
+    local -a dirs=(
+        "${root%/}/usr/share/dnf5/aliases.d"
+        "${root%/}/etc/dnf/dnf5-aliases.d"
+        "$user_dir"
+    )
+    local max_files=1024
+    local file_count=0
+    local di=0 fi_idx=0 dir="" file="" read_rc=0 parse_rc=0
+    local had_nullglob=0 had_dotglob=0
+    local -a files=()
+
+    local TOML_SRC="" TOML_POS=0 TOML_LEN=0 TOML_STR="" TOML_MATCHED=0 OUT_UTF8=""
+    local -a TOML_PATH=()
+    local -a TOML_KEYS=()
+
+    for (( di = 0; di < ${#dirs[@]}; di++ )); do
+        dir="${dirs[di]}"
+        if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+            continue
+        fi
+        if [[ ! -d "$dir" || ! -r "$dir" || ! -x "$dir" ]]; then
+            return 1
+        fi
+
+        had_nullglob=0
+        had_dotglob=0
+        shopt -q nullglob && had_nullglob=1
+        shopt -q dotglob && had_dotglob=1
+        shopt -s nullglob dotglob
+        files=("$dir"/*.conf)
+        if (( had_nullglob == 0 )); then shopt -u nullglob; fi
+        if (( had_dotglob == 0 )); then shopt -u dotglob; fi
+
+        for (( fi_idx = 0; fi_idx < ${#files[@]}; fi_idx++ )); do
+            file="${files[fi_idx]}"
+            if [[ -d "$file" && ! -L "$file" ]]; then
+                continue
+            fi
+            file_count=$(( file_count + 1 ))
+            if (( file_count > max_files )); then
+                return 1
+            fi
+            if [[ ! -f "$file" || ! -r "$file" ]]; then
+                return 1
+            fi
+            if ! exec 4<"$file" 2>/dev/null; then
+                return 1
+            fi
+            TOML_SRC=""
+            read_rc=0
+            IFS= read -r -d '' -n 1048577 -u 4 TOML_SRC 2>/dev/null || read_rc=$?
+            exec 4<&-
+            # read_rc == 0 means either a NUL byte or >= 1 MiB + 1 byte read; fail closed.
+            if (( read_rc == 0 || ${#TOML_SRC} > 1048576 )); then
+                return 1
+            fi
+            parse_rc=0
+            autoupdate_guard_parse_toml || parse_rc=$?
+            if (( parse_rc != 0 )); then
+                return "$parse_rc"
+            fi
+        done
+    done
+    return 0
+}
+
+# Classify a transaction from cmdline, user_agent, fixture root, and environ file:
+#   0  - manual transaction (allow)
+#   10 - exact argv "automatic"
+#   11 - basename(argv0) contains "automatic"
+#   12 - alias attached to automatic, or alias/environ read/parse error (fail closed)
+#   13 - user_agent matches automatic marker
+#   14 - user_agent empty, unsubstituted, or non-default (fail closed)
+#   1  - unreadable, empty, malformed, or oversized cmdline (fail closed unconditionally)
+autoupdate_guard_classify() {
+    local cmdline_file="$1"
+    local ua="$2"
+    local root="${3:-/}"
+    local environ_file="${4:-}"
+    local ua_extra="${5:-0}"
+
+    local -a DNF_ARGV=()
+    local cmd_rc=0
+    autoupdate_guard_classify_cmdline "$cmdline_file" || cmd_rc=$?
+    if (( cmd_rc != 0 )); then
+        return "$cmd_rc"
+    fi
+
+    if (( ua_extra != 0 )); then
+        return 14
+    fi
+    if [[ "$ua" == "$AVALONOS_AUTOUPDATE_MARKER" ]]; then
+        return 13
+    fi
+    if [[ -z "$ua" || "$ua" == '${conf.user_agent}' || "$ua" != "${AVALONOS_DEFAULT_UA_PREFIX}"* ]]; then
+        return 14
+    fi
+
+    local alias_rc=0
+    autoupdate_guard_scan_aliases "$root" "$environ_file" || alias_rc=$?
+    if (( alias_rc != 0 )); then
+        return 12
+    fi
+    return 0
 }
 
 # Parse PPid and Uid lines from a /proc/<pid>/status file in a single pass.
@@ -180,7 +962,7 @@ autoupdate_guard_decide_classified() {
         0)
             return 0
             ;;
-        10|11|12|13)
+        10|11|12|13|14)
             ;;
         *)
             autoupdate_guard_log 'refused dnf automatic transaction: unreadable parent cmdline'
@@ -199,10 +981,10 @@ autoupdate_guard_decide_classified() {
 }
 
 # Decide whether a dnf transaction should be allowed.
-# Args: (argv_file, gp_exe, gp_uid, dnf_uid, optional marker, optional fixture root)
+# Args: (argv_file, gp_exe, gp_uid, dnf_uid, [user_agent], [fixture_root], [environ_file])
 # Returns 0 to allow, 1 to deny (fail closed).
 autoupdate_guard_decide() {
-    if (( $# < 4 || $# > 6 )); then
+    if (( $# < 4 || $# > 7 )); then
         autoupdate_guard_log 'refused dnf automatic transaction: internal argument error'
         return 1
     fi
@@ -211,10 +993,12 @@ autoupdate_guard_decide() {
     local gp_exe="$2"
     local gp_uid="$3"
     local dnf_uid="$4"
+    local ua="${5:-}"
+    local root="${6:-/}"
+    local environ_file="${7:-}"
 
     local cls_rc=0
-    autoupdate_guard_classify_cmdline "$cmdline_file" "${6:-/}" || cls_rc=$?
-    if (( cls_rc == 0 )) && [[ "${5:-}" == "$AVALONOS_AUTOUPDATE_MARKER" ]]; then cls_rc=13; fi
+    autoupdate_guard_classify "$cmdline_file" "$ua" "$root" "$environ_file" 0 || cls_rc=$?
     autoupdate_guard_decide_classified "$cls_rc" "$gp_exe" "$gp_uid" "$dnf_uid"
 }
 
@@ -225,13 +1009,18 @@ autoupdate_guard_main() {
         return 1
     fi
 
+    local ua="${1:-}"
+    local ua_extra=0
+    if (( $# > 1 )); then
+        ua_extra=1
+    fi
+
     local cls_rc=0
-    autoupdate_guard_classify_cmdline "/proc/${dnf_pid}/cmdline" || cls_rc=$?
-    if (( cls_rc == 0 )) && [[ "${1:-}" == "$AVALONOS_AUTOUPDATE_MARKER" ]]; then cls_rc=13; fi
+    autoupdate_guard_classify "/proc/${dnf_pid}/cmdline" "$ua" "/" "/proc/${dnf_pid}/environ" "$ua_extra" || cls_rc=$?
     if (( cls_rc == 0 )); then
         return 0
     fi
-    if (( cls_rc != 10 && cls_rc != 11 && cls_rc != 12 && cls_rc != 13 )); then
+    if (( cls_rc != 10 && cls_rc != 11 && cls_rc != 12 && cls_rc != 13 && cls_rc != 14 )); then
         autoupdate_guard_decide_classified "$cls_rc" "" "" ""
         return 1
     fi
