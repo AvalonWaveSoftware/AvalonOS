@@ -24,6 +24,7 @@ pub const FLATPAK: &str = "/usr/bin/flatpak";
 pub const CURL: &str = "/usr/bin/curl";
 pub const SETPRIV: &str = "/usr/bin/setpriv";
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
+pub const BOOT_BASELINE: &str = "/usr/libexec/avalonos/boot-baseline";
 pub const SCAN: &str = "/usr/libexec/avalonos/dnf-config-scan";
 const STREAM_CAP: usize = 8 * 1024 * 1024;
 const HISTORY_CAP: usize = 64 * 1024;
@@ -119,7 +120,7 @@ pub fn scan_gate(runner: &dyn Runner) -> Result<ScanVerdict, CoreError> {
 pub struct SystemRunner;
 impl Runner for SystemRunner {
     fn run(&self, prog: &'static str, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
-        if ![DNF5, RPM, RPMKEYS, FLATPAK, CURL, SETPRIV, SCAN, SYSTEMCTL].contains(&prog) { return Err(CoreError::Invalid("program not allowed")); }
+        if ![DNF5, RPM, RPMKEYS, FLATPAK, CURL, SETPRIV, SCAN, SYSTEMCTL, BOOT_BASELINE].contains(&prog) { return Err(CoreError::Invalid("program not allowed")); }
         let mut child = Command::new(prog).args(args).env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let (tx, rx) = mpsc::channel();

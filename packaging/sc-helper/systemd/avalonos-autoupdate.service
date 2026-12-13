@@ -1,0 +1,26 @@
+[Unit]
+Description=AvalonOS automatic updates
+Wants=network-online.target
+After=network-online.target
+StartLimitAction=none
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/avalonos/autoupdate-run
+SyslogIdentifier=avalonos-autoupdate
+Nice=19
+# Allow the two-hour update plus the scan and baseline checks.
+TimeoutStartSec=7500
+# The runner and package manager start as root and need no privilege gain.
+NoNewPrivileges=yes
+# Isolate transient package-manager files from other services.
+PrivateTmp=yes
+# Automatic updates do not need access to user home directories.
+ProtectHome=yes
+# Updates do not need to change the system clock.
+ProtectClock=yes
+# Kernel packages invoke depmod; updates must write system and boot files.
+ProtectKernelModules=no
+ProtectSystem=no
+# Package installation may need to create setuid/setgid files.
+RestrictSUIDSGID=no

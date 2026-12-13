@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 pub mod autoupdate;
+pub mod autorun;
 mod confusables;
 mod readonly;
 
