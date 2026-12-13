@@ -56,7 +56,9 @@ fn output(runner: &dyn Runner, program: &'static str, args: Vec<String>, assumen
 }
 fn args(items: &[&str]) -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() }
 fn dnf(items: &[&str]) -> Vec<String> {
-    let mut a = args(&["-y", "--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"]);
+    let mut a = args(&["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"]);
+    if items.contains(&"repoquery") { a.push("--assumeno".into()); }
+    else if !items.contains(&"--assumeno") { a.push("-y".into()); }
     a.extend(args(items)); a
 }
 
@@ -375,6 +377,15 @@ pub fn list_pending(runner: &dyn Runner) -> Result<PendingList, CoreError> {
         if !seen.insert(key.clone()) { return Err(CoreError::Invalid("duplicate EVR")); }
         let installed_evr = installed.get(&key).cloned().ok_or(CoreError::Invalid("missing installed package"))?;
         let (available_evr, repo_id) = upgrades.get(&key).cloned().ok_or(CoreError::Invalid("missing upgrade"))?;
+        let solver_evr = rpm.nevra.strip_prefix(&format!("{}-", rpm.name))
+            .and_then(|s| s.strip_suffix(&format!(".{}", rpm.arch)))
+            .ok_or(CoreError::Invalid("invalid solver package"))?;
+        fn normalized_evr(evr: &str) -> ( &str, &str ) {
+            evr.split_once(':').unwrap_or(("0", evr))
+        }
+        if normalized_evr(solver_evr) != normalized_evr(&available_evr) || rpm.repo != repo_id {
+            return Err(CoreError::Invalid("solver candidate mismatch"));
+        }
         packages.push(PendingPackage { name: rpm.name.clone(), arch: rpm.arch.clone(), installed_evr, available_evr, repo: repo_id, action: "upgrade".into() });
     }
     finish_list(packages)
@@ -402,7 +413,7 @@ mod tests {
             if is_verify && matches!(self.verify, VerifyMode::QueryFail) {
                 return Ok(Output { status: ExitStatus::from_raw(1 << 8), stdout: vec![], stderr: vec![] });
             }
-            let text = if prog == core::DNF5 && argv.iter().any(|x| x == "--assumeno") { self.table.clone() }
+            let text = if prog == core::DNF5 && argv.iter().any(|x| x == "upgrade") && argv.iter().any(|x| x == "--assumeno") { self.table.clone() }
                 else if is_verify {
                     let target = argv.last().map(String::as_str).unwrap_or("");
                     match self.verify {
@@ -507,7 +518,7 @@ Transaction Summary:"),
         struct Origin(&'static str, &'static str);
         impl Runner for Origin {
             fn run(&self, prog: &'static str, argv: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
-                let text = if prog == core::DNF5 && argv.iter().any(|s| s == "--assumeno") { "Upgrading:\n curl x86_64 1-1 avalonos-sc-test 1 KiB\nTransaction Summary:\n" }
+                let text = if prog == core::DNF5 && argv.iter().any(|s| s == "upgrade") && argv.iter().any(|s| s == "--assumeno") { "Upgrading:\n curl x86_64 1-1 avalonos-sc-test 1 KiB\nTransaction Summary:\n" }
                     else if argv.iter().any(|s| s == "--queryformat=%{name}\\n") { self.0 }
                     else if argv.iter().any(|s| s == "--queryformat=%{from_repo}\\n") { self.1 } else { "" };
                 Ok(Output { status: ExitStatus::from_raw(0), stdout: text.as_bytes().to_vec(), stderr: vec![] })
@@ -619,7 +630,7 @@ Transaction Summary:"),
     }
     #[test] fn repoquery_evr_keeps_epoch_that_the_table_omits() {
         let mut f = fake(false);
-        f.table = "Package Arch Version Repository Size\nUpgrading:\n openssl-libs x86_64 3.5.1-3.fc44 fedora 1.0 MiB\nTransaction Summary:\n".into();
+        f.table = "Package Arch Version Repository Size\nUpgrading:\n openssl-libs x86_64 1:3.5.1-3.fc44 updates 1.0 MiB\nTransaction Summary:\n".into();
         f.installed_qf = "openssl-libs\tx86_64\t1:3.5.1-1.fc44\n".into();
         f.upgrades_qf = "openssl-libs\tx86_64\t1:3.5.1-3.fc44\tupdates\n".into();
         let list = list_pending(&f).unwrap();
@@ -636,9 +647,24 @@ Transaction Summary:"),
         assert!(installed.iter().chain(upgrades.iter()).all(|arg| arg != "openssl-libs"));
         assert!(calls.iter().filter(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "upgrade")).all(|(_, a)| a.iter().any(|x| x == "--assumeno")));
     }
+    #[test] fn query_arguments_and_solver_identity_are_checked() {
+        let query = dnf(&["repoquery", "--upgrades"]);
+        assert!(query.iter().any(|a| a == "--assumeno"));
+        assert!(!query.iter().any(|a| a == "-y"));
+        assert!(dnf(&["upgrade", "--"]).iter().any(|a| a == "-y"));
+        let mut f = fake(false);
+        f.table = "Upgrading:\n pkg x86_64 0:2-1 updates 1 KiB\nTransaction Summary:\n".into();
+        f.installed_qf = "pkg\tx86_64\t1-1\n".into();
+        f.upgrades_qf = "pkg\tx86_64\t2-1\tupdates\n".into();
+        assert!(list_pending(&f).is_ok());
+        for candidate in ["3-1\tupdates", "1:2-1\tupdates", "2-1\tfedora"] {
+            f.upgrades_qf = format!("pkg\tx86_64\t{candidate}\n");
+            assert!(list_pending(&f).is_err());
+        }
+    }
     #[test] fn installonly_keeps_newest_installed_evr() {
         let mut f = fake(false);
-        f.table = "Upgrading:\n kernel-core x86_64 0:6.17.7-300.fc44 updates 1 MiB\nTransaction Summary:\n".into();
+        f.table = "Upgrading:\n kernel-core x86_64 0:6.17.8-300.fc44 updates 1 MiB\nTransaction Summary:\n".into();
         f.installed_qf = "kernel-core\tx86_64\t0:6.17.4-300.fc44\nkernel-core\tx86_64\t0:6.17.7-300.fc44\n".into();
         f.upgrades_qf = "kernel-core\tx86_64\t0:6.17.8-300.fc44\tupdates\n".into();
         let list = list_pending(&f).unwrap();
@@ -657,7 +683,7 @@ Transaction Summary:"),
         short_failure(CoreError::Invalid("duplicate EVR"));
         f.upgrades_qf.clear();
         assert!(matches!(list_pending(&f), Err(CoreError::Invalid(_))));
-        f.table = "Upgrading:\n openssl-libs x86_64 1:3.5.1-2.fc44 updates 1 MiB\n openssl-libs x86_64 1:3.5.1-3.fc44 updates 1 MiB\nTransaction Summary:\n".into();
+        f.table = "Upgrading:\n openssl-libs x86_64 1:3.5.1-3.fc44 updates 1 MiB\n openssl-libs x86_64 1:3.5.1-4.fc44 updates 1 MiB\nTransaction Summary:\n".into();
         f.upgrades_qf = "openssl-libs\tx86_64\t1:3.5.1-3.fc44\tupdates\n".into();
         assert!(matches!(list_pending(&f), Err(CoreError::Invalid("duplicate EVR"))));
     }

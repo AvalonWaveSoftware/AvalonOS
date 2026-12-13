@@ -1,0 +1,7 @@
+# DNF5 key import limitations
+
+The helper's read-only repoqueries and solver previews pass `--assumeno` and do not pass `-y`. In DNF5 5.4.9 the CLI repository-key callback declines imports when `assumeno` is set; see [context.cpp](https://github.com/rpm-software-management/dnf5/blob/5.4.9.0/dnf5/context.cpp#L124-L144). This protects the update-list query from CLI-confirmed key enrollment, including with cached authorization. Repository metadata caches can still be refreshed.
+
+DNF5 5.4.x does not expose a separate hard CLI switch that rejects every key import while allowing an affirmative transaction, independently of configuration and plugins. `--assumeno` also aborts transactions; `--assumeyes` can accept key imports. The helper therefore retains `-y` for its authorized transactions, including update-all, apps and docs; automatic updates have the same residual risk. A configured key may be imported during those transactions. This is not a guarantee against key import by plugins or other DNF code. Resolving that requires a different transaction interface with a mandatory deny callback or an upstream DNF capability. Signature checks remain enabled as configured; no key is trusted by its ID, user name, or URL here.
+
+The daemon client answers key requests only with `confirm_key(false)` and treats a refusal as an error. A Fedora VM test with fresh repository and RPM keyrings, local and remote configured keys, and DNF5 5.4.x is still needed to verify behavior end to end. CLI diagnostic matching is not a substitute for that test.

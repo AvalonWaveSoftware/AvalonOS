@@ -32,7 +32,9 @@ fn run(runner: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<
     runner.run(program, &args, None, TIMEOUT)
 }
 fn dnf(runner: &dyn Runner, extra: &[String]) -> Result<Output, CoreError> {
-    let mut args = vec!["-y".into(), "--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
+    let mode = if extra.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if extra.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
+    let mut args = vec!["--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
+    if let Some(mode) = mode { args.push(mode.into()); }
     args.extend_from_slice(extra);
     run(runner, core::DNF5, args)
 }
@@ -170,6 +172,23 @@ pub fn dispatch(root: &Path, runner: &dyn Runner, verb: &str, request: serde_jso
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn read_only_dnf_arguments_refuse_prompts() {
+        struct Capture(std::cell::RefCell<Vec<String>>);
+        impl Runner for Capture {
+            fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                *self.0.borrow_mut() = args.to_vec();
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
+            }
+        }
+        let capture = Capture(std::cell::RefCell::new(Vec::new()));
+        dnf(&capture, &["repoquery".into()]).unwrap();
+        assert!(capture.0.borrow().iter().any(|a| a == "--assumeno"));
+        assert!(!capture.0.borrow().iter().any(|a| a == "-y"));
+        dnf(&capture, &["install".into()]).unwrap();
+        assert!(capture.0.borrow().iter().any(|a| a == "-y"));
+    }
+
     use std::cell::RefCell;
     use std::os::unix::process::ExitStatusExt;
     struct Fake { calls: RefCell<Vec<(&'static str, Vec<String>)>>, scan_code: i32, repo_after: bool }

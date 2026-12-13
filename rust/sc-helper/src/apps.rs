@@ -28,7 +28,9 @@ fn call(r: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<std:
     r.run(program, &args, None, Duration::from_secs(1800)).map_err(|_| err("command-failed", "Unable to run package manager"))
 }
 fn dnf(r: &dyn Runner, tail: &[String]) -> Result<std::process::Output, Error> {
-    let mut args: Vec<String> = ["-y", "--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
+    let mode = if tail.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if tail.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
+    let mut args: Vec<String> = ["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
+    if let Some(mode) = mode { args.push(mode.into()); }
     args.extend_from_slice(tail); call(r, core::DNF5, args)
 }
 fn strings(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
@@ -175,6 +177,23 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn read_only_dnf_arguments_refuse_prompts() {
+        struct Capture(std::cell::RefCell<Vec<String>>);
+        impl Runner for Capture {
+            fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                *self.0.borrow_mut() = args.to_vec();
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
+            }
+        }
+        let capture = Capture(std::cell::RefCell::new(Vec::new()));
+        dnf(&capture, &["repoquery".into()]).unwrap();
+        assert!(capture.0.borrow().iter().any(|a| a == "--assumeno"));
+        assert!(!capture.0.borrow().iter().any(|a| a == "-y"));
+        dnf(&capture, &["install".into()]).unwrap();
+        assert!(capture.0.borrow().iter().any(|a| a == "-y"));
+    }
+
     use std::cell::RefCell;
     use std::os::unix::process::ExitStatusExt;
     struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, replace: bool, ambiguous: bool, transaction_failure: Option<bool> }

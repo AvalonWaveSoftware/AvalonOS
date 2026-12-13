@@ -221,9 +221,11 @@ impl Dnf5DaemonBackend {
         let sender = self.events_tx.clone();
         let thread = std::thread::Builder::new().name("uc-dnf-signals".into()).spawn(move || {
             for message in stream {
-                if stop_thread.load(Ordering::Acquire) { break; }
                 let Ok(message) = message else { break; };
                 let header = message.header();
+                if stop_thread.load(Ordering::Acquire)
+                    && header.interface().map(|i| i.as_str()) == Some("org.avalonos.UpdateCenter.Internal")
+                    && header.member().map(|m| m.as_str()) == Some("Wake") { break; }
                 if header.sender().map(|s| s.as_str()) != Some(owner.as_str()) { continue; }
                 let interface = header.interface().map(|i| i.as_str()).unwrap_or("");
                 let member = header.member().map(|m| m.as_str()).unwrap_or("");
@@ -266,7 +268,18 @@ impl Dnf5DaemonBackend {
             }
             let _ = listener.thread.join();
         }
-        while self.events_rx.try_recv().is_ok() {}
+        while let Ok(event) = self.events_rx.try_recv() {
+            if let DaemonEvent::Refused(key) = event { self.refused_keys.push(key); }
+        }
+    }
+    fn finish_query<T>(&mut self, result: Result<T>) -> Result<T> {
+        // The wake signal follows the method reply on the bus; join the listener
+        // before inspecting its queue so earlier refusal signals are observed.
+        self.disconnect_signals();
+        if let Some(key) = self.refused_keys.last() {
+            return Err(BackendError::Error(format!("repository key not trusted/imported: {}", clean(key, false))));
+        }
+        result
     }
     fn list(&self, path: &str, args: &[(&str, OptionValue)]) -> Result<Vec<Row>> {
         self.proxy(path, IFACE_RPM)?.call("list", &(options(args)?,)).map_err(|e| map_error(&e.to_string()))
@@ -292,6 +305,7 @@ impl Dnf5DaemonBackend {
     fn preview(&mut self, specs: &[String], full: bool) -> Result<TransactionPreview> {
         self.cancel_preview();
         let path = self.open()?;
+        if self.listener.is_none() { self.connect_signals(&path)?; }
         let interactive = options(&[("interactive", OptionValue::Bool(true))])?;
         self.proxy(path.as_str(), IFACE_RPM)?.call::<_, _, ()>("upgrade", &(specs, &interactive)).map_err(|e| map_error(&e.to_string()))?;
         let reply = self.proxy(path.as_str(), IFACE_GOAL)?.call_method("resolve", &(interactive,)).map_err(|e| map_error(&e.to_string()))?;
@@ -321,6 +335,7 @@ impl Backend for Dnf5DaemonBackend {
 
     fn refresh(&mut self, mut progress: Option<&mut Progress<'_>>) -> Result<()> {
         self.close();
+        self.refused_keys.clear();
         let path = self.open()?;
         if let Some(cb) = progress.as_deref_mut() { cb("Loading repositories", None); }
         let result = (|| {
@@ -331,15 +346,20 @@ impl Backend for Dnf5DaemonBackend {
             if !ok { return Err(BackendError::Error("Some repositories could not be loaded.".into())); }
             Ok(())
         })();
+        let result = self.finish_query(result);
         if result.is_err() { self.close(); }
         result
     }
     fn list_updates(&mut self) -> Result<Vec<UpdateItem>> {
         let path = self.open()?;
+        if self.listener.is_none() { self.connect_signals(&path)?; }
+        let result = (|| {
         let avail = self.list(path.as_str(), &[("package_attrs", strings(&LIST_ATTRS)), ("scope", string("upgrades")), ("latest_limit", OptionValue::Int(1))])?;
         let inst = self.list(path.as_str(), &[("package_attrs", strings(&["name", "arch", "evr"])), ("scope", string("upgradable"))])?;
         let advisories = match self.advisories(path.as_str(), &[]) { Ok(a) => { self.advisory_error.clear(); a }, Err(error) => { self.advisory_error = advisory_failure(&error); HashMap::new() } };
         merge_updates(avail, inst, &advisories)
+        })();
+        self.finish_query(result)
     }
     fn package_info(&mut self, key: &str) -> Result<PackageInfo> {
         let (name, arch) = key.rsplit_once('.').filter(|(n,_)| !n.is_empty()).ok_or_else(|| BackendError::Error(format!("Bad package key {key:?}")))?;

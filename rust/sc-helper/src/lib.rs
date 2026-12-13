@@ -157,12 +157,49 @@ mod tests {
     }
 }
 
+/// Repo id that must fail closed. Longer ids such as `avalonos-testing` are not this id.
+const AVALONOS_REPO_ID: &str = "avalonos";
+
+/// Quoted repository id immediately after `marker`, compared as a whole token.
+/// dnf5 5.4.9 writes `Error loading repo "<id>"` and `for repository "<id>"`.
+fn quoted_repo_id_is_avalonos(line: &str, marker: &str) -> bool {
+    let mut rest = line;
+    while let Some(index) = rest.find(marker) {
+        let after = rest[index + marker.len()..].trim_start();
+        if let Some(quoted) = after.strip_prefix('"') {
+            if let Some((id, _)) = quoted.split_once('"') {
+                if id == AVALONOS_REPO_ID {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[index + marker.len()..];
+    }
+    false
+}
+
+/// `Skipping repositories:` is a comma- and whitespace-separated list of repo ids.
+fn skipping_repositories_lists_avalonos(line: &str) -> bool {
+    let Some((_, list)) = line.split_once("Skipping repositories:") else { return false };
+    list.split(|c: char| c == ',' || c.is_whitespace()).any(|token| token == AVALONOS_REPO_ID)
+}
+
+fn line_reports_avalonos_repo(line: &str) -> bool {
+    skipping_repositories_lists_avalonos(line)
+        || quoted_repo_id_is_avalonos(line, "Error loading repo")
+        || (line.contains("Failed to download metadata") && quoted_repo_id_is_avalonos(line, "for repository"))
+}
+
 /// Recognize DNF5 diagnostics for an unavailable AvalonOS repository.
+///
+/// libdnf5 5.4.9 logs `Error loading repo "<id>" (skipping due to "skip_if_unavailable=true"):`
+/// and `Failed to download metadata (<source>: "<url>") for repository "<id>": <reason>`.
+/// A `Skipping repositories:` line is a comma/space separated id list. Only the exact id
+/// `avalonos` is a failure.
 pub fn avalonos_repo_failed(stdout: &[u8], stderr: &[u8]) -> bool {
     [stdout, stderr].iter().any(|bytes| {
         let text = String::from_utf8_lossy(bytes);
-        text.lines().any(|line| line.contains("Failed to download metadata (librepo) for repository \"avalonos\"")
-            || line.contains("Skipping repositories: avalonos"))
+        text.lines().any(line_reports_avalonos_repo)
     })
 }
 
@@ -170,10 +207,37 @@ pub fn avalonos_repo_failed(stdout: &[u8], stderr: &[u8]) -> bool {
 mod avalonos_diagnostics_tests {
     #[test]
     fn dnf_549_avalonos_metadata_and_skip_are_errors() {
-        for message in ["Failed to download metadata (librepo) for repository \"avalonos\"", "Skipping repositories: avalonos"] {
-            assert!(super::avalonos_repo_failed(b"", message.as_bytes()));
+        // Captured from dnf5 5.4.9.0 (libdnf5 5.4.9.0) and the format strings in
+        // libdnf5/repo/repo_sack.cpp. The list form is comma/space separated.
+        let failures = [
+            "Error loading repo \"avalonos\" (skipping due to \"skip_if_unavailable=true\"):",
+            "2026-12-13T22:42:16+0000 [2160626] WARNING Error loading repo \"avalonos\" (skipping due to \"skip_if_unavailable=true\"):",
+            "Failed to download metadata (baseurl: \"file:///tmp/no-such-avalonos-repo\") for repository \"avalonos\": Cannot download repomd.xml",
+            "Failed to download metadata (metalink: \"https://example.invalid/metalink\") for repository \"avalonos\": Status code: 404",
+            "Failed to download metadata (librepo) for repository \"avalonos\"",
+            "Skipping repositories: avalonos",
+            "Skipping repositories: fedora, avalonos, updates",
+            "Skipping repositories: rpmfusion-free,avalonos",
+            "Skipping repositories: avalonos-testing, avalonos",
+        ];
+        for message in failures {
+            assert!(super::avalonos_repo_failed(b"", message.as_bytes()), "missed {message}");
+            assert!(super::avalonos_repo_failed(message.as_bytes(), b""), "missed stdout {message}");
         }
-        assert!(!super::avalonos_repo_failed(b"", b"Skipping repositories: rpmfusion-free"));
-        assert!(!super::avalonos_repo_failed(b"", b""));
+        let ok = [
+            "",
+            "Repositories loaded.",
+            "Skipping repositories: rpmfusion-free",
+            "Skipping repositories: avalonos-testing",
+            "Skipping repositories: avalonos-testing, rpmfusion-free",
+            "Skipping repositories: myavalonos",
+            "Error loading repo \"avalonos-testing\" (skipping due to \"skip_if_unavailable=true\"):",
+            "2026-12-13T22:42:16+0000 [2160626] WARNING Error loading repo \"avalonos-testing\" (skipping due to \"skip_if_unavailable=true\"):",
+            "Failed to download metadata (baseurl: \"file:///tmp/no-such-avalonos-repo\") for repository \"avalonos-testing\": Cannot download repomd.xml",
+            ">>> Curl error (37): Could not read a file:// file for file:///tmp/no-such-avalonos-repo/repodata/repomd.xml",
+        ];
+        for message in ok {
+            assert!(!super::avalonos_repo_failed(b"", message.as_bytes()), "false positive {message}");
+        }
     }
 }

@@ -1319,7 +1319,7 @@ mod tests {
     impl Runner for Fake {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
-            let rc = if program == core::SCAN { self.scan } else if program == core::BOOT_BASELINE { assert_eq!(timeout, SHORT); self.verify } else if args[0] == "automatic" { assert_eq!(timeout, LONG); self.update } else { self.reboot };
+            let rc = if program == core::SCAN { self.scan } else if program == core::BOOT_BASELINE { assert_eq!(timeout, SHORT); self.verify } else if args.iter().any(|a| a == "automatic") { assert_eq!(timeout, LONG); self.update } else { self.reboot };
             Ok(Output { status: ExitStatus::from_raw(rc << 8), stdout: vec![], stderr: vec![] })
         }
     }
