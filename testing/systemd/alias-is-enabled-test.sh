@@ -10,7 +10,11 @@ tmpdir=$(mktemp -d)
 chmod 0700 "$tmpdir"
 cleanup() { podman rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$tmpdir"; }
 trap cleanup EXIT
-printf '%s\n' 'FROM registry.fedoraproject.org/fedora:44' \
+base=registry.fedoraproject.org/fedora:44
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+fixture="$script_dir/../offline/fixtures/fedora44.digest"
+if [ -f "$fixture" ]; then base="$base@$(cat "$fixture")"; fi
+printf '%s\n' "FROM $base" \
   'RUN dnf -y -q install systemd dnf5-plugin-automatic && dnf clean all' \
   'CMD ["/sbin/init"]' > "$tmpdir/Containerfile"
 podman build -q -t "$image" "$tmpdir" >/dev/null
@@ -20,7 +24,11 @@ for _ in $(seq 1 30); do
   case "$state" in running|degraded) break ;; esac
   sleep 1
 done
+case "$state" in running|degraded) ;; *) echo 'systemd did not become ready' >&2; exit 1 ;; esac
 # Command substitution strips trailing newlines, so capture bytes in files and compare.
+rc=0; podman exec "$name" systemctl is-enabled dnf5-automatic.timer > "$tmpdir/stock" || rc=$?
+[ "$rc" -eq 1 ] || { echo "stock is-enabled rc=$rc" >&2; exit 1; }
+printf 'disabled\n' | cmp -s - "$tmpdir/stock" || { echo 'stock is-enabled output differs from fixture' >&2; exit 1; }
 rc=0; podman exec "$name" systemctl is-enabled dnf-automatic.timer > "$tmpdir/alias" || rc=$?
 [ "$rc" -eq 0 ] || { echo "is-enabled rc=$rc" >&2; exit 1; }
 printf 'alias\n' | cmp -s - "$tmpdir/alias" || { echo 'is-enabled output differs from fixture' >&2; exit 1; }

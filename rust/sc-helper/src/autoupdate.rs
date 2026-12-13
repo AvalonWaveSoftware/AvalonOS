@@ -3,7 +3,7 @@
 pub mod core;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -122,9 +122,9 @@ fn last(root: &Path) -> Result<serde_json::Value, CoreError> {
     serde_json::from_slice(&data).map_err(|_| CoreError::Invalid("invalid status"))
 }
 // Only fixed labels and validated Mode names enter this diagnostic.
-struct FailureContext { step: &'static str, from: &'static str, to: &'static str, rollback: &'static str }
+struct FailureContext { step: &'static str, from: &'static str, to: &'static str, rollback: &'static str, reported: bool }
 impl FailureContext {
-    fn new() -> Self { Self { step: "read-mode", from: "unknown", to: "unknown", rollback: "failed" } }
+    fn new() -> Self { Self { step: "read-mode", from: "unknown", to: "unknown", rollback: "none", reported: false } }
     fn mark<T>(&mut self, step: &'static str, result: Result<T, CoreError>) -> Result<T, CoreError> {
         self.step = step;
         result.map_err(|e| { if matches!(e, CoreError::Invalid("alias resolution failed")) { self.step = "alias-resolve"; } e })
@@ -132,23 +132,34 @@ impl FailureContext {
 }
 trait LogSink { fn log(&self, message: &str); }
 struct SystemLog;
+fn write_log(message: &str, writer: &mut dyn Write, journal: impl FnOnce(&str)) {
+    // The sink enforces a single line even if a future caller passes unsafe text.
+    let clean: String = message.chars().map(|c| if matches!(c, '\n' | '\r' | '\0') { '?' } else { c }).collect();
+    let _ = writeln!(writer, "{clean}");
+    journal(&clean);
+}
 impl LogSink for SystemLog {
     fn log(&self, message: &str) {
-        eprintln!("{message}");
-        // Native journal protocol over the local datagram socket; no shell or unsafe FFI.
-        if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
-            let entry = format!("SYSLOG_IDENTIFIER=sc-autoupdate\nPRIORITY=3\nMESSAGE={message}");
-            let _ = socket.send_to(entry.as_bytes(), "/run/systemd/journal/socket");
-        }
+        write_log(message, &mut io::stderr().lock(), |clean| {
+            if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
+                if socket.set_nonblocking(true).is_ok() {
+                    let entry = format!("SYSLOG_IDENTIFIER=sc-autoupdate\nPRIORITY=3\nMESSAGE={clean}\n");
+                    let _ = socket.send_to(entry.as_bytes(), "/run/systemd/journal/socket");
+                }
+            }
+        });
     }
 }
-fn report(sink: &dyn LogSink, verb: &'static str, ctx: &FailureContext, reason: &'static str) {
+fn report(sink: &dyn LogSink, verb: &str, ctx: &FailureContext, reason: &'static str) {
     sink.log(&format!("sc-autoupdate: {verb} failed step={} reason={reason} from={} to={} rollback={}", ctx.step, ctx.from, ctx.to, ctx.rollback));
 }
+fn valid_verb(verb: &str) -> &'static str {
+    match verb { "autoupdate-state" => "autoupdate-state", "autoupdate-set" => "autoupdate-set", "autoupdate-reset" => "autoupdate-reset", _ => "unknown" }
+}
 /// Report failures before request dispatch without including untrusted input.
-pub fn entry_failure(step: &'static str, reason: &'static str) {
+pub fn entry_failure(verb: &str, step: &'static str, reason: &'static str) {
     let ctx = FailureContext { step, ..FailureContext::new() };
-    report(&SystemLog, "autoupdate-set", &ctx, reason);
+    report(&SystemLog, valid_verb(verb), &ctx, reason);
 }
 fn restore(dir: &File, runner: &dyn Runner, previous: Mode, old_timer: bool) -> bool {
     let link_result = replace(dir, previous);
@@ -173,8 +184,9 @@ fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut F
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
     let rollback = if operation.is_err() { restore(&dir, runner, previous, old_timer) } else { true };
-    ctx.rollback = if rollback { "restored" } else { "failed" };
+    if operation.is_err() { ctx.rollback = if rollback { "restored" } else { "failed" }; }
     if operation.is_err() {
+        ctx.reported = true;
         report(sink, "autoupdate-set", ctx, "operation-failed");
         if !rollback { ctx.step = "rollback"; report(sink, "autoupdate-set", ctx, "rollback-failed"); }
     }
@@ -183,7 +195,8 @@ fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut F
         if operation.is_ok() { ctx.rollback = if restore(&dir, runner, previous, old_timer) { "restored" } else { "failed" }; }
         ctx.step = "history";
         report(sink, "autoupdate-set", ctx, "history-failed");
-        if ctx.rollback == "failed" { ctx.step = "rollback"; report(sink, "autoupdate-set", ctx, "rollback-failed"); }
+        if operation.is_ok() && ctx.rollback == "failed" { ctx.step = "rollback"; report(sink, "autoupdate-set", ctx, "rollback-failed"); }
+        if operation.is_err() { return Err(CoreError::Invalid(if rollback { "operation failed; previous state restored" } else { "operation failed; rollback failed" })); }
         return Err(CoreError::Invalid(if ctx.rollback == "restored" { "history failed; previous state restored" } else { "history failed; rollback failed" }));
     }
     if operation.is_err() { return Err(CoreError::Invalid(if rollback { "operation failed; previous state restored" } else { "operation failed; rollback failed" })); }
@@ -194,7 +207,7 @@ fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext, s
     let dir = ctx.mark("directory", directory(root))?;
     let previous = match ctx.mark("read-mode", mode(&dir)) {
         Ok(m) => { ctx.from = m.name(); m.name() },
-        Err(CoreError::Invalid("tampered configuration")) => "tampered",
+        Err(CoreError::Invalid("tampered configuration")) => { ctx.from = "tampered"; "tampered" },
         Err(e) => return Err(e),
     };
     let operation = (|| -> Result<(), CoreError> {
@@ -209,7 +222,7 @@ fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext, s
         Ok(())
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
-    if operation.is_err() { report(sink, "autoupdate-reset", ctx, "operation-failed"); }
+    if operation.is_err() { ctx.reported = true; report(sink, "autoupdate-reset", ctx, "operation-failed"); }
     if core::history_append(root, &serde_json::json!({"verb":"autoupdate-reset", "uid":uid, "from":previous, "to":"off", "result":result})).is_err() {
         ctx.step = "history"; report(sink, "autoupdate-reset", ctx, "history-failed");
         return Err(CoreError::HistoryFailed);
@@ -218,6 +231,7 @@ fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext, s
     Ok(serde_json::json!({"mode":"off"}))
 }
 fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32, ctx: &mut FailureContext, sink: &dyn LogSink) -> Result<serde_json::Value, CoreError> {
+    ctx.step = "parse-request";
     match verb {
         "autoupdate-state" => {
             let _: Empty = serde_json::from_value(request)?;
@@ -226,7 +240,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
             let own = ctx.mark("timer-state", enabled(runner, TIMER))?;
             let stock = ctx.mark("timer-state", enabled(runner, STOCK))?;
             let compat = ctx.mark("timer-state", enabled(runner, STOCK_COMPAT))?;
-            let last = ctx.mark("read-mode", last(root))?;
+            let last = ctx.mark("read-status", last(root))?;
             Ok(serde_json::json!({"mode":current.name(), "timer_enabled":own, "stock_timer_enabled":stock | compat, "last":last}))
         },
         "autoupdate-set" => {
@@ -242,9 +256,9 @@ fn dispatch_with_sink(root: &Path, runner: &dyn Runner, verb: &str, request: ser
     let mut ctx = FailureContext::new();
     let result = perform(root, runner, verb, request, uid, &mut ctx, sink);
     // Operation and history failures have already been recorded with their rollback outcome.
-    if result.is_err() && !matches!(&result, Err(CoreError::Invalid("operation failed; previous state restored" | "operation failed; rollback failed" | "history failed; previous state restored" | "history failed; rollback failed")) | Err(CoreError::HistoryFailed)) {
-        let label = match verb { "autoupdate-state" => "autoupdate-state", "autoupdate-reset" => "autoupdate-reset", _ => "autoupdate-set" };
-        report(sink, label, &ctx, "operation-failed");
+    if result.is_err() && !ctx.reported && !matches!(&result, Err(CoreError::Invalid("operation failed; previous state restored" | "operation failed; rollback failed" | "history failed; previous state restored" | "history failed; rollback failed")) | Err(CoreError::HistoryFailed)) {
+        let reason = if matches!(&result, Err(CoreError::Json(_) | CoreError::Invalid("invalid mode" | "invalid verb"))) { "invalid-request" } else { "operation-failed" };
+        report(sink, valid_verb(verb), &ctx, reason);
     }
     match result {
         Ok(detail) => (core::EXIT_OK, detail),
@@ -347,6 +361,100 @@ mod tests {
         fake.fail_next.set(true);
         assert_eq!(dispatch_with_sink(root.path(), &fake, "autoupdate-set", serde_json::json!({"mode":"security"}), 1, &sink).0, core::EXIT_FAIL);
         assert!(sink.0.borrow().iter().any(|m| m.contains("step=timer-enable") && m.contains("from=off to=security rollback=restored")));
+    }
+    struct Capture(std::cell::RefCell<Vec<String>>);
+    impl LogSink for Capture { fn log(&self, message: &str) { self.0.borrow_mut().push(message.to_string()); } }
+    fn capture() -> Capture { Capture(std::cell::RefCell::new(Vec::new())) }
+    struct AliasRunner { stock: bool, valid: bool, fail_actions: bool }
+    impl Runner for AliasRunner {
+        fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+            let (code, out): (i32, &[u8]) = match args[0].as_str() {
+                "show" => (0, if self.valid { b"dnf5-automatic.timer\n" } else { b"other.timer\n" }),
+                "is-enabled" if args[1] == STOCK_COMPAT => (0, b"alias\n"),
+                "is-enabled" if args[1] == STOCK && self.stock => (0, b"enabled\n"),
+                "is-enabled" => (1, b"disabled\n"),
+                _ if self.fail_actions => (1, b""),
+                _ => (0, b""),
+            };
+            Ok(Output { status: ExitStatus::from_raw(code << 8), stdout: out.to_vec(), stderr: vec![] })
+        }
+    }
+    #[test] fn sink_survives_broken_stderr_and_sanitizes() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let mut sent = String::new();
+        write_log("one\ntwo\0three\rfour", &mut Broken, |m| sent = m.to_string());
+        assert_eq!(sent, "one?two?three?four");
+    }
+    #[test] fn diagnostic_validation_and_reset_are_single_lines() {
+        let root = root(); let fake = Fake::new();
+        for (verb, request) in [("autoupdate-set", serde_json::json!({"mode":"bad"})), ("autoupdate-state", serde_json::json!({"extra":1})), ("bad\nverb", serde_json::json!({}))] {
+            let sink = capture();
+            assert_eq!(dispatch_with_sink(root.path(), &fake, verb, request, 1, &sink).0, core::EXIT_INVALID);
+            let lines = sink.0.borrow(); assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("step=parse-request reason=invalid-request"));
+            assert!(lines[0].contains("rollback=none"));
+            assert!(lines[0].contains(valid_verb(verb)));
+        }
+        symlink("/tmp/other", root.path().join(DIR).join(LINK)).unwrap();
+        fake.fail_next.set(true); let sink = capture();
+        assert_eq!(dispatch_with_sink(root.path(), &fake, "autoupdate-reset", serde_json::json!({}), 1, &sink).0, core::EXIT_FAIL);
+        let lines = sink.0.borrow(); assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("autoupdate-reset failed step=timer-enable reason=operation-failed from=tampered to=off rollback=none"));
+    }
+    #[test] fn alias_dispatch_logs_and_state() {
+        let root = root();
+        for stock in [false, true] {
+            let runner = AliasRunner { stock, valid: true, fail_actions: false }; let sink = capture();
+            let (code, state) = dispatch_with_sink(root.path(), &runner, "autoupdate-state", serde_json::json!({}), 1, &sink);
+            assert_eq!(code, core::EXIT_OK); assert_eq!(state["stock_timer_enabled"], stock); assert!(sink.0.borrow().is_empty());
+        }
+        for verb in ["autoupdate-state", "autoupdate-set", "autoupdate-reset"] {
+            let runner = AliasRunner { stock: false, valid: false, fail_actions: false }; let sink = capture();
+            let request = if verb == "autoupdate-set" { serde_json::json!({"mode":"security"}) } else { serde_json::json!({}) };
+            assert_eq!(dispatch_with_sink(root.path(), &runner, verb, request, 1, &sink).0, core::EXIT_FAIL);
+            let lines = sink.0.borrow(); assert_eq!(lines.len(), 1); assert!(lines[0].contains(&format!("{verb} failed step=alias-resolve")));
+            assert!(lines[0].contains(if verb == "autoupdate-set" { "rollback=restored" } else { "rollback=none" }));
+        }
+    }
+    #[test] fn history_and_operation_failures_keep_primary_failure() {
+        let root = root(); fs::remove_dir_all(root.path().join("var/lib/avalonos")).unwrap();
+        fs::write(root.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        let runner = AliasRunner { stock: false, valid: true, fail_actions: true }; let sink = capture();
+        let (code, detail) = dispatch_with_sink(root.path(), &runner, "autoupdate-set", serde_json::json!({"mode":"security"}), 1, &sink);
+        assert_eq!(code, core::EXIT_FAIL); assert_eq!(detail["message"], "operation failed; rollback failed");
+        let lines = sink.0.borrow(); assert_eq!(lines.len(), 3);
+        assert_eq!(lines.iter().filter(|m| m.contains("reason=rollback-failed")).count(), 1);
+        assert!(lines.iter().any(|m| m.contains("step=history reason=history-failed")));
+    }
+    #[test] fn history_failure_after_success_rolls_back_once() {
+        let root = root(); fs::remove_dir_all(root.path().join("var/lib/avalonos")).unwrap();
+        fs::write(root.path().join("var/lib/avalonos"), b"blocked").unwrap();
+        let fake = Fake::new(); let sink = capture();
+        let (code, detail) = dispatch_with_sink(root.path(), &fake, "autoupdate-set", serde_json::json!({"mode":"security"}), 1, &sink);
+        assert_eq!(code, core::EXIT_FAIL); assert_eq!(detail["message"], "history failed; previous state restored");
+        let lines = sink.0.borrow(); assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("step=history reason=history-failed from=off to=security rollback=restored"));
+    }
+    #[test] fn invalid_status_logs_read_status() {
+        let root = root(); let fake = Fake::new(); let sink = capture();
+        fs::create_dir_all(root.path().join("run/avalonos-autoupdate")).unwrap();
+        fs::write(root.path().join("run/avalonos-autoupdate/status.json"), b"invalid").unwrap();
+        assert_eq!(dispatch_with_sink(root.path(), &fake, "autoupdate-state", serde_json::json!({}), 1, &sink).0, core::EXIT_FAIL);
+        let lines = sink.0.borrow(); assert_eq!(lines.len(), 1); assert!(lines[0].contains("step=read-status reason=operation-failed"));
+    }
+    #[test] fn rejects_abnormal_systemctl_output() {
+        struct OutputRunner(i32, &'static [u8]);
+        impl Runner for OutputRunner {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                Ok(Output { status: ExitStatus::from_raw(self.0), stdout: self.1.to_vec(), stderr: vec![] })
+            }
+        }
+        for runner in [OutputRunner(9, b"alias\n"), OutputRunner(1 << 8, b"alias\n"), OutputRunner(0, b""), OutputRunner(0, b"\n")] { assert!(enabled(&runner, STOCK_COMPAT).is_err()); }
+        for target in [b"".to_vec(), b"\n".to_vec()] { assert!(enabled(&Alias { target, status: 0, unit: STOCK_COMPAT }, STOCK_COMPAT).is_err()); }
     }
     #[test] fn stock_timer_masked_or_missing_is_disabled() {
         struct Stock(i32, &'static [u8]);
