@@ -32,7 +32,7 @@ tailored out). A root password must meet the shipped pwquality policy
 (`minlen` 14) and unlocks root. First boot never leaves root with an empty
 password (`passwd -S root` is `L` or `P`), including after an abort, a
 crash, a signal, or a re-run. The daily-user minimum stays at 8. See the
-`Root-account` note in the docs vault.
+`Root-account` note in the Admin Reference Manual.
 
 # T3 kernel modules
 

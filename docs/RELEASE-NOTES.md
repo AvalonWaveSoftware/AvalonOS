@@ -46,7 +46,7 @@ If root has already put `/var/lib/avalonos/hardening.ok` in a mode other than `0
 - **Update Center:** documented and regression-tested the existing limited, password-free helper shutdown rule (P-L54); behavior is unchanged.
 
 - Install filesystems are ext4 again for `/boot` and every LV; the ESP stays vfat. Sizes, CIS mount options, and the 32 GiB floor are unchanged. The audit volume has no root reserve. Only new installs change; existing XFS installs keep XFS.
-- **Email Alerts** (Master Chief, Dec 6, 2026): the network menu lets an administrator forward root mail to one address, configure a relay and login, and send a test. A relay is required for non-local addresses. TLS and certificate verification are required: Public CA (default), SHA-256 fingerprint pin, or custom CA file. Port 465 uses implicit TLS; ports 587 and 25 use STARTTLS. Verification failures leave mail queued and the test reports certificate failure; TLS and login failures and timeouts are also reported. Public-CA settings remain without a relay or after Clear. CIS apply retains the managed mode and warns about TLS policy overrides, which block Save and Test. The password remains in the root-only SASL file. See the Email-Alerts vault page and `docs/decisions/0023-email-alerts.md`.
+- **Email Alerts** (Master Chief, Dec 6, 2026): the network menu lets an administrator forward root mail to one address, configure a relay and login, and send a test. A relay is required for non-local addresses. TLS and certificate verification are required: Public CA (default), SHA-256 fingerprint pin, or custom CA file. Port 465 uses implicit TLS; ports 587 and 25 use STARTTLS. Verification failures leave mail queued and the test reports certificate failure; TLS and login failures and timeouts are also reported. Public-CA settings remain without a relay or after Clear. CIS apply retains the managed mode and warns about TLS policy overrides, which block Save and Test. The password remains in the root-only SASL file. See the Email-Alerts page in the Admin Reference Manual and `docs/decisions/0023-email-alerts.md`.
 - **Zen replaces Firefox** (Master Chief, Dec 5, 2026). Zen (Flathub `app.zen_browser.zen`, labeled beta there) is installed on first boot when a network route is up, by `avalonos-flathub-zen.service` (same path as Obsidian, decision 0021: Flathub remote and GPG checked, retry every 120 s, never delays the login screen). Offline first boot means no browser until the network is up: there is no fallback browser, and no browser keybind. Zen uses its own defaults and theme. The `avalonos-firefox` package and its `/etc/firefox` policies are retired (a Firefox you already installed stays). Links and `.html` files open in Zen. Zen's Flatpak sees only `~/Downloads`, so a file elsewhere in your home folder may not open in it; copy it to Downloads. See `docs/decisions/0022-zen-browser-flathub.md`.
 - **Updates:** AvalonOS has no automatic or background update service. The only automatic update is the single `dnf upgrade` and restart on first boot. After that, install updates from the Update Center (or `sudo dnf upgrade`); nothing restarts the machine on its own. Docs now say so (no behaviour change).
 - **QA Lows from 0.3.1-b:** `nightlight-migrate` now skips users without a live login (no D-Bus errors or timeouts for lingering-only users, QA-L5) and uses absolute paths with a 60 s overall budget (P-L39); `verify-iso.sh` no longer pipes into `cpio` for the RPM seed scan or `updates.img` (QA-L1); the offline gates now skip (exit 77) instead of failing when the host lacks ptrace, `/dev/uinput` or a usable private mount (QA-L2, QA-L3, QA-L4, P-L37). Test infrastructure only; no shipped behaviour changes except `nightlight-migrate`.
@@ -99,7 +99,7 @@ Draft only: not a published release and not tagged. AvalonOS packages are
 - **First boot:** one window for the daily user, an optional root password
   (empty keeps root locked) and the required GRUB password. Root is never
   left with an empty password. Locked root fails CIS 5.4.2.4 in the scan;
-  see `Root-account` in the docs vault.
+  see `Root-account` in the Admin Reference Manual.
 - **Update Center:** opened from the rofi launcher only (not waybar), with a
   13pt font. Closing it stops `dnf5daemon-server` and
   `flatpak-system-helper` unless an update transaction is running.
@@ -113,7 +113,7 @@ Draft only: not a published release and not tagged. AvalonOS packages are
   (whole screen) is unchanged.
 - **fastfetch** and **bash-completion** are installed by default. AvalonOS
   adds no login hook or MOTD for fastfetch.
-- **Docs vault:** new `Root-account` and `Resizing-partitions` notes.
+- **Admin Reference Manual:** new `Root-account` and `Resizing-partitions` notes.
 - **Audit:** the 64-bit time-change rule loads again (it named `stime`,
   which x86_64 rejects). The Fedora stock `audit.rules` that disables
   syscall auditing is moved aside by `cis-apply` when it is unmodified.
@@ -349,7 +349,7 @@ AvalonOS 0.1.0-9 ships the post-0.1.0-8 fix batch listed below. The v0.1.0-8 tag
 - **Auto typer on SELinux (H-2):** the typist service starts on enforcing installs again. It no longer bind-mounts the D-Bus socket (SELinux refused that mount); the bus is reached through the existing read-only view of `/run`. No SELinux policy is added and the sandbox is otherwise unchanged.
 - **Auto typer and VT switches (M-3):** before every key press the typist also checks the kernel's active virtual terminal, so switching to another VT stops typing before logind reports the change. At most one character can still land at the exact instant of a switch or lock.
 - **Auto typer fairness (P-L32):** at most 2 connections per user, with 2 of the 8 slots kept for the user at the seat, so another local user cannot crowd out Ctrl+1.
-- **Auto typer trust boundary (P-L33):** any process running as you can ask the typist to type into your own active, unlocked desktop; see `Auto-typer` in the docs vault for what is and is not protected.
+- **Auto typer trust boundary (P-L33):** any process running as you can ask the typist to type into your own active, unlocked desktop; see `Auto-typer` in the Admin Reference Manual for what is and is not protected.
 - **Logout cleanup (L-10):** ending a desktop session (including `loginctl terminate-session`) now stops niri, the auto typer and its clipboard watcher.
 - **CIS first scan (L-8):** runs only after your first desktop login, not at boot from the login screen.
 - **Screen-lock lockout (P-M7):** `/run/faillock` is `0711 root:root`, so failed screen-lock (swaylock) attempts and existing lockouts apply to every account, including users who are not in `wheel`. Other users can still not list or write the directory, but can read the size of a tally file if they know its name (CWE-203, minor).

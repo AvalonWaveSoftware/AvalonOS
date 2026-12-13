@@ -61,7 +61,7 @@ adding or removing overlay files run `scripts/update-overlay-manifest.sh`.
 | `usr/share/polkit-1/rules.d/50-avalonos-update-center.rules` | dnf5daemon transactions: wheel = admin password every time, others denied |
 | `usr/share/polkit-1/rules.d/50-avalonos-email-alerts.rules` | Email Alerts helper (pkexec): wheel = admin password every time, others denied |
 | `usr/share/polkit-1/actions/com.avalonwave.avalonos.email-alerts.policy` | polkit action for `pkexec /usr/libexec/avalonos/email-alerts-helper` (auth_admin) |
-| `usr/libexec/avalonos/email-alerts-helper` | Email Alerts root helper: root alias, relay required for non-local addresses, verified TLS (public CA, fingerprint pin or custom CA), TLS policy override checks, 0600 SASL password file, transactional set/clear, test email (vault Email-Alerts.md) |
+| `usr/libexec/avalonos/email-alerts-helper` | Email Alerts root helper: root alias, relay required for non-local addresses, verified TLS (public CA, fingerprint pin or custom CA), TLS policy override checks, 0600 SASL password file, transactional set/clear, test email (Admin Reference Manual, Email-Alerts.md) |
 | `usr/libexec/avalonos/update-center-notify` + `usr/lib/systemd/user/avalonos-update-center-notify.service` | at login / after an update: "Restart required" notification; clicking it (dunst `default` action) opens Update Center; never restarts |
 | `usr/share/AvalonOS/net-menu` | network popup (Wi-Fi list, IPsec VPN, Bluetooth, connections) |
 | `usr/share/AvalonOS/net-status` | leftover status helper (not on the bar) |
