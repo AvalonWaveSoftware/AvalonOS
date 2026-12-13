@@ -230,8 +230,9 @@ EOF
 run_synthetic() {
     local release_url='https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/'
     local test_url='http://10.0.2.2:18080/repo/$releasever/$basearch/'
-    local stage release_repo test_repo http_repo leak_repo weak_repo
-    local release_file test_file weak_file policy_file leak_file
+    local prod_gpg='file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos'
+    local stage release_repo test_repo http_repo leak_repo weak_repo testseed_repo empty_repo
+    local release_file test_file weak_file policy_file leak_file testseed_file
     rpmbuild_bin=$(command -v rpmbuild 2>/dev/null) || {
         printf '%s\n' 'SKIP: rpmbuild missing'
         exit 77
@@ -247,7 +248,9 @@ run_synthetic() {
     http_repo="${tmp}/repos/http"
     leak_repo="${tmp}/repos/leak"
     weak_repo="${tmp}/repos/gpgcheck0"
-    mkdir -p -- "$stage" "$release_repo" "$test_repo" "$http_repo" "$leak_repo" "$weak_repo" \
+    testseed_repo="${tmp}/repos/testseed"
+    empty_repo="${tmp}/repos/empty"
+    mkdir -p -- "$stage" "$release_repo" "$test_repo" "$http_repo" "$leak_repo" "$weak_repo" "$testseed_repo" "$empty_repo" \
         "${tmp}/top/BUILD" "${tmp}/top/BUILDROOT" "${tmp}/top/RPMS" \
         "${tmp}/top/SOURCES" "${tmp}/top/SPECS" "${tmp}/top/SRPMS" || exit 1
     release_file="${stage}/avalonos.repo.release"
@@ -255,9 +258,11 @@ run_synthetic() {
     weak_file="${stage}/avalonos.repo.gpgcheck0"
     policy_file="${stage}/dnf-policy.v1"
     leak_file="${stage}/fixture.txt"
-    write_bytes "$release_file" '[avalonos]' "baseurl=${release_url}" 'gpgcheck=1' 'repo_gpgcheck=1' 'sslverify=1'
-    write_bytes "$test_file" '[avalonos]' "baseurl=${test_url}" 'gpgcheck=1' 'repo_gpgcheck=1' 'sslverify=1'
-    write_bytes "$weak_file" '[avalonos]' "baseurl=${release_url}" 'gpgcheck=0' 'repo_gpgcheck=1' 'sslverify=1'
+    testseed_file="${stage}/testseed-marker"
+    write_bytes "$release_file" '[avalonos]' "baseurl=${release_url}" 'gpgcheck=1' 'repo_gpgcheck=1' "gpgkey=${prod_gpg}" 'sslverify=1'
+    write_bytes "$test_file" '[avalonos]' "baseurl=${test_url}" 'gpgcheck=1' 'repo_gpgcheck=1' "gpgkey=${prod_gpg}" 'sslverify=1'
+    write_bytes "$weak_file" '[avalonos]' "baseurl=${release_url}" 'gpgcheck=0' 'repo_gpgcheck=1' "gpgkey=${prod_gpg}" 'sslverify=1'
+    write_bytes "$testseed_file" 'synthetic avalonos-testseed marker'
     write_bytes "$policy_file" 'avalonos.priority=99'
     write_bytes "$leak_file" '10.0.2.2'
     if ! grep -F -x -q -- "baseurl=${release_url}" "$release_file"; then
@@ -265,6 +270,9 @@ run_synthetic() {
     fi
     if ! grep -F -x -q -- 'gpgcheck=1' "$release_file"; then
         die 'FAIL release fixture gpgcheck missing'
+    fi
+    if ! grep -F -x -q -- "gpgkey=${prod_gpg}" "$release_file"; then
+        die 'FAIL release fixture gpgkey missing'
     fi
     if grep -F -q -- '10.0.2.2' "$release_file"; then
         die 'FAIL release fixture contains test endpoint'
@@ -285,19 +293,23 @@ run_synthetic() {
         die 'FAIL leak fixture string missing'
     fi
     build_one avalonos-integrity /usr/share/avalonos/dnf-policy.v1 "$policy_file" \
-        "$release_repo" "$test_repo" "$http_repo" "$leak_repo" "$weak_repo"
+        "$release_repo" "$test_repo" "$http_repo" "$leak_repo" "$weak_repo" "$testseed_repo"
     build_one avalonos /etc/yum.repos.d/avalonos.repo "$release_file" \
-        "$release_repo" "$test_repo" "$leak_repo"
+        "$release_repo" "$test_repo" "$leak_repo" "$testseed_repo"
     build_one avalonos /etc/yum.repos.d/avalonos.repo "$test_file" \
         "$http_repo"
     build_one avalonos /etc/yum.repos.d/avalonos.repo "$weak_file" \
         "$weak_repo"
     build_one avalonos-extra /usr/share/avalonos/fixture.txt "$leak_file" \
         "$leak_repo"
+    build_one avalonos-testseed /usr/libexec/avalonos/testseed-marker "$testseed_file" \
+        "$testseed_repo"
     count_rpms "$release_repo" 2
     count_rpms "$test_repo" 2
     count_rpms "$leak_repo" 3
     count_rpms "$weak_repo" 2
+    count_rpms "$testseed_repo" 3
+    count_rpms "$empty_repo" 0
     assert_gate 'production set in release mode' zero "$release_repo"
     assert_gate 'production set in TEST mode' zero "$test_repo" --test-build
     assert_gate 'production set in release mode (TEST fixture)' zero "$test_repo"
@@ -308,6 +320,9 @@ run_synthetic() {
     assert_gate 'release set with gpgcheck=0' failtext "$weak_repo"
     assert_gate 'TEST mode with leaked endpoint' failtext "$leak_repo" --test-build
     assert_gate 'TEST mode with gpgcheck=0' failtext "$weak_repo" --test-build
+    assert_gate 'avalonos-testseed in release mode' failtext "$testseed_repo"
+    assert_gate 'avalonos-testseed with --test-build' zero "$testseed_repo" --test-build
+    assert_gate 'empty repo is not a skip' nonzero "$empty_repo"
 }
 
 if (( $# == 0 )); then

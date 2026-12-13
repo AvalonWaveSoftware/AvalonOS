@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Real-systemd check of the sc-helper alias parser fixtures (rootless Podman, no sudo).
-# Optional: AOS_RPM_DIR=<dir with avalonos-rs RPM> also runs the real sc-autoupdate helper
+# Optional: AOS_RPM_DIR=<dir with avalonos-rs RPM> also runs the real helper
 # end to end against real systemd (set security, then off) inside the container.
+# The container has no polkit agent, so that part supplies PKEXEC_UID for a
+# wheel user and runs the helper as root, which is what pkexec does after authorization.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 image="localhost/avalonos-alias-test:1"
@@ -38,10 +40,29 @@ printf '%s\n' 'Real systemd outputs match the sc-helper alias parser fixtures.'
 if [ -n "${AOS_RPM_DIR:-}" ]; then
   podman cp "$AOS_RPM_DIR" "$name:/tmp/aosrpm"
   podman exec "$name" bash -c 'dnf -y -q install --nogpgcheck /tmp/aosrpm/avalonos-rs-[0-9]*.x86_64.rpm >/dev/null'
+  # No polkit agent in this container. privileged_entry accepts PKEXEC_UID of a wheel user.
+  cat > "$tmpdir/helper-set.sh" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+mode=${1:-}
+case "$mode" in
+    security|off) ;;
+    *) printf '%s\n' 'helper-set: mode must be security or off' >&2; exit 2 ;;
+esac
+if ! id aos-alias >/dev/null 2>&1; then
+    useradd -M -G wheel -- aos-alias
+fi
+uid=$(id -u -- aos-alias)
+printf '%s' "{\"mode\":\"${mode}\"}" | PKEXEC_UID="$uid" /usr/libexec/avalonos/sc-autoupdate autoupdate-set
+EOF
+  chmod 0755 "$tmpdir/helper-set.sh"
+  podman cp "$tmpdir/helper-set.sh" "$name:/tmp/helper-set.sh"
   for mode in security off; do
-    out=$(podman exec "$name" bash -c "printf '{\"mode\":\"$mode\"}' | /usr/libexec/avalonos/sc-autoupdate autoupdate-set")
+    out=$(podman exec "$name" /tmp/helper-set.sh "$mode")
     printf '%s\n' "$out"
     printf '%s' "$out" | grep -q '"ok":true' || { echo "helper set $mode failed" >&2; exit 1; }
   done
-  printf '%s\n' 'Real sc-autoupdate set security/off succeeded against real systemd.'
+  printf '%s\n' 'Real helper set security/off succeeded against real systemd.'
 fi

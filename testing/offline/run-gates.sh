@@ -46,6 +46,9 @@ run_gate() {
     elif (( rc != 0 )); then failures+=("$name (rc=$rc)"); fi
 }
 run_gate test-key-input-test.sh bash "$root/testing/offline/test-key-input-test.sh"
+run_gate key-record-status-test.sh bash "$root/testing/offline/key-record-status-test.sh"
+run_gate sign-rpms-path-test.sh bash "$root/testing/offline/sign-rpms-path-test.sh"
+run_gate alias-helper-entry-test.sh bash "$root/testing/offline/alias-helper-entry-test.sh"
 run_gate rpmlint-all-test.sh "$root/testing/offline/rpmlint-all-test.sh" "$repo"
 run_gate check-packaged-dirs "$root/scripts/check-packaged-dirs.sh" --tree
 run_gate protected-packaging-test.py python3 "$root/testing/offline/protected-packaging-test.py"

@@ -49,6 +49,13 @@ if [[ ${AVALONOS_TEST_KEY_FILE+x} ]]; then
         fi
         exit 2
     }
+    av_record_rc=0
+    printf '%s\n' "$av_key_info" | awk -F: '$1=="sec" || $1=="ssb" {found=1} END {exit !found}' || av_record_rc=$?
+    case $av_record_rc in
+        0) echo "avalonos-keys: test key must be public-only" >&2; exit 2 ;;
+        1) ;;
+        *) echo "avalonos-keys: cannot inspect test key records" >&2; exit 2 ;;
+    esac
     av_fpr=$(printf '%s\n' "$av_key_info" | awk -F: '$1=="pub" {n++; primary=1; next} $1=="sub" {primary=0} $1=="fpr" && primary {print tolower($10); primary=0} END {if (n != 1) exit 1}') || { echo "avalonos-keys: expected exactly one primary key" >&2; exit 2; }
     [[ $av_fpr =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ && $av_fpr != "$AV_PROD_PIN" ]] || { echo "avalonos-keys: invalid or production fingerprint" >&2; exit 2; }
     printf '%s\n' "$av_key_info" | awk -F: '$1=="uid" && index($10,"TEST-ONLY") {found=1} END {exit !found}' || { echo "avalonos-keys: test key needs a TEST-ONLY uid" >&2; exit 2; }

@@ -10,26 +10,36 @@ policy_count=0
 repo_url=
 policy_url=
 mode=release
+PROD_GPGKEY='file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos'
+TEST_GPGKEY='file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test'
 ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1"; fail=1; }
 
 # A single explicit value is required; duplicate keys and additional sections
 # cannot silently override the settings DNF will consume.
 repo_values() {
-    awk '
+    awk -v mode="$mode" -v prod="$PROD_GPGKEY" -v testkey="$TEST_GPGKEY" '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     /^[[:space:]]*([#;]|$)/ { next }
     { line=trim($0)
       if (line ~ /^\[/) { if (line != "[avalonos]" || section++) exit 1; next }
       p=index(line,"="); if (!p || !section) exit 1
       k=trim(substr(line,1,p-1)); v=trim(substr(line,p+1))
-      if (k == "baseurl" || k == "gpgcheck" || k == "repo_gpgcheck" || k == "sslverify") {
-          if (seen[k]++) exit 1; val[k]=v
+      if (k=="name" || k=="baseurl" || k=="enabled" || k=="gpgcheck" || k=="repo_gpgcheck" || k=="gpgkey" || k=="sslverify" || k=="skip_if_unavailable") {
+          if (seen[k]++) exit 1; val[k]=v; next
       }
+      exit 1
     }
-    END { if (section != 1 || seen["baseurl"] != 1 || val["gpgcheck"] != "1" || val["repo_gpgcheck"] != "1" || val["sslverify"] != "1") exit 1
+    END { if (section != 1 || seen["baseurl"] != 1 || val["gpgcheck"] != "1" || val["repo_gpgcheck"] != "1" || val["sslverify"] != "1" || seen["gpgkey"] != 1) exit 1
+          if (mode == "test") { if (val["gpgkey"] != prod && val["gpgkey"] != testkey) exit 1 }
+          else if (val["gpgkey"] != prod) exit 1
           print val["baseurl"] }
     ' < "$1"
+}
+write_repo() {
+    local dest=$1 url=$2 gpgkey=$3
+    printf '[avalonos]\nname=AvalonOS $releasever - $basearch\nbaseurl=%s\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=%s\nsslverify=1\nskip_if_unavailable=1\n' \
+        "$url" "$gpgkey" > "$dest"
 }
 policy_value() {
     awk '
@@ -51,7 +61,11 @@ valid_url() {
 # Called once per extracted payload. Global counts enforce exactly one of each
 # required file across the complete RPM set.
 check_tree() {
-    local tree=$1 rc=0 value file
+    local tree=$1 rc=0 value file extra scan_rc
+    scan_rc=0
+    extra=$(find "$tree" \( -name '*.repo' -o -path '*/repos.override.d/*' \) ! -path "$tree/etc/yum.repos.d/avalonos.repo" -print -quit) || scan_rc=$?
+    if (( scan_rc != 0 )); then bad 'extra repo or override scan'
+    elif [[ -n "$extra" ]]; then bad 'extra repo or override file'; fi
     grep -arEl '10\.0\.2\.2|127\.0\.0\.1:18080' "$tree" >/dev/null 2>&1 || rc=$?
     if (( rc == 1 )); then ok 'payload has no test endpoints'
     else bad 'payload contains test endpoints or could not be scanned'; fi
@@ -82,18 +96,30 @@ if [[ ${1-} == --self-test ]]; then
     (( $# == 1 )) || usage
     tmp=$(mktemp -d) || exit 1
     trap '/bin/rm -rf -- "$tmp"' EXIT
+    url='https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/'
+    reset_good() {
+        mode=release
+        write_repo "$tmp/release/etc/yum.repos.d/avalonos.repo" "$url" "$PROD_GPGKEY"
+        printf 'avalonos.baseurl=%s\n' "$url" > "$tmp/release/usr/share/avalonos/dnf-policy.v1"
+        /bin/rm -f -- "$tmp/release/etc/yum.repos.d/other.repo"
+        /bin/rm -rf -- "$tmp/release/etc/dnf"
+    }
     for kind in release test; do
         /bin/mkdir -p "$tmp/$kind/etc/yum.repos.d" "$tmp/$kind/usr/share/avalonos"
         mode=$kind
-        url='https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/'
-        printf '[avalonos]\nbaseurl=%s\ngpgcheck=1\nrepo_gpgcheck=1\nsslverify=1\n' "$url" > "$tmp/$kind/etc/yum.repos.d/avalonos.repo"
+        write_repo "$tmp/$kind/etc/yum.repos.d/avalonos.repo" "$url" "$PROD_GPGKEY"
         printf 'avalonos.baseurl=%s\n' "$url" > "$tmp/$kind/usr/share/avalonos/dnf-policy.v1"
         fail=0; repo_count=0; policy_count=0; repo_url=; policy_url=
         check_tree "$tmp/$kind"; finish_trees
         (( fail == 0 )) || exit 1
     done
+    mode=test
+    write_repo "$tmp/test/etc/yum.repos.d/avalonos.repo" "$url" "$TEST_GPGKEY"
+    fail=0; repo_count=0; policy_count=0; repo_url=; policy_url=
+    check_tree "$tmp/test"; finish_trees
+    (( fail == 0 )) || exit 1
     # Negative controls cover a leaked endpoint, a missing policy URL, a
-    # mismatched URL, and duplicate or weakened repo settings.
+    # mismatched URL, unknown keys, a wrong gpgkey, and extra repo files.
     for mode in release test; do
         printf '%s\n' '127.0.0.1:18080' > "$tmp/release/leak"
         fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
@@ -101,6 +127,7 @@ if [[ ${1-} == --self-test ]]; then
         if valid_url 'http://10.0.2.2:18080/repo/$releasever/$basearch/'; then exit 1; fi
     done
     mode=release
+    write_repo "$tmp/release/etc/yum.repos.d/avalonos.repo" "$url" "$PROD_GPGKEY"
     printf '%s\n' 'avalonos.priority=99' > "$tmp/release/usr/share/avalonos/dnf-policy.v1"
     fail=0; check_tree "$tmp/release" > /dev/null; (( fail == 0 )) || exit 1
     printf '%s\n' 'avalonos.baseurl=http://avalonwavesoftware.github.io/AvalonOS/repo/' > "$tmp/release/usr/share/avalonos/dnf-policy.v1"
@@ -108,6 +135,28 @@ if [[ ${1-} == --self-test ]]; then
     printf '%s\n' 'avalonos.baseurl=https://avalonwavesoftware.github.io/AvalonOS/repo/other/' > "$tmp/release/usr/share/avalonos/dnf-policy.v1"
     fail=0; repo_count=0; policy_count=0; repo_url=; policy_url=
     { check_tree "$tmp/release"; finish_trees; } > /dev/null; (( fail != 0 )) || exit 1
+    for extra in 'pkg_gpgcheck=1' 'metalink=https://example.invalid/metalink' 'mirrorlist=https://example.invalid/mirrorlist' 'sslcacert=/etc/pki/tls/certs/ca-bundle.crt'; do
+        reset_good
+        printf '%s\n' "$extra" >> "$tmp/release/etc/yum.repos.d/avalonos.repo"
+        fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
+    done
+    reset_good
+    write_repo "$tmp/release/etc/yum.repos.d/avalonos.repo" "$url" 'file:///etc/pki/rpm-gpg/RPM-GPG-KEY-other'
+    fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
+    reset_good
+    write_repo "$tmp/release/etc/yum.repos.d/avalonos.repo" "$url" "$TEST_GPGKEY"
+    fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
+    reset_good
+    printf '%s\n' '[avalonos]' "baseurl=${url}" 'gpgcheck=1' 'repo_gpgcheck=1' 'sslverify=1' > "$tmp/release/etc/yum.repos.d/avalonos.repo"
+    fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
+    reset_good
+    printf '%s\n' 'name=extra' > "$tmp/release/etc/yum.repos.d/other.repo"
+    fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
+    reset_good
+    /bin/mkdir -p "$tmp/release/etc/dnf/repos.override.d"
+    printf '%s\n' 'enabled=0' > "$tmp/release/etc/dnf/repos.override.d/avalonos.conf"
+    fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
+    reset_good
     printf '%s\n' 'gpgcheck=0' >> "$tmp/release/etc/yum.repos.d/avalonos.repo"
     fail=0; check_tree "$tmp/release" > /dev/null; (( fail != 0 )) || exit 1
     ok 'self-test positive and negative controls'; exit 0
@@ -124,7 +173,7 @@ if ! find "$repo" -type f -name '*.rpm' -print0 > "$tmp/rpms"; then
 fi
 rpms=()
 while IFS= read -r -d '' rpmfile; do rpms+=("$rpmfile"); done < "$tmp/rpms"
-if (( ${#rpms[@]} == 0 )); then printf '%s\n' 'no RPMs found'; exit 77; fi
+if (( ${#rpms[@]} == 0 )); then printf '%s\n' 'no RPMs found'; exit 1; fi
 for rpmfile in "${rpms[@]}"; do
     name=
     if name=$(rpm -qp --nosignature --qf '%{NAME}' -- "$rpmfile") && [[ $name =~ ^[A-Za-z0-9+_.-]+$ ]]; then

@@ -48,16 +48,17 @@ PASSFILE="$av_pf"
 [[ ! -L $GNUPGHOME ]] || { echo "sign-rpms: key home must not be a symlink" >&2; exit 2; }
 [[ ! -L $PASSFILE ]] || { echo "sign-rpms: passfile must not be a symlink" >&2; exit 2; }
 [[ $PASSFILE != *[[:space:]%]* ]] || { echo "sign-rpms: passfile path must not contain whitespace or %" >&2; exit 2; }
-if [[ ${AVALONOS_TEST_KEY_FILE+x} ]]; then
-    av_root=$(realpath -e -- "$ROOT") || exit 2
-    GNUPGHOME=$(realpath -e -- "$GNUPGHOME") || { echo "sign-rpms: invalid test key home" >&2; exit 2; }
-    PASSFILE=$(realpath -e -- "$PASSFILE") || { echo "sign-rpms: invalid test passfile" >&2; exit 2; }
-    [[ $PASSFILE != *[[:space:]%]* ]] || { echo "sign-rpms: resolved passfile path must not contain whitespace or %" >&2; exit 2; }
-    for av_path in "$GNUPGHOME" "$PASSFILE"; do
-        case "$av_path" in "$av_root"|"$av_root"/*) echo "sign-rpms: test signing paths must be outside the repo" >&2; exit 2;; esac
-    done
-    [[ -d $GNUPGHOME && $(stat -c %a -- "$GNUPGHOME") == 700 ]] || { echo "sign-rpms: test key home must be mode 0700" >&2; exit 2; }
-fi
+[[ $GNUPGHOME != *[[:space:]%]* ]] || { echo "sign-rpms: key home path must not contain whitespace or %" >&2; exit 2; }
+# P-L66: outside-repo, mode 0700, and realpath run on every signing run, before --define.
+av_root=$(realpath -e -- "$ROOT") || { echo "sign-rpms: invalid repo root" >&2; exit 2; }
+GNUPGHOME=$(realpath -e -- "$GNUPGHOME") || { echo "sign-rpms: invalid key home" >&2; exit 2; }
+PASSFILE=$(realpath -e -- "$PASSFILE") || { echo "sign-rpms: invalid passfile" >&2; exit 2; }
+[[ $PASSFILE != *[[:space:]%]* ]] || { echo "sign-rpms: resolved passfile path must not contain whitespace or %" >&2; exit 2; }
+[[ $GNUPGHOME != *[[:space:]%]* ]] || { echo "sign-rpms: resolved key home path must not contain whitespace or %" >&2; exit 2; }
+for av_path in "$GNUPGHOME" "$PASSFILE"; do
+    case "$av_path" in "$av_root"|"$av_root"/*) echo "sign-rpms: signing paths must be outside the repo" >&2; exit 2;; esac
+done
+[[ -d $GNUPGHOME && $(stat -c %a -- "$GNUPGHOME") == 700 ]] || { echo "sign-rpms: key home must be mode 0700" >&2; exit 2; }
 export GNUPGHOME
 RPMSIGN="${AVALONOS_RPMSIGN:-$(command -v rpmsign || echo "$HOME/avalonos-signing/tools/usr/bin/rpmsign")}"
 [ "${FPR^^}" = "$DEF_FPR" ] \
