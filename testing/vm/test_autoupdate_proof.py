@@ -62,6 +62,37 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(proof.parse_sections('=== SECTION: boot_baseline ===\nbaseline_rc=0\n')['boot_baseline'], 'baseline_rc=0')
 
 
+class UpdateAllEvidenceTests(unittest.TestCase):
+    def evidence(self, *, stock=1, scan=1, fixture="none", history=True, changed=False):
+        before = "12345678-1234-1234-1234-123456789abc"
+        after = "aaaaaaaa-1234-1234-1234-123456789abc" if changed else before
+        sections = {
+            "stock_dnf_config_scan": "scan_rc=%d" % stock,
+            "dnf_config_scan": "scan_rc=%d" % scan,
+            "fixture": fixture,
+            "plan_rc": "plan_rc=0",
+            "plan_json": '{"type":"result","ok":true,"code":"ok","detail":{"rpm":[{}],"flatpak":[]}}',
+            "update_rc": "update_rc=0",
+            "update_json": '{"type":"progress"}\n{"type":"result","ok":true,"code":"ok"}',
+            "history_tail": '{"verb":"update-all","result":"ok"}' if history else "",
+            "boot_id_before": before, "boot_id_after": after,
+            "list_boots_before": "0 " + before.replace("-", "") + " now",
+            "list_boots_after": "0 " + before.replace("-", "") + " now",
+            "needs_restarting": "nr_rc=1", "boot_baseline": "baseline_rc=0",
+        }
+        return "".join("=== SECTION: %s ===\n%s\n" % item for item in sections.items())
+
+    def test_pass_and_fail_closed(self):
+        evaluate = proof.evaluate_updateall_evidence
+        self.assertTrue(all(evaluate(self.evidence(), True, True, True).values()))
+        self.assertFalse(all(evaluate(self.evidence(scan=2), True, True, True).values()))
+        self.assertFalse(all(evaluate(self.evidence(history=False), True, True, True).values()))
+        self.assertFalse(all(evaluate(self.evidence(changed=True), True, True, True).values()))
+        fixture = "TEST-ONLY fixture: forced WARN finding"
+        self.assertTrue(all(evaluate(self.evidence(stock=0, fixture=fixture), True, True, True).values()))
+        self.assertFalse(all(evaluate(self.evidence(stock=0), True, True, True).values()))
+
+
 class RepoServerTests(unittest.TestCase):
     def test_tls_concurrency_and_http_semantics(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1154,6 +1154,52 @@ def guest_tls_script(pem: str) -> str:
 # Proof evaluation helpers (pure functions, unit-testable offline)
 # ---------------------------------------------------------------------------
 
+def evaluate_updateall_evidence(ev: str, got: bool, prompt_shot: bool,
+                                final_shot: bool) -> dict[str, bool]:
+    """Evaluate bounded, structured Update all evidence without trusting guest JSON."""
+    sec = parse_sections(ev)
+    scan = parse_rc(sec.get("dnf_config_scan", ""), "scan_rc")
+    stock_scan = parse_rc(sec.get("stock_dnf_config_scan", ""), "scan_rc")
+    fixture = sec.get("fixture", "").strip()
+    fixture_ok = (fixture == "none" and stock_scan == 1 or
+                  fixture == "TEST-ONLY fixture: forced WARN finding" and stock_scan == 0)
+    plan = parse_json_object(sec.get("plan_json", ""))
+    detail = plan.get("detail") if plan else None
+    plan_ok = (plan is not None and plan.get("type") == "result" and
+               plan.get("ok") is True and plan.get("code") == "ok" and
+               isinstance(detail, dict) and isinstance(detail.get("rpm"), list) and
+               isinstance(detail.get("flatpak"), list) and
+               bool(detail["rpm"] or detail["flatpak"]))
+    output = sec.get("update_json", "")
+    lines = output.splitlines()
+    records = [parse_json_object(line) for line in lines]
+    results = [record for record in records if record and record.get("type") == "result"]
+    result_ok = (bool(records) and all(record is not None for record in records) and
+                 len(results) == 1 and results[0].get("ok") is True and
+                 results[0].get("code") == "ok")
+    history = parse_history_lines(sec.get("history_tail", ""))
+    before = parse_uuid(sec.get("boot_id_before", ""))
+    after = parse_uuid(sec.get("boot_id_after", ""))
+    boots_before = parse_list_boots(sec.get("list_boots_before", ""))
+    boots_after = parse_list_boots(sec.get("list_boots_after", ""))
+    return {
+        "guest collected evidence": got,
+        "stock scan and fixture recorded": fixture_ok,
+        "scan warning rc 1": scan == 1,
+        "plan rc 0 and nonempty plan": parse_rc(sec.get("plan_rc", ""), "plan_rc") == 0 and plan_ok,
+        "update-all rc 0 and JSON ok": parse_rc(sec.get("update_rc", ""), "update_rc") == 0 and result_ok,
+        "history update-all result ok": history is not None and any(
+            item.get("verb") == "update-all" and item.get("result") == "ok" for item in history),
+        "boot_id unchanged": before is not None and before == after,
+        "no new boot in list-boots": (before is not None and boots_before is not None and
+            boots_before == boots_after and boots_after[-1][1] == before.replace("-", "")),
+        "needs-restarting rc recorded": parse_rc(sec.get("needs_restarting", ""), "nr_rc") in (0, 1),
+        "baseline verify rc 0": parse_rc(sec.get("boot_baseline", ""), "baseline_rc") == 0,
+        "pkexec prompt screendump": prompt_shot,
+        "final screendump": final_shot,
+    }
+
+
 def evaluate_boot_evidence(ev: str, got: bool, shot_ok: bool,
                            expect_kernel_vr: str | None = None) -> dict[str, bool]:
     sec = parse_sections(ev)
