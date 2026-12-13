@@ -79,7 +79,7 @@ fn docs_state(root: &Path) -> serde_json::Value {
     }
 }
 
-fn set_docs_default(root: &Path, runner: &dyn Runner, always: bool, uid: u32) -> Result<(), CoreError> {
+fn set_docs_default(root: &Path, runner: &dyn Runner, always: bool, uid: u32, record: bool) -> Result<(), CoreError> {
     let path = Path::new(DOCS_CONFIG);
     if always {
         core::write_then_scan(root, &RunnerRef(runner), path, DOCS_TEMPLATE)?;
@@ -100,6 +100,7 @@ fn set_docs_default(root: &Path, runner: &dyn Runner, always: bool, uid: u32) ->
             core::scan_gate(&RunnerRef(runner))?;
         }
     }
+    if !record { return Ok(()); }
     #[cfg(test)]
     if FAIL_DOCS_HISTORY.with(|flag| flag.replace(false)) {
         return Err(CoreError::HistoryFailed);
@@ -309,12 +310,14 @@ fn restore(dir: &File, runner: &dyn Runner, previous: Mode, old_timer: bool) -> 
     let verified = mode(dir).map(|m| m == previous).unwrap_or(false) && enabled(runner, TIMER).map(|e| e == old_timer).unwrap_or(false);
     link_result.is_ok() && timer_result.is_ok() && verified
 }
-fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
+fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut FailureContext, snapshot: Option<(Mode, bool)>, record: bool) -> Result<serde_json::Value, AutoUpdateError> {
     ctx.to = desired.name();
     let dir = ctx.mark("directory", directory(root))?;
-    let previous = ctx.mark("read-mode", mode(&dir))?;
+    let (previous, old_timer) = match snapshot {
+        Some(snapshot) => snapshot,
+        None => (ctx.mark("read-mode", mode(&dir))?, ctx.mark("timer-state", enabled(runner, TIMER))?),
+    };
     ctx.from = previous.name();
-    let old_timer = ctx.mark("timer-state", enabled(runner, TIMER))?;
     let operation = (|| -> Result<(), AutoUpdateError> {
         ctx.mark("disable-stock", disable_stock(runner))?;
         ctx.mark("replace-link", replace(&dir, desired))?;
@@ -330,7 +333,7 @@ fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut F
     if operation.is_err() {
         ctx.rollback = if restore(&dir, runner, previous, old_timer) { Rollback::Restored } else { Rollback::Failed };
     }
-    let history_failed = core::history_append(
+    let history_failed = record && core::history_append(
         root,
         &serde_json::json!({"verb":"autoupdate-set","uid":uid,"from":previous.name(),"to":desired.name(),"result":result}),
     ).is_err();
@@ -344,10 +347,10 @@ fn change(root: &Path, runner: &dyn Runner, desired: Mode, uid: u32, ctx: &mut F
     }
     Ok(serde_json::json!({"mode":desired.name()}))
 }
-fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
+fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext, snapshot: Option<Option<Mode>>, record: bool) -> Result<serde_json::Value, AutoUpdateError> {
     ctx.to = "off";
     let dir = ctx.mark("directory", directory(root))?;
-    let previous = match ctx.mark("read-mode", mode(&dir)) {
+    let previous = match snapshot.map(|m| m.ok_or(AutoUpdateError::TamperedConfig)).unwrap_or_else(|| ctx.mark("read-mode", mode(&dir))) {
         Ok(m) => { ctx.from = m.name(); m.name() },
         Err(AutoUpdateError::TamperedConfig) => { ctx.from = "tampered"; "tampered" },
         Err(e) => return Err(e),
@@ -366,7 +369,7 @@ fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext) -
         Ok(())
     })();
     let result = if operation.is_ok() { "ok" } else { "failed" };
-    let history_failed = core::history_append(
+    let history_failed = record && core::history_append(
         root,
         &serde_json::json!({"verb":"autoupdate-reset", "uid":uid, "from":previous, "to":"off", "result":result}),
     ).is_err();
@@ -379,31 +382,30 @@ fn reset(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext) -
     }
     Ok(serde_json::json!({"mode":"off"}))
 }
-fn docs_snapshot(root: &Path) -> Result<Option<Vec<u8>>, CoreError> {
-    Ok(docs_config_read(root)?.map(|(bytes, _)| bytes))
+fn docs_snapshot(root: &Path) -> Result<Option<(Vec<u8>, u32)>, CoreError> {
+    docs_config_read(root)
 }
-fn docs_matches(root: &Path, snapshot: &Option<Vec<u8>>) -> bool {
+fn docs_matches(root: &Path, snapshot: &Option<(Vec<u8>, u32)>) -> bool {
     match (docs_config_read(root), snapshot) {
-        (Ok(Some((have, _))), Some(want)) => &have == want,
+        (Ok(Some(have)), Some(want)) => &have == want,
         (Ok(None), None) => true,
         _ => false,
     }
 }
-fn restore_docs(root: &Path, snapshot: &Option<Vec<u8>>) -> bool {
+fn restore_docs(root: &Path, snapshot: &Option<(Vec<u8>, u32)>) -> bool {
     let path = Path::new(DOCS_CONFIG);
     let target = root.join(DOCS_CONFIG.trim_start_matches('/'));
     match snapshot {
-        Some(bytes) => {
+        Some((bytes, mode)) => {
             if docs_matches(root, snapshot) { return true; }
-            if core::write_config_atomic(root, path, bytes, 0o644).is_err() { return false; }
+            if core::write_config_atomic(root, path, bytes, *mode).is_err() { return false; }
             docs_matches(root, snapshot)
         }
         None => {
             if docs_matches(root, snapshot) { return true; }
             if fs::remove_file(&target).is_err() { return false; }
-            if let Some(parent) = target.parent() {
-                if let Ok(dir) = File::open(parent) { let _ = dir.sync_all(); }
-            }
+            let Some(parent) = target.parent() else { return false; };
+            if File::open(parent).and_then(|dir| dir.sync_all()).is_err() { return false; }
             docs_matches(root, snapshot)
         }
     }
@@ -427,7 +429,7 @@ fn observe_mode_error(root: &Path, runner: &dyn Runner, previous: Option<Mode>, 
     ctx.outcome = Some(batch_outcome(user_message(&error), actual.map(Mode::name).unwrap_or("unknown"), enabled(runner, TIMER).unwrap_or(false), docs_state(root), mode_result, "unchanged"));
     Err(error)
 }
-fn rollback_docs_failure(root: &Path, runner: &dyn Runner, previous: Option<Mode>, old_timer: bool, snapshot: &Option<Vec<u8>>, history: bool, verb: &'static str, to: &'static str, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
+fn rollback_docs_failure(root: &Path, runner: &dyn Runner, previous: Option<Mode>, old_timer: bool, snapshot: &Option<(Vec<u8>, u32)>, history: bool, verb: &'static str, to: &'static str, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     let mode_ok = match (previous, directory(root)) {
         (Some(prev), Ok(dir)) => restore(&dir, runner, prev, old_timer),
         _ => false,
@@ -444,15 +446,16 @@ fn rollback_docs_failure(root: &Path, runner: &dyn Runner, previous: Option<Mode
     ctx.to = to;
     ctx.step = if history { "history" } else { "docs-default" };
     ctx.rollback = if mode_ok && docs_ok { Rollback::Restored } else { Rollback::Failed };
-    let _ = core::history_append(root, &serde_json::json!({"verb": verb, "uid": uid, "from": ctx.from, "to": to, "result": "failed"}));
+    let history_failed = core::history_append(root, &serde_json::json!({"verb": verb, "uid": uid, "from": ctx.from, "to": to, "result": "failed", "rollback": ctx.rollback.as_str()})).is_err();
     ctx.outcome = Some(batch_outcome(message, actual.map(Mode::name).unwrap_or("unknown"), enabled(runner, TIMER).unwrap_or(false), docs_state(root), if mode_ok { "restored" } else { "rollback-failed" }, if docs_ok { "restored" } else { "failed" }));
-    if history {
+    if history || history_failed {
+        if let Some(outcome) = ctx.outcome.as_mut() { outcome["history_failed"] = serde_json::json!(true); }
         Err(AutoUpdateError::HistoryFailed { rollback: Some(ctx.rollback) })
     } else {
         Err(AutoUpdateError::Other(CoreError::Invalid(message)))
     }
 }
-fn finish_reset_error(root: &Path, runner: &dyn Runner, previous: Option<Mode>, old_timer: bool, snapshot: &Option<Vec<u8>>, error: AutoUpdateError, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
+fn finish_reset_error(root: &Path, runner: &dyn Runner, previous: Option<Mode>, old_timer: bool, snapshot: &Option<(Vec<u8>, u32)>, error: AutoUpdateError, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     let history = matches!(error, AutoUpdateError::HistoryFailed { .. });
     let mode_ok = if let Some(prev) = previous {
         directory(root).ok().is_some_and(|dir| restore(&dir, runner, prev, old_timer))
@@ -481,34 +484,72 @@ fn finish_reset_error(root: &Path, runner: &dyn Runner, previous: Option<Mode>, 
     ctx.outcome = Some(batch_outcome(message, actual.map(Mode::name).unwrap_or("unknown"), enabled(runner, TIMER).unwrap_or(false), docs_state(root), mode_result, docs_result));
     Err(error)
 }
-fn annotate_batch(detail: &mut serde_json::Value, runner: &dyn Runner, docs_enabled: bool) {
+fn annotate_batch(detail: &mut serde_json::Value, timer_enabled: bool, docs_enabled: bool) {
     detail["docs"] = serde_json::json!({"enabled": docs_enabled});
     detail["docs_result"] = serde_json::json!("ok");
     detail["mode_result"] = serde_json::json!("ok");
-    detail["timer_enabled"] = serde_json::json!(enabled(runner, TIMER).unwrap_or(false));
+    detail["timer_enabled"] = serde_json::json!(timer_enabled);
+}
+fn batch_snapshot(root: &Path, runner: &dyn Runner, allow_tampered: bool, ctx: &mut FailureContext) -> Result<(Option<Mode>, bool), AutoUpdateError> {
+    let dir = ctx.mark("directory", directory(root))?;
+    let previous = match ctx.mark("read-mode", mode(&dir)) {
+        Ok(value) => Some(value),
+        Err(AutoUpdateError::TamperedConfig) if allow_tampered => None,
+        Err(error) => return Err(error),
+    };
+    let old_timer = ctx.mark("timer-state", enabled(runner, TIMER))?;
+    Ok((previous, old_timer))
+}
+fn batch_history(root: &Path, uid: u32, verb: &str, from: &str, to: &str, result: &str) -> Result<(), CoreError> {
+    #[cfg(test)]
+    if FAIL_DOCS_HISTORY.with(|flag| flag.replace(false)) { return Err(CoreError::HistoryFailed); }
+    core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"from":from,"to":to,"result":result}))
 }
 fn set_with_docs(root: &Path, runner: &dyn Runner, desired: Mode, always: bool, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     let snapshot = match docs_snapshot(root) { Ok(value) => value, Err(_) => return Err(reject_unsafe_docs(root, runner, ctx)) };
-    let previous = observed_mode(root);
-    let old_timer = enabled(runner, TIMER).unwrap_or(false);
-    match change(root, runner, desired, uid, ctx) {
-        Ok(mut detail) => match set_docs_default(root, runner, always, uid) {
-            Ok(()) => { annotate_batch(&mut detail, runner, always); Ok(detail) }
-            Err(error) => rollback_docs_failure(root, runner, previous, old_timer, &snapshot, matches!(error, CoreError::HistoryFailed), "autoupdate-set", desired.name(), uid, ctx),
+    let (previous, old_timer) = batch_snapshot(root, runner, false, ctx)?;
+    let prev = previous.ok_or(AutoUpdateError::TamperedConfig)?;
+    match change(root, runner, desired, uid, ctx, Some((prev, old_timer)), false) {
+        Ok(mut detail) => {
+            if set_docs_default(root, runner, always, uid, false).is_err() {
+                return rollback_docs_failure(root, runner, previous, old_timer, &snapshot, false, "autoupdate-set", desired.name(), uid, ctx);
+            }
+            if batch_history(root, uid, "autoupdate-set", prev.name(), desired.name(), "ok").is_err() {
+                return rollback_docs_failure(root, runner, previous, old_timer, &snapshot, true, "autoupdate-set", desired.name(), uid, ctx);
+            }
+            annotate_batch(&mut detail, desired != Mode::Off, always); Ok(detail)
         },
-        Err(error) => observe_mode_error(root, runner, previous, error, ctx),
+        Err(error) => {
+            if batch_history(root, uid, "autoupdate-set", prev.name(), desired.name(), "failed").is_err() {
+                ctx.step = "history";
+                return Err(AutoUpdateError::HistoryFailed { rollback: Some(ctx.rollback) });
+            }
+            observe_mode_error(root, runner, previous, error, ctx)
+        }
     }
 }
 fn reset_with_docs(root: &Path, runner: &dyn Runner, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     let snapshot = match docs_snapshot(root) { Ok(value) => value, Err(_) => return Err(reject_unsafe_docs(root, runner, ctx)) };
-    let previous = observed_mode(root);
-    let old_timer = enabled(runner, TIMER).unwrap_or(false);
-    match reset(root, runner, uid, ctx) {
-        Ok(mut detail) => match set_docs_default(root, runner, false, uid) {
-            Ok(()) => { annotate_batch(&mut detail, runner, false); Ok(detail) }
-            Err(error) => rollback_docs_failure(root, runner, previous, old_timer, &snapshot, matches!(error, CoreError::HistoryFailed), "autoupdate-reset", "off", uid, ctx),
+    let (previous, old_timer) = batch_snapshot(root, runner, true, ctx)?;
+    let from = previous.map(Mode::name).unwrap_or("tampered");
+    match reset(root, runner, uid, ctx, Some(previous), false) {
+        Ok(mut detail) => {
+            if set_docs_default(root, runner, false, uid, false).is_err() {
+                return rollback_docs_failure(root, runner, previous, old_timer, &snapshot, false, "autoupdate-reset", "off", uid, ctx);
+            }
+            if batch_history(root, uid, "autoupdate-reset", from, "off", "ok").is_err() {
+                return rollback_docs_failure(root, runner, previous, old_timer, &snapshot, true, "autoupdate-reset", "off", uid, ctx);
+            }
+            annotate_batch(&mut detail, false, false); Ok(detail)
         },
-        Err(error) => finish_reset_error(root, runner, previous, old_timer, &snapshot, error, ctx),
+        Err(error) => {
+            let result = finish_reset_error(root, runner, previous, old_timer, &snapshot, error, ctx);
+            if batch_history(root, uid, "autoupdate-reset", from, "off", "failed").is_err() {
+                if let Some(outcome) = ctx.outcome.as_mut() { outcome["history_failed"] = serde_json::json!(true); }
+                return Err(AutoUpdateError::HistoryFailed { rollback: Some(ctx.rollback) });
+            }
+            result
+        }
     }
 }
 fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Value, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
@@ -531,7 +572,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
             if let Some(always) = req.docs_always {
                 set_with_docs(root, runner, desired, always, uid, ctx)
             } else {
-                change(root, runner, desired, uid, ctx)
+                change(root, runner, desired, uid, ctx, None, true)
             }
         },
         "autoupdate-reset" => {
@@ -540,7 +581,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
             if req.docs_always == Some(false) {
                 reset_with_docs(root, runner, uid, ctx)
             } else {
-                reset(root, runner, uid, ctx)
+                reset(root, runner, uid, ctx, None, true)
             }
         },
         _ => Err(AutoUpdateError::InvalidRequest),
@@ -553,7 +594,7 @@ fn dispatch_with_sink(root: &Path, runner: &dyn Runner, verb: &str, request: ser
         Err(err) => {
             let (reason, history_failed) = match &err {
                 AutoUpdateError::InvalidRequest => ("invalid-request", false),
-                AutoUpdateError::HistoryFailed { .. } => ("history-failed", false),
+                AutoUpdateError::HistoryFailed { .. } => ("history-failed", true),
                 AutoUpdateError::SetFailed { history_failed, .. }
                 | AutoUpdateError::ResetFailed { history_failed, .. } => ("operation-failed", *history_failed),
                 AutoUpdateError::TamperedConfig
@@ -988,6 +1029,30 @@ mod tests {
     impl Drop for ResetDocsHistory { fn drop(&mut self) { FAIL_DOCS_HISTORY.with(|flag| flag.set(false)); } }
 
     #[test]
+    fn batch_stops_when_initial_timer_query_fails() {
+        struct QueryFailure { inner: Fake, fail: Cell<bool> }
+        impl Runner for QueryFailure {
+            fn run(&self, program: &'static str, args: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+                if program == core::SYSTEMCTL && args[0] == "is-enabled" && args[1] == TIMER && self.fail.replace(false) {
+                    return Err(CoreError::Invalid("timer query failed"));
+                }
+                if program == core::SCAN { return Err(CoreError::Invalid("docs scan failed")); }
+                self.inner.run(program, args, input, timeout)
+            }
+        }
+        let root = root();
+        docs_dir(root.path());
+        let fake = QueryFailure { inner: Fake::new(), fail: Cell::new(true) };
+        fake.inner.on.set(true);
+        symlink(SECURITY, root.path().join(DIR).join(LINK)).unwrap();
+        let (code, _) = dispatch(root.path(), &fake, "autoupdate-set", serde_json::json!({"mode":"all", "docs_always":true}), 1000);
+        assert_eq!(code, core::EXIT_FAIL);
+        assert!(fake.inner.on.get());
+        assert_eq!(mode(&directory(root.path()).unwrap()).unwrap(), Mode::Security);
+        assert!(!docs_file(root.path()).exists());
+    }
+
+    #[test]
     fn docs_scan_failure_after_mode_change_restores_previous_mode() {
         let root = root();
         docs_dir(root.path());
@@ -1006,6 +1071,10 @@ mod tests {
         let rendered = detail.to_string();
         assert!(!rendered.contains("finding"));
         assert!(!rendered.contains("secret-scan"));
+        let history = fs::read_to_string(root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        let entries: Vec<serde_json::Value> = history.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["result"], "failed");
     }
 
     #[test]
@@ -1041,6 +1110,7 @@ mod tests {
         assert_eq!(code, core::EXIT_OK);
         assert_eq!(detail["docs_result"], "ok");
         assert_eq!(fs::read(docs_file(root.path())).unwrap(), DOCS_TEMPLATE);
+        fs::set_permissions(docs_file(root.path()), fs::Permissions::from_mode(0o600)).unwrap();
         fake.fail.set(true);
         let (code, detail) = dispatch(root.path(), &fake, "autoupdate-reset", serde_json::json!({"docs_always": false}), 1000);
         assert_eq!(code, core::EXIT_FAIL);
@@ -1053,6 +1123,7 @@ mod tests {
         assert!(fake.inner.on.get());
         assert_eq!(mode(&directory(root.path()).unwrap()).unwrap(), Mode::Security);
         assert_eq!(fs::read(docs_file(root.path())).unwrap(), DOCS_TEMPLATE);
+        assert_eq!(fs::metadata(docs_file(root.path())).unwrap().mode() & 0o777, 0o600);
         assert!(!detail.to_string().contains("secret-scan"));
     }
 
@@ -1067,8 +1138,8 @@ mod tests {
         assert_eq!(code, core::EXIT_FAIL);
         assert_eq!(detail["message"], "history failed; previous state restored");
         assert_eq!(detail["mode"], "off");
-        assert_eq!(detail["mode_result"], "unchanged");
-        assert_eq!(detail["docs_result"], "unchanged");
+        assert_eq!(detail["mode_result"], "restored");
+        assert_eq!(detail["docs_result"], "restored");
         assert_eq!(detail["docs"]["enabled"], false);
         assert!(!fake.inner.on.get());
         assert_eq!(mode(&directory(root.path()).unwrap()).unwrap(), Mode::Off);
