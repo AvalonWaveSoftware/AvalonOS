@@ -1890,12 +1890,43 @@ def vt2_login(vm: VM, user: str, pw: str, *, auth_sudo: bool = True) -> None:
     time.sleep(4)
     vm.keys(["ret"])
     time.sleep(3)
+    vm.combo("ctrl", "alt", "f2")
+    time.sleep(2)
     vm.line(user)
     time.sleep(3)
     vm.line_secret(pw)
     time.sleep(6)
     if auth_sudo:
         sudo_auth_vt(vm, pw)
+
+
+def vt2_run_first_guest(vm: VM, proof: str, user: str, pw: str, script: str,
+                        marker: str, timeout: int, *, auth_sudo: bool = True) -> tuple[bool, str]:
+    """Log in and run the first script, retrying once only if both markers are absent."""
+    def markers_absent() -> bool:
+        try:
+            started = read_proof(proof, marker[:-5] + ".started")
+            done = read_proof(proof, marker)
+        except ProofImageInconsistent:
+            log("proof image unreadable; refusing vt2 retry for %s" % vm.tag)
+            return False
+        return started is None and done is None
+
+    for attempt in range(2):
+        vt2_login(vm, user, pw, auth_sudo=auth_sudo)
+        screen(vm)
+        if not auth_sudo:
+            sudo_auth_vt(vm, pw)
+        if attempt and not markers_absent():
+            return False, "guest script never started"
+        result = run_guest(vm, proof, script, marker, timeout)
+        if attempt or result != (False, "guest script never started"):
+            return result
+        # Unlike polling, an inconsistent image cannot establish marker absence.
+        if not markers_absent():
+            return result
+        log("vt2 login retry for %s" % vm.tag)
+    raise AssertionError("unreachable")
 
 
 # ---------------------------------------------------------------------------
@@ -2663,18 +2694,23 @@ def evaluate_libdnf5_perms(section_text: str) -> bool:
 
 
 def journal_has_autoupdate_ok(journal: str) -> bool:
-    """Return True if journal contains the 0.4.5-b AVALONOS_AUTOUPDATE_OK marker."""
+    """Accept the structured success record or the legacy success marker."""
     if not isinstance(journal, str) or not journal:
         return False
-    return any(re.search(r"\bAVALONOS_AUTOUPDATE_OK\b", ln) is not None for ln in journal.splitlines())
+    return any(re.search(r"\bAVALONOS_AUTOUPDATE_OK\b|\bAVALONOS_AUTOUPDATE result=ok mode=(?:all|security)\b", ln) is not None for ln in journal.splitlines())
 
 
 def journal_has_autoupdate_fail_avalonos(journal: str) -> bool:
-    """Return True if AVALONOS_AUTOUPDATE_FAIL names repo avalonos as a structured token."""
+    """Accept the product update failure reasons or a structured repo token."""
     if not isinstance(journal, str) or not journal:
         return False
     for ln in journal.splitlines():
         m = re.search(r"\bAVALONOS_AUTOUPDATE_FAIL\b(.*)$", ln)
+        if m is not None and re.search(
+            r"^ step=update reason=(?:metadata-refresh-refused|avalonos-repository)(?![A-Za-z0-9_.-])",
+            m.group(1),
+        ):
+            return True
         if m is not None and re.search(
             r"\brepo(?:sitory)?[= ]+['\"]?avalonos(?![A-Za-z0-9_.-])",
             m.group(1),
@@ -4246,6 +4282,7 @@ def build_guest_updateall_remediate_script() -> str:
         "    p = run([\n"
         "        \"/usr/bin/dnf5\", \"-y\",\n"
         "        \"--setopt=skip_if_unavailable=0\",\n"
+        "        \"--setopt=avalonos.skip_if_unavailable=0\",\n"
         "        \"--setopt=sslverify=1\",\n"
         "        \"downgrade\", \"--\", pkg,\n"
         "    ], max_timeout=180.0)\n"
@@ -5998,7 +6035,7 @@ def build_guest_ar_prep_script() -> str:
         "        break\n"
         "\n"
         "if chosen is None and requested:\n"
-        "    run(['/usr/bin/dnf5', '-y', '--setopt=skip_if_unavailable=0', '--setopt=sslverify=1', 'downgrade', '--', requested], timeout=300)\n"
+        "    run(['/usr/bin/dnf5', '-y', '--setopt=skip_if_unavailable=0', '--setopt=avalonos.skip_if_unavailable=0', '--setopt=sslverify=1', 'downgrade', '--', requested], timeout=300)\n"
         "    for name, evr in find_upgrades():\n"
         "        if name == requested:\n"
         "            chosen = (name, evr)\n"
@@ -6011,7 +6048,7 @@ def build_guest_ar_prep_script() -> str:
         "        for cand in names[:10]:\n"
         "            if inst_evr(cand) is None:\n"
         "                continue\n"
-        "            run(['/usr/bin/dnf5', '-y', '--setopt=skip_if_unavailable=0', '--setopt=sslverify=1', 'downgrade', '--', cand], timeout=300)\n"
+        "            run(['/usr/bin/dnf5', '-y', '--setopt=skip_if_unavailable=0', '--setopt=avalonos.skip_if_unavailable=0', '--setopt=sslverify=1', 'downgrade', '--', cand], timeout=300)\n"
         "            for name, evr in find_upgrades():\n"
         "                if name == cand:\n"
         "                    chosen = (name, evr)\n"
@@ -6190,7 +6227,7 @@ def build_guest_ar_run_unreach_script() -> str:
         "  printf 'clean_rc=%s\\n' \"$clean_rc\" > \"$P/AR_CLEAN.rc\"\n"
         "  probe_rc=99\n"
         "  if [ \"$clean_rc\" -eq 0 ]; then\n"
-        "    /usr/bin/timeout " + str(AR_PROBE_TIMEOUT) + " /usr/bin/dnf5 --setopt=skip_if_unavailable=0 -q repoquery --repo=avalonos --queryformat '%{name}\\n' --available > \"$P/AR_PROBE.out\" 2>&1\n"
+        "    /usr/bin/timeout " + str(AR_PROBE_TIMEOUT) + " /usr/bin/dnf5 --setopt=skip_if_unavailable=0 --setopt=avalonos.skip_if_unavailable=0 -q repoquery --repo=avalonos --queryformat '%{name}\\n' --available > \"$P/AR_PROBE.out\" 2>&1\n"
         "    probe_rc=$?\n"
         "  fi\n"
         "  printf 'probe_rc=%s\\n' \"$probe_rc\" > \"$P/AR_PROBE.rc\"\n"
@@ -7330,7 +7367,7 @@ def evaluate_avalonos_repo_evidence(
             and probe_rc not in (0, 99)
         ),
         "unreachable run service failed nonzero": unreach_rc is not None and unreach_rc != 0,
-        "journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos": journal_has_autoupdate_fail_avalonos(
+        "journal records AVALONOS_AUTOUPDATE_FAIL for avalonos (step=update)": journal_has_autoupdate_fail_avalonos(
             sec.get("journal_unreach", ""),
         ),
         "unreachable run status and history failed": unreach_status_valid and unreach_hist_valid,
@@ -8290,9 +8327,7 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         if first_boot:
             firstboot_tui(vm, user, pw, tz=True)
             vm.shot(os.path.join(out, "screen-%s-greeter-after-firstboot.png" % tag))
-        vt2_login(vm, user, pw, auth_sudo=True)
-        screen(vm)
-        got, err_msg = run_guest(vm, proof, "collect.sh", "COLLECT.done", 300)
+        got, err_msg = vt2_run_first_guest(vm, proof, user, pw, "collect.sh", "COLLECT.done", 300)
         vm.combo("ctrl", "alt", "f1")
         time.sleep(6)
         shot_ok = vm.shot(os.path.join(out, "greeter-%s.png" % tag))
@@ -8381,10 +8416,7 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
             log("%s: booting throwaway copy (%s); waiting %ds" % (name, tag, boot_wait))
             time.sleep(boot_wait)
 
-            vt2_login(vm, user, pw, auth_sudo=True)
-            screen(vm)
-
-            got_tls, err_tls = run_guest(vm, proof, "tls.sh", "TLS.done", 300)
+            got_tls, err_tls = vt2_run_first_guest(vm, proof, user, pw, "tls.sh", "TLS.done", 300)
             if not got_tls:
                 err_msg = "TLS setup failed: " + err_tls
             else:
@@ -8548,9 +8580,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
     log("%s: PREP (%s) boot A; waiting %ds" % (name, label, boot_wait))
     time.sleep(boot_wait)
     try:
-        vt2_login(vm_a, user, pw, auth_sudo=True)
-        screen(vm_a)
-        got_tls, err_a = run_guest(vm_a, proof, "tls.sh", "TLS.done", 300)
+        got_tls, err_a = vt2_run_first_guest(vm_a, proof, user, pw, "tls.sh", "TLS.done", 300)
         got_a = False
         rc_a = None
         if got_tls:
@@ -8606,9 +8636,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
     log("%s: PREP (%s) boot B; waiting %ds" % (name, label, boot_wait))
     time.sleep(boot_wait)
     try:
-        vt2_login(vm_b, user, pw, auth_sudo=True)
-        screen(vm_b)
-        got_b, err_b = run_guest(vm_b, proof, "prep-b.sh", "PREP_B.done", 900)
+        got_b, err_b = vt2_run_first_guest(vm_b, proof, user, pw, "prep-b.sh", "PREP_B.done", 900)
         rc_b = None
         if got_b and all(evaluate_prep_b(read_proof(proof, "PREP_B.txt") or "", 0).values()):
             sudo_auth_vt(vm_b, pw)
@@ -8676,10 +8704,9 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
     try:
         # Log in on VT2 without priming sudo yet so the VT2 screen stays clean
         # before the pkexec prompt screenshot.
-        vt2_login(vm, user, pw, auth_sudo=False)
-        screen(vm)
-        sudo_auth_vt(vm, pw)
-        pre_ok, pre_error = run_guest(vm, proof, "mode-pre.sh", "MODE_PRE.done", 300)
+        pre_ok, pre_error = vt2_run_first_guest(
+            vm, proof, user, pw, "mode-pre.sh", "MODE_PRE.done", 300, auth_sudo=False,
+        )
         if not pre_ok:
             raise RuntimeError("pre-call snapshot failed: " + pre_error)
         vm.line("clear")
@@ -8793,9 +8820,7 @@ def step_upgraded_040(
     try:
         firstboot_tui(vm_upg, user, pw, tz=True)
         vm_upg.shot(os.path.join(out, "greeter-upgraded-040-before.png"))
-        vt2_login(vm_upg, user, pw, auth_sudo=True)
-        screen(vm_upg)
-        got_tls, err_tls = run_guest(vm_upg, proof_040, "tls.sh", "TLS.done", 300)
+        got_tls, err_tls = vt2_run_first_guest(vm_upg, proof_040, user, pw, "tls.sh", "TLS.done", 300)
         if not got_tls:
             err_upg = "TLS setup failed: " + err_tls
         else:
@@ -8872,9 +8897,7 @@ def step_upgraded_040(
         log("%s: booting upgraded 0.4.5-b VM for Software Center proof; waiting %ds" % (vm_name, boot_wait))
         time.sleep(boot_wait)
         vm_sc.shot(os.path.join(out, "greeter-upgraded-040-after-upgrade.png"))
-        vt2_login(vm_sc, user, pw, auth_sudo=True)
-        screen(vm_sc)
-        got_pre, err_pre = run_guest(vm_sc, proof_040, "u040-pre.sh", "UPG_PRE.done", 300)
+        got_pre, err_pre = vt2_run_first_guest(vm_sc, proof_040, user, pw, "u040-pre.sh", "UPG_PRE.done", 300)
         if not got_pre:
             err_msg = "upgraded-040 pre-check failed: " + err_pre
         else:
@@ -8976,9 +8999,7 @@ def step_stock_units(
         vm.start()
         log("%s: booting main VM for stock-units check; waiting %ds" % (name, boot_wait))
         time.sleep(boot_wait)
-        vt2_login(vm, user, pw, auth_sudo=True)
-        screen(vm)
-        got_prep, err_prep = run_guest(vm, proof, "su-prep.sh", "SU_PREP.done", 300)
+        got_prep, err_prep = vt2_run_first_guest(vm, proof, user, pw, "su-prep.sh", "SU_PREP.done", 300)
         if not got_prep:
             err_msg = "stock-units prep failed: " + err_prep
         else:
@@ -9174,9 +9195,7 @@ def step_autoupdate_avalonos_repo(
             log("%s: booting throwaway copy (%s); waiting %ds" % (name, tag, boot_wait))
             time.sleep(boot_wait)
 
-            vt2_login(vm, user, pw, auth_sudo=True)
-            screen(vm)
-            got_tls, err_tls = run_guest(vm, proof, "tls.sh", "TLS.done", 300)
+            got_tls, err_tls = vt2_run_first_guest(vm, proof, user, pw, "tls.sh", "TLS.done", 300)
             if not got_tls:
                 err_msg = "TLS setup failed: " + err_tls
             else:

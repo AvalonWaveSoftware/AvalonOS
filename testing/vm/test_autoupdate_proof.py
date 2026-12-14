@@ -108,6 +108,48 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
              mock.patch.object(proof, 'screen'):
             self.assertEqual(proof.wait_done(vm, 'disk', 'PREP_A.done', 1800), (False, 'invalid script markers'))
 
+    def test_first_guest_vt_retry_is_bounded_and_requires_absent_markers(self):
+        vm = mock.Mock(tag="example")
+        failure = (False, "guest script never started")
+        with mock.patch.object(proof, "vt2_login") as login, \
+             mock.patch.object(proof, "screen"), \
+             mock.patch.object(proof, "read_proof", return_value=None), \
+             mock.patch.object(proof, "run_guest", side_effect=[failure, failure]) as run, \
+             mock.patch.object(proof, "log") as log:
+            self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
+            self.assertEqual(login.call_count, 2)
+            self.assertEqual(run.call_count, 2)
+            log.assert_called_once_with("vt2 login retry for example")
+        with mock.patch.object(proof, "vt2_login") as login, \
+             mock.patch.object(proof, "screen"), \
+             mock.patch.object(proof, "read_proof", side_effect=[None, None, "STARTED\n", None]), \
+             mock.patch.object(proof, "run_guest", return_value=failure) as run:
+            self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
+            self.assertEqual(login.call_count, 2)
+            self.assertEqual(run.call_count, 1)
+        for markers in (("STARTED\n", None), ("bad", None), (None, "rc=0\n")):
+            with self.subTest(markers=markers), \
+                 mock.patch.object(proof, "vt2_login") as login, \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "read_proof", side_effect=markers), \
+                 mock.patch.object(proof, "run_guest", return_value=failure) as run:
+                self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
+                self.assertEqual(login.call_count, 1)
+                self.assertEqual(run.call_count, 1)
+        for result in ((True, ""), (False, "invalid script markers"), (False, "timed out")):
+            with self.subTest(result=result), \
+                 mock.patch.object(proof, "vt2_login"), mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "read_proof") as read, \
+                 mock.patch.object(proof, "run_guest", return_value=result) as run:
+                self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), result)
+                read.assert_not_called()
+                self.assertEqual(run.call_count, 1)
+        with mock.patch.object(proof, "vt2_login"), mock.patch.object(proof, "screen"), \
+             mock.patch.object(proof, "read_proof", side_effect=proof.ProofImageInconsistent("torn")), \
+             mock.patch.object(proof, "run_guest", return_value=failure) as run:
+            self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
+            self.assertEqual(run.call_count, 1)
+
     def test_sections_and_rc_fail_closed(self):
         self.assertEqual(proof.parse_rc('baseline_rc=0\n', 'baseline_rc'), 0)
         self.assertIsNone(proof.parse_rc('baseline_rc=0x\n', 'baseline_rc'))
@@ -2861,7 +2903,7 @@ class PrepRebaselineAndDiagTests(unittest.TestCase):
             # Case 2: Boot A passes, Boot B guest script never starts -> serial captured, prep_b evidence present stays FAIL.
             ev_a_ok = self._prep_a_evidence(self._valid_rebaseline_body(rc=0))
             created.clear()
-            run_guest_answers = [(True, ""), (False, "guest script never started")]
+            run_guest_answers = [(True, ""), (False, "guest script never started"), (False, "guest script never started")]
 
             def fake_read(_p, name):
                 return ev_a_ok if name == "PREP_A.txt" else None
@@ -3185,9 +3227,16 @@ class V045bExtensionsTests(unittest.TestCase):
 
     def test_journal_matchers_fail_closed(self):
         self.assertTrue(proof.journal_has_autoupdate_ok("Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_OK mode=all"))
-        self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false"))
+        self.assertTrue(proof.journal_has_autoupdate_ok("Dec 14 10:13:07 avalonos avalonos-autoupdate[3106]: AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false"))
+        self.assertTrue(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false"))
+        self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=failed mode=all"))
+        self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=refused mode=all"))
         self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE_FAIL repo=avalonos"))
 
+        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("Dec 14 10:13:31 avalonos avalonos-autoupdate[3619]: AVALONOS_AUTOUPDATE_FAIL step=update reason=metadata-refresh-refused rc=none"))
+        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL step=update reason=avalonos-repository rc=1"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL step=config reason=metadata-refresh-refused rc=none"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL step=update reason=metadata-refresh-refusedX rc=none"))
         self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL mode=all repo=avalonos unreachable"))
         self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL repository='avalonos'"))
         self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL failed refreshing 'avalonos'"))
@@ -3486,10 +3535,10 @@ class V045bExtensionsTests(unittest.TestCase):
             proof.evaluate_avalonos_repo_evidence(ev.replace("installed_after=1:0.4.5-2.fc44", "installed_after=1:0.4.5-1.fc44"), True, True, True)["bumped package upgraded to expected version"]
         )
         self.assertFalse(
-            proof.evaluate_avalonos_repo_evidence(ev.replace("AVALONOS_AUTOUPDATE_OK", "AVALONOS_AUTOUPDATE result=ok"), True, True, True)["journal records AVALONOS_AUTOUPDATE_OK"]
+            proof.evaluate_avalonos_repo_evidence(ev.replace("AVALONOS_AUTOUPDATE_OK", "AVALONOS_AUTOUPDATE result=failed"), True, True, True)["journal records AVALONOS_AUTOUPDATE_OK"]
         )
         self.assertFalse(
-            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "reason=network_error"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos"]
+            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "reason=network_error"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL for avalonos (step=update)"]
         )
         self.assertFalse(
             proof.evaluate_avalonos_repo_evidence(ev.replace("unreach_service_rc=1", "unreach_service_rc=0"), True, True, True)["unreachable run service failed nonzero"]
@@ -3510,7 +3559,7 @@ class V045bExtensionsTests(unittest.TestCase):
             proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=99"), True, True, True)["unreachable avalonos probe failed"]
         )
         self.assertFalse(
-            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "repo=fedora reason=unreachable"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos"]
+            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "repo=fedora reason=unreachable"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL for avalonos (step=update)"]
         )
         self.assertFalse(
             proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=0"), True, True, True)["unreachable avalonos probe failed"]
@@ -4014,7 +4063,7 @@ class HarnessHardeningTests(unittest.TestCase):
         self.assertLess(ok.index("AR_EFFECTIVE.txt"), ok.index("dnf5 clean metadata --repo=avalonos"))
         unreach = proof.build_guest_ar_run_unreach_script()
         self.assertIn("/usr/bin/timeout %d" % proof.AR_PROBE_TIMEOUT, unreach)
-        self.assertIn("skip_if_unavailable=0", unreach)
+        self.assertIn("--setopt=avalonos.skip_if_unavailable=0", unreach)
 
     def test_shred_evidence_mode_and_umask_restored(self):
         password = "ShredToken-Aa1"
@@ -5298,6 +5347,7 @@ class MarkerValidationTests(unittest.TestCase):
         done_helpers = {
             "wait_done": 2,
             "run_guest": 3,
+            "vt2_run_first_guest": 5,
             "run_guest_pkexec": 3,
             "run_guest_sc_ui": 3,
         }
