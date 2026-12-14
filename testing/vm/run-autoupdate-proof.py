@@ -1884,54 +1884,76 @@ def sudo_auth_vt(vm: VM, pw: str) -> None:
     time.sleep(3)
 
 
+# QEMU's P6 screendump is bounded before allocation and parsing.
+VT2_PPM_MAX_BYTES = 32 * 1024 * 1024
+VT2_DARK_CHANNEL_MAX = 40
+VT2_DARK_PERCENT = 90
+VT2_SWITCH_ATTEMPTS = 6
+VT2_RETRY_WAIT = 5
+
+
+def is_text_console_ppm(data: bytes) -> bool:
+    """Classify a bounded, complete 8-bit P6 image by its near-black pixels."""
+    if not isinstance(data, bytes) or len(data) > VT2_PPM_MAX_BYTES:
+        return False
+    # QEMU emits a P6 header; bound the header and dimensions before using them.
+    header = re.match(rb"P6[ \t\r\n]+([0-9]{1,5})[ \t\r\n]+([0-9]{1,5})[ \t\r\n]+255[ \t\r\n]", data[:256])
+    if header is None:
+        return False
+    width, height = int(header.group(1)), int(header.group(2))
+    pixels = width * height
+    if not pixels or pixels > VT2_PPM_MAX_BYTES // 3 or len(data) - header.end() != pixels * 3:
+        return False
+    raster = memoryview(data)[header.end():]
+    dark = sum(1 for i in range(0, len(raster), 3)
+               if raster[i] <= VT2_DARK_CHANNEL_MAX
+               and raster[i + 1] <= VT2_DARK_CHANNEL_MAX
+               and raster[i + 2] <= VT2_DARK_CHANNEL_MAX)
+    return dark * 100 >= pixels * VT2_DARK_PERCENT
+
+
+def vt2_console_visible(vm: VM) -> bool:
+    """Capture before credential entry, and always remove the private temporary file."""
+    # A private directory prevents another user from replacing the path that
+    # QEMU must open, while mkstemp creates the file exclusively (no symlinks).
+    with tempfile.TemporaryDirectory(prefix=".vt2-switch-", dir=vm.out) as temp_dir:
+        fd, path = tempfile.mkstemp(suffix=".ppm", dir=temp_dir)
+        try:
+            original = os.fstat(fd)
+            response = vm.ex("screendump", {"filename": path, "format": "ppm"})
+            if "error" in response:
+                raise RuntimeError("VT2 screendump failed")
+            current = os.lstat(path)
+            if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                raise RuntimeError("VT2 screendump file changed")
+            if current.st_size > VT2_PPM_MAX_BYTES:
+                return False
+            with os.fdopen(os.dup(fd), "rb") as image:
+                return is_text_console_ppm(image.read(VT2_PPM_MAX_BYTES + 1))
+        finally:
+            os.close(fd)
+            os.unlink(path)
+
+
 def vt2_login(vm: VM, user: str, pw: str, *, auth_sudo: bool = True) -> None:
-    """Switch to VT2 and log in as qa (wheel), optionally priming sudo."""
-    vm.combo("ctrl", "alt", "f2")
-    time.sleep(4)
+    """Verify the VT2 switch before entering credentials, then log in once."""
+    for attempt in range(VT2_SWITCH_ATTEMPTS):
+        if attempt:
+            log("vt2 switch retry %d for %s" % (attempt, vm.tag))
+        vm.combo("ctrl", "alt", "f2")
+        time.sleep(4 if attempt == 0 else VT2_RETRY_WAIT)
+        if vt2_console_visible(vm):
+            break
+    else:
+        raise RuntimeError("VT2 console not reached")
     vm.keys(["ret"])
     time.sleep(3)
-    vm.combo("ctrl", "alt", "f2")
-    time.sleep(2)
     vm.line(user)
     time.sleep(3)
     vm.line_secret(pw)
     time.sleep(6)
     if auth_sudo:
         sudo_auth_vt(vm, pw)
-
-
-def vt2_run_first_guest(vm: VM, proof: str, user: str, pw: str, script: str,
-                        marker: str, timeout: int, *, auth_sudo: bool = True) -> tuple[bool, str]:
-    """Log in and run the first script, retrying once only if both markers are absent."""
-    def markers_absent() -> bool:
-        try:
-            started = read_proof(proof, marker[:-5] + ".started")
-            done = read_proof(proof, marker)
-        except ProofImageInconsistent:
-            log("proof image unreadable; refusing vt2 retry for %s" % vm.tag)
-            return False
-        return started is None and done is None
-
-    for attempt in range(2):
-        vt2_login(vm, user, pw, auth_sudo=auth_sudo)
-        if attempt:
-            # If the first login did reach a shell, the re-typed credentials may
-            # have been echoed as a failed command; clear before any screendump.
-            vm.line("clear")
-            time.sleep(1)
-        screen(vm)
-        if not auth_sudo:
-            sudo_auth_vt(vm, pw)
-        if attempt and not markers_absent():
-            return False, "guest script never started"
-        result = run_guest(vm, proof, script, marker, timeout)
-        if attempt or result != (False, "guest script never started"):
-            return result
-        # Unlike polling, an inconsistent image cannot establish marker absence.
-        if not markers_absent():
-            return result
-        log("vt2 login retry for %s" % vm.tag)
-    raise AssertionError("unreachable")
 
 
 # ---------------------------------------------------------------------------
@@ -2702,7 +2724,7 @@ def journal_has_autoupdate_ok(journal: str) -> bool:
     """Accept the structured success record or the legacy success marker."""
     if not isinstance(journal, str) or not journal:
         return False
-    return any(re.search(r"\bAVALONOS_AUTOUPDATE_OK\b|\bAVALONOS_AUTOUPDATE result=ok mode=(?:all|security)\b", ln) is not None for ln in journal.splitlines())
+    return any(re.search(r"(?<![A-Za-z0-9_.-])AVALONOS_AUTOUPDATE_OK(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_.-])AVALONOS_AUTOUPDATE(?![A-Za-z0-9_.-]) result=ok mode=(?:all|security)(?![A-Za-z0-9_.-])", ln) is not None for ln in journal.splitlines())
 
 
 def journal_has_autoupdate_fail_avalonos(journal: str) -> bool:
@@ -2710,14 +2732,14 @@ def journal_has_autoupdate_fail_avalonos(journal: str) -> bool:
     if not isinstance(journal, str) or not journal:
         return False
     for ln in journal.splitlines():
-        m = re.search(r"\bAVALONOS_AUTOUPDATE_FAIL\b(.*)$", ln)
+        m = re.search(r"(?<![A-Za-z0-9_.-])AVALONOS_AUTOUPDATE_FAIL(?![A-Za-z0-9_.-])(.*)$", ln)
         if m is not None and re.search(
             r"^ step=update reason=(?:metadata-refresh-refused|avalonos-repository)(?![A-Za-z0-9_.-])",
             m.group(1),
         ):
             return True
         if m is not None and re.search(
-            r"\brepo(?:sitory)?[= ]+['\"]?avalonos(?![A-Za-z0-9_.-])",
+            r"(?<![A-Za-z0-9_.-])repo(?:sitory)?[= ]+['\"]?avalonos(?![A-Za-z0-9_.-])",
             m.group(1),
             re.IGNORECASE,
         ):
@@ -8332,7 +8354,9 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         if first_boot:
             firstboot_tui(vm, user, pw, tz=True)
             vm.shot(os.path.join(out, "screen-%s-greeter-after-firstboot.png" % tag))
-        got, err_msg = vt2_run_first_guest(vm, proof, user, pw, "collect.sh", "COLLECT.done", 300)
+        vt2_login(vm, user, pw, auth_sudo=True)
+        screen(vm)
+        got, err_msg = run_guest(vm, proof, "collect.sh", "COLLECT.done", 300)
         vm.combo("ctrl", "alt", "f1")
         time.sleep(6)
         shot_ok = vm.shot(os.path.join(out, "greeter-%s.png" % tag))
@@ -8421,7 +8445,10 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
             log("%s: booting throwaway copy (%s); waiting %ds" % (name, tag, boot_wait))
             time.sleep(boot_wait)
 
-            got_tls, err_tls = vt2_run_first_guest(vm, proof, user, pw, "tls.sh", "TLS.done", 300)
+            vt2_login(vm, user, pw, auth_sudo=True)
+            screen(vm)
+
+            got_tls, err_tls = run_guest(vm, proof, "tls.sh", "TLS.done", 300)
             if not got_tls:
                 err_msg = "TLS setup failed: " + err_tls
             else:
@@ -8585,7 +8612,9 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
     log("%s: PREP (%s) boot A; waiting %ds" % (name, label, boot_wait))
     time.sleep(boot_wait)
     try:
-        got_tls, err_a = vt2_run_first_guest(vm_a, proof, user, pw, "tls.sh", "TLS.done", 300)
+        vt2_login(vm_a, user, pw, auth_sudo=True)
+        screen(vm_a)
+        got_tls, err_a = run_guest(vm_a, proof, "tls.sh", "TLS.done", 300)
         got_a = False
         rc_a = None
         if got_tls:
@@ -8641,7 +8670,9 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
     log("%s: PREP (%s) boot B; waiting %ds" % (name, label, boot_wait))
     time.sleep(boot_wait)
     try:
-        got_b, err_b = vt2_run_first_guest(vm_b, proof, user, pw, "prep-b.sh", "PREP_B.done", 900)
+        vt2_login(vm_b, user, pw, auth_sudo=True)
+        screen(vm_b)
+        got_b, err_b = run_guest(vm_b, proof, "prep-b.sh", "PREP_B.done", 900)
         rc_b = None
         if got_b and all(evaluate_prep_b(read_proof(proof, "PREP_B.txt") or "", 0).values()):
             sudo_auth_vt(vm_b, pw)
@@ -8709,9 +8740,10 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
     try:
         # Log in on VT2 without priming sudo yet so the VT2 screen stays clean
         # before the pkexec prompt screenshot.
-        pre_ok, pre_error = vt2_run_first_guest(
-            vm, proof, user, pw, "mode-pre.sh", "MODE_PRE.done", 300, auth_sudo=False,
-        )
+        vt2_login(vm, user, pw, auth_sudo=False)
+        screen(vm)
+        sudo_auth_vt(vm, pw)
+        pre_ok, pre_error = run_guest(vm, proof, "mode-pre.sh", "MODE_PRE.done", 300)
         if not pre_ok:
             raise RuntimeError("pre-call snapshot failed: " + pre_error)
         vm.line("clear")
@@ -8825,7 +8857,9 @@ def step_upgraded_040(
     try:
         firstboot_tui(vm_upg, user, pw, tz=True)
         vm_upg.shot(os.path.join(out, "greeter-upgraded-040-before.png"))
-        got_tls, err_tls = vt2_run_first_guest(vm_upg, proof_040, user, pw, "tls.sh", "TLS.done", 300)
+        vt2_login(vm_upg, user, pw, auth_sudo=True)
+        screen(vm_upg)
+        got_tls, err_tls = run_guest(vm_upg, proof_040, "tls.sh", "TLS.done", 300)
         if not got_tls:
             err_upg = "TLS setup failed: " + err_tls
         else:
@@ -8902,7 +8936,9 @@ def step_upgraded_040(
         log("%s: booting upgraded 0.4.5-b VM for Software Center proof; waiting %ds" % (vm_name, boot_wait))
         time.sleep(boot_wait)
         vm_sc.shot(os.path.join(out, "greeter-upgraded-040-after-upgrade.png"))
-        got_pre, err_pre = vt2_run_first_guest(vm_sc, proof_040, user, pw, "u040-pre.sh", "UPG_PRE.done", 300)
+        vt2_login(vm_sc, user, pw, auth_sudo=True)
+        screen(vm_sc)
+        got_pre, err_pre = run_guest(vm_sc, proof_040, "u040-pre.sh", "UPG_PRE.done", 300)
         if not got_pre:
             err_msg = "upgraded-040 pre-check failed: " + err_pre
         else:
@@ -9004,7 +9040,9 @@ def step_stock_units(
         vm.start()
         log("%s: booting main VM for stock-units check; waiting %ds" % (name, boot_wait))
         time.sleep(boot_wait)
-        got_prep, err_prep = vt2_run_first_guest(vm, proof, user, pw, "su-prep.sh", "SU_PREP.done", 300)
+        vt2_login(vm, user, pw, auth_sudo=True)
+        screen(vm)
+        got_prep, err_prep = run_guest(vm, proof, "su-prep.sh", "SU_PREP.done", 300)
         if not got_prep:
             err_msg = "stock-units prep failed: " + err_prep
         else:
@@ -9200,7 +9238,9 @@ def step_autoupdate_avalonos_repo(
             log("%s: booting throwaway copy (%s); waiting %ds" % (name, tag, boot_wait))
             time.sleep(boot_wait)
 
-            got_tls, err_tls = vt2_run_first_guest(vm, proof, user, pw, "tls.sh", "TLS.done", 300)
+            vt2_login(vm, user, pw, auth_sudo=True)
+            screen(vm)
+            got_tls, err_tls = run_guest(vm, proof, "tls.sh", "TLS.done", 300)
             if not got_tls:
                 err_msg = "TLS setup failed: " + err_tls
             else:

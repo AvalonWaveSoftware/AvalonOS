@@ -108,47 +108,68 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
              mock.patch.object(proof, 'screen'):
             self.assertEqual(proof.wait_done(vm, 'disk', 'PREP_A.done', 1800), (False, 'invalid script markers'))
 
-    def test_first_guest_vt_retry_is_bounded_and_requires_absent_markers(self):
+    def test_console_ppm_classifier(self):
+        image = b"P6\n10 10\n255\n" + b"\0\0\0" * 95 + b"\xff\xff\xff" * 5
+        self.assertTrue(proof.is_text_console_ppm(image))
+        self.assertFalse(proof.is_text_console_ppm(b"P6\n10 10\n255\n" + b"\xff\x50\x90" * 100))
+        for bad in (image[:-1], image + b"x", b"P6\n0 1\n255\n", b"P3\n1 1\n255\nabc",
+                    b"P6\n99999 99999\n255\n", b"x" * (proof.VT2_PPM_MAX_BYTES + 1)):
+            self.assertFalse(proof.is_text_console_ppm(bad))
+        boundary = b"P6\n10 1\n255\n" + b"\x28\x28\x28" * 9 + b"\xff\xff\xff"
+        self.assertTrue(proof.is_text_console_ppm(boundary))
+        self.assertFalse(proof.is_text_console_ppm(boundary[:-6] + b"\x29\x00\x00" + b"\xff\xff\xff"))
+
+    def test_switch_retries_before_credentials_and_fails_closed(self):
         vm = mock.Mock(tag="example")
-        failure = (False, "guest script never started")
-        with mock.patch.object(proof, "vt2_login") as login, \
-             mock.patch.object(proof, "screen"), \
-             mock.patch.object(proof, "read_proof", return_value=None), \
-             mock.patch.object(proof, "run_guest", side_effect=[failure, failure]) as run, \
-             mock.patch.object(proof, "log") as log:
-            self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
-            self.assertEqual(login.call_count, 2)
-            self.assertEqual(run.call_count, 2)
-            log.assert_called_once_with("vt2 login retry for example")
-        with mock.patch.object(proof, "vt2_login") as login, \
-             mock.patch.object(proof, "screen"), \
-             mock.patch.object(proof, "read_proof", side_effect=[None, None, "STARTED\n", None]), \
-             mock.patch.object(proof, "run_guest", return_value=failure) as run:
-            self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
-            self.assertEqual(login.call_count, 2)
-            self.assertEqual(run.call_count, 1)
-        for markers in (("STARTED\n", None), ("bad", None), (None, "rc=0\n")):
-            with self.subTest(markers=markers), \
-                 mock.patch.object(proof, "vt2_login") as login, \
-                 mock.patch.object(proof, "screen"), \
-                 mock.patch.object(proof, "read_proof", side_effect=markers), \
-                 mock.patch.object(proof, "run_guest", return_value=failure) as run:
-                self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
-                self.assertEqual(login.call_count, 1)
-                self.assertEqual(run.call_count, 1)
-        for result in ((True, ""), (False, "invalid script markers"), (False, "timed out")):
-            with self.subTest(result=result), \
-                 mock.patch.object(proof, "vt2_login"), mock.patch.object(proof, "screen"), \
-                 mock.patch.object(proof, "read_proof") as read, \
-                 mock.patch.object(proof, "run_guest", return_value=result) as run:
-                self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), result)
-                read.assert_not_called()
-                self.assertEqual(run.call_count, 1)
-        with mock.patch.object(proof, "vt2_login"), mock.patch.object(proof, "screen"), \
-             mock.patch.object(proof, "read_proof", side_effect=proof.ProofImageInconsistent("torn")), \
-             mock.patch.object(proof, "run_guest", return_value=failure) as run:
-            self.assertEqual(proof.vt2_run_first_guest(vm, "disk", "user", "", "tls.sh", "TLS.done", 300), failure)
-            self.assertEqual(run.call_count, 1)
+        with mock.patch.object(proof, "vt2_console_visible", side_effect=[False, False, True]), \
+             mock.patch.object(proof.time, "sleep"), mock.patch.object(proof, "log") as log:
+            proof.vt2_login(vm, "user", "", auth_sudo=False)
+        self.assertEqual(vm.combo.call_count, 3)
+        self.assertEqual(log.call_args_list, [mock.call("vt2 switch retry 1 for example"),
+                                              mock.call("vt2 switch retry 2 for example")])
+        self.assertEqual(vm.method_calls, [mock.call.combo("ctrl", "alt", "f2")] * 3 +
+                         [mock.call.keys(["ret"]), mock.call.line("user"), mock.call.line_secret("")])
+        vm.reset_mock()
+        with mock.patch.object(proof, "vt2_console_visible", return_value=False), \
+             mock.patch.object(proof.time, "sleep"), mock.patch.object(proof, "log"):
+            with self.assertRaisesRegex(RuntimeError, "VT2 console not reached"):
+                proof.vt2_login(vm, "user", "")
+        self.assertEqual(vm.combo.call_count, proof.VT2_SWITCH_ATTEMPTS)
+        vm.keys.assert_not_called()
+        vm.line.assert_not_called()
+        vm.line_secret.assert_not_called()
+
+    def test_console_screendump_cleanup_and_errors(self):
+        with tempfile.TemporaryDirectory() as out:
+            vm = mock.Mock(out=out)
+            def capture(command, args):
+                self.assertEqual(command, "screendump")
+                self.assertEqual(args["format"], "ppm")
+                Path(args["filename"]).write_bytes(b"P6\n1 1\n255\n\0\0\0")
+                return {"return": {}}
+            vm.ex.side_effect = capture
+            self.assertTrue(proof.vt2_console_visible(vm))
+            self.assertEqual(list(Path(out).iterdir()), [])
+            vm.ex.side_effect = RuntimeError("QMP failure")
+            with self.assertRaisesRegex(RuntimeError, "QMP failure"):
+                proof.vt2_console_visible(vm)
+            self.assertEqual(list(Path(out).iterdir()), [])
+            vm.ex.side_effect = None
+            vm.ex.return_value = {"error": {}}
+            with self.assertRaisesRegex(RuntimeError, "screendump failed"):
+                proof.vt2_console_visible(vm)
+            self.assertEqual(list(Path(out).iterdir()), [])
+
+    def test_downgrade_commands_require_avalonos_repo(self):
+        remediation = proof.build_guest_updateall_remediate_script()
+        self.assertRegex(remediation, r'(?s)--setopt=avalonos\.skip_if_unavailable=0.*?"downgrade", "--", pkg')
+        prep = proof.build_guest_ar_prep_script()
+        commands = [line for line in prep.splitlines() if "'downgrade', '--'," in line]
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertIn("--setopt=avalonos.skip_if_unavailable=0", command)
+        self.assertIn("'--', requested", commands[0])
+        self.assertIn("'--', cand", commands[1])
 
     def test_sections_and_rc_fail_closed(self):
         self.assertEqual(proof.parse_rc('baseline_rc=0\n', 'baseline_rc'), 0)
@@ -3232,6 +3253,16 @@ class V045bExtensionsTests(unittest.TestCase):
         self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=failed mode=all"))
         self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=refused mode=all"))
         self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE_FAIL repo=avalonos"))
+        for bad in ("fake-AVALONOS_AUTOUPDATE_OK", "AVALONOS_AUTOUPDATE_OK.fake",
+                    "fake-AVALONOS_AUTOUPDATE result=ok mode=all",
+                    "AVALONOS_AUTOUPDATE result=ok mode=all-fake",
+                    "AVALONOS_AUTOUPDATE result=ok mode=security.fake"):
+            self.assertFalse(proof.journal_has_autoupdate_ok(bad))
+        for bad in ("fake-AVALONOS_AUTOUPDATE_FAIL step=update reason=avalonos-repository",
+                    "AVALONOS_AUTOUPDATE_FAIL.fake step=update reason=avalonos-repository",
+                    "AVALONOS_AUTOUPDATE_FAIL step=update reason=avalonos-repository.fake",
+                    "AVALONOS_AUTOUPDATE_FAIL fake-repo=avalonos"):
+            self.assertFalse(proof.journal_has_autoupdate_fail_avalonos(bad))
 
         self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("Dec 14 10:13:31 avalonos avalonos-autoupdate[3619]: AVALONOS_AUTOUPDATE_FAIL step=update reason=metadata-refresh-refused rc=none"))
         self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL step=update reason=avalonos-repository rc=1"))
@@ -5347,7 +5378,6 @@ class MarkerValidationTests(unittest.TestCase):
         done_helpers = {
             "wait_done": 2,
             "run_guest": 3,
-            "vt2_run_first_guest": 5,
             "run_guest_pkexec": 3,
             "run_guest_sc_ui": 3,
         }
