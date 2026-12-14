@@ -2162,6 +2162,40 @@ def split_transcript_lines(text: str) -> list[str]:
     return lines
 
 
+def _strip_incomplete_ansi_tail(raw: str) -> str | None:
+    """Return raw without an unfinished trailing CSI/OSC fragment, or None.
+
+    A PTY read can end inside an escape sequence (ESC, ESC [ params, an OSC
+    body without its terminator, or ESC of an ST). Only such a bounded
+    trailing fragment of printable ASCII is removed; anything else returns
+    None so the caller keeps its fail-closed classification.
+    """
+    if not isinstance(raw, str):
+        return None
+    raw = raw.rstrip("\r")
+    esc = raw.rfind("\x1b")
+    if esc == -1 or len(raw) - esc > 256:
+        return None
+    frag = raw[esc:]
+    if frag == "\x1b":
+        # Could also be the ESC of an OSC string terminator.
+        prev = raw.rfind("\x1b", 0, esc)
+        if prev != -1 and raw.startswith("\x1b]", prev) and esc - prev <= 256 \
+                and all(0x20 <= ord(c) <= 0x7e for c in raw[prev + 2:esc]):
+            return raw[:prev]
+        return raw[:esc]
+    body = frag[2:]
+    if not all(0x20 <= ord(c) <= 0x7e for c in body):
+        return None
+    if frag.startswith("\x1b["):
+        if all(0x20 <= ord(c) <= 0x3f for c in body):
+            return raw[:esc]
+        return None
+    if frag.startswith("\x1b]"):
+        return raw[:esc]
+    return None
+
+
 def check_prompt(text: str, expected_action_id: str) -> str:
     """Classify a pre-password PTY transcript. Ready requires one clean action id.
 
@@ -2182,8 +2216,20 @@ def check_prompt(text: str, expected_action_id: str) -> str:
     last_idx = len(lines) - 1
     for idx, raw in enumerate(lines):
         if transcript_line_is_tainted(raw):
-            tainted = True
-            continue
+            if incomplete_tail and idx == last_idx:
+                head = _strip_incomplete_ansi_tail(raw)
+                if head is not None and not transcript_line_is_tainted(head):
+                    # Wrapper still arriving: classify the visible part now
+                    # (a foreign action still fails at once), but never
+                    # report ready until the line completes.
+                    pending_tail = True
+                    raw = head
+                else:
+                    tainted = True
+                    continue
+            else:
+                tainted = True
+                continue
         parsed = polkit_banner_action(raw)
         if parsed is None:
             continue
@@ -3969,6 +4015,7 @@ if __name__ == "__main__":
         polkit_line_is_auth_end,
         polkit_line_is_password_prompt,
         split_transcript_lines,
+        _strip_incomplete_ansi_tail,
         check_prompt,
     )
     helper_src = "\n".join(inspect.getsource(fn).rstrip() for fn in helpers) + "\n"
@@ -5256,6 +5303,7 @@ if __name__ == "__main__":
         polkit_line_is_auth_end,
         polkit_line_is_password_prompt,
         split_transcript_lines,
+        _strip_incomplete_ansi_tail,
         check_prompt,
     )
     helper_src = "\n".join(inspect.getsource(fn).rstrip() for fn in helpers) + "\n"

@@ -1301,10 +1301,32 @@ class UpdateAllEvidenceTests(unittest.TestCase):
         self.assertEqual(proof.check_prompt(wrapped, aid), "ready")
         self.assertEqual(guest_ns["check_prompt"](wrapped, aid), "ready")
         self.assertTrue(proof.validate_prompt_transcript(wrapped, aid))
-        # An incomplete escape is itself a control character in the core.
+        # An escape still arriving at the end of the stream is pending (never
+        # ready); once the line completes, the stray ESC taints it.
         partial = good + "\x1b"
-        self.assertEqual(proof.check_prompt(partial, aid), "wrong_action")
-        self.assertEqual(guest_ns["check_prompt"](partial, aid), "wrong_action")
+        self.assertEqual(proof.check_prompt(partial, aid), "pending")
+        self.assertEqual(guest_ns["check_prompt"](partial, aid), "pending")
+        self.assertEqual(proof.check_prompt(partial + "\n", aid), "wrong_action")
+        self.assertEqual(guest_ns["check_prompt"](partial + "\n", aid), "wrong_action")
+        self.assertEqual(proof.check_prompt(partial + "\nPassword: ", aid), "wrong_action")
+
+    def test_split_ansi_wrapper_is_pending_not_wrong_action(self):
+        aid = "org.avalonos.softwarecenter.update-list"
+        banner = "==== AUTHENTICATING FOR " + aid + " ===="
+        full = "\x1b[1;31m" + banner + "\x1b[0m\n"
+        for cut in range(1, len(full)):
+            got = proof.check_prompt(full[:cut], aid)
+            self.assertEqual(got, "pending", (cut, repr(full[:cut])))
+        osc = "\x1b]0;title\x1b\\" + banner + "\n"
+        for cut in range(1, 12):
+            self.assertEqual(proof.check_prompt(osc[:cut], aid), "pending", cut)
+        # Completed malformed lines and second banners still fail closed.
+        self.assertEqual(proof.check_prompt("\x1b[1;31m" + banner + "\x1b[0m\x07\n", aid), "wrong_action")
+        self.assertEqual(proof.check_prompt(banner + "\n" + banner + "\n", aid), "wrong_action")
+        self.assertEqual(proof.check_prompt(banner + "\n\x1b]0;\x01", aid), "wrong_action")
+        self.assertEqual(proof.check_prompt(banner.replace(aid, "org.evil.action") + "\x1b[0", aid), "wrong_action")
+        self.assertEqual(proof.check_prompt(banner + "\n\x1b[\u00e9", aid), "wrong_action")
+        self.assertEqual(proof.check_prompt(banner + "\nok\x1b[", aid), "pending")
 
     def test_osc_allowlist_taints_controls_and_accepts_colored_password(self):
         # Medium-1 / Low-1 / Low-2: OSC payloads and banner cores are printable
