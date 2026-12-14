@@ -153,6 +153,9 @@ U040_SC_STAGE_PNGS = {
 U040_SC_LOAD_TIMEOUT = 300
 U040_SC_APPLY_TIMEOUT = 1800
 U040_SC_HOST_TIMEOUT = 2400
+DEFAULT_U040_HELD_PKG = "avalonos-docs"
+CORE_AVALONOS_PKGS = ("avalonos", "avalonos-rs", "avalonos-integrity")
+RPM_QUERY_OUTPUT_CAP = 4096
 SU_SET_EXEC_TIMEOUT = 120
 UPDATEALL_CONVERT_TIMEOUT = 900
 UPDATEALL_REMED_OVERALL_TIMEOUT = 420
@@ -188,6 +191,22 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 UNAME_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9._-]+$")
 RPM_NEVRA_RE = re.compile(r"^[A-Za-z0-9._+:-]+$")
 RPM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+RPM_VERSION_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+~^:]{0,63}\Z")
+RPM_RELEASE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+~^]{0,63}\Z")
+RPM_ARCH_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_]{0,31}\Z")
+RPM_QUERY_PREFIX_RE = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
+_RPM_META_INT_RE = re.compile(r"\A-?[0-9]{1,5}\Z")
+_BOUNDED_READER_PY = (
+    'import sys; '
+    'cap = int(sys.argv[1]); '
+    'key = sys.argv[2].encode("ascii"); '
+    'data = sys.stdin.buffer.read(cap + 1); '
+    'out = data[:cap]; '
+    'sys.stdout.buffer.write(out); '
+    '(sys.stdout.buffer.write(b"\\n") if out and not out.endswith(b"\\n") else None); '
+    'sys.stdout.buffer.write(key + (b"=1\\n" if len(data) > cap else b"=0\\n")); '
+    'sys.stdout.buffer.flush()'
+)
 ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 PROOF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 LIST_BOOTS_RE = re.compile(r"^\s*(-?\d+)\s+([0-9a-f]{32})\s+")
@@ -1278,8 +1297,9 @@ class VM:
         self.line(secret_text, secret=True)
 
 
-def make_proof(path: str, out: str) -> None:
+def make_proof(path: str, out: str, *, u040_held_pkg: str | None = None) -> None:
     """Create and populate the unmounted ext4 proof image before QEMU starts."""
+    held_pkg = validate_u040_held_pkg(u040_held_pkg)
     if os.path.lexists(path):
         if os.path.islink(path):
             raise ValueError("refusing to replace a symlinked proof image")
@@ -1316,10 +1336,10 @@ def make_proof(path: str, out: str) -> None:
         "updateall-prep-apply.sh": wrap_guest_script(build_guest_updateall_prepare_apply_script(), "UA_PREP_APPLY"),
         "updateall-apply.sh": wrap_guest_script(build_guest_updateall_apply_script("UA_APPLY"), "UA_APPLY"),
         "updateall-collect.sh": wrap_guest_script(build_guest_updateall_script(), "UPDATE_ALL"),
-        "u040-upgrade.sh": wrap_guest_script(build_guest_u040_upgrade_script(), "UPG_UPGRADE"),
+        "u040-upgrade.sh": wrap_guest_script(build_guest_u040_upgrade_script(held_pkg), "UPG_UPGRADE"),
         "u040-pre.sh": wrap_guest_script(build_guest_u040_pre_script(), "UPG_PRE"),
         "u040-sc.sh": wrap_guest_script(build_guest_u040_sc_script(), "UPG_SC"),
-        "u040-post.sh": wrap_guest_script(build_guest_u040_post_script(), "UPG_POST"),
+        "u040-post.sh": wrap_guest_script(build_guest_u040_post_script(held_pkg), "UPG_POST"),
         "su-prep.sh": wrap_guest_script(build_guest_su_prep_script(), "SU_PREP"),
         "su-set-off.sh": wrap_guest_script(build_guest_autoupdate_set_script("SU_SET_OFF", "off", "set_off_prompt_state"), "SU_SET_OFF"),
         "su-run-off.sh": wrap_guest_script(build_guest_su_run_off_script(), "SU_RUN_OFF"),
@@ -5358,8 +5378,53 @@ if __name__ == "__main__":
     return src.replace(marker, helper_src, 1)
 
 
-def build_guest_u040_upgrade_script() -> str:
-    """Enable the 0.4.5-b test repo (gpgcheck=1, repo_gpgcheck=1) and CLI-upgrade avalonos* packages."""
+def validate_u040_held_pkg(pkg: str | None = None) -> str:
+    """Resolve and validate the package held back during upgraded_040 CLI upgrade (IDS00)."""
+    name = DEFAULT_U040_HELD_PKG if pkg is None else pkg
+    if not isinstance(name, str) or not RPM_NAME_RE.fullmatch(name):
+        raise ValueError("invalid package name for upgraded_040 held-back package")
+    return name
+
+
+def _sh_single_quote(value: str) -> str:
+    """Single-quote a string for POSIX sh / bash (IDS00)."""
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _build_bounded_rpm_query_shell(
+    pkgs: list[str] | tuple[str, ...],
+    prefix: str,
+    *,
+    cap: int = RPM_QUERY_OUTPUT_CAP,
+) -> str:
+    """Build a bash snippet running `rpm -q -- <pkgs>` through a bounded reader with PIPESTATUS and truncation detection."""
+    if not pkgs:
+        raise ValueError("pkgs must not be empty for bounded RPM query")
+    for name in pkgs:
+        if not isinstance(name, str) or not RPM_NAME_RE.fullmatch(name):
+            raise ValueError("invalid package name for bounded RPM query")
+    if not isinstance(prefix, str) or not RPM_QUERY_PREFIX_RE.fullmatch(prefix):
+        raise ValueError("invalid prefix for bounded RPM query")
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        raise ValueError("invalid cap for bounded RPM query")
+    q_pkgs = " ".join(_sh_single_quote(name) for name in pkgs)
+    q_reader = _sh_single_quote(_BOUNDED_READER_PY)
+    q_cap = _sh_single_quote(str(cap))
+    q_trunc_key = _sh_single_quote(prefix + "_truncated")
+    pipe_var = prefix + "_pipe"
+    return (
+        "  rpm -q -- " + q_pkgs + " 2>&1 | /usr/bin/python3 -c " + q_reader + " " + q_cap + " " + q_trunc_key + "\n"
+        "  " + pipe_var + "=(\"" + "${PIPESTATUS[@]}" + "\")\n"
+        "  echo\n"
+        "  echo \"" + prefix + "_rc=${" + pipe_var + "[0]:--1}\"\n"
+        "  echo \"" + prefix + "_reader_rc=${" + pipe_var + "[1]:--1}\"\n"
+    )
+
+
+def build_guest_u040_upgrade_script(held_pkg: str | None = None) -> str:
+    """Enable the 0.4.5-b test repo (gpgcheck=1, repo_gpgcheck=1) and CLI-upgrade avalonos* packages, holding back one leaf package."""
+    pkg = validate_u040_held_pkg(held_pkg)
+    q_exclude = _sh_single_quote("--exclude=" + pkg)
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
@@ -5369,7 +5434,9 @@ def build_guest_u040_upgrade_script() -> str:
         "  if [ -f \"$P/TLS.txt\" ]; then cat \"$P/TLS.txt\"; echo; fi\n"
         "  echo \"=== SECTION: avalonos_before ===\"\n"
         "  rpm -q avalonos avalonos-rs avalonos-integrity 2>&1\n"
-        "  echo \"=== SECTION: avalonos_repo_before ===\"\n"
+        "  echo \"=== SECTION: held_pkg_before ===\"\n"
+        + _build_bounded_rpm_query_shell((pkg,), "held_before")
+        + "  echo \"=== SECTION: avalonos_repo_before ===\"\n"
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: cli_upgrade ===\"\n"
         "  if [ -f \"$P/TLS.txt\" ] && grep -qx \"curl_rc=0\" \"$P/TLS.txt\"; then\n"
@@ -5379,6 +5446,7 @@ def build_guest_u040_upgrade_script() -> str:
         "      --setopt=avalonos.gpgcheck=1 \\\n"
         "      --setopt=avalonos.repo_gpgcheck=1 \\\n"
         "      --setopt=avalonos.sslverify=1 \\\n"
+        "      " + q_exclude + " \\\n"
         "      upgrade 'avalonos*' 2>&1 | /usr/bin/tail -c 262144\n"
         "    upg_pipe=(\"${PIPESTATUS[@]}\")\n"
         "    upgrade_rc=\"${upg_pipe[0]}\"\n"
@@ -5390,7 +5458,9 @@ def build_guest_u040_upgrade_script() -> str:
         "  fi\n"
         "  echo \"=== SECTION: avalonos_after ===\"\n"
         "  rpm -q avalonos avalonos-rs avalonos-integrity 2>&1\n"
-        "  echo \"=== SECTION: avalonos_repo_after ===\"\n"
+        "  echo \"=== SECTION: held_pkg_after ===\"\n"
+        + _build_bounded_rpm_query_shell((pkg,), "held_after")
+        + "  echo \"=== SECTION: avalonos_repo_after ===\"\n"
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: boot_baseline ===\"\n"
         "  /usr/libexec/avalonos/boot-baseline verify 2>&1\n"
@@ -5469,8 +5539,12 @@ def build_guest_u040_sc_script() -> str:
     )
 
 
-def build_guest_u040_post_script() -> str:
+def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
     """Collect post-Software-Center evidence including /usr/lib/sysimage/libdnf5 permissions."""
+    pkg = validate_u040_held_pkg(held_pkg)
+    post_rpms = list(CORE_AVALONOS_PKGS)
+    if pkg not in post_rpms:
+        post_rpms.append(pkg)
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
@@ -5482,8 +5556,8 @@ def build_guest_u040_post_script() -> str:
         "  echo \"=== SECTION: list_boots_before ===\"\n"
         "  if [ -f \"$P/UPG_LIST_BOOTS_BEFORE.txt\" ]; then cat \"$P/UPG_LIST_BOOTS_BEFORE.txt\"; echo; fi\n"
         "  echo \"=== SECTION: avalonos_rpm ===\"\n"
-        "  rpm -q avalonos avalonos-rs avalonos-integrity 2>&1\n"
-        "  echo \"=== SECTION: avalonos_repo ===\"\n"
+        + _build_bounded_rpm_query_shell(post_rpms, "avalonos_rpm")
+        + "  echo \"=== SECTION: avalonos_repo ===\"\n"
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: pre_counts ===\"\n"
         "  if [ -f \"$P/UPG_PRE_COUNTS.txt\" ]; then cat \"$P/UPG_PRE_COUNTS.txt\"; echo; fi\n"
@@ -6570,11 +6644,129 @@ def _has_avalonos_version_set(rpms: list[str], version_prefix: str) -> bool:
     return True
 
 
-def evaluate_upgraded_040_upgrade(ev: str, reboot_exit_rc: int | None) -> dict[str, bool]:
+def _parse_rpm_nevra(line: str) -> tuple[str, str, str, str] | None:
+    """Strictly parse a single `rpm -q` NEVRA/NVRA line into (name, version, release, arch)."""
+    if not isinstance(line, str) or not line or len(line) > 256 or "\x00" in line or "\n" in line or "\r" in line:
+        return None
+    parts = line.rsplit("-", 2)
+    if len(parts) != 3:
+        return None
+    name, ver, rel_arch = parts
+    if not RPM_NAME_RE.fullmatch(name) or not RPM_VERSION_RE.fullmatch(ver):
+        return None
+    rel_parts = rel_arch.rsplit(".", 1)
+    if len(rel_parts) != 2:
+        return None
+    rel, arch = rel_parts
+    if not RPM_RELEASE_RE.fullmatch(rel) or not RPM_ARCH_RE.fullmatch(arch):
+        return None
+    return name, ver, rel, arch
+
+
+def _parse_bounded_rpm_section(
+    section_text: str,
+    prefix: str,
+    allowed_pkgs: tuple[str, ...] | list[str] | set[str] | frozenset[str],
+) -> list[str] | None:
+    """Strictly validate a bounded `rpm -q` section with PIPESTATUS and truncation markers.
+
+    Requires `<prefix>_rc=0`, `<prefix>_reader_rc=0`, and `<prefix>_truncated=0`
+    each present exactly once after all RPM lines, and every non-empty output line
+    to be a valid NEVRA for one of `allowed_pkgs`. Returns None on any ambiguity.
+    """
+    if (
+        not isinstance(section_text, str)
+        or not section_text
+        or "\x00" in section_text
+        or len(section_text.encode("utf-8", errors="replace")) > RPM_QUERY_OUTPUT_CAP + 256
+    ):
+        return None
+    if not isinstance(prefix, str) or not RPM_QUERY_PREFIX_RE.fullmatch(prefix):
+        raise ValueError("invalid bounded RPM query prefix")
+    allowed = frozenset(allowed_pkgs)
+    if not allowed or any(not isinstance(p, str) or not RPM_NAME_RE.fullmatch(p) for p in allowed):
+        raise ValueError("invalid allowed_pkgs for bounded RPM query")
+
+    rc_key = prefix + "_rc"
+    reader_rc_key = prefix + "_reader_rc"
+    trunc_key = prefix + "_truncated"
+    meta_keys = {rc_key, reader_rc_key, trunc_key}
+    meta: dict[str, int] = {}
+    records: list[str] = []
+    seen_meta = False
+
+    for raw_line in section_text.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if not line:
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            if key not in meta_keys or key in meta:
+                return None
+            if key == trunc_key:
+                if val not in ("0", "1"):
+                    return None
+                meta[key] = int(val)
+            else:
+                if not _RPM_META_INT_RE.fullmatch(val):
+                    return None
+                meta[key] = int(val)
+            seen_meta = True
+            continue
+        if seen_meta:
+            return None
+        parsed = _parse_rpm_nevra(line)
+        if parsed is None or parsed[0] not in allowed:
+            return None
+        records.append(line)
+
+    if len(meta) != len(meta_keys):
+        return None
+    if meta[rc_key] != 0 or meta[reader_rc_key] != 0 or meta[trunc_key] != 0:
+        return None
+    return records
+
+
+def _has_rpm_pkg_version(
+    rpms: list[str],
+    pkg: str,
+    version: str,
+    *,
+    exclusive: bool = False,
+    allowed_pkgs: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Verify every entry in rpms is a valid NEVRA (within allowed_pkgs / pkg) and pkg appears exactly once at exact version."""
+    allowed = frozenset(allowed_pkgs) if allowed_pkgs is not None else None
+    matches = 0
+    for item in rpms:
+        parsed = _parse_rpm_nevra(item)
+        if parsed is None:
+            return False
+        name, ver, _rel, _arch = parsed
+        if exclusive and name != pkg:
+            return False
+        if allowed is not None and name not in allowed:
+            return False
+        if name == pkg:
+            if ver != version:
+                return False
+            matches += 1
+    return matches == 1
+
+
+def evaluate_upgraded_040_upgrade(
+    ev: str,
+    reboot_exit_rc: int | None,
+    *,
+    held_pkg: str | None = None,
+) -> dict[str, bool]:
     """Evaluate the CLI upgrade phase of the 0.4.0 -> 0.4.5-b VM proof."""
+    pkg = validate_u040_held_pkg(held_pkg)
     sec = parse_sections(ev)
     rpms_before = parse_rpm_lines(sec.get("avalonos_before", ""))
     rpms_after = parse_rpm_lines(sec.get("avalonos_after", ""))
+    held_before_rpms = _parse_bounded_rpm_section(sec.get("held_pkg_before", ""), "held_before", (pkg,))
+    held_after_rpms = _parse_bounded_rpm_section(sec.get("held_pkg_after", ""), "held_after", (pkg,))
     repo_before = sec.get("avalonos_repo_before", "")
     repo_after = sec.get("avalonos_repo_after", "")
     upgrade_rc = parse_rc(sec.get("cli_upgrade", ""), "upgrade_rc")
@@ -6583,12 +6775,20 @@ def evaluate_upgraded_040_upgrade(ev: str, reboot_exit_rc: int | None) -> dict[s
         "upgrade evidence present": bool(sec),
         "TEST-ONLY VM HTTPS probe rc 0": parse_rc(sec.get("vm_tls", ""), "curl_rc") == 0,
         "started on 0.4.0 avalonos packages": _has_avalonos_version_set(rpms_before, "0.4.0"),
+        "held-back %s installed on 0.4.0" % pkg: (
+            held_before_rpms is not None
+            and _has_rpm_pkg_version(held_before_rpms, pkg, "0.4.0", exclusive=True)
+        ),
         "avalonos repo gpgcheck and repo_gpgcheck 1": (
             evaluate_avalonos_repo_config(repo_before, require_enabled=False, require_test_key=True)
             and evaluate_avalonos_repo_config(repo_after, require_enabled=True, require_test_key=True)
         ),
         "CLI upgrade avalonos* rc 0": upgrade_rc == 0,
         "upgraded to 0.4.5 avalonos packages": _has_avalonos_version_set(rpms_after, "0.4.5"),
+        "held-back %s still 0.4.0" % pkg: (
+            held_after_rpms is not None
+            and _has_rpm_pkg_version(held_after_rpms, pkg, "0.4.0", exclusive=True)
+        ),
         "baseline verify rc 0": baseline_rc == 0,
         "manual reboot clean exit": reboot_exit_rc == 0,
     }
@@ -6600,8 +6800,10 @@ def evaluate_upgraded_040_evidence(
     shots: dict[str, bool],
     *,
     cleanup_ok: bool = True,
+    held_pkg: str | None = None,
 ) -> dict[str, bool]:
     """Evaluate post-upgrade Software Center UI count parity, Update all, history, and libdnf5 perms."""
+    pkg = validate_u040_held_pkg(held_pkg)
     sec = parse_sections(ev)
     pre_counts = sec.get("pre_counts", "")
     root_rc = parse_rc(pre_counts, "root_rc")
@@ -6681,10 +6883,25 @@ def evaluate_upgraded_040_evidence(
         and boots_after[-1][1] == boot_before.replace("-", "")
     )
 
-    rpms_now = parse_rpm_lines(sec.get("avalonos_rpm", ""))
+    post_rpms = list(CORE_AVALONOS_PKGS)
+    if pkg not in post_rpms:
+        post_rpms.append(pkg)
+    rpms_now = _parse_bounded_rpm_section(sec.get("avalonos_rpm", ""), "avalonos_rpm", post_rpms)
+    core_active = (
+        rpms_now is not None
+        and all(
+            _has_rpm_pkg_version(rpms_now, core, "0.4.5", exclusive=False, allowed_pkgs=post_rpms)
+            for core in CORE_AVALONOS_PKGS
+        )
+    )
+    held_upgraded = (
+        rpms_now is not None
+        and _has_rpm_pkg_version(rpms_now, pkg, "0.4.5", exclusive=False, allowed_pkgs=post_rpms)
+    )
     return {
         "guest collected evidence": got,
-        "upgraded avalonos 0.4.5 active": _has_avalonos_version_set(rpms_now, "0.4.5"),
+        "upgraded avalonos 0.4.5 active": core_active,
+        "held-back %s upgraded to 0.4.5" % pkg: held_upgraded,
         "avalonos repo gpgcheck and repo_gpgcheck 1": evaluate_avalonos_repo_config(
             sec.get("avalonos_repo", ""), require_enabled=True, require_test_key=True,
         ),
@@ -8512,8 +8729,10 @@ def step_upgraded_040(
     mem_mb: int,
     boot_wait: int,
     seed_image: str = "",
+    held_pkg: str | None = None,
 ) -> dict:
     """Separate VM proof: install 0.4.0 TEST ISO, CLI upgrade to 0.4.5-b, verify Software Center UI & libdnf5 perms."""
+    held = validate_u040_held_pkg(held_pkg)
     vm_name = "upgraded-040-uefi"
     proof_040 = os.path.join(out, "proof-upgraded-040.img")
     combined_checks: dict[str, bool] = {}
@@ -8534,9 +8753,9 @@ def step_upgraded_040(
         write_step_verdict(out, "upgraded_040", res)
         return res
 
-    # Phase 2: First boot on 0.4.0, enable 0.4.5-b test repo, CLI upgrade avalonos*, reboot.
+    # Phase 2: First boot on 0.4.0, enable 0.4.5-b test repo, CLI upgrade avalonos* (excluding held pkg), reboot.
     tag_upg = "upgraded-040-upgrade"
-    make_proof(proof_040, out)
+    make_proof(proof_040, out, u040_held_pkg=held)
     vm_upg = VM(vm_name, fw_pair, disk, out, tag_upg, ["-no-reboot"], proof_040, kit, mem_mb)
     vm_upg.start()
     log("%s: booting 0.4.0 first boot for CLI upgrade; waiting %ds" % (vm_name, boot_wait))
@@ -8557,7 +8776,7 @@ def step_upgraded_040(
             vm_upg.line("sudo bash /mnt/aosproof/u040-upgrade.sh")
             screen(vm_upg)
             got_upg, err_upg = wait_done(vm_upg, proof_040, "UPG_UPGRADE.done", 1800)
-            if got_upg and all(evaluate_upgraded_040_upgrade(read_proof(proof_040, "UPG_UPGRADE.txt") or "", 0).values()):
+            if got_upg and all(evaluate_upgraded_040_upgrade(read_proof(proof_040, "UPG_UPGRADE.txt") or "", 0, held_pkg=held).values()):
                 sudo_auth_vt(vm_upg, pw)
                 vm_upg.line("sudo systemctl reboot")
                 reboot_rc = vm_upg.wait_exit(300)
@@ -8572,7 +8791,7 @@ def step_upgraded_040(
         vm_upg.stop()
 
     ev_upg, leaked_upg = scrub_guest_text(read_proof_final(proof_040, "UPG_UPGRADE.txt"), pw)
-    upg_checks = evaluate_upgraded_040_upgrade(ev_upg, reboot_rc)
+    upg_checks = evaluate_upgraded_040_upgrade(ev_upg, reboot_rc, held_pkg=held)
     if leaked_upg:
         upg_checks = dict(upg_checks)
         upg_checks["guest text has no password"] = False
@@ -8613,7 +8832,7 @@ def step_upgraded_040(
     proof_ready = False
     vm_sc: VM | None = None
     try:
-        make_proof(proof_040, out)
+        make_proof(proof_040, out, u040_held_pkg=held)
         proof_ready = True
         write_proof_secret_files(proof_040, pw, U040_PW_FILES)
         vm_sc = VM(vm_name, fw_pair, disk, out, tag_sc, ["-no-reboot"], proof_040, kit, mem_mb)
@@ -8674,7 +8893,7 @@ def step_upgraded_040(
             rerr = "failed to read UPG_POST.txt: %s" % type(exc).__name__
             err_msg = (err_msg + "; " + rerr) if err_msg else rerr
 
-    sc_checks = evaluate_upgraded_040_evidence(ev_post, got_post, shots, cleanup_ok=cleanup_ok)
+    sc_checks = evaluate_upgraded_040_evidence(ev_post, got_post, shots, cleanup_ok=cleanup_ok, held_pkg=held)
     write_evidence_file(
         os.path.join(out, "evidence-upgraded-040.txt"),
         ev_post,
@@ -9169,7 +9388,7 @@ def build_arg_parser(default_kit: str) -> argparse.ArgumentParser:
     ap.add_argument(
         "--avalonos-test-pkg",
         default=None,
-        help="Optional package name expected to upgrade from repo avalonos during --autoupdate-avalonos-repo",
+        help="Optional package name for --autoupdate-avalonos-repo and held back during --upgraded-040 CLI upgrade (default: avalonos-docs)",
     )
     return ap
 
@@ -9398,6 +9617,7 @@ def _run_autoupdate_proof(argv: list[str]) -> int:
                 res = step_upgraded_040(
                     fw_pair, kit, out, args.install_timeout, user, pw,
                     mem_mb, boot_wait, seed_image=seed_path,
+                    held_pkg=args.avalonos_test_pkg,
                 )
             except Exception as exc:
                 safe_err = mask_secret("exception: %r" % (exc,), pw)
