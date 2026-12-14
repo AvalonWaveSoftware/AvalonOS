@@ -7,6 +7,7 @@ pub mod sysimage_repair;
 pub mod autorun;
 pub mod repo_keys;
 pub mod rpm_parse;
+pub mod updatelist;
 mod confusables;
 mod readonly;
 

@@ -1,0 +1,1 @@
+curl	x86_64	8.18.0-17.fc44	updates	247605	491603	https://curl.se/	curl	A utility for getting files from remote servers (FTP, HTTP, and others)

@@ -1,0 +1,7 @@
+curl	x86_64	8.18.0-17.fc44	updates	247605	A utility for getting files from remote servers (FTP, HTTP, and others)
+dbus	x86_64	1:1.16.6-1.fc44	updates	7733	D-BUS message bus
+dbus-common	noarch	1:1.16.6-1.fc44	updates	14601	D-BUS message bus configuration
+dbus-daemon	x86_64	1:1.16.6-1.fc44	updates	189140	D-BUS message bus
+libcurl	i686	8.18.0-17.fc44	updates	498052	A library for getting files from web servers
+libcurl	x86_64	8.18.0-17.fc44	updates	468762	A library for getting files from web servers
+libdeflate	x86_64	1.27-1.fc44	updates	78007	Fast implementation of DEFLATE, gzip, and zlib
