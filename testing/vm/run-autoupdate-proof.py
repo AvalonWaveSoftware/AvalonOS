@@ -248,6 +248,7 @@ INSTALL_POST_LOGS = (
 )
 INSTALL_MARKER_PATH = "lib/avalonos/hardening.ok"
 INSTALL_EMPTY_OK_LOGS = frozenset({"root/avalonos-nochroot.log"})
+PROOF_SCRIPT_MODE = 0o644
 _INSTALL_TEMP_RE = re.compile(r"^install-(gpt|lvm|lv-root|lv-var)-[0-9a-f]{16}\.raw$")
 _LVM_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+-")
 _LVM_MDA_MAGIC = b" LVM2 x[5A%r0N*>"
@@ -1341,8 +1342,21 @@ def make_proof(path: str, out: str) -> None:
     with tempfile.TemporaryDirectory(prefix="vmproof-") as tmp:
         for name, body in scripts.items():
             source = os.path.join(tmp, name)
-            with open(source, "w", encoding="ascii") as fh:
-                fh.write(body)
+            # The guest runs some of these as the unprivileged qa user (bash
+            # /mnt/aosproof/<script> under pkexec drivers). main() sets umask
+            # 077, and debugfs "write" copies the host mode, so set 0644
+            # explicitly (run-045c: "Permission denied"). Scripts carry no
+            # secrets; password files are written separately at 0600 qa-owned.
+            fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            try:
+                os.fchmod(fd, PROOF_SCRIPT_MODE)
+                data = body.encode("ascii")
+                view = memoryview(data)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+            finally:
+                os.close(fd)
             # The debugfs command language does not safely quote arbitrary paths.
             if not re.fullmatch(r"[A-Za-z0-9_./-]+", source):
                 raise ValueError("unsafe temporary path for debugfs")

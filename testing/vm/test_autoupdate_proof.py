@@ -4559,6 +4559,33 @@ class InstallDiskProofTests(unittest.TestCase):
                 self.assertTrue(checks[other], label)
 
 
+class ProofScriptModeTests(unittest.TestCase):
+    def test_proof_scripts_are_world_readable_under_umask_077(self):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            if argv and argv[0] == proof.DEBUGFS:
+                req = argv[3]
+                source = req.split(" ")[1]
+                seen[req.split(" ")[2]] = os.stat(source).st_mode & 0o7777
+                return subprocess.CompletedProcess(argv, 0, "Allocated inode: 12\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "tls"))
+            with open(os.path.join(tmp, "tls", "ca.pem"), "w", encoding="ascii") as fh:
+                fh.write("-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n")
+            old = os.umask(0o077)
+            try:
+                with mock.patch.object(proof, "run_cmd", side_effect=fake_run):
+                    proof.make_proof(os.path.join(tmp, "proof.img"), tmp)
+            finally:
+                os.umask(old)
+        self.assertIn("/updateall-plan.sh", seen)
+        self.assertTrue(seen)
+        self.assertEqual(set(seen.values()), {0o644})
+
+
 class InstallDiskBoom(Exception):
     pass
 
