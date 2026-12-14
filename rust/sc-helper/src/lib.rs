@@ -248,6 +248,34 @@ pub const METADATA_REFRESH: &[&str] = &[
     "--assumeno", "--refresh", "--setopt=avalonos.skip_if_unavailable=0",
     "--setopt=sslverify=1", "makecache",
 ];
+/// Copy repository-affecting global options from the actual command, in order.
+/// Stop at the command or `--` so package names cannot become options.
+pub fn repository_arguments(transaction: &[String]) -> Result<Vec<String>, &'static str> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < transaction.len() {
+        let arg = &transaction[i];
+        if !arg.starts_with('-') || arg == "--" { break; }
+        if ["--repo", "--enablerepo", "--disablerepo", "--enable-repo", "--disable-repo", "--setopt"].contains(&arg.as_str()) {
+            let value = transaction.get(i + 1).ok_or("missing repository option value")?;
+            result.push(arg.clone()); result.push(value.clone()); i += 2; continue;
+        }
+        if ["--repo=", "--enablerepo=", "--disablerepo=", "--enable-repo=", "--disable-repo=", "--setopt="].iter().any(|prefix| arg.starts_with(prefix)) {
+            if !arg.starts_with("--setopt=cacheonly=") && !arg.starts_with("--setopt=metadata_expire=") { result.push(arg.clone()); }
+        } else if arg != "-y" && arg != "--assumeno" {
+            return Err("unsupported transaction option");
+        }
+        i += 1;
+    }
+    Ok(result)
+}
+
+pub fn metadata_refresh_args(repo_args: &[String]) -> Vec<String> {
+    let mut args = vec!["--assumeno".into(), "--refresh".into()];
+    args.extend_from_slice(repo_args);
+    args.push("makecache".into());
+    args
+}
 pub fn metadata_refresh_ok(out: &std::process::Output) -> bool {
     if !out.status.success() { return false; }
     [&out.stdout, &out.stderr].iter().all(|stream| {
@@ -273,6 +301,14 @@ mod metadata_refresh_tests {
     use std::os::unix::process::ExitStatusExt;
     fn output(status: i32, stderr: &[u8]) -> std::process::Output {
         std::process::Output { status: std::process::ExitStatus::from_raw(status << 8), stdout: vec![], stderr: stderr.to_vec() }
+    }
+    #[test]
+    fn selection_copies_repo_options_in_order_without_package_arguments() {
+        let transaction: Vec<String> = ["--setopt=sslverify=1", "--disablerepo", "*", "--enablerepo=extra", "--repo=origin", "--setopt=origin.priority=10", "--setopt=cacheonly=metadata", "-y", "install", "--", "--repo=hostile"].iter().map(|s| (*s).to_owned()).collect();
+        let selection = repository_arguments(&transaction).unwrap();
+        assert_eq!(selection, vec!["--setopt=sslverify=1", "--disablerepo", "*", "--enablerepo=extra", "--repo=origin", "--setopt=origin.priority=10"]);
+        assert_eq!(metadata_refresh_args(&selection), vec!["--assumeno", "--refresh", "--setopt=sslverify=1", "--disablerepo", "*", "--enablerepo=extra", "--repo=origin", "--setopt=origin.priority=10", "makecache"]);
+        assert!(repository_arguments(&["--repo".into()]).is_err());
     }
     #[test]
     fn refresh_refuses_failures_and_key_prompts_even_on_success() {

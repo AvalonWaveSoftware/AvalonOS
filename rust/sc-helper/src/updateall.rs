@@ -150,13 +150,13 @@ struct Counts { updated: usize, failed: usize }
 struct Outcome { rpm: Counts, flatpak: Counts, scan: core::ScanVerdict }
 #[derive(Debug, PartialEq, Eq)]
 struct ApplyReport { outcome: Outcome, verified: bool }
-fn require_trusted(runner: &dyn Runner) -> Result<(), CoreError> {
-    sc_helper::repo_keys::ensure_trusted(|prog, args| {
+fn require_trusted(runner: &dyn Runner, selection: &[String]) -> Result<(), CoreError> {
+    sc_helper::repo_keys::ensure_trusted_for(|prog, args| {
         let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
         let out = runner.run(prog, &owned, None, TIMEOUT).map_err(|_| ())?;
         if !out.status.success() { return Err(()); }
         Ok(out.stdout)
-    }).map_err(|error| CoreError::Untrusted(error.message))
+    }, selection).map_err(|error| CoreError::Untrusted(error.message))
 }
 fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> Result<Option<ApplyReport>, CoreError> {
     let scan = core::scan_gate(runner)?;
@@ -166,12 +166,13 @@ fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> R
     if !fresh.rpm.is_empty() {
         // Removal and replacement transactions cannot be expressed safely as pinned upgrades.
         if fresh.rpm.iter().any(|p| p.action != "upgrade" && p.action != "install") { return Err(CoreError::Invalid("unsupported transaction action")); }
-        require_trusted(runner)?;
-        let refresh = args(sc_helper::METADATA_REFRESH);
-        let out = runner.run(core::DNF5, &refresh, None, TIMEOUT)?;
-        if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
         let mut argv = dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"]);
         argv.extend(fresh.rpm.iter().map(|p| p.nevra.clone()));
+        let selection = sc_helper::repository_arguments(&argv).map_err(CoreError::Invalid)?;
+        require_trusted(runner, &selection)?;
+        let refresh = sc_helper::metadata_refresh_args(&selection);
+        let out = runner.run(core::DNF5, &refresh, None, TIMEOUT)?;
+        if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
         match runner.run(core::DNF5, &argv, None, TIMEOUT) {
             Ok(out) if out.status.success() && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) => {
                 result.rpm.failed = fresh.rpm.len();

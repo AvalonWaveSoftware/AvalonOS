@@ -969,15 +969,15 @@ fn log_fail_line(step: &'static str, reason: &str, rc: &str, stdout: &mut dyn Wr
     log_fail_line_with_flags(step, reason, rc, false, stdout, stderr);
 }
 
-fn repository_keys_trusted(runner: &dyn Runner) -> Result<(), String> {
-    crate::repo_keys::ensure_trusted(|prog, args| {
+fn repository_keys_trusted(runner: &dyn Runner, selection: &[String]) -> Result<(), String> {
+    crate::repo_keys::ensure_trusted_for(|prog, args| {
         let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
         let out = runner.run(prog, &owned, None, SHORT).map_err(|_| ())?;
         if !out.status.success() {
             return Err(());
         }
         Ok(out.stdout)
-    })
+    }, selection)
     .map_err(|error| error.message)
 }
 
@@ -1156,7 +1156,9 @@ fn run_with_logs(
                 Ok(_) => {
                     result = "failed";
                     let mut update_quiesced = true;
-                    let update_ok = match repository_keys_trusted(runner) {
+                    let automatic: Vec<String> = ["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1", "--setopt=metadata_expire=never", "--setopt=cacheonly=metadata", "automatic", "--downloadupdates", "--installupdates"].iter().map(|s| (*s).to_owned()).collect();
+                    let selection = crate::repository_arguments(&automatic);
+                    let update_ok = match selection.map_err(|_| "repository selection failed".to_owned()).and_then(|args| repository_keys_trusted(runner, &args).map(|()| args)) {
                         Err(message) => {
                             failed_step = Some("update");
                             let reason = if message.starts_with("repository key not yet trusted:") { "untrusted_key" } else { "key-check-failed" };
@@ -1164,8 +1166,8 @@ fn run_with_logs(
                             log_both(&message, stdout, stderr);
                             false
                         }
-                        Ok(()) => {
-                        let refresh: Vec<String> = crate::METADATA_REFRESH.iter().map(|s| (*s).to_owned()).collect();
+                        Ok(selection) => {
+                        let refresh = crate::metadata_refresh_args(&selection);
                         let ready = runner.run(core::DNF5, &refresh, None, LONG);
                         if !matches!(&ready, Ok(out) if crate::metadata_refresh_ok(out)) {
                             failed_step = Some("update");
@@ -1174,7 +1176,7 @@ fn run_with_logs(
                             false
                         } else { match runner.run(
                         core::DNF5,
-                        &["--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into(), "--setopt=metadata_expire=never".into(), "automatic".into(), "--downloadupdates".into(), "--installupdates".into()],
+                        &automatic,
                         None,
                         LONG,
                     ) {
@@ -2061,9 +2063,9 @@ mod tests {
             calls,
             vec![
                 format!("{}:", core::SCAN),
-                format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
+                format!("{}:--assumeno --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --dump-repo-config=*", core::DNF5),
                 format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never --setopt=cacheonly=metadata automatic --downloadupdates --installupdates", core::DNF5),
                 format!("{}:verify", core::BOOT_BASELINE),
             ]
         );
@@ -2106,9 +2108,9 @@ mod tests {
                 *r2.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
+                    format!("{}:--assumeno --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --dump-repo-config=*", core::DNF5),
                     format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never --setopt=cacheonly=metadata automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2152,9 +2154,9 @@ mod tests {
                 *r4.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
+                    format!("{}:--assumeno --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --dump-repo-config=*", core::DNF5),
                     format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never --setopt=cacheonly=metadata automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2337,9 +2339,9 @@ mod tests {
             *r.calls.borrow(),
             vec![
                 format!("{}:", core::SCAN),
-                format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
+                format!("{}:--assumeno --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --dump-repo-config=*", core::DNF5),
                 format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never --setopt=cacheonly=metadata automatic --downloadupdates --installupdates", core::DNF5),
             ]
         );
         assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=quiescence-failed rc=quiescence\n"));
@@ -2475,9 +2477,9 @@ kill -9 "$$"
                 *runner.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
+                    format!("{}:--assumeno --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --dump-repo-config=*", core::DNF5),
                     format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never --setopt=cacheonly=metadata automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2593,9 +2595,9 @@ kill -9 "$$"
                 *runner.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
-                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
+                    format!("{}:--assumeno --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --dump-repo-config=*", core::DNF5),
                     format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never --setopt=cacheonly=metadata automatic --downloadupdates --installupdates", core::DNF5),
                 ],
                 "boot-baseline verify must not run after detached descendant detection"
             );

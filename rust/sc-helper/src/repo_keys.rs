@@ -44,6 +44,20 @@ pub fn ensure_trusted(run: impl FnMut(&'static str, &[&str]) -> Result<Vec<u8>, 
     ensure_trusted_resolved(run, canonicalize_key)
 }
 
+/// Apply the transaction's repository options to the configuration dump too.
+pub fn ensure_trusted_for(
+    mut run: impl FnMut(&'static str, &[&str]) -> Result<Vec<u8>, ()>,
+    repo_args: &[String],
+) -> Result<(), TrustError> {
+    ensure_trusted(|program, args| {
+        if program != DNF5 { return run(program, args); }
+        let mut selected: Vec<&str> = vec!["--assumeno"];
+        selected.extend(repo_args.iter().map(String::as_str));
+        selected.push(DUMP_ARG);
+        run(program, &selected)
+    })
+}
+
 /// Same check with an injected path resolver. Tests pass an identity resolver
 /// so fixtures do not touch the host key directory.
 pub fn ensure_trusted_resolved(
@@ -497,6 +511,21 @@ mod tests {
             assert_eq!(err.message, untrusted_message("fedora", UNSUPPORTED_LOCATION), "{url}");
             assert_eq!(programs(&script), vec![DNF5.to_owned()], "{url}");
         }
+    }
+
+    #[test]
+    fn transaction_enabled_repo_is_checked() {
+        let selection = vec!["--repo=origin".to_owned()];
+        let mut calls = Vec::new();
+        let result = ensure_trusted_for(|program, args| {
+            calls.push((program, args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()));
+            if program != DNF5 { return Err(()); }
+            let enabled = if args.contains(&"--repo=origin") { "1" } else { "0" };
+            Ok(dump_repo("origin", enabled, "https://example.invalid/key").into_bytes())
+        }, &selection);
+        assert_eq!(result.unwrap_err().message, untrusted_message("origin", UNSUPPORTED_LOCATION));
+        assert_eq!(calls[0].1, vec!["--assumeno", "--repo=origin", DUMP_ARG]);
+        assert_eq!(calls.len(), 1);
     }
 
     #[test]

@@ -27,22 +27,25 @@ fn err(code: &'static str, detail: &str) -> Error { Error { code, detail: detail
 fn call(r: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<std::process::Output, Error> {
     r.run(program, &args, None, Duration::from_secs(1800)).map_err(|_| err("command-failed", "Unable to run package manager"))
 }
-fn require_trusted(r: &dyn Runner) -> Result<(), Error> {
-    sc_helper::repo_keys::ensure_trusted(|prog, args| {
+fn require_trusted(r: &dyn Runner, selection: &[String]) -> Result<(), Error> {
+    sc_helper::repo_keys::ensure_trusted_for(|prog, args| {
         let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
         let out = r.run(prog, &owned, None, Duration::from_secs(120)).map_err(|_| ())?;
         if !out.status.success() { return Err(()); }
         Ok(out.stdout)
-    }).map_err(|error| err(if error.message.starts_with("repository key not yet trusted:") { "untrusted-key" } else { "command-failed" }, &error.message))
+    }, selection).map_err(|error| err(if error.message.starts_with("repository key not yet trusted:") { "untrusted-key" } else { "command-failed" }, &error.message))
 }
 fn dnf(r: &dyn Runner, tail: &[String]) -> Result<std::process::Output, Error> {
     let mode = if tail.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if tail.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
     let mut args: Vec<String> = ["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
     if mode == Some("-y") {
-        let refresh: Vec<String> = sc_helper::METADATA_REFRESH.iter().map(|s| (*s).to_owned()).collect();
+        let mut selection = args.clone();
+        selection.extend(sc_helper::repository_arguments(tail).map_err(|_| err("command-failed", "Invalid repository options"))?);
+        let refresh = sc_helper::metadata_refresh_args(&selection);
         let out = call(r, core::DNF5, refresh)?;
         if !sc_helper::metadata_refresh_ok(&out) { return Err(err("command-failed", "Repository metadata refresh refused")); }
         args.push("--setopt=metadata_expire=never".into());
+        args.push("--setopt=cacheonly=metadata".into());
     }
     if let Some(mode) = mode { args.push(mode.into()); }
     args.extend_from_slice(tail);
@@ -171,10 +174,12 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u
     }
     let before = if kind == "rpm" && (action == "remove" || action == "update") { installed(r, &names)? } else { Vec::new() };
     let out = if kind == "rpm" {
-        require_trusted(r)?;
         let mut a = Vec::new(); if action == "install" { a.push(if request.with_docs.unwrap_or(false) { "--setopt=tsflags=" } else { "--setopt=tsflags=nodocs" }.into()); }
         a.push(if action == "update" { "upgrade".into() } else { action.clone() }); a.push("--".into());
-        a.extend_from_slice(if action == "downgrade" { &old_before } else { &names }); dnf(r, &a)
+        a.extend_from_slice(if action == "downgrade" { &old_before } else { &names });
+        let mut selected = strings(&["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"]);
+        selected.extend(sc_helper::repository_arguments(&a).map_err(|_| err("command-failed", "Invalid repository options"))?);
+        require_trusted(r, &selected)?; dnf(r, &a)
     } else {
         let mut a = strings(&[if action == "remove" { "uninstall" } else { &action }, "--system", "--noninteractive", "--"]); a.extend_from_slice(&names); call(r, core::FLATPAK, a)
     };

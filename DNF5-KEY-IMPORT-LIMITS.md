@@ -1,6 +1,8 @@
 # DNF5 key import limits
 
-Before each authorized CLI package transaction, the helpers check configured package keys against the RPM database, then run `/usr/bin/dnf5 --assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache`. A failed refresh, key prompt or refusal, or metadata-download failure is reported as a refusal. The subsequent affirmative transaction uses `--setopt=metadata_expire=never`; update-all also uses its existing metadata cache-only option. Automatic updates use the same refresh and expiry setting. Documentation reinstalls refresh before each transaction. Read-only queries and previews use `--assumeno`.
+Before each authorized CLI package transaction, the helpers inspect keys and refresh metadata with `--assumeno --refresh`, using the transaction's repository-selection and setopt arguments. Each documentation reinstall uses its recorded origin. A failed refresh or recognized failure diagnostic refuses the transaction. Transactions use `--setopt=cacheonly=metadata` and `--setopt=metadata_expire=never`; cached metadata is required while package downloads remain available. Automatic updates use the same approach. Read-only queries and previews use `--assumeno`.
+
+The package-key preflight checks primary fingerprints, which does not establish the signing-subkey short-ID predicate DNF uses before importing a package key. A `-y` package transaction may therefore still accept such an import. See `notes/HARNESS-h1m-fix.md` for the precise gap.
 
 The Software Center D-Bus transaction uses dnf5daemon rather than the CLI. It answers every key request with `confirm_key(false)` and reports the refusal. The package-key preflight remains in place.
 

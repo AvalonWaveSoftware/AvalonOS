@@ -31,28 +31,37 @@ impl Runner for RunnerRef<'_> {
 fn run(runner: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<Output, CoreError> {
     runner.run(program, &args, None, TIMEOUT)
 }
-fn require_trusted(runner: &dyn Runner) -> Result<(), CoreError> {
-    sc_helper::repo_keys::ensure_trusted(|prog, args| {
+fn require_trusted(runner: &dyn Runner, selection: &[String]) -> Result<(), CoreError> {
+    sc_helper::repo_keys::ensure_trusted_for(|prog, args| {
         let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
         let out = runner.run(prog, &owned, None, Duration::from_secs(120)).map_err(|_| ())?;
         if !out.status.success() { return Err(()); }
         Ok(out.stdout)
-    }).map_err(|error| CoreError::Untrusted(error.message))
+    }, selection).map_err(|error| CoreError::Untrusted(error.message))
 }
 fn dnf(runner: &dyn Runner, extra: &[String]) -> Result<Output, CoreError> {
     let mode = if extra.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if extra.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
     let mut args = vec!["--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
     if mode == Some("-y") {
-        let refresh: Vec<String> = sc_helper::METADATA_REFRESH.iter().map(|s| (*s).to_owned()).collect();
+        let mut selection = args.clone();
+        selection.extend(sc_helper::repository_arguments(extra).map_err(CoreError::Invalid)?);
+        let refresh = sc_helper::metadata_refresh_args(&selection);
         let out = run(runner, core::DNF5, refresh)?;
         if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
         args.push("--setopt=metadata_expire=never".into());
+        args.push("--setopt=cacheonly=metadata".into());
     }
     if let Some(mode) = mode { args.push(mode.into()); }
     args.extend_from_slice(extra);
     let output = run(runner, core::DNF5, args)?;
     if sc_helper::avalonos_repo_failed(&output.stdout, &output.stderr) { return Err(CoreError::Invalid("avalonos repository failed")); }
     Ok(output)
+}
+fn dnf_trusted(runner: &dyn Runner, extra: &[String]) -> Result<Output, CoreError> {
+    let mut selection = vec!["--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
+    selection.extend(sc_helper::repository_arguments(extra).map_err(CoreError::Invalid)?);
+    require_trusted(runner, &selection)?;
+    dnf(runner, extra)
 }
 fn success(output: Output) -> Result<Output, CoreError> {
     if output.status.success() { Ok(output) } else { Err(CoreError::Invalid("command failed")) }
@@ -140,7 +149,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
     match verb {
         "docs-state" => { let _: Empty = serde_json::from_value(request)?; return match config_read(root)? { None => Ok(serde_json::json!({"enabled":false})), Some((data, _)) if data == TEMPLATE => Ok(serde_json::json!({"enabled":true})), _ => Err(CoreError::Invalid("unrecognized docs configuration")) }; }
         "docs-default" => { let req: DefaultRequest = serde_json::from_value(request)?; set_default(root, runner, req.always)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"always":req.always,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({"always":req.always})); }
-        "repair-dnf-config" => { let _: Empty = serde_json::from_value(request)?; require_trusted(runner)?; success(dnf(runner, &["reinstall".into(), "--".into(), "avalonos-dnf-config".into()])?)?; success(run(runner, core::SCAN, vec![])?)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({})); }
+        "repair-dnf-config" => { let _: Empty = serde_json::from_value(request)?; success(dnf_trusted(runner, &["reinstall".into(), "--".into(), "avalonos-dnf-config".into()])?)?; success(run(runner, core::SCAN, vec![])?)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({})); }
         _ => ()
     }
     let (names, recorded) = if verb == "docs-restore" {
@@ -159,14 +168,13 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
         replace_check(runner, &name, &repo)?;
         packages.push(Package { nevra: nevra.clone(), repo });
     }
-    require_trusted(runner)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| CoreError::Invalid("clock error"))?;
     let id = format!("{}-{}-{}", now.as_secs(), now.subsec_nanos(), std::process::id());
     let mut completed = Vec::new();
     for package in &packages {
         core::progress("Reinstalling package documentation");
         let flag = if verb == "docs-restore" { "--setopt=tsflags=" } else { "--setopt=tsflags=nodocs" };
-        let result = dnf(runner, &[flag.into(), format!("--repo={}", package.repo), "reinstall".into(), "--".into(), package.nevra.clone()]).and_then(success)
+        let result = dnf_trusted(runner, &[flag.into(), format!("--repo={}", package.repo), "reinstall".into(), "--".into(), package.nevra.clone()]).and_then(success)
             .and_then(|_| inspect(runner, &package.nevra)).and_then(|(_, repo)| if repo == package.repo { Ok(()) } else { Err(CoreError::Invalid("origin changed")) });
         if result.is_ok() { completed.push(package.clone()); }
         let entry = serde_json::json!({"id":id,"verb":verb,"uid":uid,"packages":completed,"result":if result.is_ok() {"ok"} else {"failed"}});
@@ -273,6 +281,17 @@ mod tests {
         for (_, args) in &reinstalls { assert!(args.contains(&"--repo=updates".to_owned())); assert!(args.contains(&"--".to_owned())); assert!(args.contains(&"--setopt=sslverify=1".to_owned())); }
         assert!(reinstalls[0].1.contains(&"--setopt=tsflags=".to_owned()));
         assert!(reinstalls[1].1.contains(&"--setopt=tsflags=nodocs".to_owned()));
+        for (_, transaction) in reinstalls {
+            let selection = sc_helper::repository_arguments(transaction).unwrap();
+            assert!(selection.contains(&"--repo=updates".to_owned()));
+            let refresh = sc_helper::metadata_refresh_args(&selection);
+            assert!(calls.iter().any(|(_, args)| args == &refresh));
+            let mut dump = vec!["--assumeno".to_owned()];
+            dump.extend(selection);
+            dump.push(sc_helper::repo_keys::DUMP_ARG.to_owned());
+            assert!(calls.iter().any(|(_, args)| args == &dump));
+            assert!(transaction.contains(&"--setopt=cacheonly=metadata".to_owned()));
+        }
     }
     #[test] fn rejects_inexact_and_changed_origin() {
         let root = root(); let fake = Fake::new();
