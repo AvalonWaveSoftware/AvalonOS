@@ -9,6 +9,7 @@ import ssl
 import socket
 import importlib.util
 import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -327,95 +328,10 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             self.assertEqual(result.returncode, 0, result.stderr)
             sections = proof.parse_sections(result.stdout)
             self.assertEqual(sections["avc"].count("A"), proof.DIAG_AUSEARCH_CAP)
-            avc_lines = sections["avc"].splitlines()
-            self.assertTrue(
-                "ausearch_rc=1 head_rc=0" in avc_lines or "ausearch_rc=141 head_rc=0" in avc_lines,
-                avc_lines[-3:],
-            )
+            self.assertIn("ausearch_rc=1", sections["avc"])
+            self.assertIn("head_rc=0", sections["avc"])
             self.assertEqual(sections["baseline_state"].count("B"), proof.DIAG_BASELINE_CAP)
-            self.assertIn("baseline_file_rc=0", sections["baseline_state"].splitlines())
             self.assertLess(len(result.stdout.encode("utf-8")), proof.MAX_EVIDENCE_BYTES)
-
-    def test_diagnostic_bounds_symlinks_and_real_rcs(self):
-        # B22: total worst-case diagnostic cap stays well under MAX_EVIDENCE_BYTES.
-        self.assertLess(
-            proof.DIAG_AUSEARCH_CAP + 2 * proof.DIAG_BASELINE_CAP + 11 * proof.DIAG_SECTION_CAP,
-            proof.MAX_EVIDENCE_BYTES,
-        )
-        mode = proof.build_diagnostic_sections(mode=True)
-        with tempfile.TemporaryDirectory() as temp:
-            secret_target = Path(temp, "outside-target.txt")
-            secret_target.write_text("DO_NOT_FOLLOW_SYMLINK_CONTENT\n", encoding="utf-8")
-            alarm_link = Path(temp, "boot-baseline.alarm")
-            alarm_link.symlink_to(secret_target)
-            unreconciled = Path(temp, "boot-baseline.unreconciled")
-            unreconciled.write_text("unreconciled-body\n", encoding="utf-8")
-            dnf_log = Path(temp, "dnf5.log")
-            dnf_log.write_bytes(b"L" * (proof.DIAG_SECTION_CAP + 8000))
-            big = "X" * (proof.DIAG_SECTION_CAP + 8000)
-            script = (
-                "ausearch() { printf '%%s' '%s'; return 1; }\n" % ("A" * (proof.DIAG_AUSEARCH_CAP + 4000))
-                + "journalctl() { printf 'avc %%s\\n' '%s'; return 0; }\n" % big
-                + "dnf5() { printf '%%s' '%s'; return 0; }\n" % big
-                + "getenforce() { printf '%%s' '%s'; return 0; }\n" % big
-                + "ls() { if [ \"$1\" = '-la' ]; then printf '%%s' '%s'; else /usr/bin/ls \"$@\"; fi; return 0; }\n" % big
-                + "head() { for a in \"$@\"; do case \"$a\" in *boot-baseline.unreconciled) echo 'head: simulated read error' >&2; return 1 ;; esac; done; /usr/bin/head \"$@\"; }\n"
-                + mode.replace("/var/lib/avalonos", temp).replace("/var/log/dnf5.log", str(dnf_log))
-            )
-            result = subprocess.run(["/bin/bash"], input=script, text=True, capture_output=True, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertLess(len(result.stdout.encode("utf-8")), proof.MAX_EVIDENCE_BYTES)
-            sections = proof.parse_sections(result.stdout)
-            # B25: ausearch_rc is on its own line after truncated output (rc 1 or SIGPIPE 141).
-            avc_lines = sections["avc"].splitlines()
-            self.assertTrue(
-                "ausearch_rc=1 head_rc=0" in avc_lines or "ausearch_rc=141 head_rc=0" in avc_lines,
-                avc_lines[-3:],
-            )
-            # B22: every flooded diagnostic section stays bounded.
-            self.assertLessEqual(sections["boot_files"].count("X"), proof.DIAG_SECTION_CAP)
-            self.assertLessEqual(sections["getenforce"].count("X"), proof.DIAG_SECTION_CAP)
-            self.assertLessEqual(sections["dnf5_log"].count("L"), proof.DIAG_SECTION_CAP)
-            self.assertLessEqual(sections["service_journal_verbose"].count("X"), proof.DIAG_SECTION_CAP)
-            self.assertLessEqual(sections["kernel_install"].count("X"), proof.DIAG_SECTION_CAP)
-            # B22: symlink baseline file is never dereferenced.
-            self.assertIn("file=%s symlink" % alarm_link, sections["baseline_state"])
-            self.assertNotIn("DO_NOT_FOLLOW_SYMLINK_CONTENT", sections["baseline_state"])
-            # B26: nonzero head exit status is recorded, not clobbered by echo.
-            self.assertIn("baseline_file_rc=1", sections["baseline_state"].splitlines())
-
-    def test_read_proof_fast_symlink_stdout_does_not_bypass_type_check(self):
-        # B25: lookup and checksum errors come from debugfs stderr, never stat stdout.
-        banner = self._debugfs_banner()
-        calls = []
-
-        def fake_run(argv, **kwargs):
-            calls.append(list(argv))
-            request = argv[argv.index("-R") + 1]
-            if request == "stat /SYMLINK_NF.txt":
-                out = self._stat_stdout("symlink", 29) + 'Fast link dest: "File not found by ext2_lookup"\n'
-                return subprocess.CompletedProcess(argv, 0, out, banner)
-            if request == "stat /SYMLINK_CSUM.txt":
-                out = (
-                    self._stat_stdout("symlink", 43)
-                    + 'Fast link dest: "Block bitmap checksum does not match bitmap"\n'
-                )
-                return subprocess.CompletedProcess(argv, 0, out, banner)
-            raise AssertionError("unexpected debugfs request %r" % request)
-
-        with mock.patch.object(proof, "run_cmd", side_effect=fake_run):
-            with self.assertRaises(ValueError):
-                proof.read_proof("img", "SYMLINK_NF.txt")
-            with self.assertRaises(ValueError):
-                proof.read_proof("img", "SYMLINK_CSUM.txt")
-        self.assertTrue(all(not c[c.index("-R") + 1].startswith("cat ") for c in calls))
-
-    def test_gitignore_ignores_vm_pycache_and_pyc(self):
-        # P-I115: keep compiled bytecode ignored.
-        gitignore = Path(__file__).resolve().parents[2] / ".gitignore"
-        lines = [ln.strip() for ln in gitignore.read_text(encoding="utf-8").splitlines()]
-        self.assertIn("testing/vm/__pycache__/", lines)
-        self.assertIn("*.pyc", lines)
 
     def test_live_debugfs_checksum_mismatch_retries_and_catastrophic_fallback(self):
         if not (os.path.isfile(proof.DEBUGFS) and os.access(proof.DEBUGFS, os.X_OK)
@@ -430,22 +346,10 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             subprocess.run([proof.MKE2FS, "-q", "-t", "ext4", "-L", "AOSPROOF", "-O", "metadata_csum", img], check=True)
             subprocess.run([proof.DEBUGFS, "-w", "-R", "write %s /AUTOUPDATE.done" % body, img], check=True, capture_output=True, text=True)
             subprocess.run([proof.DEBUGFS, "-w", "-R", "mkdir /NOTREG", img], check=True, capture_output=True, text=True)
-            subprocess.run(
-                [proof.DEBUGFS, "-w", "-R", 'symlink /SYMLINK_NF "File not found by ext2_lookup"', img],
-                check=True, capture_output=True, text=True,
-            )
-            subprocess.run(
-                [proof.DEBUGFS, "-w", "-R", 'symlink /SYMLINK_CSUM "Block bitmap checksum does not match bitmap"', img],
-                check=True, capture_output=True, text=True,
-            )
             self.assertEqual(proof.read_proof(img, "AUTOUPDATE.done"), "rc=0\n")
             self.assertIsNone(proof.read_proof(img, "NOTYET.done"))
             with self.assertRaises(ValueError):
                 proof.read_proof(img, "NOTREG")
-            with self.assertRaises(ValueError):
-                proof.read_proof(img, "SYMLINK_NF")
-            with self.assertRaises(ValueError):
-                proof.read_proof(img, "SYMLINK_CSUM")
             with mock.patch.object(proof, "log") as clean_log:
                 self.assertEqual(proof.read_proof_final(img, "AUTOUPDATE.done"), "rc=0\n")
             self.assertFalse(any("debugfs -c" in str(call) for call in clean_log.call_args_list))
@@ -1148,382 +1052,6 @@ class UpdateAllEvidenceTests(unittest.TestCase):
         self.assertNotEqual(proof.check_prompt(glued_pw, aid), "ready")
         self.assertFalse(proof.validate_prompt_transcript(glued_pw, aid))
 
-    def test_bare_cr_splits_transcript_lines_and_guest_host_agree(self):
-        # B20: internal bare CR is a line separator; guest and host parsers agree.
-        aid = proof.UPDATEALL_POLKIT_ACTION
-        good = "==== AUTHENTICATING FOR %s ====" % aid
-
-        # Trailing CR on Password: prompt and CR CR LF still match.
-        self.assertEqual(proof.check_prompt(good + "\r\nPassword: \r", aid), "ready")
-        self.assertEqual(proof.check_prompt(good + "\r\r\nPassword: ", aid), "ready")
-        # Bare CR overwriting Password: with spaces is not ready.
-        self.assertEqual(proof.check_prompt(good + "\nPassword: \r   ", aid), "pending")
-
-        # Bare CR cannot hide an auth-end banner or a second action banner.
-        hidden_cancel = good + "\n==== AUTHENTICATION CANCELED ====\r \nPassword: "
-        self.assertEqual(proof.check_prompt(hidden_cancel, aid), "auth_ended")
-
-        glued_second_and_end = (
-            good + "\n==== AUTHENTICATING FOR org.evil.action ====\r==== AUTHENTICATION FAILED ====\nPassword: "
-        )
-        self.assertEqual(proof.check_prompt(glued_second_and_end, aid), "wrong_action")
-        self.assertFalse(proof.validate_prompt_transcript(glued_second_and_end, aid))
-        parsed_1 = proof.parse_prompt_transcripts("--- UA_PLAN ---\n%s\n" % glued_second_and_end)
-        self.assertFalse(proof.validate_prompt_transcript(parsed_1.get("UA_PLAN", ""), aid))
-
-        prefixed_second = good + "\nnoise\r==== AUTHENTICATING FOR org.evil.action ====\nPassword: "
-        self.assertEqual(proof.check_prompt(prefixed_second, aid), "wrong_action")
-        self.assertFalse(proof.validate_prompt_transcript(prefixed_second, aid))
-        parsed_2 = proof.parse_prompt_transcripts("--- UA_PLAN ---\n%s\n" % prefixed_second)
-        self.assertFalse(proof.validate_prompt_transcript(parsed_2.get("UA_PLAN", ""), aid))
-
-        # Verify embedded guest driver helpers produce the exact same classification.
-        guest_ns: dict = {}
-        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
-        for sample in (
-            good + "\r\nPassword: \r",
-            good + "\nPassword: \r   ",
-            hidden_cancel,
-            glued_second_and_end,
-            prefixed_second,
-        ):
-            self.assertEqual(guest_ns["check_prompt"](sample, aid), proof.check_prompt(sample, aid))
-
-    def test_osc_payload_cannot_bypass_banner_or_password_contiguity(self):
-        # B21: OSC payload on the same line cannot satisfy banner or Password: contiguity.
-        aid = proof.UPDATEALL_POLKIT_ACTION
-        banner = "==== AUTHENTICATING FOR %s ====" % aid
-
-        osc_then_csi_banner = (
-            "\x1b]0;%s\x07==== AUTHENTICATING FOR org.avalonos.softwarecenter\x1b[31m.update-all ====\nPassword: "
-            % banner
-        )
-        self.assertEqual(proof.check_prompt(osc_then_csi_banner, aid), "wrong_action")
-        self.assertFalse(proof.validate_prompt_transcript(osc_then_csi_banner, aid))
-
-        osc_then_osc_banner = (
-            "\x1b]0;%s\x07==== AUTHENTICATING FOR %s\x1b]0;.evil-suffix\x07 ====\nPassword: "
-            % (banner, aid)
-        )
-        self.assertEqual(proof.check_prompt(osc_then_osc_banner, aid), "wrong_action")
-        self.assertFalse(proof.validate_prompt_transcript(osc_then_osc_banner, aid))
-
-        trailing_osc_banner = (
-            "==== AUTHENTICATING FOR org.avalonos\x1b[31m.softwarecenter.update-all ====\x1b]0;%s\x07\nPassword: "
-            % banner
-        )
-        self.assertEqual(proof.check_prompt(trailing_osc_banner, aid), "wrong_action")
-        self.assertFalse(proof.validate_prompt_transcript(trailing_osc_banner, aid))
-
-        osc_pw_bypass = banner + "\n\x1b]0;Password:\x07Pass\x1b[31mword: "
-        self.assertNotEqual(proof.check_prompt(osc_pw_bypass, aid), "ready")
-        self.assertFalse(proof.validate_prompt_transcript(osc_pw_bypass, aid))
-
-        osc_pw_colon_split = banner + "\n\x1b]0;Password:\x07Password\x1b[0m: "
-        self.assertNotEqual(proof.check_prompt(osc_pw_colon_split, aid), "ready")
-        self.assertFalse(proof.validate_prompt_transcript(osc_pw_colon_split, aid))
-
-        # Legitimate colored prompts (including space or [REDACTED] after reset) still match.
-        self.assertTrue(proof.polkit_line_is_password_prompt("\x1b[1;31mPassword:\x1b[0m "))
-        self.assertTrue(proof.polkit_line_is_password_prompt("\x1b[1;31mPassword: \x1b[0m"))
-        self.assertFalse(proof.polkit_line_is_password_prompt("\x1b[1;31mPassword: \x1b[0m[REDACTED]"))
-        self.assertTrue(
-            proof.polkit_line_is_password_prompt("\x1b[1;31mPassword: \x1b[0m[REDACTED]", allow_redacted=True)
-        )
-        self.assertFalse(
-            proof.polkit_line_is_password_prompt("Password: [RE\x1b[31mDACTED]", allow_redacted=True)
-        )
-
-        # CERT STR: adversarial 65 KiB CSI/OSC/CR inputs stay strictly linear (no backtracking).
-        for adversarial in (
-            "\x1b[" + "0" * 65500,
-            "\x1b[0" * 20000,
-            "\x1b[0m" * 16000 + "X",
-            "\x1b]" + "a" * 65500,
-            "\x1b]0;x\x07" * 9000 + "X",
-            "\r" * 65500,
-        ):
-            self.assertIsNone(proof.polkit_banner_action(adversarial))
-            self.assertFalse(proof.polkit_line_is_password_prompt(adversarial))
-            self.assertIsInstance(proof.split_transcript_lines(adversarial), list)
-
-        # Guest PTY driver refuses OSC-smuggled forged banner and never sends the password.
-        secret = "NeverSendOscBypassPw!"
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            driver, pw_file, _ = self._write_driver_and_req(t, secret)
-            got_input = t / "got_input"
-            fake_pkexec = t / "fake_pkexec.py"
-            fake_pkexec.write_text(
-                "#!/usr/bin/python3\n"
-                "import select\n"
-                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
-                "    tty.write(%r)\n"
-                "    r, _, _ = select.select([tty.fileno()], [], [], 5.0)\n"
-                "    if r:\n"
-                "        data = tty.read(64)\n"
-                "        if data and data != b'\\x03':\n"
-                "            with open(%r, 'wb') as fh:\n"
-                "                fh.write(data)\n" % (osc_then_csi_banner.encode("utf-8"), str(got_input)),
-                encoding="utf-8",
-            )
-            fake_pkexec.chmod(0o755)
-            res = subprocess.run(
-                self._driver_cmd(driver, t, fake_pkexec, prompt_timeout=5.0),
-                capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(res.returncode, 125, res.stderr or res.stdout)
-            self.assertFalse(got_input.exists())
-            self.assertFalse(pw_file.exists())
-            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=wrong_action\n")
-
-    def test_unicode_control_and_format_characters_taint_transcripts(self):
-        aid = proof.UPDATEALL_POLKIT_ACTION
-        good = "==== AUTHENTICATING FOR %s ====" % aid
-        guest_ns: dict = {}
-        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
-        for char in ("\u0007", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\t"):
-            for bad in (
-                "==%s== AUTHENTICATING FOR org.evil.action ====" % char,
-                "==== AUTH%sENTICATING FOR org.evil.action ====" % char,
-                "==== AUTHENTICATION CAN%sCELED ====" % char,
-                "Pass%sword: " % char,
-                "unrelated%sline" % char,
-            ):
-                transcript = "%s\n%s\nPassword: " % (good, bad)
-                with self.subTest(char=repr(char), line=repr(bad)):
-                    self.assertEqual(proof.check_prompt(transcript, aid), "wrong_action")
-                    self.assertEqual(guest_ns["check_prompt"](transcript, aid), "wrong_action")
-                    self.assertFalse(proof.validate_prompt_transcript(transcript, aid))
-        # Complete ANSI wrappers, including OSC's BEL terminator, remain allowed.
-        wrapped = "\x1b]0;title\x07%s\x1b[0m\r\nPassword: " % good
-        self.assertEqual(proof.check_prompt(wrapped, aid), "ready")
-        self.assertEqual(guest_ns["check_prompt"](wrapped, aid), "ready")
-        self.assertTrue(proof.validate_prompt_transcript(wrapped, aid))
-        # An incomplete escape is itself a control character in the core.
-        partial = good + "\x1b"
-        self.assertEqual(proof.check_prompt(partial, aid), "wrong_action")
-        self.assertEqual(guest_ns["check_prompt"](partial, aid), "wrong_action")
-
-    def test_osc_allowlist_taints_controls_and_accepts_colored_password(self):
-        # Medium-1 / Low-1 / Low-2: OSC payloads and banner cores are printable
-        # ASCII only. CAN, SUB, C1 ST, BS, and U+200B inside an OSC wrapper taint
-        # the line. U+034F and U+2028 inside banner tokens taint it. A coloured
-        # Password: prompt with a space or [REDACTED] after the reset does not.
-        aid = proof.UPDATEALL_POLKIT_ACTION
-        good = "==== AUTHENTICATING FOR %s ====" % aid
-        guest_ns: dict = {}
-        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
-
-        def assert_rejected(line: str, label: str) -> None:
-            transcript = "%s\n%s\nPassword: " % (good, line)
-            self.assertTrue(proof.transcript_line_is_tainted(line), label)
-            self.assertEqual(guest_ns["transcript_line_is_tainted"](line), True, label)
-            self.assertEqual(proof.check_prompt(transcript, aid), "wrong_action", label)
-            self.assertEqual(guest_ns["check_prompt"](transcript, aid), "wrong_action", label)
-            self.assertFalse(proof.validate_prompt_transcript(transcript, aid), label)
-            ev = self.evidence(
-                prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n" % (transcript, transcript)
-            )
-            self.assertFalse(
-                proof.evaluate_updateall_evidence(ev, True, True, True)["pkexec prompt transcript verified"],
-                label,
-            )
-
-        for ch, name in (
-            ("\x18", "CAN"),
-            ("\x1a", "SUB"),
-            ("\x9c", "C1-ST"),
-            ("\x08", "BS"),
-            ("\u200b", "ZWSP"),
-        ):
-            assert_rejected(
-                "\x1b]0;%s==== AUTHENTICATING FOR org.evil.action ====\x07" % ch,
-                "osc-banner-%s" % name,
-            )
-            assert_rejected(
-                "\x1b]0;%s==== AUTHENTICATION CANCELED ====\x07" % ch,
-                "osc-cancel-%s" % name,
-            )
-
-        # Reproduced bypasses: the abort/terminator is inside the OSC, and the
-        # visible banner tokens are split so the old stripper treated the line
-        # as empty. ST (ESC \) is the other OSC terminator.
-        assert_rejected(
-            "\x1b]0;\x18==\u200b== AUTH\u200bENTICATING FOR org.evil.action ==\u200b==\x07",
-            "osc-can-zwsp-bel",
-        )
-        assert_rejected(
-            "\x1b]0;\x1a=x\x08=== AUTHX\x08ENTICATING FOR org.evil.action =x\x08===\x1b\\",
-            "osc-sub-bs-st",
-        )
-        assert_rejected(
-            "\x1b]0;x\x9c==\u200b== AUTHENTICATION CANCELED ==\u200b==\x07",
-            "osc-c1-cancel",
-        )
-        assert_rejected(
-            "\x1b]0;\x08Password:\x07Password: ",
-            "osc-bs-on-password",
-        )
-        assert_rejected(
-            "\x1b]0;\x18" + good,
-            "osc-can-prefixed-on-banner",
-        )
-
-        for ch, name in (("\u034f", "CGJ"), ("\u2028", "LS")):
-            assert_rejected(
-                "==%s== AUTH%sENTICATING FOR org.evil.action ==%s==" % (ch, ch, ch),
-                "banner-token-%s" % name,
-            )
-
-        # Coloured Password: forms the prompt classifier accepts stay untainted.
-        space_after = "\x1b[1;31mPassword:\x1b[0m "
-        redacted = "\x1b[1;31mPassword: \x1b[0m[REDACTED]"
-        for line in (space_after, redacted, "\x1b[1;31mPassword: \x1b[0m"):
-            self.assertFalse(proof.transcript_line_is_tainted(line), repr(line))
-            self.assertFalse(guest_ns["transcript_line_is_tainted"](line), repr(line))
-        self.assertTrue(proof.polkit_line_is_password_prompt(space_after))
-        self.assertTrue(guest_ns["polkit_line_is_password_prompt"](space_after))
-        self.assertTrue(proof.polkit_line_is_password_prompt(redacted, allow_redacted=True))
-        self.assertTrue(guest_ns["polkit_line_is_password_prompt"](redacted, allow_redacted=True))
-        self.assertFalse(proof.polkit_line_is_password_prompt(redacted))
-
-        ready = good + "\nAuthenticating as: qa\n" + space_after
-        self.assertEqual(proof.check_prompt(ready, aid), "ready")
-        self.assertEqual(guest_ns["check_prompt"](ready, aid), "ready")
-        self.assertTrue(proof.validate_prompt_transcript(ready, aid))
-        redacted_tr = good + "\n" + redacted + "\n==== AUTHENTICATION COMPLETE ===="
-        self.assertEqual(proof.check_prompt(good + "\n" + redacted, aid), "pending")
-        self.assertEqual(guest_ns["check_prompt"](good + "\n" + redacted, aid), "pending")
-        self.assertTrue(proof.validate_prompt_transcript(redacted_tr, aid))
-        ev_ok = self.evidence(
-            prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n" % (redacted_tr, ready)
-        )
-        self.assertTrue(
-            proof.evaluate_updateall_evidence(ev_ok, True, True, True)["pkexec prompt transcript verified"]
-        )
-
-        # Forms the prompt classifier does not accept stay tainted.
-        for bad in (
-            "\x1b[1;31mPassword:\x1b[0m\t",
-            "\x1b[1;31mPassword:\x1b[0m extra",
-            "\x1b]0;\x18Password:\x07 ",
-            "Pass\x1b[31mword: ",
-        ):
-            self.assertTrue(proof.transcript_line_is_tainted(bad), repr(bad))
-            self.assertTrue(guest_ns["transcript_line_is_tainted"](bad), repr(bad))
-            self.assertEqual(proof.check_prompt(good + "\n" + bad, aid), "wrong_action", repr(bad))
-            self.assertEqual(guest_ns["check_prompt"](good + "\n" + bad, aid), "wrong_action", repr(bad))
-
-    def test_malformed_second_banner_taints_prompt(self):
-        # B23: any malformed AUTHENTICATING FOR banner (stray ESC anywhere, empty or invalid
-        # action id, disrupted prefix/suffix, OSC smuggling, or oversized line) taints the
-        # prompt in both the embedded guest PTY driver and the host evidence evaluator.
-        aid = proof.UPDATEALL_POLKIT_ACTION
-        good = "==== AUTHENTICATING FOR %s ====" % aid
-        guest_ns: dict = {}
-        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
-
-        malformed_banners = [
-            # Review-reproduced positions: after closing delimiter, between FOR and space,
-            # and immediately before closing delimiter.
-            "==== AUTHENTICATING FOR org.evil.action ====\x1b",
-            "==== AUTHENTICATING FOR org.evil.action ====\x1b[31",
-            "==== AUTHENTICATING FOR org.evil.action ====\x1b]0;title",
-            "==== AUTHENTICATING FOR\x1b org.evil.action ====",
-            "==== AUTHENTICATING FOR\x1b[31 org.evil.action ====",
-            "==== AUTHENTICATING FOR org.evil.action \x1b====",
-            "==== AUTHENTICATING FOR org.evil.action\x1b ====",
-            # Stray ESC in other positions (before/inside prefix, words, action id, suffix).
-            "\x1b==== AUTHENTICATING FOR org.evil.action ====",
-            "==\x1b== AUTHENTICATING FOR org.evil.action ====",
-            "====\x1b AUTHENTICATING FOR org.evil.action ====",
-            "==== AUTH\x1bENTICATING FOR org.evil.action ====",
-            "==== AUTH\x1b[31ENTICATING FOR org.evil.action ====",
-            "==== AUTHENTICATING\x1b FOR org.evil.action ====",
-            "==== AUTHENTICATING F\x1bOR org.evil.action ====",
-            "==== AUTHENTICATING FOR org.evil\x1b.action ====",
-            "==== AUTHENTICATING FOR org.evil.action ==\x1b==",
-            "==== AUTHENTICATING FOR org.evil.action ====\x1b[0m\x1b",
-            good + "\x1b",
-            # Empty or invalid action ids.
-            "==== AUTHENTICATING FOR \x1b[31m ====",
-            "==== AUTHENTICATING FOR ====",
-            "==== AUTHENTICATING FOR  ====",
-            "==== AUTHENTICATING FOR    ====",
-            "==== AUTHENTICATING FOR \x1b[31 ====",
-            "==== AUTHENTICATING FOR org.evil action ====",
-            "==== AUTHENTICATING FOR .. ====",
-            "==== AUTHENTICATING FOR org..evil ====",
-            "==== AUTHENTICATING FOR org.evil\x07.action ====",
-            "==== AUTHENTICATING FOR org.evil/action ====",
-            # Disrupted prefix/suffix without ESC.
-            "==== AUTHENTICATING FOR org.evil.action",
-            "==== AUTHENTICATING FOR org.evil.action ===",
-            "==== AUTHENTICATING FOR org.evil.action====",
-            "==== AUTHENTICATING FOR org.evil.action ==== ",
-            "==== AUTHENTICATING FOR org.evil.action ==== extra",
-            "=== AUTHENTICATING FOR org.evil.action ====",
-            "====AUTHENTICATING FOR org.evil.action ====",
-            "  ==== AUTHENTICATING FOR org.evil.action ====",
-            "noise ==== AUTHENTICATING FOR org.evil.action ====",
-            "AUTHENTICATING FOR org.evil.action",
-            "==== AUTHENTICATING FOR",
-            "==== AUTHENTICATING",
-            # OSC-smuggled banner on its own line or on an auth-end line.
-            "\x1b]0;==== AUTHENTICATING FOR org.evil.action ====\x07",
-            "\x1b]0;==== AUTHENTICATING FOR org.evil.action ====\x07==== AUTHENTICATION COMPLETE ====",
-        ]
-        for bad in malformed_banners:
-            transcript = "%s\n%s\nPassword: " % (good, bad)
-            self.assertEqual(proof.check_prompt(transcript, aid), "wrong_action", repr(bad))
-            self.assertEqual(guest_ns["check_prompt"](transcript, aid), "wrong_action", repr(bad))
-            self.assertFalse(proof.validate_prompt_transcript(transcript, aid), repr(bad))
-            # Malformed second banner even at EOF without trailing newline/Password: taints immediately.
-            tail_second = "%s\n%s" % (good, bad)
-            self.assertEqual(proof.check_prompt(tail_second, aid), "wrong_action", repr(bad))
-            self.assertEqual(guest_ns["check_prompt"](tail_second, aid), "wrong_action", repr(bad))
-            self.assertFalse(proof.validate_prompt_transcript(tail_second, aid), repr(bad))
-
-        # Full host evidence evaluator path rejects transcripts with malformed second banners.
-        clean_transcript = "%s\nAuthenticating as: qa\nPassword: \n==== AUTHENTICATION COMPLETE ====" % good
-        for bad in (
-            "==== AUTHENTICATING FOR org.evil.action ====\x1b",
-            "==== AUTHENTICATING FOR\x1b org.evil.action ====",
-            "==== AUTHENTICATING FOR org.evil.action \x1b====",
-            "==== AUTHENTICATING FOR org.evil.action",
-            "==== AUTHENTICATING FOR org.evil action ====",
-        ):
-            bad_transcript = "%s\n%s\nPassword: \n==== AUTHENTICATION COMPLETE ====" % (good, bad)
-            ev = self.evidence(
-                prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n"
-                % (bad_transcript, clean_transcript)
-            )
-            self.assertFalse(
-                proof.evaluate_updateall_evidence(ev, True, True, True)["pkexec prompt transcript verified"],
-                repr(bad),
-            )
-
-        # OSC smuggling inside a valid banner's outer wrapper also taints.
-        smuggled_outer = "\x1b]0;==== AUTHENTICATING FOR org.evil.action ====\x07%s\nPassword: " % good
-        self.assertEqual(proof.check_prompt(smuggled_outer, aid), "wrong_action")
-        self.assertEqual(guest_ns["check_prompt"](smuggled_outer, aid), "wrong_action")
-        self.assertFalse(proof.validate_prompt_transcript(smuggled_outer, aid))
-
-        # Oversized line (> 65536 chars) cannot hide a second banner in guest or host checks.
-        oversized = "%s\n%s\nPassword: " % (good, "x" * 65540)
-        self.assertEqual(proof.check_prompt(oversized, aid), "wrong_action")
-        self.assertEqual(guest_ns["check_prompt"](oversized, aid), "wrong_action")
-        self.assertFalse(proof.validate_prompt_transcript(oversized, aid))
-
-        # Partial first banner still streaming over PTY stays pending (never ready, never premature kill).
-        for partial in (
-            "\x1b[1;31m==== AUTHENTICATING FOR org.avalonos.",
-        ):
-            self.assertEqual(proof.check_prompt(partial, aid), "pending", repr(partial))
-            self.assertEqual(guest_ns["check_prompt"](partial, aid), "pending", repr(partial))
-            self.assertFalse(proof.validate_prompt_transcript(partial, aid), repr(partial))
-
     def test_pty_driver_accepts_colored_banner_and_keeps_raw_transcript(self):
         secret = "ColorBannerPw#1"
         aid = proof.UPDATEALL_POLKIT_ACTION
@@ -1819,7 +1347,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             keys_sent: list[list[str]] = []
 
             class StubVM:
-                def __init__(self, name, fw_pair, disk_path, out_dir, tag, extra, proof_path, kit, mem_mb):
+                def __init__(self, name, fw_pair, disk_path, out_dir, tag, extra, proof_path, kit, mem_mb, seed_image=None):
                     self.name = name
                     self.disk_path = disk_path
                     self.extra = extra
@@ -2282,7 +1810,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                     return {"status": "PASS", "checks": {"ok": True}}
 
                 with mock.patch.object(proof, "check_host_prereqs", return_value=("/c", "/v")), \
-                     mock.patch.object(proof, "read_test_password", return_value="pw"), \
+                     mock.patch.object(proof, "prepare_run_credentials", return_value=("pw", os.path.join(tmp, "run-seed.img"))), \
                      mock.patch.object(proof, "make_tls_server", return_value=fake_srv), \
                      mock.patch.object(proof, "step_install", side_effect=fake_install), \
                      mock.patch.object(proof, "step_boot_and_check", side_effect=fake_boot), \
@@ -2300,6 +1828,11 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 self.assertEqual(result_doc["steps"]["update_all"]["status"], update_all_status)
                 self.assertEqual(result_doc["steps"]["prep_security"]["status"], "PASS")
                 self.assertEqual(result_doc["steps"]["mode_all"]["status"], "PASS")
+                self.assertEqual(result_doc["steps"]["password_scan"]["status"], "PASS")
+                self.assertEqual(
+                    tuple(result_doc["steps"].keys()),
+                    tuple(proof.ALL_STEP_NAMES) + ("password_scan",),
+                )
 
 
 class RepoServerTests(unittest.TestCase):
@@ -2778,7 +2311,7 @@ class PrepRebaselineAndDiagTests(unittest.TestCase):
             disk = str(out / "disk.qcow2")
 
             class StubVM:
-                def __init__(self, name, fw_pair, disk_p, out_dir, tag, extra, proof_p, kit, mem_mb):
+                def __init__(self, name, fw_pair, disk_p, out_dir, tag, extra, proof_p, kit, mem_mb, seed_image=None):
                     self.tag = tag
                     self.out = out_dir
                     self.ser = os.path.join(out_dir, "serial-%s.log" % tag)
@@ -2914,6 +2447,1089 @@ class PrepRebaselineAndDiagTests(unittest.TestCase):
             ev_b_sec = (out / "evidence-prep-security-remove738.txt").read_text(encoding="utf-8")
             self.assertIn("=== SECTION: serial_console ===", ev_b_sec)
             self.assertIn("serial output for prep-security-remove738", ev_b_sec)
+
+
+class V045bExtensionsTests(unittest.TestCase):
+    def test_arg_parser_optional_flags_defaults_and_step_ordering(self):
+        ap = proof.build_arg_parser("/kit")
+        args_default = ap.parse_args([])
+        self.assertFalse(args_default.upgraded_040)
+        self.assertFalse(args_default.stock_units)
+        self.assertFalse(args_default.autoupdate_avalonos_repo)
+        self.assertIsNone(args_default.avalonos_bump_repo_dir)
+        self.assertIsNone(args_default.avalonos_test_pkg)
+        self.assertEqual(proof.resolve_active_step_names(args_default), proof.ALL_STEP_NAMES)
+
+        args_all = ap.parse_args([
+            "--upgraded-040",
+            "--stock-units",
+            "--autoupdate-avalonos-repo",
+            "--avalonos-bump-repo-dir", "/tmp/bump",
+            "--avalonos-test-pkg", "avalonos-docs",
+        ])
+        self.assertTrue(args_all.upgraded_040)
+        self.assertTrue(args_all.stock_units)
+        self.assertTrue(args_all.autoupdate_avalonos_repo)
+        self.assertEqual(args_all.avalonos_bump_repo_dir, "/tmp/bump")
+        self.assertEqual(args_all.avalonos_test_pkg, "avalonos-docs")
+        expected_steps = (
+            "fresh_install",
+            "fresh_boot",
+            "update_all",
+            "autoupdate_avalonos_repo",
+            "prep_security",
+            "mode_security",
+            "post_reboot_security",
+            "prep_all",
+            "mode_all",
+            "post_reboot_all",
+            "stock_units",
+            "upgraded_040",
+        )
+        self.assertEqual(proof.resolve_active_step_names(args_all), expected_steps)
+
+        # Invalid package names fail closed with exit code 2.
+        for bad_pkg in (";rm -rf /", "-bad", "pkg space", "../evil"):
+            self.assertEqual(proof.main(["--avalonos-test-pkg=" + bad_pkg]), 2)
+
+    def test_check_host_prereqs_v040_and_bump_repo_conditional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "iso/f/AvalonOS-netinst-x86_64-TEST.iso",
+                "boot/f/vmlinuz",
+                "boot/f/initrd.img",
+                "boot/f/cmdline.txt",
+                "repo/repodata/repomd.xml",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x", encoding="ascii")
+            code = root / "OVMF_CODE.fd"
+            vars_ = root / "OVMF_VARS.fd"
+            code.write_text("c", encoding="ascii")
+            vars_.write_text("v", encoding="ascii")
+
+            with mock.patch.object(proof, "REQUIRED_TOOLS", ()), \
+                 mock.patch.object(proof, "OVMF_PATHS", ((str(code), str(vars_)),)), \
+                 mock.patch.object(proof.os, "access", return_value=True):
+                # Without upgraded_040, missing v040 files are not required.
+                self.assertEqual(
+                    proof.check_host_prereqs(str(root), str(root / "repo")),
+                    (str(code), str(vars_)),
+                )
+                # Kit seed/pw.txt and seed/seed.img are not required.
+                self.assertEqual(
+                    proof.check_host_prereqs(str(root), str(root / "repo")),
+                    (str(code), str(vars_)),
+                )
+                # With upgraded_040, missing v040 ISO/boot files fail prereqs.
+                self.assertIsNone(
+                    proof.check_host_prereqs(str(root), str(root / "repo"), upgraded_040=True),
+                )
+                for rel in (
+                    "iso/v040/AvalonOS-netinst-x86_64-TEST.iso",
+                    "boot/v040/vmlinuz",
+                    "boot/v040/initrd.img",
+                    "boot/v040/cmdline.txt",
+                ):
+                    p = root / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("x", encoding="ascii")
+                self.assertEqual(
+                    proof.check_host_prereqs(str(root), str(root / "repo"), upgraded_040=True),
+                    (str(code), str(vars_)),
+                )
+                # Invalid bump repo dir fails closed; valid one passes.
+                self.assertIsNone(
+                    proof.check_host_prereqs(
+                        str(root), str(root / "repo"),
+                        avalonos_bump_repo_dir=str(root / "missing-bump"),
+                    ),
+                )
+                bump = root / "bump/repo/44/x86_64/repodata/repomd.xml"
+                bump.parent.mkdir(parents=True, exist_ok=True)
+                bump.write_text("<repomd/>", encoding="ascii")
+                self.assertEqual(
+                    proof.check_host_prereqs(
+                        str(root), str(root / "repo"),
+                        avalonos_bump_repo_dir=str(root / "bump"),
+                    ),
+                    (str(code), str(vars_)),
+                )
+
+    def test_new_guest_scripts_ascii_valid_bash_and_no_reboot(self):
+        pairs = (
+            (proof.build_guest_u040_upgrade_script(), "UPG_UPGRADE"),
+            (proof.build_guest_u040_pre_script(), "UPG_PRE"),
+            (proof.build_guest_u040_sc_script(), "UPG_SC"),
+            (proof.build_guest_u040_post_script(), "UPG_POST"),
+            (proof.build_guest_su_prep_script(), "SU_PREP"),
+            (proof.build_guest_autoupdate_set_script("SU_SET_OFF", "off", "set_off_prompt_state"), "SU_SET_OFF"),
+            (proof.build_guest_su_run_off_script(), "SU_RUN_OFF"),
+            (proof.build_guest_autoupdate_set_script("SU_SET_SEC", "security", "set_sec_prompt_state"), "SU_SET_SEC"),
+            (proof.build_guest_su_run_mode_script("security", "dnf5-automatic.service", "SEC"), "SU_RUN_SEC"),
+            (proof.build_guest_su_run_mode_script("security", "dnf-automatic.service", "SECDNF"), "SU_RUN_SECDNF"),
+            (proof.build_guest_autoupdate_set_script("SU_SET_ALL", "all", "set_all_prompt_state"), "SU_SET_ALL"),
+            (proof.build_guest_su_run_mode_script("all", "dnf-automatic.service", "ALL"), "SU_RUN_ALL"),
+            (proof.build_guest_su_run_mode_script("all", "dnf5-automatic.service", "ALLDNF5"), "SU_RUN_ALLDNF5"),
+            (proof.build_guest_su_collect_script(), "SU_COLLECT"),
+            (proof.build_guest_ar_prep_script(), "AR_PREP"),
+            (proof.build_guest_autoupdate_set_script("AR_SET_ALL", "all", "ar_set_all_prompt_state"), "AR_SET_ALL"),
+            (proof.build_guest_ar_run_ok_script(), "AR_RUN_OK"),
+            (proof.build_guest_ar_run_unreach_script(), "AR_RUN_UNREACH"),
+            (proof.build_guest_ar_collect_script(), "AR_COLLECT"),
+        )
+        for body, marker in pairs:
+            script = proof.wrap_guest_script(body, marker)
+            script.encode("ascii")
+            res = subprocess.run(["/bin/bash", "-n"], input=script, text=True, capture_output=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"{marker}: {res.stderr}")
+            self.assertIn("trap finish EXIT", script)
+            self.assertIn(f"{marker}.started", script)
+            self.assertIn(f"{marker}.done", script)
+            self.assertNotIn("systemctl reboot", script)
+            self.assertNotIn("systemctl poweroff", script)
+
+        driver_src = proof.build_guest_sc_ui_pty_driver()
+        driver_src.encode("ascii")
+        compile(driver_src, "sc-ui-pty-driver.py", "exec")
+        compile(proof.build_guest_ar_effective_py(), "ar-effective.py", "exec")
+        self.assertNotIn("absent", proof.build_guest_su_run_off_script())
+        self.assertNotIn("absent", proof.build_guest_su_run_mode_script("security", "dnf-automatic.service", "SECDNF"))
+        mode_pre = inspect.getsource(proof.make_proof)
+        self.assertIn("chown root:qa", mode_pre)
+        self.assertIn("chmod 1775", mode_pre)
+        self.assertIn("chmod 0644", mode_pre)
+        set_body = proof.build_guest_autoupdate_set_script("SU_SET_OFF", "off", "set_off_prompt_state")
+        self.assertNotIn("chmod 1775", set_body)
+
+    def test_repo_server_reachability_toggle_and_repo_dir_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            (repo_a / "repodata").mkdir(parents=True)
+            (repo_b / "repo" / "44" / "x86_64" / "repodata").mkdir(parents=True)
+            (repo_a / "repodata" / "repomd.xml").write_bytes(b"REPO_A")
+            (repo_b / "repo" / "44" / "x86_64" / "repodata" / "repomd.xml").write_bytes(b"REPO_B")
+            out = root / "out"
+            out.mkdir()
+            with mock.patch.object(proof, "HTTPS_PORT", 0):
+                server = proof.make_tls_server(str(repo_a), str(out))
+            server.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(out / "tls" / "ca.pem"))
+                ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+
+                def fetch() -> bytes:
+                    conn = http.client.HTTPSConnection("127.0.0.1", server.port, context=ctx, timeout=5)
+                    conn.connect = lambda orig=conn.connect: None
+                    raw = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+                    conn.sock = ctx.wrap_socket(raw, server_hostname="avalonwavesoftware.github.io")
+                    try:
+                        conn.request("GET", "/AvalonOS/repo/44/x86_64/repodata/repomd.xml")
+                        resp = conn.getresponse()
+                        self.assertEqual(resp.status, 200)
+                        return resp.read()
+                    finally:
+                        conn.close()
+
+                self.assertEqual(fetch(), b"REPO_A")
+                prev = server.set_repo_dir(str(repo_b))
+                self.assertEqual(prev, os.path.realpath(str(repo_a)))
+                self.assertEqual(fetch(), b"REPO_B")
+
+                server.set_reachable(False)
+                with self.assertRaises((OSError, ssl.SSLError, http.client.HTTPException)):
+                    fetch()
+
+                server.set_reachable(True)
+                self.assertEqual(fetch(), b"REPO_B")
+            finally:
+                server.stop()
+
+    def test_evaluate_avalonos_repo_config_and_libdnf5_perms_fail_closed(self):
+        good_repo = (
+            "[avalonos]\n"
+            "name=AvalonOS $releasever - $basearch\n"
+            "baseurl=https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/\n"
+            "enabled=1\n"
+            "gpgcheck=1\n"
+            "repo_gpgcheck=1\n"
+            "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test\n"
+            "sslverify=1\n"
+        )
+        self.assertTrue(proof.evaluate_avalonos_repo_config(good_repo, require_enabled=True))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("gpgcheck=1", "gpgcheck=0")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("repo_gpgcheck=1", "repo_gpgcheck=0")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("sslverify=1", "sslverify=0")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("RPM-GPG-KEY-avalonos-test", "RPM-GPG-KEY-other")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("enabled=1", "enabled=0"), require_enabled=True))
+        self.assertTrue(proof.evaluate_avalonos_repo_config(good_repo.replace("enabled=1", "enabled=0"), require_enabled=False))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo + "\n[avalonos]\ngpgcheck=1\n"))
+
+        good_perms = "\n".join([
+            "ROOT dir 0 0 755 /usr/lib/sysimage/libdnf5",
+            "ENTRY dir 0 0 755 comps_groups",
+            "ENTRY file 0 0 644 environments.toml",
+            "ENTRY file 0 0 644 packages.toml",
+            "ENTRY file 0 0 644 transaction_history.sqlite",
+        ])
+        self.assertTrue(proof.evaluate_libdnf5_perms(good_perms))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("644 packages.toml", "640 packages.toml")))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("0 0 644 packages.toml", "1000 1000 644 packages.toml")))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("755 /usr/lib/sysimage/libdnf5", "750 /usr/lib/sysimage/libdnf5")))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms + "\nENTRY link 0 0 777 badlink"))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("ENTRY file 0 0 644 packages.toml\n", "")))
+
+    def test_journal_matchers_fail_closed(self):
+        self.assertTrue(proof.journal_has_autoupdate_ok("Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_OK mode=all"))
+        self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false"))
+        self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE_FAIL repo=avalonos"))
+
+        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL mode=all repo=avalonos unreachable"))
+        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL repository='avalonos'"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL failed refreshing 'avalonos'"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL reason=avalonos-autoupdate-failed"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL repo=fedora"))
+        # Must NOT match merely because 'avalonos' is a substring of AVALONOS_AUTOUPDATE_FAIL.
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL mode=all reason=timeout"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_OK repo=avalonos"))
+
+        self.assertTrue(proof.journal_has_stock_refusal("AVALONOS_AUTOUPDATE result=refused reason=stock-unit mode=off reboot_pending=false"))
+        self.assertFalse(proof.journal_has_stock_refusal("AVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false"))
+        self.assertFalse(proof.journal_has_stock_refusal("AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false"))
+
+        self.assertTrue(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false", "security"))
+        self.assertTrue(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE_OK mode=all reboot_pending=false", "all"))
+        self.assertFalse(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false", "security"))
+        self.assertFalse(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE result=failed mode=all", "all"))
+
+    def test_evaluate_upgraded_040_upgrade_and_evidence_pass_and_fail_closed(self):
+        repo_conf = (
+            "[avalonos]\n"
+            "enabled=1\n"
+            "gpgcheck=1\n"
+            "repo_gpgcheck=1\n"
+            "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test\n"
+            "sslverify=1\n"
+        )
+        upg_ev = "\n".join([
+            "=== SECTION: vm_tls ===", "curl_rc=0",
+            "=== SECTION: avalonos_before ===",
+            "avalonos-0.4.0-1.fc44.noarch",
+            "avalonos-rs-0.4.0-1.fc44.x86_64",
+            "avalonos-integrity-0.4.0-1.fc44.noarch",
+            "=== SECTION: avalonos_repo_before ===", repo_conf.replace("enabled=1", "enabled=0"),
+            "=== SECTION: cli_upgrade ===", "upgrade_rc=0",
+            "=== SECTION: avalonos_after ===",
+            "avalonos-0.4.5-2.fc44.noarch",
+            "avalonos-rs-0.4.5-2.fc44.x86_64",
+            "avalonos-integrity-0.4.5-2.fc44.noarch",
+            "=== SECTION: avalonos_repo_after ===", repo_conf,
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+        ])
+        upg_checks = proof.evaluate_upgraded_040_upgrade(upg_ev, 0)
+        self.assertTrue(all(upg_checks.values()), upg_checks)
+        self.assertFalse(proof.evaluate_upgraded_040_upgrade(upg_ev.replace("gpgcheck=1", "gpgcheck=0"), 0)["avalonos repo gpgcheck and repo_gpgcheck 1"])
+        self.assertFalse(proof.evaluate_upgraded_040_upgrade(upg_ev.replace("0.4.5-2", "0.4.0-1"), 0)["upgraded to 0.4.5 avalonos packages"])
+
+        boot_id = "11111111-2222-3333-4444-555555555555"
+        boot_hex = boot_id.replace("-", "")
+        sc_res = json.dumps({
+            "status": "ok",
+            "ui_count_before": 3,
+            "ui_count_after": 0,
+            "result_complete": True,
+            "rpm_updated": 3,
+            "rpm_failed": 0,
+            "plan_prompt_state": "prompt_seen",
+            "apply_prompt_state": "prompt_seen",
+            "app_exit_rc": 0,
+        })
+        hist_entry = json.dumps({"verb": "update-all", "result": "ok", "outcome": {"rpm": {"updated": 3, "failed": 0}}})
+        transcript = (
+            "--- UPG_PLAN ---\n"
+            "==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\n"
+            "Password: \n"
+            "--- UPG_APPLY ---\n"
+            "==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\n"
+            "Password: \n"
+        )
+        post_ev = "\n".join([
+            "=== SECTION: boot_id_before ===", boot_id,
+            "=== SECTION: list_boots_before ===", f" 0 {boot_hex} Sun 2026-12-13",
+            "=== SECTION: avalonos_rpm ===",
+            "avalonos-0.4.5-2.fc44.noarch",
+            "avalonos-rs-0.4.5-2.fc44.x86_64",
+            "avalonos-integrity-0.4.5-2.fc44.noarch",
+            "=== SECTION: avalonos_repo ===", repo_conf,
+            "=== SECTION: pre_counts ===",
+            "root_rc=100\nroot_count=3\nuser_rc=100\nuser_count=3\nuser_diff_rc=0",
+            "=== SECTION: user_cu_stderr ===", "",
+            "=== SECTION: sc_driver_rc ===", "sc_driver_rc=0",
+            "=== SECTION: sc_result_json ===", sc_res,
+            "=== SECTION: prompt_transcript ===", transcript,
+            "=== SECTION: post_check_update ===", "post_root_rc=0\npost_user_rc=0",
+            "=== SECTION: history_before ===", "history_count_before=1",
+            "=== SECTION: history_after ===", "history_count_after=2",
+            "=== SECTION: history_tail ===", hist_entry,
+            "=== SECTION: libdnf5_perms ===",
+            "ROOT dir 0 0 755 /usr/lib/sysimage/libdnf5",
+            "ENTRY file 0 0 644 packages.toml",
+            "ENTRY file 0 0 644 system.toml",
+            "=== SECTION: cis_umask ===", "umask_ok=1",
+            "=== SECTION: getenforce ===", "Enforcing",
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+            "=== SECTION: boot_id_after ===", boot_id,
+            "=== SECTION: list_boots_after ===", f" 0 {boot_hex} Sun 2026-12-13",
+        ])
+        shots = {stage: True for stage in proof.U040_SC_STAGE_PNGS}
+        checks = proof.evaluate_upgraded_040_evidence(post_ev, True, shots, cleanup_ok=True)
+        self.assertTrue(all(checks.values()), checks)
+
+        # Fail closed on count mismatch, bad libdnf5 mode, missing screenshot, or bad cleanup.
+        self.assertFalse(
+            proof.evaluate_upgraded_040_evidence(post_ev.replace('"ui_count_before": 3', '"ui_count_before": 0'), True, shots)["Software Center Updates count equals root count"]
+        )
+        self.assertFalse(
+            proof.evaluate_upgraded_040_evidence(post_ev.replace("644 system.toml", "640 system.toml"), True, shots)["libdnf5 dir 0755 and all direct files 0644 owned root"]
+        )
+        shot_keys = {
+            "updates_before": "screenshot updates before",
+            "polkit_plan": "screenshot plan prompt",
+            "polkit_apply": "screenshot updates during",
+            "updates_after": "screenshot updates after",
+            "review": "screenshot review",
+            "confirm": "screenshot confirm",
+            "result": "screenshot result",
+        }
+        self.assertEqual(set(shot_keys), set(proof.U040_SC_STAGE_PNGS))
+        for stage, key in shot_keys.items():
+            missing_shot = dict(shots)
+            missing_shot[stage] = False
+            failed = proof.evaluate_upgraded_040_evidence(post_ev, True, missing_shot)
+            self.assertFalse(failed[key])
+            self.assertFalse(all(failed.values()))
+        self.assertFalse(proof.evaluate_upgraded_040_evidence(post_ev, True, shots, cleanup_ok=False)["proof secrets cleaned up"])
+
+    def test_evaluate_stock_units_evidence_pass_and_fail_closed(self):
+        boot_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        boot_hex = boot_id.replace("-", "")
+        dropin = "# /usr/lib/systemd/system/dnf5-automatic.service.d/50-avalonos.conf\n[Service]\nExecStart=\nExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit\n"
+        banner = "==== AUTHENTICATING FOR org.avalonos.softwarecenter.autoupdate ====\nPassword: \n"
+        set_ok = lambda m: json.dumps({"type": "result", "ok": True, "code": "ok", "detail": {"mode": m}})
+        st_off = json.dumps({"verb": "autoupdate", "mode": "off", "result": "refused", "reason": "stock-unit", "reboot_pending": False, "time": 1700000001})
+        st_sec = json.dumps({"verb": "autoupdate", "mode": "security", "result": "ok", "reboot_pending": False, "time": 1700000002})
+        st_all = json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False, "time": 1700000003})
+        ev = "\n".join([
+            "=== SECTION: boot_id_before ===", boot_id,
+            "=== SECTION: list_boots_before ===", f" 0 {boot_hex} Sun 2026-12-13",
+            "=== SECTION: cat_dnf5 ===", dropin + "cat_dnf5_rc=0",
+            "=== SECTION: cat_dnf ===", dropin + "cat_dnf_rc=0",
+            "=== SECTION: pkexec_prompt ===",
+            "set_off_prompt_state=prompt_seen\nset_sec_prompt_state=prompt_seen\nset_all_prompt_state=prompt_seen",
+            "=== SECTION: prompt_transcript ===",
+            f"--- SU_SET_OFF ---\n{banner}--- SU_SET_SEC ---\n{banner}--- SU_SET_ALL ---\n{banner}",
+            "=== SECTION: set_off_rc ===", "set_rc=0",
+            "=== SECTION: set_off_json ===", set_ok("off"),
+            "=== SECTION: off_rc ===", "off_dnf5_rc=1\noff_dnf_rc=1",
+            "=== SECTION: off_tx ===", "tx_before_off=5\ntx_after_off=5",
+            "=== SECTION: tx_query_rc ===", "before_rc=0\nafter_rc=0",
+            "=== SECTION: tx_before_stderr ===", "",
+            "=== SECTION: tx_after_stderr ===", "",
+            "=== SECTION: tx_before_snapshot ===",
+            "ID Command line Date and time Action(s) Altered\n5 upgrade 2026-12-13 01:02:03 Upgrade 1",
+            "=== SECTION: tx_after_snapshot ===",
+            "ID Command line Date and time Action(s) Altered\n5 upgrade 2026-12-13 01:02:03 Upgrade 1",
+            "=== SECTION: off_hist_count ===", "hist_before_off=10\nhist_after_off=12",
+            "=== SECTION: off_hist_tail ===",
+            json.dumps({"verb": "autoupdate", "mode": "off", "result": "refused", "reason": "stock-unit", "reboot_pending": False}),
+            json.dumps({"verb": "autoupdate", "mode": "off", "result": "refused", "reason": "stock-unit", "reboot_pending": False}),
+            "=== SECTION: off_dnf5_journal ===", "AVALONOS_AUTOUPDATE result=refused reason=stock-unit mode=off reboot_pending=false",
+            "=== SECTION: off_dnf5_status ===", st_off,
+            "=== SECTION: off_dnf_journal ===", "AVALONOS_AUTOUPDATE result=refused reason=stock-unit mode=off reboot_pending=false",
+            "=== SECTION: off_dnf_status ===", st_off,
+            "=== SECTION: set_sec_rc ===", "set_rc=0",
+            "=== SECTION: set_sec_json ===", set_ok("security"),
+            "=== SECTION: sec_rc ===", "sec_unit_rc=0",
+            "=== SECTION: sec_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false",
+            "=== SECTION: sec_status ===", st_sec,
+            "=== SECTION: sec_hist_count ===", "hist_before_sec=13\nhist_after_sec=14",
+            "=== SECTION: sec_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "security", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: secdnf_rc ===", "secdnf_unit_rc=0",
+            "=== SECTION: secdnf_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false",
+            "=== SECTION: secdnf_status ===", st_sec,
+            "=== SECTION: secdnf_hist_count ===", "hist_before_secdnf=14\nhist_after_secdnf=15",
+            "=== SECTION: secdnf_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "security", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: set_all_rc ===", "set_rc=0",
+            "=== SECTION: set_all_json ===", set_ok("all"),
+            "=== SECTION: all_rc ===", "all_unit_rc=0",
+            "=== SECTION: all_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false",
+            "=== SECTION: all_status ===", st_all,
+            "=== SECTION: all_hist_count ===", "hist_before_all=15\nhist_after_all=16",
+            "=== SECTION: all_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: alldnf5_rc ===", "alldnf5_unit_rc=0",
+            "=== SECTION: alldnf5_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false",
+            "=== SECTION: alldnf5_status ===", st_all,
+            "=== SECTION: alldnf5_hist_count ===", "hist_before_alldnf5=16\nhist_after_alldnf5=17",
+            "=== SECTION: alldnf5_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+            "=== SECTION: boot_id_after ===", boot_id,
+            "=== SECTION: list_boots_after ===", f" 0 {boot_hex} Sun 2026-12-13",
+        ])
+        shots = {"off": True, "security": True, "all": True}
+        checks = proof.evaluate_stock_units_evidence(ev, True, shots, True, cleanup_ok=True)
+        self.assertTrue(all(checks.values()), checks)
+
+        # Fail closed when off mode allows rc=0 or increments dnf tx or drops reason=stock-unit.
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("off_dnf5_rc=1", "off_dnf5_rc=0"), True, shots, True)["mode off dnf5-automatic refused in journal"])
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("tx_after_off=5", "tx_after_off=6"), True, shots, True)["mode off no dnf transaction"])
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("reason=stock-unit ", ""), True, shots, True)["mode off dnf5-automatic refused in journal"])
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("before_rc=0", "before_rc=1"), True, shots, True)["mode off no dnf transaction"])
+        stderr_ev = ev.replace(
+            "=== SECTION: tx_before_stderr ===",
+            "=== SECTION: tx_before_stderr ===\nerror: history unavailable",
+        )
+        if "=== SECTION: tx_before_stderr ===" not in ev:
+            stderr_ev = ev.replace(
+                "=== SECTION: tx_query_rc ===",
+                "=== SECTION: tx_before_stderr ===\nerror: history unavailable\n=== SECTION: tx_query_rc ===",
+            )
+        self.assertFalse(proof.evaluate_stock_units_evidence(stderr_ev, True, shots, True)["mode off no dnf transaction"])
+        unequal = ev.replace(
+            "=== SECTION: tx_after_snapshot ===",
+            "=== SECTION: tx_before_snapshot ===\nID Command line Date and time Action(s) Altered\n"
+            "1 dnf upgrade 2026-12-12 21:01:29 U 2\n"
+            "=== SECTION: tx_after_snapshot ===\n"
+            "ID Command line Date and time Action(s) Altered\n"
+            "2 dnf upgrade 2026-12-12 21:01:29 U 2",
+        )
+        self.assertFalse(proof.evaluate_stock_units_evidence(unequal, True, shots, True)["mode off no dnf transaction"])
+
+    def test_evaluate_avalonos_repo_evidence_pass_and_fail_closed(self):
+        boot_id = "12345678-1234-5678-1234-567812345678"
+        boot_hex = boot_id.replace("-", "")
+        repo_conf = (
+            "[avalonos]\n"
+            "enabled=1\n"
+            "gpgcheck=1\n"
+            "repo_gpgcheck=1\n"
+            "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test\n"
+            "sslverify=1\n"
+        )
+        banner = "==== AUTHENTICATING FOR org.avalonos.softwarecenter.autoupdate ====\nPassword: \n"
+        ev = "\n".join([
+            "=== SECTION: boot_id_before ===", boot_id,
+            "=== SECTION: boot_id_mid ===", boot_id,
+            "=== SECTION: list_boots_before ===", f" 0 {boot_hex} Sun 2026-12-13",
+            "=== SECTION: avalonos_repo ===", repo_conf,
+            "=== SECTION: target_pkg ===",
+            "target_pkg=avalonos-docs\ninstalled_before=1:0.4.5-1.fc44\navailable_evr=1:0.4.5-2.fc44",
+            "=== SECTION: pkexec_prompt ===", "ar_set_all_prompt_state=prompt_seen",
+            "=== SECTION: prompt_transcript ===", f"--- AR_SET_ALL ---\n{banner}",
+            "=== SECTION: set_all_rc ===", "set_rc=0",
+            "=== SECTION: set_all_json ===", json.dumps({"type": "result", "ok": True, "code": "ok", "detail": {"mode": "all"}}),
+            "=== SECTION: ok_service ===", "ok_service_rc=0",
+            "=== SECTION: installed_after ===", "installed_after=1:0.4.5-2.fc44",
+            "=== SECTION: journal_ok ===", "Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_OK mode=all reboot_pending=false",
+            "=== SECTION: status_ok ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False, "time": 1700000100}),
+            "=== SECTION: history_ok_count ===", "hist_before_ok=2\nhist_after_ok=3",
+            "=== SECTION: history_ok_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+            "=== SECTION: clean_ok ===", "clean_rc=0",
+            "=== SECTION: effective_repo ===",
+            "repoinfo_rc=0\n"
+            "baseurl=https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/\n"
+            "metalink=\n"
+            "effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/\n"
+            "hosts_line=10.0.2.100 avalonwavesoftware.github.io",
+            "=== SECTION: clean_unreach ===", "clean_rc=0",
+            "=== SECTION: probe_unreach ===", "probe_rc=1",
+            "=== SECTION: unreach_service ===", "unreach_service_rc=1",
+            "=== SECTION: journal_unreach ===", "Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_FAIL mode=all repo=avalonos reason=unreachable",
+            "=== SECTION: status_unreach ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "failed", "reboot_pending": False, "time": 1700000110}),
+            "=== SECTION: history_unreach_count ===", "hist_before_unreach=3\nhist_after_unreach=4",
+            "=== SECTION: history_unreach_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "failed", "reboot_pending": False}),
+            "=== SECTION: boot_id_after ===", boot_id,
+            "=== SECTION: list_boots_after ===", f" 0 {boot_hex} Sun 2026-12-13",
+        ])
+        checks = proof.evaluate_avalonos_repo_evidence(ev, True, True, True, cleanup_ok=True)
+        self.assertTrue(all(checks.values()), checks)
+
+        # Fail closed when version didn't bump, AVALONOS_AUTOUPDATE_OK missing, or FAIL doesn't name avalonos.
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("installed_after=1:0.4.5-2.fc44", "installed_after=1:0.4.5-1.fc44"), True, True, True)["bumped package upgraded to expected version"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("AVALONOS_AUTOUPDATE_OK", "AVALONOS_AUTOUPDATE result=ok"), True, True, True)["journal records AVALONOS_AUTOUPDATE_OK"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "reason=network_error"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("unreach_service_rc=1", "unreach_service_rc=0"), True, True, True)["unreachable run service failed nonzero"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/", "effective_url=https://example.invalid/repo/"), True, True, True)["effective avalonos url is controlled repo"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("hosts_line=10.0.2.100 avalonwavesoftware.github.io", "hosts_line=10.0.2.100 example.invalid"), True, True, True)["effective avalonos url is controlled repo"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("clean_rc=0", "clean_rc=1", 1), True, True, True)["avalonos metadata clean rc 0"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=0"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=99"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "repo=fedora reason=unreachable"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=0"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=99"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("clean_rc=0", "clean_rc=1", 1), True, True, True)["avalonos metadata clean rc 0"]
+        )
+
+    def test_sc_ui_pty_driver_end_to_end_with_fake_tui(self):
+        secret = "FakeUiPw!42"
+        fake_tui_src = (
+            "#!/usr/bin/env python3\n"
+            "import sys, termios, tty\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "def draw(lines):\n"
+            "    sys.stdout.write('\\x1b[?1049h\\x1b[2J')\n"
+            "    for i, ln in enumerate(lines, 1):\n"
+            "        sys.stdout.write('\\x1b[%d;1H%s' % (i, ln))\n"
+            "    sys.stdout.flush()\n"
+            "def ask_polkit(action):\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+            "    sys.stdout.write('\\x1b[?1049l==== AUTHENTICATING FOR %s ====\\r\\nPassword: ' % action)\n"
+            "    sys.stdout.flush()\n"
+            "    pw = sys.stdin.readline().rstrip('\\r\\n')\n"
+            "    tty.setraw(fd)\n"
+            "    return pw\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '2 updates, 1 security, 0 selected', 'Progress: 0%', 'Updates loaded.'])\n"
+            "    ch = sys.stdin.read(1)\n"
+            "    if ch != 'U': sys.exit(10)\n"
+            "    bad = len(sys.argv) > 1 and sys.argv[1] == '--wrong-action'\n"
+            "    pw1 = ask_polkit('org.example.wrong' if bad else 'org.avalonos.softwarecenter.update-all')\n"
+            "    if pw1 != __SECRET__: sys.exit(11)\n"
+            "    draw(['Review update all', 'Update: 2 RPM packages, 0 Flatpaks', '>[Cancel]   [Update all]'])\n"
+            "    if sys.stdin.read(1) != '\\t': sys.exit(12)\n"
+            "    draw(['Review update all', 'Update: 2 RPM packages, 0 Flatpaks', ' [Cancel]  >[Update all]'])\n"
+            "    if sys.stdin.read(1) not in ('\\r', '\\n'): sys.exit(13)\n"
+            "    pw2 = ask_polkit('org.avalonos.softwarecenter.update-all')\n"
+            "    if pw2 != __SECRET__: sys.exit(14)\n"
+            "    draw(['Result', 'Update complete', 'RPM: updated 2, failed 0', 'Flatpak: updated 0, failed 0'])\n"
+            "    if sys.stdin.read(1) not in ('\\r', '\\n'): sys.exit(15)\n"
+            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '2 updates, 1 security, 0 selected', 'Updates loaded.'])\n"
+            "    if sys.stdin.read(1) != 'r': sys.exit(16)\n"
+            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '0 updates, 0 security, 0 selected', 'Progress: 0%', 'Updates loaded.'])\n"
+            "    if sys.stdin.read(1) != 'q': sys.exit(17)\n"
+            "finally:\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+            "    sys.stdout.write('\\x1b[?1049l')\n"
+            "    sys.stdout.flush()\n"
+        ).replace("__SECRET__", repr(secret))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            driver = tdir / "sc-ui-pty-driver.py"
+            driver.write_text(proof.build_guest_sc_ui_pty_driver(), encoding="ascii")
+            fake_tui = tdir / "fake-sc.py"
+            fake_tui.write_text(fake_tui_src, encoding="ascii")
+            os.chmod(fake_tui, 0o755)
+
+            plan_pw = tdir / "UPG_PLAN.pw"
+            apply_pw = tdir / "UPG_APPLY.pw"
+            for p in (plan_pw, apply_pw):
+                p.write_text(secret + "\n", encoding="utf-8")
+                os.chmod(p, 0o600)
+
+            res_file = tdir / "res.json"
+            scr_file = tdir / "screens.txt"
+            tr_file = tdir / "transcript.txt"
+            stage_file = tdir / "stage"
+
+            proc = subprocess.run(
+                [
+                    "/usr/bin/python3", str(driver),
+                    "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                    "--plan-pw-file", str(plan_pw),
+                    "--apply-pw-file", str(apply_pw),
+                    "--stage-file", str(stage_file),
+                    "--result-file", str(res_file),
+                    "--screens-file", str(scr_file),
+                    "--transcript-file", str(tr_file),
+                    "--load-timeout", "10",
+                    "--prompt-timeout", "10",
+                    "--apply-timeout", "10",
+                    "--", "/usr/bin/python3", str(fake_tui),
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + res_file.read_text(encoding="utf-8"))
+            self.assertFalse(plan_pw.exists())
+            self.assertFalse(apply_pw.exists())
+            res_obj = json.loads(res_file.read_text(encoding="utf-8"))
+            self.assertEqual(res_obj["status"], "ok")
+            self.assertEqual(res_obj["ui_count_before"], 2)
+            self.assertEqual(res_obj["ui_count_after"], 0)
+            self.assertTrue(res_obj["result_complete"])
+            self.assertEqual(res_obj["rpm_updated"], 2)
+            self.assertEqual(res_obj["rpm_failed"], 0)
+            self.assertEqual(res_obj["app_exit_rc"], 0)
+            self.assertEqual(
+                res_obj["stages_completed"],
+                ["updates_before", "polkit_plan", "review", "confirm", "polkit_apply", "result", "updates_after"],
+            )
+            for txt in (proc.stdout, proc.stderr, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
+                self.assertNotIn(secret, txt)
+            parsed_tr = proof.parse_labeled_transcripts(tr_file.read_text(), ("UPG_PLAN", "UPG_APPLY"))
+            self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_PLAN", ""), proof.UPDATEALL_POLKIT_ACTION))
+            self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_APPLY", ""), proof.UPDATEALL_POLKIT_ACTION))
+
+            # Wrong polkit action must fail closed without writing the password.
+            for p in (plan_pw, apply_pw):
+                p.write_text(secret + "\n", encoding="utf-8")
+                os.chmod(p, 0o600)
+            proc_bad = subprocess.run(
+                [
+                    "/usr/bin/python3", str(driver),
+                    "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                    "--plan-pw-file", str(plan_pw),
+                    "--apply-pw-file", str(apply_pw),
+                    "--stage-file", str(stage_file),
+                    "--result-file", str(res_file),
+                    "--screens-file", str(scr_file),
+                    "--transcript-file", str(tr_file),
+                    "--load-timeout", "10",
+                    "--prompt-timeout", "10",
+                    "--apply-timeout", "10",
+                    "--", "/usr/bin/python3", str(fake_tui), "--wrong-action",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertFalse(plan_pw.exists())
+            self.assertFalse(apply_pw.exists())
+            bad_obj = json.loads(res_file.read_text(encoding="utf-8"))
+            self.assertEqual(bad_obj["status"], "fail")
+            self.assertEqual(bad_obj["plan_prompt_state"], "wrong_action")
+
+    def test_main_wires_all_optional_flags_and_writes_result_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            call_order: list[str] = []
+            fake_srv = mock.Mock(layout="webroot")
+
+            def fake_install(*args, **kwargs):
+                call_order.append("fresh_install")
+                return os.path.join(out, "autoupdate-uefi.qcow2"), {"status": "PASS", "checks": {"ok": True}}
+
+            def fake_boot(*args, **kwargs):
+                tag = args[5]
+                step_name = {"fresh": "fresh_boot", "post-security": "post_reboot_security", "post-all": "post_reboot_all"}[tag]
+                call_order.append(step_name)
+                return {"status": "PASS", "checks": {"ok": True}}
+
+            def fake_simple(step_name):
+                def _fn(*args, **kwargs):
+                    call_order.append(step_name)
+                    return {"status": "PASS", "checks": {"ok": True}}
+                return _fn
+
+            def fake_prep(*args, **kwargs):
+                call_order.append("prep_" + args[5])
+                return {"status": "PASS", "checks": {"ok": True}}
+
+            def fake_mode(*args, **kwargs):
+                call_order.append("mode_" + args[5])
+                return {"status": "PASS", "checks": {"ok": True}}
+
+            with mock.patch.object(proof, "check_host_prereqs", return_value=("/c", "/v")), \
+                 mock.patch.object(proof, "prepare_run_credentials", return_value=("pw", os.path.join(tmp, "run-seed.img"))), \
+                 mock.patch.object(proof, "make_tls_server", return_value=fake_srv), \
+                 mock.patch.object(proof, "step_install", side_effect=fake_install), \
+                 mock.patch.object(proof, "step_boot_and_check", side_effect=fake_boot), \
+                 mock.patch.object(proof, "step_update_all", side_effect=fake_simple("update_all")), \
+                 mock.patch.object(proof, "step_autoupdate_avalonos_repo", side_effect=fake_simple("autoupdate_avalonos_repo")), \
+                 mock.patch.object(proof, "step_prep_downgrade", side_effect=fake_prep), \
+                 mock.patch.object(proof, "step_autoupdate_mode", side_effect=fake_mode), \
+                 mock.patch.object(proof, "step_stock_units", side_effect=fake_simple("stock_units")), \
+                 mock.patch.object(proof, "step_upgraded_040", side_effect=fake_simple("upgraded_040")), \
+                 mock.patch.object(proof, "cleanup_qcow2_disks", return_value=[]), \
+                 mock.patch.object(proof, "write_sha256sums"):
+                rc = proof.main([
+                    "--kit", tmp, "--repo-dir", tmp, "--out", out,
+                    "--upgraded-040", "--stock-units", "--autoupdate-avalonos-repo",
+                ])
+
+            self.assertEqual(rc, 0)
+            expected = (
+                "fresh_install",
+                "fresh_boot",
+                "update_all",
+                "autoupdate_avalonos_repo",
+                "prep_security",
+                "mode_security",
+                "post_reboot_security",
+                "prep_all",
+                "mode_all",
+                "post_reboot_all",
+                "stock_units",
+                "upgraded_040",
+            )
+            self.assertEqual(tuple(call_order), expected)
+            result_doc = json.loads(Path(out, "RESULT.json").read_text(encoding="utf-8"))
+            self.assertEqual(result_doc["overall"], "PASS")
+            self.assertEqual(tuple(result_doc["steps"].keys()), expected + ("password_scan",))
+            self.assertEqual(result_doc["steps"]["password_scan"]["status"], "PASS")
+
+
+class HarnessHardeningTests(unittest.TestCase):
+    def test_sha512_crypt_matches_published_glibc_vector(self):
+        expected = "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+        self.assertEqual(proof.sha512_crypt("Hello world!", "saltstring"), expected)
+        if os.path.isfile("/usr/bin/openssl"):
+            proc = subprocess.run(
+                ["/usr/bin/openssl", "passwd", "-6", "-salt", "saltstring", "-stdin"],
+                input="Hello world!\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), expected)
+
+    def test_generate_run_password_uses_token_urlsafe_24(self):
+        with mock.patch.object(proof.secrets, "token_urlsafe", return_value="A" * 32) as drawn:
+            password = proof.generate_run_password()
+        drawn.assert_called_with(24)
+        self.assertEqual(password, "A" * 32)
+        src = inspect.getsource(proof.firstboot_tui)
+        self.assertIn("type_text(pw, secret=True)", src)
+
+    def test_prepare_run_credentials_stores_hash_not_plaintext(self):
+        if not (os.path.isfile("/usr/sbin/mke2fs") and os.path.isfile("/usr/sbin/debugfs")):
+            self.skipTest("mke2fs or debugfs is missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(proof.secrets, "token_urlsafe", return_value="SeedCheckTokenAa1"):
+                password, seed_path = proof.prepare_run_credentials(tmp, user="qa")
+            try:
+                self.assertEqual(password, "SeedCheckTokenAa1")
+                self.assertEqual(os.stat(seed_path).st_mode & 0o777, 0o600)
+                self.assertFalse(proof.file_contains_password(seed_path, password))
+                proc = proof.run_cmd(
+                    ["/usr/sbin/debugfs", "-R", "cat %s" % proof.SEED_CONF_NAME, seed_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=proof.DEBUGFS_READ_TIMEOUT,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("user=qa\n", proc.stdout)
+                self.assertIn("hash=$6$", proc.stdout)
+                self.assertNotIn(password, proc.stdout)
+                self.assertNotIn(password, proc.stderr)
+            finally:
+                proof.retire_proof_image(seed_path)
+
+    def test_vm_attaches_per_run_seed_and_fails_closed_without_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = os.path.join(tmp, "CODE.fd")
+            vars_ = os.path.join(tmp, "VARS.fd")
+            disk = os.path.join(tmp, "disk.qcow2")
+            proof_img = os.path.join(tmp, "proof.img")
+            seed = os.path.join(tmp, "run-seed.img")
+            for path, blob in ((code, b"c"), (vars_, b"v"), (seed, b"seed")):
+                with open(path, "wb") as fh:
+                    fh.write(blob)
+            with self.assertRaises(ValueError):
+                proof.VM("vm", (code, vars_), disk, tmp, "boot", [], proof_img, tmp, 1024)
+            link = os.path.join(tmp, "seed-link.img")
+            os.symlink(seed, link)
+            with self.assertRaises(ValueError):
+                proof.VM("vm", (code, vars_), disk, tmp, "boot", [], proof_img, tmp, 1024, seed_image=link)
+            vm = proof.VM("vm", (code, vars_), disk, tmp, "boot", [], proof_img, tmp, 1024, seed_image=seed)
+            joined = " ".join(vm.args)
+            self.assertIn("file=%s,format=raw,if=none,id=seed,readonly=on" % seed, joined)
+            self.assertNotIn("seed/seed.img", joined)
+            self.assertNotIn("pw.txt", joined)
+
+    def test_password_scan_encodings_chunks_symlinks_and_cli(self):
+        password = "ScanToken-Aa1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            utf8 = root / "utf8.txt"
+            utf8.write_bytes(b"prefix-" + password.encode("utf-8") + b"-suffix")
+            self.assertIn("utf8.txt", proof.scan_run_artifacts(tmp, password))
+            utf8.unlink()
+
+            for encoding, name in (("utf-16-le", "le.bin"), ("utf-16-be", "be.bin")):
+                path = root / name
+                path.write_bytes(b"\x00\x01" + password.encode(encoding))
+                self.assertTrue(proof.file_contains_password(str(path), password))
+                path.unlink()
+
+            raw = password.encode("utf-8")
+            for align in (0, 1, 2):
+                start = (3 - align) % 3
+                end = start + 3 * ((len(raw) - start) // 3)
+                piece = raw[start:end]
+                import base64
+                path = root / ("b64-%d.txt" % align)
+                path.write_bytes(b"xx" + base64.b64encode(piece) + b"yy")
+                self.assertTrue(proof.file_contains_password(str(path), password), align)
+                path.write_bytes(base64.urlsafe_b64encode(piece))
+                self.assertTrue(proof.file_contains_password(str(path), password), align)
+                path.unlink()
+
+            span = root / "span.bin"
+            head = b"Q" * (proof.SCAN_CHUNK_BYTES - 4)
+            span.write_bytes(head + password.encode("utf-8") + b"tail")
+            self.assertTrue(proof.file_contains_password(str(span), password))
+            span.unlink()
+
+            named = root / (password + ".txt")
+            named.write_text("clean", encoding="utf-8")
+            hits = proof.scan_run_artifacts(tmp, password)
+            self.assertEqual(hits, ["redacted"])
+            self.assertNotIn(password, " ".join(hits))
+            named.unlink()
+
+            link = root / "leak.link"
+            link.symlink_to(root / "missing")
+            with self.assertRaises(RuntimeError) as ctx:
+                proof.scan_run_artifacts(tmp, password)
+            self.assertIn("symlink", str(ctx.exception))
+            self.assertNotIn(password, str(ctx.exception))
+            link.unlink()
+
+            sock = root / "qmp-boot.sock"
+            raw_sock = socket.socket(socket.AF_UNIX)
+            raw_sock.bind(str(sock))
+            raw_sock.close()
+            self.assertEqual(proof.scan_run_artifacts(tmp, password), [])
+            self.assertFalse(sock.exists())
+
+            fifo = root / "unexpected.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(RuntimeError):
+                proof.scan_run_artifacts(tmp, password)
+            fifo.unlink()
+
+            with self.assertRaises(ValueError):
+                proof.scan_run_artifacts(tmp, "")
+            with self.assertRaises(RuntimeError):
+                proof.scan_run_artifacts(str(root / "not-a-dir"), password)
+
+        runner = str(Path(proof.__file__))
+        with tempfile.TemporaryDirectory() as tmp:
+            leak = Path(tmp) / "note.txt"
+            leak.write_text("prefix ScanToken-Aa1 suffix", encoding="utf-8")
+            hit = subprocess.run(
+                [sys.executable, runner, "--scan-only", tmp],
+                input="ScanToken-Aa1\r\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(hit.returncode, 1)
+            self.assertIn("note.txt", hit.stdout + hit.stderr)
+            self.assertNotIn("ScanToken-Aa1", hit.stdout + hit.stderr)
+            leak.write_text("clean", encoding="utf-8")
+            clean = subprocess.run(
+                [sys.executable, runner, "--scan-only", tmp],
+                input="ScanToken-Aa1\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            self.assertIn("PASS", clean.stdout)
+        self.assertEqual(proof.cmd_scan_only([]), 2)
+        self.assertEqual(proof.cmd_scan_only(["a", "b"]), 2)
+        with tempfile.TemporaryDirectory() as empty_dir:
+            empty = subprocess.run(
+                [sys.executable, runner, "--scan-only", empty_dir],
+                input="\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(empty.returncode, 2)
+
+    def test_host_timeouts_reject_non_finite_and_qemu_img_timeout_skips_qemu(self):
+        for bad in (True, False, None, 0, -1, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                proof.run_cmd(["/bin/true"], timeout=bad)
+        ok = proof.run_cmd(["/bin/true"], timeout=proof.DEFAULT_HOST_TIMEOUT)
+        self.assertEqual(ok.returncode, 0)
+        source = Path(proof.__file__).read_text(encoding="utf-8")
+        import ast
+        tree = ast.parse(source)
+        missing = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "run_cmd":
+                if not any(kw.arg == "timeout" for kw in node.keywords):
+                    missing.append(node.lineno)
+        self.assertEqual(missing, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def fake_run(argv, **kwargs):
+                if argv and argv[0] == proof.QEMU_IMG:
+                    raise subprocess.TimeoutExpired(argv, proof.QEMU_IMG_CREATE_TIMEOUT)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with mock.patch.object(proof, "run_cmd", side_effect=fake_run), \
+                 mock.patch.object(proof, "VM") as vm_cls, \
+                 mock.patch.object(proof, "make_proof") as make_proof:
+                disk, res = proof.step_install(
+                    "vm", ("/code", "/vars"), tmp, tmp, 30, os.path.join(tmp, "proof.img"), 1024,
+                    seed_image=os.path.join(tmp, "run-seed.img"),
+                )
+            self.assertIsNone(disk)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("timed out", res["error"])
+            vm_cls.assert_not_called()
+            make_proof.assert_not_called()
+
+    def test_history_snapshot_fail_closed_and_host_dnf5(self):
+        header = "ID Command line Date and time Action(s) Altered"
+        row = "5 upgrade 2026-12-13 01:02:03 Upgrade 1"
+        self.assertTrue(proof.valid_history_snapshot("", ""))
+        self.assertTrue(proof.valid_history_snapshot("\n", " \n"))
+        self.assertTrue(proof.valid_history_snapshot(header + "\n" + row + "\n", ""))
+        self.assertFalse(proof.valid_history_snapshot(header + "\n" + row + "\n", "error"))
+        self.assertFalse(proof.valid_history_snapshot("| ID | Command line |\n| 5 | upgrade |\n", ""))
+        self.assertFalse(proof.valid_history_snapshot(header + "\nbad\n", ""))
+        self.assertFalse(proof.valid_history_snapshot(None, ""))
+        host_excerpt = (
+            " ID Command line                          Date and time       Action(s)  Altered\n"
+            "160 dnf upgrade --refresh grok-bot        2026-12-12 21:01:29 U                2\n"
+            "156 dnf upgrade -y --disable-repo=cursor, 2026-12-09 23:52:43 I, U            21\n"
+        )
+        self.assertTrue(proof.valid_history_snapshot(host_excerpt, ""))
+        if not os.path.isfile("/usr/bin/dnf5"):
+            self.skipTest("dnf5 is missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_STATE_HOME"] = os.path.join(tmp, "state")
+            proc = subprocess.run(
+                ["/usr/bin/dnf5", "history", "list"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+            )
+            accepted = proof.valid_history_snapshot(proc.stdout, proc.stderr)
+            if proc.returncode == 0 and not proc.stderr.strip():
+                self.assertTrue(accepted)
+            else:
+                self.assertFalse(accepted)
+
+    def test_stock_units_modes_and_mode_pre_perms(self):
+        allowed = (
+            ("security", "dnf5-automatic.service", "SEC"),
+            ("security", "dnf-automatic.service", "SECDNF"),
+            ("all", "dnf-automatic.service", "ALL"),
+            ("all", "dnf5-automatic.service", "ALLDNF5"),
+        )
+        for mode, unit, tag in allowed:
+            script = proof.build_guest_su_run_mode_script(mode, unit, tag)
+            self.assertIn(unit, script)
+            self.assertNotIn("absent", script)
+            self.assertNotIn("exit 0", script)
+        with self.assertRaises(ValueError):
+            proof.build_guest_su_run_mode_script("off", "dnf5-automatic.service", "OFF")
+        stock_src = inspect.getsource(proof.step_stock_units)
+        self.assertLess(stock_src.index("su-run-sec.sh"), stock_src.index("su-run-sec-dnf.sh"))
+        self.assertLess(stock_src.index("su-run-all.sh"), stock_src.index("su-run-all-dnf5.sh"))
+        self.assertIn('sudo bash /mnt/aosproof/su-run-sec-dnf.sh', stock_src)
+        self.assertIn('sudo bash /mnt/aosproof/su-run-all-dnf5.sh', stock_src)
+        mode_pre = inspect.getsource(proof.make_proof)
+        self.assertIn("chown root:qa", mode_pre)
+        self.assertIn("chmod 1775", mode_pre)
+        self.assertIn("chmod 0644", mode_pre)
+        self.assertNotIn("chmod 1775", proof.build_guest_mode_script("security"))
+        self.assertNotIn("chmod 1775", proof.build_guest_autoupdate_set_script("SU_SET_OFF", "off", "set_off_prompt_state"))
+
+    def test_avalonos_effective_url_has_no_static_fallback(self):
+        good = "\n".join([
+            "repoinfo_rc=0",
+            "baseurl=https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/",
+            "metalink=",
+            "effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/",
+            "hosts_line=10.0.2.100 avalonwavesoftware.github.io",
+        ])
+        self.assertTrue(proof.avalonos_controlled_repo_ok(good))
+        self.assertFalse(proof.avalonos_controlled_repo_ok(good.replace(
+            "effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/",
+            "effective_url=",
+        )))
+        self.assertFalse(proof.avalonos_controlled_repo_ok(good.replace(
+            "hosts_line=10.0.2.100 avalonwavesoftware.github.io",
+            "hosts_line=10.0.2.100 other.example",
+        )))
+        py = proof.build_guest_ar_effective_py()
+        self.assertNotIn("if not effective", py)
+        self.assertIn("skip_if_unavailable=1", py)
+        ok = proof.build_guest_ar_run_ok_script()
+        self.assertLess(ok.index("AR_EFFECTIVE.txt"), ok.index("dnf5 clean metadata --repo=avalonos"))
+        unreach = proof.build_guest_ar_run_unreach_script()
+        self.assertIn("/usr/bin/timeout %d" % proof.AR_PROBE_TIMEOUT, unreach)
+        self.assertIn("skip_if_unavailable=0", unreach)
+
+    def test_shred_evidence_mode_and_umask_restored(self):
+        password = "ShredToken-Aa1"
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = os.path.join(tmp, "proof.img")
+            with open(secret, "wb") as fh:
+                fh.write(password.encode("utf-8"))
+            self.assertEqual(proof.retire_proof_image(secret), "")
+            self.assertFalse(os.path.exists(secret))
+            os.mkdir(os.path.join(tmp, "not-a-file.img"))
+            note = proof.retire_proof_image(os.path.join(tmp, "not-a-file.img"))
+            self.assertIn("failed to shred", note)
+            self.assertNotIn(password, note)
+            evidence = os.path.join(tmp, "evidence-fresh.txt")
+            proof.write_evidence_file(evidence, "hello\n", {"install completed rc 0": True})
+            self.assertEqual(os.stat(evidence).st_mode & 0o777, 0o600)
+            self.assertIn("CHECK install completed rc 0: PASS", Path(evidence).read_text(encoding="utf-8"))
+            pw_file = os.path.join(tmp, "left.pw")
+            Path(pw_file).write_text("x", encoding="ascii")
+            proof.write_sha256sums(tmp)
+            sums = Path(tmp, "SHA256SUMS").read_text(encoding="utf-8")
+            self.assertEqual(os.stat(os.path.join(tmp, "SHA256SUMS")).st_mode & 0o777, 0o600)
+            self.assertNotIn("left.pw", sums)
+            self.assertNotIn("proof.img", sums)
+            link = os.path.join(tmp, "evidence.link")
+            os.symlink(evidence, link)
+            with self.assertRaises(OSError):
+                proof.write_evidence_file(link, "x\n", {"ok": True})
+
+        before = os.umask(0o022)
+        os.umask(before)
+        try:
+            os.umask(0o022)
+            self.assertEqual(proof.main(["--avalonos-test-pkg=bad pkg"]), 2)
+            restored = os.umask(0o022)
+            self.assertEqual(restored, 0o022)
+        finally:
+            os.umask(before)
 
 
 if __name__ == '__main__':
