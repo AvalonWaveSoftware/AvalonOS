@@ -313,3 +313,78 @@ fn progress_panic_waits_for_transaction_and_session_close_before_helper_stop() {
     assert!(errors.is_empty());
     assert_eq!(systemd.units, ["dnf5daemon-server.service", "flatpak-system-helper.service"]);
 }
+
+#[test]
+fn unloaded_avalonos_repo_fails_closed_across_all_operations() {
+    let (_lock, mut backend, process) = start("avalonos_unloaded");
+    for error in [
+        backend.refresh(None).unwrap_err().to_string(),
+        backend.list_updates().unwrap_err().to_string(),
+        backend.package_info("openssl-libs.x86_64").unwrap_err().to_string(),
+        backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap_err().to_string(),
+        backend.preview_full_update().unwrap_err().to_string(),
+        backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap_err().to_string(),
+        backend.full_system_update(None).unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("avalonos") && error.contains("could not be loaded"), "{error}");
+    }
+    let recorded = calls(&process);
+    assert!(!recorded.iter().any(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Rpm" && c["method"] == "list"));
+    assert!(!has(&recorded, "upgrade"));
+    assert!(!has(&recorded, "resolve"));
+    assert!(!has(&recorded, "do_transaction"));
+    let repo_list = recorded.iter().find(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Repo" && c["method"] == "list").expect("Repo.list call");
+    assert_eq!(repo_list["signature"], "a{sv}");
+    assert_eq!(repo_list["args"][0]["enable_disable"], "all");
+    assert_eq!(repo_list["args"][0]["patterns"], serde_json::json!(["avalonos"]));
+    assert_eq!(repo_list["args"][0]["repo_attrs"], serde_json::json!(["id", "enabled", "cache_updated", "pkgs"]));
+    assert_eq!(repo_list["args"][0]["interactive"], true);
+    assert_eq!(recorded.iter().filter(|c| c["method"] == "close_session").count(), 7);
+    assert_eq!(await_listeners(0), 0);
+    drop(backend); drop(process); drop(_lock);
+
+    // Even when no other updates exist, unloaded [avalonos] must error instead of reporting empty/"Nothing to update."
+    let (_lock, mut backend, process) = start("avalonos_empty_unloaded");
+    assert!(backend.list_updates().unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.preview_full_update().unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.full_system_update(None).unwrap_err().to_string().contains("avalonos"));
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
+
+    // Expired on-disk cache still has cache_updated > 0, but pkgs == 0 when skipped.
+    let (_lock, mut backend, process) = start("avalonos_expired_unloaded");
+    assert!(backend.refresh(None).unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.list_updates().unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.full_system_update(None).unwrap_err().to_string().contains("avalonos"));
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
+}
+
+#[test]
+fn avalonos_download_error_malformed_reply_and_disabled_repo() {
+    let (_lock, mut backend, process) = start("avalonos_download_error");
+    for error in [
+        backend.refresh(None).unwrap_err().to_string(),
+        backend.list_updates().unwrap_err().to_string(),
+        backend.full_system_update(None).unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("avalonos") && error.contains("Cannot download repomd.xml"), "{error}");
+        assert!(!error.contains('\x1b') && !error.contains('\x07'), "{error}");
+    }
+    assert!(!has(&calls(&process), "do_transaction"));
+    assert_eq!(await_listeners(0), 0);
+    drop(backend); drop(process); drop(_lock);
+
+    let (_lock, mut backend, process) = start("avalonos_malformed");
+    let error = backend.list_updates().unwrap_err().to_string();
+    assert!(error.contains("malformed repository metadata reply"), "{error}");
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
+
+    // When [avalonos] is explicitly disabled in config, normal operations still succeed.
+    let (_lock, mut backend, _process) = start("avalonos_disabled");
+    backend.refresh(None).unwrap();
+    assert_eq!(backend.list_updates().unwrap().len(), 2);
+    assert!(backend.preview_full_update().unwrap().ok);
+    backend.close();
+}

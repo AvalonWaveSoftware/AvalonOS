@@ -39,6 +39,7 @@ XML = '''<node>
   <method name="do_transaction"><arg type="a{sv}" direction="in"/></method>
  </interface>
  <interface name="org.rpm.dnf.v0.rpm.Repo">
+  <method name="list"><arg type="a{sv}" direction="in"/><arg type="aa{sv}" direction="out"/></method>
   <method name="confirm_key"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  </interface>
 </node>'''
@@ -46,6 +47,8 @@ XML = '''<node>
 def variant(v):
     if isinstance(v, GLib.Variant):
         return v
+    if isinstance(v, bool):
+        return GLib.Variant('b', v)
     if isinstance(v, str):
         return GLib.Variant('s', v)
     if isinstance(v, int):
@@ -70,6 +73,9 @@ if scenario == 'new_changelog':
 if scenario == 'controls':
     available.append({'name':'bad\x1bpkg','arch':'x86_64','evr':'1-1','repo_id':'updates','summary':'x','download_size':1})
     installed.append({'name':'bad\x1bpkg','arch':'x86_64','evr':'1-0'})
+if scenario == 'avalonos_empty_unloaded':
+    available.clear()
+    installed.clear()
 snapshot_available, snapshot_installed = [], []
 advisories = [
  {'name':'FEDORA-2026-sec1','type':'security','severity':'Critical','title':'openssl','collections':[{'packages':[{'n':'openssl-libs','a':'x86_64'},{'n':'openssl-libs','a':'i686'}]}]},
@@ -106,8 +112,37 @@ def call(connection, sender, path, interface, method, parameters, invocation):
         if scenario == 'refresh_key':
             connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'repo_key_import_request', GLib.Variant('(osasssx)', (SESSION, 'ABCD1234', ['User'], 'FPR', 'https://example.invalid/key', 0)))
             connection.flush_sync(None)
+        elif scenario == 'avalonos_download_error':
+            connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'download_end', GLib.Variant('(osus)', (SESSION, 'repo:avalonos', 2, 'Cannot download repomd.xml\x1b]0;bad\x07')))
+            connection.flush_sync(None)
         invocation.return_value(GLib.Variant('(b)', (True,)))
     elif method == 'list':
+        if interface.endswith('.Repo'):
+            opts = args[0]
+            enable_disable = opts.get('enable_disable', 'enabled')
+            patterns = opts.get('patterns', [])
+            if scenario in ('avalonos_unloaded', 'avalonos_empty_unloaded'):
+                repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', -1), 'pkgs': GLib.Variant('t', 0)}]
+            elif scenario == 'avalonos_expired_unloaded':
+                repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 0)}]
+            elif scenario == 'avalonos_disabled':
+                repos = [{'id': 'avalonos', 'enabled': False, 'cache_updated': GLib.Variant('x', -1), 'pkgs': GLib.Variant('t', 0)}]
+            elif scenario == 'avalonos_malformed':
+                repos = [{'id': 'avalonos', 'enabled': 'yes', 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 5)}]
+            elif scenario == 'avalonos_download_error':
+                connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'download_end', GLib.Variant('(osus)', (SESSION, 'repo:avalonos', 2, 'Cannot download repomd.xml\x1b]0;bad\x07')))
+                connection.flush_sync(None)
+                repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 5)}]
+            else:
+                repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 12)}]
+            if enable_disable == 'enabled':
+                repos = [r for r in repos if r.get('enabled') is True]
+            elif enable_disable == 'disabled':
+                repos = [r for r in repos if r.get('enabled') is False]
+            if patterns:
+                repos = [r for r in repos if r.get('id') in patterns]
+            invocation.return_value(GLib.Variant('(aa{sv})', ([row(r) for r in repos],)))
+            return
         if interface.endswith('Advisory') and scenario == 'advisory_failure':
             invocation.return_dbus_error('org.rpm.dnf.v0.Error.Failed', 'Advisory.list failed')
             return
