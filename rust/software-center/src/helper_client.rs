@@ -4,8 +4,7 @@ use std::{env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write},
     sync::{atomic::{AtomicBool, Ordering}, mpsc}, thread, time::{Duration, Instant}};
 use crossterm::{cursor::{Hide, Show}, event::{DisableMouseCapture, EnableMouseCapture}, execute,
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 static NEEDS_FULL_REDRAW: AtomicBool = AtomicBool::new(false);
 
@@ -23,6 +22,7 @@ pub fn take_needs_full_redraw() -> bool {
 const LIMIT: usize = 1024 * 1024;
 const LINES: usize = 10_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const UPDATE_LIST_TIMEOUT: Duration = Duration::from_secs(180);
 #[derive(Clone, Copy, Debug)]
 pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource, AutoUpdate, UpdateList }
 impl Wrapper {
@@ -79,10 +79,10 @@ mod verb_tests {
         let sources = include_str!("ui/tab_sources.rs");
         let files = [include_str!("ui/tab_installed.rs"), include_str!("ui/review.rs"),
             include_str!("ui/docs_dialog.rs"), include_str!("ui/settings.rs"),
-            include_str!("ui/update_all.rs"), sources];
+            include_str!("ui/update_all.rs"), include_str!("helper_backend.rs"), sources];
         for (name, wrapper) in [("CoreSource", Wrapper::CoreSource), ("Source", Wrapper::Source),
             ("Apps", Wrapper::Apps), ("Docs", Wrapper::Docs), ("UpdateAll", Wrapper::UpdateAll),
-            ("AutoUpdate", Wrapper::AutoUpdate)] {
+            ("UpdateList", Wrapper::UpdateList), ("AutoUpdate", Wrapper::AutoUpdate)] {
             let mut count = 0;
             for file in files {
                 for verb in literals(file, name) {
@@ -257,7 +257,12 @@ fn parse_output_bounded<R: BufRead>(mut input: R, limit: usize) -> Result<(Vec<V
     let mut total = 0usize;
     for _ in 0..LINES {
         let mut line = Vec::new();
-        let count = input.by_ref().take((limit.min(LIMIT) + 1) as u64).read_until(b'\n', &mut line)?;
+        let remaining = limit.saturating_sub(total).min(LIMIT);
+        let take_cap = u64::try_from(remaining)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ClientError::ResponseTooLarge)?;
+        let count = input.by_ref().take(take_cap).read_until(b'\n', &mut line)?;
         if count == 0 { return result.map(|v| (progress, v)).ok_or(ClientError::NoResponse); }
         total = total.checked_add(count).ok_or(ClientError::ResponseTooLarge)?;
         if count > LIMIT || total > limit { return Err(ClientError::ResponseTooLarge); }
@@ -380,9 +385,17 @@ pub fn call(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutco
     outcome
 }
 
+fn worker_timeout(wrapper: Wrapper) -> Duration {
+    if matches!(wrapper, Wrapper::UpdateList) {
+        UPDATE_LIST_TIMEOUT
+    } else {
+        CALL_TIMEOUT
+    }
+}
+
 /// Run a helper on the worker thread without touching terminal state.
 pub(crate) fn call_worker(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
-    run("/usr/bin/pkexec", wrapper.path(), wrapper, verb, request, Duration::from_secs(1800))
+    run("/usr/bin/pkexec", wrapper.path(), wrapper, verb, request, worker_timeout(wrapper))
 }
 
 pub fn query_update_list() -> Result<Vec<crate::backend::UpdateItem>, String> {
@@ -393,7 +406,7 @@ pub fn query_update_list() -> Result<Vec<crate::backend::UpdateItem>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::json;
     #[test] fn parses_protocol_and_rejects_bad_streams() {
         let input = b"{\"type\":\"progress\",\"msg\":\"working\"}\n{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":{}}\n";
         let (p, r) = parse_output(&input[..]).unwrap();
@@ -474,6 +487,89 @@ mod tests {
         mark_needs_full_redraw();
         assert!(take_needs_full_redraw());
         assert!(!take_needs_full_redraw());
+    }
+    #[test] fn worker_timeout_keeps_update_list_at_180s() {
+        assert_eq!(worker_timeout(Wrapper::UpdateList), Duration::from_secs(180));
+        assert_eq!(worker_timeout(Wrapper::UpdateAll), Duration::from_secs(1800));
+    }
+    fn exact_result_payload(target: usize) -> Vec<u8> {
+        let prefix = br#"{"type":"result","ok":true,"code":"ok","detail":""#;
+        let suffix = b"\"}\n";
+        let pad = target - prefix.len() - suffix.len();
+        let mut buf = Vec::with_capacity(target);
+        buf.extend_from_slice(prefix);
+        buf.resize(prefix.len() + pad, b'a');
+        buf.extend_from_slice(suffix);
+        assert_eq!(buf.len(), target);
+        buf
+    }
+    #[test] fn parse_output_bounded_enforces_exact_512k_limit_and_multiline_budget() {
+        const CAP: usize = 512 * 1024;
+        let exact = exact_result_payload(CAP);
+        assert!(parse_output_bounded(&exact[..], CAP).is_ok());
+
+        let over = exact_result_payload(CAP + 1);
+        assert!(matches!(parse_output_bounded(&over[..], CAP), Err(ClientError::ResponseTooLarge)));
+
+        let mut exact_plus_trailing = exact.clone();
+        exact_plus_trailing.push(b'\n');
+        assert!(matches!(parse_output_bounded(&exact_plus_trailing[..], CAP), Err(ClientError::ResponseTooLarge)));
+
+        let progress = br#"{"type":"progress","msg":"working"}"#;
+        let mut progress_line = progress.to_vec();
+        progress_line.push(b'\n');
+        let result_exact = exact_result_payload(CAP - progress_line.len());
+        let mut multi_exact = progress_line.clone();
+        multi_exact.extend_from_slice(&result_exact);
+        assert_eq!(multi_exact.len(), CAP);
+        let (p, r) = parse_output_bounded(&multi_exact[..], CAP).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(r["ok"], true);
+
+        let result_over = exact_result_payload(CAP - progress_line.len() + 1);
+        let mut multi_over = progress_line;
+        multi_over.extend_from_slice(&result_over);
+        assert_eq!(multi_over.len(), CAP + 1);
+        assert!(matches!(parse_output_bounded(&multi_over[..], CAP), Err(ClientError::ResponseTooLarge)));
+    }
+    #[test] fn run_args_enforces_512k_boundary_for_update_wrappers() {
+        const CAP: usize = 512 * 1024;
+        let mut exact_file = tempfile::NamedTempFile::new().unwrap();
+        exact_file.write_all(&exact_result_payload(CAP)).unwrap();
+        exact_file.flush().unwrap();
+        let mut over_file = tempfile::NamedTempFile::new().unwrap();
+        over_file.write_all(&exact_result_payload(CAP + 1)).unwrap();
+        over_file.flush().unwrap();
+        let exact_path = exact_file.path().to_str().unwrap();
+        let over_path = over_file.path().to_str().unwrap();
+        for (wrapper, verb) in [
+            (Wrapper::UpdateList, "list-updates"),
+            (Wrapper::UpdateList, "package-info"),
+            (Wrapper::UpdateAll, "update-selected-plan"),
+            (Wrapper::UpdateAll, "update-selected"),
+        ] {
+            let ok = run_args(
+                "/bin/sh",
+                &["-c", "cat >/dev/null; exec cat \"$1\"", "sh", exact_path],
+                wrapper,
+                verb,
+                &json!({}),
+                Duration::from_secs(5),
+            );
+            assert!(ok.is_ok(), "{wrapper:?} {verb} failed at exact 512 KiB: {ok:?}");
+            let err = run_args(
+                "/bin/sh",
+                &["-c", "cat >/dev/null; exec cat \"$1\"", "sh", over_path],
+                wrapper,
+                verb,
+                &json!({}),
+                Duration::from_secs(5),
+            );
+            assert!(
+                matches!(err, Err(ClientError::ResponseTooLarge)),
+                "{wrapper:?} {verb} did not reject 512 KiB + 1: {err:?}"
+            );
+        }
     }
 
 }

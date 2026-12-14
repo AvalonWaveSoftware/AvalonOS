@@ -942,3 +942,155 @@ mod restart_notification_parity {
         worker.close();
     }
 }
+
+#[cfg(all(test, any(feature = "test-hooks", avalonos_test_hooks)))]
+mod helper_backend_e2e {
+    use super::*;
+    use std::sync::Mutex;
+    use ratatui::{backend::TestBackend, style::Color};
+    use serde_json::json;
+    use software_center::{
+        fake::FakeFlatpakBackend,
+        helper_backend::HelperBackend,
+        helper_client::{ClientError, HelperOutcome, Wrapper},
+    };
+
+    fn render(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(137, 43)).unwrap();
+        terminal.draw(|f| ui::draw(f, app, Color::White, Color::Black, Color::Magenta, Color::Green)).unwrap();
+        let b = terminal.backend().buffer();
+        (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn drain(worker: &Worker, app: &mut App, theme_warning: &Option<String>, done: impl Fn(&Reply) -> bool) {
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let finished = done(&reply);
+            apply_reply(app, reply, theme_warning);
+            if finished { break; }
+        }
+    }
+
+    #[test]
+    fn helper_backend_repo_failed_locks_unknown_and_never_renders_zero() {
+        let failure = HelperOutcome {
+            progress: vec![],
+            success: false,
+            result: json!({
+                "type": "result",
+                "ok": false,
+                "code": "repo-failed",
+                "detail": "repository \"avalonos\" metadata or signature check failed"
+            }),
+        };
+        let queue = Mutex::new(vec![Ok(failure)].into_iter());
+        let backend = HelperBackend::with_runner(move |_: Wrapper, _: &str, _: &serde_json::Value| {
+            queue.lock().unwrap().next().unwrap_or(Err(ClientError::NoResponse))
+        });
+        let mut worker = Worker::with_backend(Box::new(backend), Box::new(FakeFlatpakBackend::new()));
+        let mut app = App::default();
+        app.replace_rpm(vec![ui::Row { key: "stale.x86_64".into(), cells: vec!["stale".into()], security: false }]);
+        app.selected.insert("stale.x86_64".into());
+        app.loading = true;
+
+        let warning = Some("theme warning".into());
+        worker.sender.send(Command::Load).unwrap();
+        drain(&worker, &mut app, &warning, |r| matches!(r, Reply::Loaded(_)));
+
+        assert!(!app.loading);
+        assert_eq!(app.query, ui::Query::Unknown);
+        assert!(matches!(&app.rpm_state, ui::RpmState::Failed(msg) if msg.contains("avalonos")));
+        assert!(app.rpm.is_empty());
+        assert!(app.selected.is_empty());
+        assert!(app.status.contains("avalonos"));
+        assert!(!app.status.contains("theme warning"));
+        assert!(!app.status.contains("Updates loaded."));
+
+        let text = render(&app);
+        assert!(text.contains("update state unknown"));
+        assert!(text.contains("avalonos"));
+        assert!(!text.contains("0 updates"));
+        assert_eq!(app.event(Event::Full), Effect::None);
+        worker.close();
+    }
+
+    #[test]
+    fn helper_backend_auth_cancel_preserves_loaded_rows_across_info_preview_and_commit() {
+        let ok = |detail| Ok(HelperOutcome { progress: vec![], success: true, result: json!({"type": "result", "ok": true, "code": "ok", "detail": detail}) });
+        let list = json!({"count": 1, "packages": [{"name": "pkg", "arch": "x86_64", "installed_evr": "1", "available_evr": "2", "repo": "avalonos", "action": "upgrade", "summary": "test", "download_size": 1, "advisories": []}], "advisory_error": ""});
+        let plan = json!({"keys": ["pkg.x86_64"], "items": [{"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "x86_64"}], "problems": [], "plan_id": "a".repeat(64)});
+        let queue = Mutex::new(vec![
+            ok(list),
+            Err(ClientError::AuthCancelled),
+            Err(ClientError::AuthCancelled),
+            Err(ClientError::AuthFailed),
+            ok(plan),
+            Err(ClientError::AuthCancelled),
+        ].into_iter());
+        let backend = HelperBackend::with_runner(move |_: Wrapper, _: &str, _: &serde_json::Value| {
+            queue.lock().unwrap().next().unwrap_or(Err(ClientError::NoResponse))
+        });
+        let mut worker = Worker::with_backend(Box::new(backend), Box::new(FakeFlatpakBackend::new()));
+        let mut app = App { loading: true, ..App::default() };
+
+        worker.sender.send(Command::Load).unwrap();
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Loaded(_)));
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+
+        let effect = app.event(Event::Space);
+        assert!(!dispatch(effect, &mut app, &worker));
+        assert_eq!(app.selected.len(), 1);
+
+        let effect = app.event(Event::Info);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Info(_)));
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(matches!(&app.screen, Screen::Info(body) if body.contains("Authentication was cancelled.")));
+        app.event(Event::Cancel);
+
+        let effect = app.event(Event::Update);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Finished(_)));
+        assert!(!app.busy);
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.status.contains("Authentication was cancelled."));
+
+        app.event(Event::Full);
+        app.event(Event::Tab);
+        let effect = app.event(Event::Accept);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Finished(_)));
+        assert!(!app.busy);
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.status.contains("Authentication failed."));
+
+        let effect = app.event(Event::Update);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Preview(_)));
+        app.event(Event::Tab);
+        let effect = app.event(Event::Accept);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Finished(_)));
+        assert!(!app.busy);
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.status.contains("Authentication was cancelled."));
+        worker.close();
+    }
+}

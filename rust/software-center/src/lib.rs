@@ -8,6 +8,7 @@ pub mod flatpak;
 pub mod fake;
 mod process;
 pub mod helper_shutdown;
+#[cfg(any(test, feature = "test-hooks"))]
 pub mod dnf5daemon;
 
 pub mod helper_client;

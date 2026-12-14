@@ -1,7 +1,7 @@
 //! The worker owns the services, serializes daemon calls, and closes the
 //! session only after any in-flight call has returned.
 use std::{sync::mpsc::{self, Receiver, Sender}, thread::{self, JoinHandle}};
-use crate::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, helper_backend::HelperBackend, flatpak::FlatpakCliBackend, restart};
+use crate::{backend::{Backend, BackendError, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, helper_backend::HelperBackend, flatpak::FlatpakCliBackend, restart};
 use super::{Preview, PreviewItem, Query, Row};
 
 pub enum Command { Load, Info(String), Preview(Vec<String>), FullPreview, Commit, Cancel, Flatpak(Vec<String>), Close }
@@ -70,21 +70,20 @@ fn date(timestamp: i64) -> String {
 }
 impl Worker {
     pub fn start(demo: bool) -> Result<Self, String> {
-        #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
-        let hooks = crate::test_hooks_enabled();
-        #[cfg(not(any(test, feature = "test-hooks", avalonos_test_hooks)))]
-        let hooks = false;
         let rpm: Box<dyn Backend + Send> = if demo {
             let mut backend = FakeBackend::new();
             backend.delay = std::time::Duration::from_millis(200);
             Box::new(backend)
-        } else if hooks {
-            #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
-            { Box::new(crate::dnf5daemon::Dnf5DaemonBackend::new().map_err(|e| e.to_string())?) }
-            #[cfg(not(any(test, feature = "test-hooks", avalonos_test_hooks)))]
-            { Box::new(HelperBackend::new()) }
         } else {
-            Box::new(HelperBackend::new())
+            #[cfg(feature = "test-hooks")]
+            let backend: Box<dyn Backend + Send> = if crate::test_hooks_enabled() {
+                Box::new(crate::dnf5daemon::Dnf5DaemonBackend::new().map_err(|e| e.to_string())?)
+            } else {
+                Box::new(HelperBackend::new())
+            };
+            #[cfg(not(feature = "test-hooks"))]
+            let backend: Box<dyn Backend + Send> = Box::new(HelperBackend::new());
+            backend
         };
         let flatpak: Box<dyn FlatpakBackend + Send> = if demo { Box::new(FakeFlatpakBackend::new()) } else { Box::new(FlatpakCliBackend::new()) };
         let (tx, commands) = mpsc::channel();
@@ -98,9 +97,13 @@ impl Worker {
     }
     #[doc(hidden)]
     pub fn with_flatpak(rpm: FakeBackend, flatpak: Box<dyn FlatpakBackend + Send>) -> Self {
+        Self::with_backend(Box::new(rpm), flatpak)
+    }
+    #[doc(hidden)]
+    pub fn with_backend(rpm: Box<dyn Backend + Send>, flatpak: Box<dyn FlatpakBackend + Send>) -> Self {
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run(Box::new(rpm), flatpak, true, commands, replies));
+        let thread = thread::spawn(move || run(rpm, flatpak, true, commands, replies));
         Self { sender, receiver, thread: Some(thread) }
     }
     pub fn close(&mut self) {
@@ -149,9 +152,36 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
                 let loaded = if loaded_query == Query::Ready { flatpak_problem.unwrap_or_else(|| "Updates loaded.".into()) } else { "Updates loaded.".into() };
                 let _ = replies.send(Reply::Loaded(loaded));
             }
-            Command::Info(key) => { let body = match rpm.package_info(&key) { Ok(i) => info_body(i), Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); message } }; let _ = replies.send(Reply::Info(body)); }
-            Command::Preview(keys) => match rpm.preview_update(&keys) { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); let _ = replies.send(Reply::Finished(message)); } },
-            Command::FullPreview => match rpm.preview_full_update() { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); let _ = replies.send(Reply::Finished(message)); } },
+            Command::Info(key) => {
+                let body = match rpm.package_info(&key) {
+                    Ok(i) => info_body(i),
+                    Err(BackendError::AuthorizationDenied(message)) => message,
+                    Err(e) => {
+                        let message = e.to_string();
+                        let _ = replies.send(Reply::RpmError(message.clone()));
+                        message
+                    }
+                };
+                let _ = replies.send(Reply::Info(body));
+            }
+            Command::Preview(keys) => match rpm.preview_update(&keys) {
+                Ok(p) => { let _ = replies.send(Reply::Preview(p)); }
+                Err(BackendError::AuthorizationDenied(message)) => { let _ = replies.send(Reply::Finished(message)); }
+                Err(e) => {
+                    let message = e.to_string();
+                    let _ = replies.send(Reply::RpmError(message.clone()));
+                    let _ = replies.send(Reply::Finished(message));
+                }
+            },
+            Command::FullPreview => match rpm.preview_full_update() {
+                Ok(p) => { let _ = replies.send(Reply::Preview(p)); }
+                Err(BackendError::AuthorizationDenied(message)) => { let _ = replies.send(Reply::Finished(message)); }
+                Err(e) => {
+                    let message = e.to_string();
+                    let _ = replies.send(Reply::RpmError(message.clone()));
+                    let _ = replies.send(Reply::Finished(message));
+                }
+            },
             Command::Cancel => { rpm.cancel_preview(); let _ = replies.send(Reply::Finished("Transaction cancelled.".into())); }
             Command::Commit => match rpm.commit_preview(Some(&mut progress)) {
                 Ok(result) if result.ok => {
@@ -175,7 +205,7 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
                     let _ = replies.send(Reply::Finished(message));
                 }
                 // Confirmed pre-transaction denial: the commit did not start, so Loaded rows stay valid.
-                Err(crate::backend::BackendError::AuthorizationDenied(message)) => { let _ = replies.send(Reply::Finished(message)); }
+                Err(BackendError::AuthorizationDenied(message)) => { let _ = replies.send(Reply::Finished(message)); }
                 Err(error) => {
                     let message = error.to_string();
                     let _ = replies.send(Reply::RpmError(message.clone()));
@@ -423,6 +453,144 @@ mod tests {
         let mut remaining = None;
         loop { match next(&worker) { Reply::FlatpakDone(rows) => remaining = Some(rows), Reply::Finished(message) => { assert!(message.contains("Updated 1 Flatpak")); break; }, _ => {} } }
         assert!(remaining.unwrap().is_empty());
+        worker.close();
+    }
+    #[test]
+    fn helper_auth_denied_keeps_rows_without_rpm_error_across_commands() {
+        use std::sync::Mutex;
+        use serde_json::json;
+        use crate::helper_client::{ClientError, HelperOutcome, Wrapper};
+
+        let ok = |detail| Ok(HelperOutcome { progress: vec![], success: true, result: json!({"type": "result", "ok": true, "code": "ok", "detail": detail}) });
+        let list = json!({"count": 1, "packages": [{"name": "pkg", "arch": "x86_64", "installed_evr": "1", "available_evr": "2", "repo": "avalonos", "action": "upgrade", "summary": "test", "download_size": 1, "advisories": []}], "advisory_error": ""});
+        let plan = json!({"keys": ["pkg.x86_64"], "items": [{"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "x86_64"}], "problems": [], "plan_id": "a".repeat(64)});
+        let unauthorized = Ok(HelperOutcome { progress: vec![], success: false, result: json!({"type": "result", "ok": false, "code": "unauthorized", "detail": "Not authorized"}) });
+
+        let queue = Mutex::new(vec![
+            ok(list),
+            Err(ClientError::AuthCancelled),
+            Err(ClientError::AuthCancelled),
+            Err(ClientError::AuthFailed),
+            ok(plan),
+            unauthorized,
+        ].into_iter());
+        let backend = HelperBackend::with_runner(move |_: Wrapper, _: &str, _: &serde_json::Value| {
+            queue.lock().unwrap().next().unwrap_or(Err(ClientError::NoResponse))
+        });
+        let mut worker = Worker::with_backend(Box::new(backend), Box::new(FakeFlatpakBackend::new()));
+        let (rows, _, _) = load(&worker);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "pkg.x86_64");
+
+        worker.sender.send(Command::Info("pkg.x86_64".into())).unwrap();
+        let mut saw_rpm_error = false;
+        let info_body = loop {
+            match next(&worker) {
+                Reply::RpmError(_) => saw_rpm_error = true,
+                Reply::Info(body) => break body,
+                _ => {}
+            }
+        };
+        assert!(!saw_rpm_error);
+        assert!(info_body.contains("Authentication was cancelled."));
+
+        worker.sender.send(Command::Preview(vec!["pkg.x86_64".into()])).unwrap();
+        let mut saw_rpm_error = false;
+        let finished = loop {
+            match next(&worker) {
+                Reply::RpmError(_) => saw_rpm_error = true,
+                Reply::Finished(msg) => break msg,
+                _ => {}
+            }
+        };
+        assert!(!saw_rpm_error);
+        assert!(finished.contains("Authentication was cancelled."));
+
+        worker.sender.send(Command::FullPreview).unwrap();
+        let mut saw_rpm_error = false;
+        let finished = loop {
+            match next(&worker) {
+                Reply::RpmError(_) => saw_rpm_error = true,
+                Reply::Finished(msg) => break msg,
+                _ => {}
+            }
+        };
+        assert!(!saw_rpm_error);
+        assert!(finished.contains("Authentication failed."));
+
+        worker.sender.send(Command::Preview(vec!["pkg.x86_64".into()])).unwrap();
+        loop { if let Reply::Preview(p) = next(&worker) { assert!(p.ok); break; } }
+        worker.sender.send(Command::Commit).unwrap();
+        let mut saw_rpm_error = false;
+        let finished = loop {
+            match next(&worker) {
+                Reply::RpmError(_) => saw_rpm_error = true,
+                Reply::Finished(msg) => break msg,
+                _ => {}
+            }
+        };
+        assert!(!saw_rpm_error);
+        assert!(finished.contains("Not authorized"));
+        worker.close();
+    }
+    #[test]
+    fn helper_non_auth_errors_still_emit_rpm_error() {
+        use std::sync::Mutex;
+        use serde_json::json;
+        use crate::helper_client::{ClientError, HelperOutcome, Wrapper};
+
+        let ok = |detail| Ok(HelperOutcome { progress: vec![], success: true, result: json!({"type": "result", "ok": true, "code": "ok", "detail": detail}) });
+        let list = json!({"count": 1, "packages": [{"name": "pkg", "arch": "x86_64", "installed_evr": "1", "available_evr": "2", "repo": "avalonos", "action": "upgrade", "summary": "test", "download_size": 1, "advisories": []}], "advisory_error": ""});
+        let plan = json!({"keys": ["pkg.x86_64"], "items": [{"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "x86_64"}], "problems": [], "plan_id": "a".repeat(64)});
+        let repo_failed = Ok(HelperOutcome { progress: vec![], success: false, result: json!({"type": "result", "ok": false, "code": "repo-failed", "detail": "repository avalonos failed"}) });
+
+        let queue = Mutex::new(vec![
+            ok(list),
+            repo_failed,
+            Err(ClientError::Timeout),
+            ok(plan),
+            Err(ClientError::PlanDrift),
+        ].into_iter());
+        let backend = HelperBackend::with_runner(move |_: Wrapper, _: &str, _: &serde_json::Value| {
+            queue.lock().unwrap().next().unwrap_or(Err(ClientError::NoResponse))
+        });
+        let mut worker = Worker::with_backend(Box::new(backend), Box::new(FakeFlatpakBackend::new()));
+        let _ = load(&worker);
+
+        worker.sender.send(Command::Info("pkg.x86_64".into())).unwrap();
+        let mut saw_rpm_error = false;
+        loop {
+            match next(&worker) {
+                Reply::RpmError(m) => { assert!(m.contains("avalonos")); saw_rpm_error = true; }
+                Reply::Info(_) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_rpm_error);
+
+        worker.sender.send(Command::Preview(vec!["pkg.x86_64".into()])).unwrap();
+        let mut saw_rpm_error = false;
+        loop {
+            match next(&worker) {
+                Reply::RpmError(_) => saw_rpm_error = true,
+                Reply::Finished(_) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_rpm_error);
+
+        worker.sender.send(Command::Preview(vec!["pkg.x86_64".into()])).unwrap();
+        loop { if let Reply::Preview(p) = next(&worker) { assert!(p.ok); break; } }
+        worker.sender.send(Command::Commit).unwrap();
+        let mut saw_rpm_error = false;
+        loop {
+            match next(&worker) {
+                Reply::RpmError(m) => { assert!(m.contains("plan changed")); saw_rpm_error = true; }
+                Reply::Finished(_) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_rpm_error);
         worker.close();
     }
 
