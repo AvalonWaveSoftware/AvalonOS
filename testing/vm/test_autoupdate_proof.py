@@ -9,6 +9,7 @@ import ssl
 import socket
 import importlib.util
 import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -1346,7 +1347,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
             keys_sent: list[list[str]] = []
 
             class StubVM:
-                def __init__(self, name, fw_pair, disk_path, out_dir, tag, extra, proof_path, kit, mem_mb):
+                def __init__(self, name, fw_pair, disk_path, out_dir, tag, extra, proof_path, kit, mem_mb, seed_image=None):
                     self.name = name
                     self.disk_path = disk_path
                     self.extra = extra
@@ -1809,7 +1810,7 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                     return {"status": "PASS", "checks": {"ok": True}}
 
                 with mock.patch.object(proof, "check_host_prereqs", return_value=("/c", "/v")), \
-                     mock.patch.object(proof, "read_test_password", return_value="pw"), \
+                     mock.patch.object(proof, "prepare_run_credentials", return_value=("pw", os.path.join(tmp, "run-seed.img"))), \
                      mock.patch.object(proof, "make_tls_server", return_value=fake_srv), \
                      mock.patch.object(proof, "step_install", side_effect=fake_install), \
                      mock.patch.object(proof, "step_boot_and_check", side_effect=fake_boot), \
@@ -1827,6 +1828,11 @@ class UpdateAllEvidenceTests(unittest.TestCase):
                 self.assertEqual(result_doc["steps"]["update_all"]["status"], update_all_status)
                 self.assertEqual(result_doc["steps"]["prep_security"]["status"], "PASS")
                 self.assertEqual(result_doc["steps"]["mode_all"]["status"], "PASS")
+                self.assertEqual(result_doc["steps"]["password_scan"]["status"], "PASS")
+                self.assertEqual(
+                    tuple(result_doc["steps"].keys()),
+                    tuple(proof.ALL_STEP_NAMES) + ("password_scan",),
+                )
 
 
 class RepoServerTests(unittest.TestCase):
@@ -2305,7 +2311,7 @@ class PrepRebaselineAndDiagTests(unittest.TestCase):
             disk = str(out / "disk.qcow2")
 
             class StubVM:
-                def __init__(self, name, fw_pair, disk_p, out_dir, tag, extra, proof_p, kit, mem_mb):
+                def __init__(self, name, fw_pair, disk_p, out_dir, tag, extra, proof_p, kit, mem_mb, seed_image=None):
                     self.tag = tag
                     self.out = out_dir
                     self.ser = os.path.join(out_dir, "serial-%s.log" % tag)
@@ -2494,8 +2500,6 @@ class V045bExtensionsTests(unittest.TestCase):
                 "boot/f/vmlinuz",
                 "boot/f/initrd.img",
                 "boot/f/cmdline.txt",
-                "seed/seed.img",
-                "seed/pw.txt",
                 "repo/repodata/repomd.xml",
             ):
                 p = root / rel
@@ -2510,6 +2514,11 @@ class V045bExtensionsTests(unittest.TestCase):
                  mock.patch.object(proof, "OVMF_PATHS", ((str(code), str(vars_)),)), \
                  mock.patch.object(proof.os, "access", return_value=True):
                 # Without upgraded_040, missing v040 files are not required.
+                self.assertEqual(
+                    proof.check_host_prereqs(str(root), str(root / "repo")),
+                    (str(code), str(vars_)),
+                )
+                # Kit seed/pw.txt and seed/seed.img are not required.
                 self.assertEqual(
                     proof.check_host_prereqs(str(root), str(root / "repo")),
                     (str(code), str(vars_)),
@@ -2560,8 +2569,10 @@ class V045bExtensionsTests(unittest.TestCase):
             (proof.build_guest_su_run_off_script(), "SU_RUN_OFF"),
             (proof.build_guest_autoupdate_set_script("SU_SET_SEC", "security", "set_sec_prompt_state"), "SU_SET_SEC"),
             (proof.build_guest_su_run_mode_script("security", "dnf5-automatic.service", "SEC"), "SU_RUN_SEC"),
+            (proof.build_guest_su_run_mode_script("security", "dnf-automatic.service", "SECDNF"), "SU_RUN_SECDNF"),
             (proof.build_guest_autoupdate_set_script("SU_SET_ALL", "all", "set_all_prompt_state"), "SU_SET_ALL"),
             (proof.build_guest_su_run_mode_script("all", "dnf-automatic.service", "ALL"), "SU_RUN_ALL"),
+            (proof.build_guest_su_run_mode_script("all", "dnf5-automatic.service", "ALLDNF5"), "SU_RUN_ALLDNF5"),
             (proof.build_guest_su_collect_script(), "SU_COLLECT"),
             (proof.build_guest_ar_prep_script(), "AR_PREP"),
             (proof.build_guest_autoupdate_set_script("AR_SET_ALL", "all", "ar_set_all_prompt_state"), "AR_SET_ALL"),
@@ -2583,6 +2594,15 @@ class V045bExtensionsTests(unittest.TestCase):
         driver_src = proof.build_guest_sc_ui_pty_driver()
         driver_src.encode("ascii")
         compile(driver_src, "sc-ui-pty-driver.py", "exec")
+        compile(proof.build_guest_ar_effective_py(), "ar-effective.py", "exec")
+        self.assertNotIn("absent", proof.build_guest_su_run_off_script())
+        self.assertNotIn("absent", proof.build_guest_su_run_mode_script("security", "dnf-automatic.service", "SECDNF"))
+        mode_pre = inspect.getsource(proof.make_proof)
+        self.assertIn("chown root:qa", mode_pre)
+        self.assertIn("chmod 1775", mode_pre)
+        self.assertIn("chmod 0644", mode_pre)
+        set_body = proof.build_guest_autoupdate_set_script("SU_SET_OFF", "off", "set_off_prompt_state")
+        self.assertNotIn("chmod 1775", set_body)
 
     def test_repo_server_reachability_toggle_and_repo_dir_switch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2669,7 +2689,10 @@ class V045bExtensionsTests(unittest.TestCase):
         self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE_FAIL repo=avalonos"))
 
         self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL mode=all repo=avalonos unreachable"))
-        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL failed refreshing 'avalonos'"))
+        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL repository='avalonos'"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL failed refreshing 'avalonos'"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL reason=avalonos-autoupdate-failed"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL repo=fedora"))
         # Must NOT match merely because 'avalonos' is a substring of AVALONOS_AUTOUPDATE_FAIL.
         self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL mode=all reason=timeout"))
         self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_OK repo=avalonos"))
@@ -2773,8 +2796,22 @@ class V045bExtensionsTests(unittest.TestCase):
         self.assertFalse(
             proof.evaluate_upgraded_040_evidence(post_ev.replace("644 system.toml", "640 system.toml"), True, shots)["libdnf5 dir 0755 and all direct files 0644 owned root"]
         )
-        missing_shot = dict(shots, review=False)
-        self.assertFalse(proof.evaluate_upgraded_040_evidence(post_ev, True, missing_shot)["screenshot review"])
+        shot_keys = {
+            "updates_before": "screenshot updates before",
+            "polkit_plan": "screenshot plan prompt",
+            "polkit_apply": "screenshot updates during",
+            "updates_after": "screenshot updates after",
+            "review": "screenshot review",
+            "confirm": "screenshot confirm",
+            "result": "screenshot result",
+        }
+        self.assertEqual(set(shot_keys), set(proof.U040_SC_STAGE_PNGS))
+        for stage, key in shot_keys.items():
+            missing_shot = dict(shots)
+            missing_shot[stage] = False
+            failed = proof.evaluate_upgraded_040_evidence(post_ev, True, missing_shot)
+            self.assertFalse(failed[key])
+            self.assertFalse(all(failed.values()))
         self.assertFalse(proof.evaluate_upgraded_040_evidence(post_ev, True, shots, cleanup_ok=False)["proof secrets cleaned up"])
 
     def test_evaluate_stock_units_evidence_pass_and_fail_closed(self):
@@ -2799,6 +2836,13 @@ class V045bExtensionsTests(unittest.TestCase):
             "=== SECTION: set_off_json ===", set_ok("off"),
             "=== SECTION: off_rc ===", "off_dnf5_rc=1\noff_dnf_rc=1",
             "=== SECTION: off_tx ===", "tx_before_off=5\ntx_after_off=5",
+            "=== SECTION: tx_query_rc ===", "before_rc=0\nafter_rc=0",
+            "=== SECTION: tx_before_stderr ===", "",
+            "=== SECTION: tx_after_stderr ===", "",
+            "=== SECTION: tx_before_snapshot ===",
+            "ID Command line Date and time Action(s) Altered\n5 upgrade 2026-12-13 01:02:03 Upgrade 1",
+            "=== SECTION: tx_after_snapshot ===",
+            "ID Command line Date and time Action(s) Altered\n5 upgrade 2026-12-13 01:02:03 Upgrade 1",
             "=== SECTION: off_hist_count ===", "hist_before_off=10\nhist_after_off=12",
             "=== SECTION: off_hist_tail ===",
             json.dumps({"verb": "autoupdate", "mode": "off", "result": "refused", "reason": "stock-unit", "reboot_pending": False}),
@@ -2814,6 +2858,11 @@ class V045bExtensionsTests(unittest.TestCase):
             "=== SECTION: sec_status ===", st_sec,
             "=== SECTION: sec_hist_count ===", "hist_before_sec=13\nhist_after_sec=14",
             "=== SECTION: sec_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "security", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: secdnf_rc ===", "secdnf_unit_rc=0",
+            "=== SECTION: secdnf_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false",
+            "=== SECTION: secdnf_status ===", st_sec,
+            "=== SECTION: secdnf_hist_count ===", "hist_before_secdnf=14\nhist_after_secdnf=15",
+            "=== SECTION: secdnf_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "security", "result": "ok", "reboot_pending": False}),
             "=== SECTION: set_all_rc ===", "set_rc=0",
             "=== SECTION: set_all_json ===", set_ok("all"),
             "=== SECTION: all_rc ===", "all_unit_rc=0",
@@ -2821,6 +2870,11 @@ class V045bExtensionsTests(unittest.TestCase):
             "=== SECTION: all_status ===", st_all,
             "=== SECTION: all_hist_count ===", "hist_before_all=15\nhist_after_all=16",
             "=== SECTION: all_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: alldnf5_rc ===", "alldnf5_unit_rc=0",
+            "=== SECTION: alldnf5_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false",
+            "=== SECTION: alldnf5_status ===", st_all,
+            "=== SECTION: alldnf5_hist_count ===", "hist_before_alldnf5=16\nhist_after_alldnf5=17",
+            "=== SECTION: alldnf5_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
             "=== SECTION: boot_baseline ===", "baseline_rc=0",
             "=== SECTION: boot_id_after ===", boot_id,
             "=== SECTION: list_boots_after ===", f" 0 {boot_hex} Sun 2026-12-13",
@@ -2833,6 +2887,26 @@ class V045bExtensionsTests(unittest.TestCase):
         self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("off_dnf5_rc=1", "off_dnf5_rc=0"), True, shots, True)["mode off dnf5-automatic refused in journal"])
         self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("tx_after_off=5", "tx_after_off=6"), True, shots, True)["mode off no dnf transaction"])
         self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("reason=stock-unit ", ""), True, shots, True)["mode off dnf5-automatic refused in journal"])
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("before_rc=0", "before_rc=1"), True, shots, True)["mode off no dnf transaction"])
+        stderr_ev = ev.replace(
+            "=== SECTION: tx_before_stderr ===",
+            "=== SECTION: tx_before_stderr ===\nerror: history unavailable",
+        )
+        if "=== SECTION: tx_before_stderr ===" not in ev:
+            stderr_ev = ev.replace(
+                "=== SECTION: tx_query_rc ===",
+                "=== SECTION: tx_before_stderr ===\nerror: history unavailable\n=== SECTION: tx_query_rc ===",
+            )
+        self.assertFalse(proof.evaluate_stock_units_evidence(stderr_ev, True, shots, True)["mode off no dnf transaction"])
+        unequal = ev.replace(
+            "=== SECTION: tx_after_snapshot ===",
+            "=== SECTION: tx_before_snapshot ===\nID Command line Date and time Action(s) Altered\n"
+            "1 dnf upgrade 2026-12-12 21:01:29 U 2\n"
+            "=== SECTION: tx_after_snapshot ===\n"
+            "ID Command line Date and time Action(s) Altered\n"
+            "2 dnf upgrade 2026-12-12 21:01:29 U 2",
+        )
+        self.assertFalse(proof.evaluate_stock_units_evidence(unequal, True, shots, True)["mode off no dnf transaction"])
 
     def test_evaluate_avalonos_repo_evidence_pass_and_fail_closed(self):
         boot_id = "12345678-1234-5678-1234-567812345678"
@@ -2864,6 +2938,15 @@ class V045bExtensionsTests(unittest.TestCase):
             "=== SECTION: history_ok_count ===", "hist_before_ok=2\nhist_after_ok=3",
             "=== SECTION: history_ok_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
             "=== SECTION: boot_baseline ===", "baseline_rc=0",
+            "=== SECTION: clean_ok ===", "clean_rc=0",
+            "=== SECTION: effective_repo ===",
+            "repoinfo_rc=0\n"
+            "baseurl=https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/\n"
+            "metalink=\n"
+            "effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/\n"
+            "hosts_line=10.0.2.100 avalonwavesoftware.github.io",
+            "=== SECTION: clean_unreach ===", "clean_rc=0",
+            "=== SECTION: probe_unreach ===", "probe_rc=1",
             "=== SECTION: unreach_service ===", "unreach_service_rc=1",
             "=== SECTION: journal_unreach ===", "Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_FAIL mode=all repo=avalonos reason=unreachable",
             "=== SECTION: status_unreach ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "failed", "reboot_pending": False, "time": 1700000110}),
@@ -2887,6 +2970,33 @@ class V045bExtensionsTests(unittest.TestCase):
         )
         self.assertFalse(
             proof.evaluate_avalonos_repo_evidence(ev.replace("unreach_service_rc=1", "unreach_service_rc=0"), True, True, True)["unreachable run service failed nonzero"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/", "effective_url=https://example.invalid/repo/"), True, True, True)["effective avalonos url is controlled repo"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("hosts_line=10.0.2.100 avalonwavesoftware.github.io", "hosts_line=10.0.2.100 example.invalid"), True, True, True)["effective avalonos url is controlled repo"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("clean_rc=0", "clean_rc=1", 1), True, True, True)["avalonos metadata clean rc 0"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=0"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=99"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "repo=fedora reason=unreachable"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=0"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("probe_rc=1", "probe_rc=99"), True, True, True)["unreachable avalonos probe failed"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("clean_rc=0", "clean_rc=1", 1), True, True, True)["avalonos metadata clean rc 0"]
         )
 
     def test_sc_ui_pty_driver_end_to_end_with_fake_tui(self):
@@ -3050,7 +3160,7 @@ class V045bExtensionsTests(unittest.TestCase):
                 return {"status": "PASS", "checks": {"ok": True}}
 
             with mock.patch.object(proof, "check_host_prereqs", return_value=("/c", "/v")), \
-                 mock.patch.object(proof, "read_test_password", return_value="pw"), \
+                 mock.patch.object(proof, "prepare_run_credentials", return_value=("pw", os.path.join(tmp, "run-seed.img"))), \
                  mock.patch.object(proof, "make_tls_server", return_value=fake_srv), \
                  mock.patch.object(proof, "step_install", side_effect=fake_install), \
                  mock.patch.object(proof, "step_boot_and_check", side_effect=fake_boot), \
@@ -3085,7 +3195,341 @@ class V045bExtensionsTests(unittest.TestCase):
             self.assertEqual(tuple(call_order), expected)
             result_doc = json.loads(Path(out, "RESULT.json").read_text(encoding="utf-8"))
             self.assertEqual(result_doc["overall"], "PASS")
-            self.assertEqual(tuple(result_doc["steps"].keys()), expected)
+            self.assertEqual(tuple(result_doc["steps"].keys()), expected + ("password_scan",))
+            self.assertEqual(result_doc["steps"]["password_scan"]["status"], "PASS")
+
+
+class HarnessHardeningTests(unittest.TestCase):
+    def test_sha512_crypt_matches_published_glibc_vector(self):
+        expected = "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+        self.assertEqual(proof.sha512_crypt("Hello world!", "saltstring"), expected)
+        if os.path.isfile("/usr/bin/openssl"):
+            proc = subprocess.run(
+                ["/usr/bin/openssl", "passwd", "-6", "-salt", "saltstring", "-stdin"],
+                input="Hello world!\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), expected)
+
+    def test_generate_run_password_uses_token_urlsafe_24(self):
+        with mock.patch.object(proof.secrets, "token_urlsafe", return_value="A" * 32) as drawn:
+            password = proof.generate_run_password()
+        drawn.assert_called_with(24)
+        self.assertEqual(password, "A" * 32)
+        src = inspect.getsource(proof.firstboot_tui)
+        self.assertIn("type_text(pw, secret=True)", src)
+
+    def test_prepare_run_credentials_stores_hash_not_plaintext(self):
+        if not (os.path.isfile("/usr/sbin/mke2fs") and os.path.isfile("/usr/sbin/debugfs")):
+            self.skipTest("mke2fs or debugfs is missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(proof.secrets, "token_urlsafe", return_value="SeedCheckTokenAa1"):
+                password, seed_path = proof.prepare_run_credentials(tmp, user="qa")
+            try:
+                self.assertEqual(password, "SeedCheckTokenAa1")
+                self.assertEqual(os.stat(seed_path).st_mode & 0o777, 0o600)
+                self.assertFalse(proof.file_contains_password(seed_path, password))
+                proc = proof.run_cmd(
+                    ["/usr/sbin/debugfs", "-R", "cat %s" % proof.SEED_CONF_NAME, seed_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=proof.DEBUGFS_READ_TIMEOUT,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("user=qa\n", proc.stdout)
+                self.assertIn("hash=$6$", proc.stdout)
+                self.assertNotIn(password, proc.stdout)
+                self.assertNotIn(password, proc.stderr)
+            finally:
+                proof.retire_proof_image(seed_path)
+
+    def test_vm_attaches_per_run_seed_and_fails_closed_without_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = os.path.join(tmp, "CODE.fd")
+            vars_ = os.path.join(tmp, "VARS.fd")
+            disk = os.path.join(tmp, "disk.qcow2")
+            proof_img = os.path.join(tmp, "proof.img")
+            seed = os.path.join(tmp, "run-seed.img")
+            for path, blob in ((code, b"c"), (vars_, b"v"), (seed, b"seed")):
+                with open(path, "wb") as fh:
+                    fh.write(blob)
+            with self.assertRaises(ValueError):
+                proof.VM("vm", (code, vars_), disk, tmp, "boot", [], proof_img, tmp, 1024)
+            link = os.path.join(tmp, "seed-link.img")
+            os.symlink(seed, link)
+            with self.assertRaises(ValueError):
+                proof.VM("vm", (code, vars_), disk, tmp, "boot", [], proof_img, tmp, 1024, seed_image=link)
+            vm = proof.VM("vm", (code, vars_), disk, tmp, "boot", [], proof_img, tmp, 1024, seed_image=seed)
+            joined = " ".join(vm.args)
+            self.assertIn("file=%s,format=raw,if=none,id=seed,readonly=on" % seed, joined)
+            self.assertNotIn("seed/seed.img", joined)
+            self.assertNotIn("pw.txt", joined)
+
+    def test_password_scan_encodings_chunks_symlinks_and_cli(self):
+        password = "ScanToken-Aa1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            utf8 = root / "utf8.txt"
+            utf8.write_bytes(b"prefix-" + password.encode("utf-8") + b"-suffix")
+            self.assertIn("utf8.txt", proof.scan_run_artifacts(tmp, password))
+            utf8.unlink()
+
+            for encoding, name in (("utf-16-le", "le.bin"), ("utf-16-be", "be.bin")):
+                path = root / name
+                path.write_bytes(b"\x00\x01" + password.encode(encoding))
+                self.assertTrue(proof.file_contains_password(str(path), password))
+                path.unlink()
+
+            raw = password.encode("utf-8")
+            for align in (0, 1, 2):
+                start = (3 - align) % 3
+                end = start + 3 * ((len(raw) - start) // 3)
+                piece = raw[start:end]
+                import base64
+                path = root / ("b64-%d.txt" % align)
+                path.write_bytes(b"xx" + base64.b64encode(piece) + b"yy")
+                self.assertTrue(proof.file_contains_password(str(path), password), align)
+                path.write_bytes(base64.urlsafe_b64encode(piece))
+                self.assertTrue(proof.file_contains_password(str(path), password), align)
+                path.unlink()
+
+            span = root / "span.bin"
+            head = b"Q" * (proof.SCAN_CHUNK_BYTES - 4)
+            span.write_bytes(head + password.encode("utf-8") + b"tail")
+            self.assertTrue(proof.file_contains_password(str(span), password))
+            span.unlink()
+
+            named = root / (password + ".txt")
+            named.write_text("clean", encoding="utf-8")
+            hits = proof.scan_run_artifacts(tmp, password)
+            self.assertEqual(hits, ["redacted"])
+            self.assertNotIn(password, " ".join(hits))
+            named.unlink()
+
+            link = root / "leak.link"
+            link.symlink_to(root / "missing")
+            with self.assertRaises(RuntimeError) as ctx:
+                proof.scan_run_artifacts(tmp, password)
+            self.assertIn("symlink", str(ctx.exception))
+            self.assertNotIn(password, str(ctx.exception))
+            link.unlink()
+
+            sock = root / "qmp-boot.sock"
+            raw_sock = socket.socket(socket.AF_UNIX)
+            raw_sock.bind(str(sock))
+            raw_sock.close()
+            self.assertEqual(proof.scan_run_artifacts(tmp, password), [])
+            self.assertFalse(sock.exists())
+
+            fifo = root / "unexpected.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(RuntimeError):
+                proof.scan_run_artifacts(tmp, password)
+            fifo.unlink()
+
+            with self.assertRaises(ValueError):
+                proof.scan_run_artifacts(tmp, "")
+            with self.assertRaises(RuntimeError):
+                proof.scan_run_artifacts(str(root / "not-a-dir"), password)
+
+        runner = str(Path(proof.__file__))
+        with tempfile.TemporaryDirectory() as tmp:
+            leak = Path(tmp) / "note.txt"
+            leak.write_text("prefix ScanToken-Aa1 suffix", encoding="utf-8")
+            hit = subprocess.run(
+                [sys.executable, runner, "--scan-only", tmp],
+                input="ScanToken-Aa1\r\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(hit.returncode, 1)
+            self.assertIn("note.txt", hit.stdout + hit.stderr)
+            self.assertNotIn("ScanToken-Aa1", hit.stdout + hit.stderr)
+            leak.write_text("clean", encoding="utf-8")
+            clean = subprocess.run(
+                [sys.executable, runner, "--scan-only", tmp],
+                input="ScanToken-Aa1\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            self.assertIn("PASS", clean.stdout)
+        self.assertEqual(proof.cmd_scan_only([]), 2)
+        self.assertEqual(proof.cmd_scan_only(["a", "b"]), 2)
+        with tempfile.TemporaryDirectory() as empty_dir:
+            empty = subprocess.run(
+                [sys.executable, runner, "--scan-only", empty_dir],
+                input="\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(empty.returncode, 2)
+
+    def test_host_timeouts_reject_non_finite_and_qemu_img_timeout_skips_qemu(self):
+        for bad in (True, False, None, 0, -1, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                proof.run_cmd(["/bin/true"], timeout=bad)
+        ok = proof.run_cmd(["/bin/true"], timeout=proof.DEFAULT_HOST_TIMEOUT)
+        self.assertEqual(ok.returncode, 0)
+        source = Path(proof.__file__).read_text(encoding="utf-8")
+        import ast
+        tree = ast.parse(source)
+        missing = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "run_cmd":
+                if not any(kw.arg == "timeout" for kw in node.keywords):
+                    missing.append(node.lineno)
+        self.assertEqual(missing, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def fake_run(argv, **kwargs):
+                if argv and argv[0] == proof.QEMU_IMG:
+                    raise subprocess.TimeoutExpired(argv, proof.QEMU_IMG_CREATE_TIMEOUT)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with mock.patch.object(proof, "run_cmd", side_effect=fake_run), \
+                 mock.patch.object(proof, "VM") as vm_cls, \
+                 mock.patch.object(proof, "make_proof") as make_proof:
+                disk, res = proof.step_install(
+                    "vm", ("/code", "/vars"), tmp, tmp, 30, os.path.join(tmp, "proof.img"), 1024,
+                    seed_image=os.path.join(tmp, "run-seed.img"),
+                )
+            self.assertIsNone(disk)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("timed out", res["error"])
+            vm_cls.assert_not_called()
+            make_proof.assert_not_called()
+
+    def test_history_snapshot_fail_closed_and_host_dnf5(self):
+        header = "ID Command line Date and time Action(s) Altered"
+        row = "5 upgrade 2026-12-13 01:02:03 Upgrade 1"
+        self.assertTrue(proof.valid_history_snapshot("", ""))
+        self.assertTrue(proof.valid_history_snapshot("\n", " \n"))
+        self.assertTrue(proof.valid_history_snapshot(header + "\n" + row + "\n", ""))
+        self.assertFalse(proof.valid_history_snapshot(header + "\n" + row + "\n", "error"))
+        self.assertFalse(proof.valid_history_snapshot("| ID | Command line |\n| 5 | upgrade |\n", ""))
+        self.assertFalse(proof.valid_history_snapshot(header + "\nbad\n", ""))
+        self.assertFalse(proof.valid_history_snapshot(None, ""))
+        host_excerpt = (
+            " ID Command line                          Date and time       Action(s)  Altered\n"
+            "160 dnf upgrade --refresh grok-bot        2026-12-12 21:01:29 U                2\n"
+            "156 dnf upgrade -y --disable-repo=cursor, 2026-12-09 23:52:43 I, U            21\n"
+        )
+        self.assertTrue(proof.valid_history_snapshot(host_excerpt, ""))
+        if not os.path.isfile("/usr/bin/dnf5"):
+            self.skipTest("dnf5 is missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_STATE_HOME"] = os.path.join(tmp, "state")
+            proc = subprocess.run(
+                ["/usr/bin/dnf5", "history", "list"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+            )
+            accepted = proof.valid_history_snapshot(proc.stdout, proc.stderr)
+            if proc.returncode == 0 and not proc.stderr.strip():
+                self.assertTrue(accepted)
+            else:
+                self.assertFalse(accepted)
+
+    def test_stock_units_modes_and_mode_pre_perms(self):
+        allowed = (
+            ("security", "dnf5-automatic.service", "SEC"),
+            ("security", "dnf-automatic.service", "SECDNF"),
+            ("all", "dnf-automatic.service", "ALL"),
+            ("all", "dnf5-automatic.service", "ALLDNF5"),
+        )
+        for mode, unit, tag in allowed:
+            script = proof.build_guest_su_run_mode_script(mode, unit, tag)
+            self.assertIn(unit, script)
+            self.assertNotIn("absent", script)
+            self.assertNotIn("exit 0", script)
+        with self.assertRaises(ValueError):
+            proof.build_guest_su_run_mode_script("off", "dnf5-automatic.service", "OFF")
+        stock_src = inspect.getsource(proof.step_stock_units)
+        self.assertLess(stock_src.index("su-run-sec.sh"), stock_src.index("su-run-sec-dnf.sh"))
+        self.assertLess(stock_src.index("su-run-all.sh"), stock_src.index("su-run-all-dnf5.sh"))
+        self.assertIn('sudo bash /mnt/aosproof/su-run-sec-dnf.sh', stock_src)
+        self.assertIn('sudo bash /mnt/aosproof/su-run-all-dnf5.sh', stock_src)
+        mode_pre = inspect.getsource(proof.make_proof)
+        self.assertIn("chown root:qa", mode_pre)
+        self.assertIn("chmod 1775", mode_pre)
+        self.assertIn("chmod 0644", mode_pre)
+        self.assertNotIn("chmod 1775", proof.build_guest_mode_script("security"))
+        self.assertNotIn("chmod 1775", proof.build_guest_autoupdate_set_script("SU_SET_OFF", "off", "set_off_prompt_state"))
+
+    def test_avalonos_effective_url_has_no_static_fallback(self):
+        good = "\n".join([
+            "repoinfo_rc=0",
+            "baseurl=https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/",
+            "metalink=",
+            "effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/",
+            "hosts_line=10.0.2.100 avalonwavesoftware.github.io",
+        ])
+        self.assertTrue(proof.avalonos_controlled_repo_ok(good))
+        self.assertFalse(proof.avalonos_controlled_repo_ok(good.replace(
+            "effective_url=https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/",
+            "effective_url=",
+        )))
+        self.assertFalse(proof.avalonos_controlled_repo_ok(good.replace(
+            "hosts_line=10.0.2.100 avalonwavesoftware.github.io",
+            "hosts_line=10.0.2.100 other.example",
+        )))
+        py = proof.build_guest_ar_effective_py()
+        self.assertNotIn("if not effective", py)
+        self.assertIn("skip_if_unavailable=1", py)
+        ok = proof.build_guest_ar_run_ok_script()
+        self.assertLess(ok.index("AR_EFFECTIVE.txt"), ok.index("dnf5 clean metadata --repo=avalonos"))
+        unreach = proof.build_guest_ar_run_unreach_script()
+        self.assertIn("/usr/bin/timeout %d" % proof.AR_PROBE_TIMEOUT, unreach)
+        self.assertIn("skip_if_unavailable=0", unreach)
+
+    def test_shred_evidence_mode_and_umask_restored(self):
+        password = "ShredToken-Aa1"
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = os.path.join(tmp, "proof.img")
+            with open(secret, "wb") as fh:
+                fh.write(password.encode("utf-8"))
+            self.assertEqual(proof.retire_proof_image(secret), "")
+            self.assertFalse(os.path.exists(secret))
+            os.mkdir(os.path.join(tmp, "not-a-file.img"))
+            note = proof.retire_proof_image(os.path.join(tmp, "not-a-file.img"))
+            self.assertIn("failed to shred", note)
+            self.assertNotIn(password, note)
+            evidence = os.path.join(tmp, "evidence-fresh.txt")
+            proof.write_evidence_file(evidence, "hello\n", {"install completed rc 0": True})
+            self.assertEqual(os.stat(evidence).st_mode & 0o777, 0o600)
+            self.assertIn("CHECK install completed rc 0: PASS", Path(evidence).read_text(encoding="utf-8"))
+            pw_file = os.path.join(tmp, "left.pw")
+            Path(pw_file).write_text("x", encoding="ascii")
+            proof.write_sha256sums(tmp)
+            sums = Path(tmp, "SHA256SUMS").read_text(encoding="utf-8")
+            self.assertEqual(os.stat(os.path.join(tmp, "SHA256SUMS")).st_mode & 0o777, 0o600)
+            self.assertNotIn("left.pw", sums)
+            self.assertNotIn("proof.img", sums)
+            link = os.path.join(tmp, "evidence.link")
+            os.symlink(evidence, link)
+            with self.assertRaises(OSError):
+                proof.write_evidence_file(link, "x\n", {"ok": True})
+
+        before = os.umask(0o022)
+        os.umask(before)
+        try:
+            os.umask(0o022)
+            self.assertEqual(proof.main(["--avalonos-test-pkg=bad pkg"]), 2)
+            restored = os.umask(0o022)
+            self.assertEqual(restored, 0o022)
+        finally:
+            os.umask(before)
 
 
 if __name__ == '__main__':

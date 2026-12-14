@@ -34,8 +34,6 @@ By default `--kit` is the directory containing `run-autoupdate-proof.py`. It mus
   boot/f/vmlinuz
   boot/f/initrd.img
   boot/f/cmdline.txt
-  seed/seed.img
-  seed/pw.txt
   # Required only when --upgraded-040 is passed:
   iso/v040/AvalonOS-netinst-x86_64-TEST.iso
   boot/v040/vmlinuz
@@ -43,7 +41,9 @@ By default `--kit` is the directory containing `run-autoupdate-proof.py`. It mus
   boot/v040/cmdline.txt
 ```
 
-`seed/pw.txt` holds a throwaway password for the test VM user `qa` (`wheel`). The password is read directly on the host, validated against the QMP US keymap, and sent via QMP keystrokes at echo-disabled prompts (`firstboot_tui`, VT2 `login`, `mode_*` `pkexec`, and `sudo -v`). For the `update_all` step, the host never types the password for `pkexec`: instead, it writes per-call `0600` `qa`-owned password files onto the unmounted proof image right before the step, the guest PTY driver deletes each file immediately after reading it (and the host removes any remaining ones in `finally:`), and the driver redacts the password from all PTY output and saved transcripts. The password is never placed in process `argv`, environment variables, guest scripts, screenshots, or logs.
+Each run draws a new password with `secrets.token_urlsafe(24)` and keeps it only in memory. The guest user `qa` is created from a per-run `AVTESTSEED` image that carries a SHA-512 crypt (`$6$`) hash and no plaintext. That image is mode `0600`, lives in a private temp directory outside `--out`, is not listed in `SHA256SUMS`, and is shredded at the end of the run. The driver still types that password with QMP `send-key` for the first-boot TUI, the VT2 login, `sudo -v`, and the mode `pkexec` prompt on VT2. It also still places the password on the per-boot AOSPROOF image as `0600` `qa`-owned `*.pw` files for `pkexec-pty-driver.py` and `sc-ui-pty-driver.py`. Those drivers delete each file after reading it. The host shreds the proof image and any leftover `*.pw` file (overwrite with zeros, then unlink) at the end of each step and again at the end of the run, before the artifact scan. Evidence text read back from the proof image is passed through `mask_secret`. The password is never placed in process `argv`, environment variables, or guest scripts.
+
+If the per-run seed image is omitted, QEMU is not started. The kit is not a password source: `seed/pw.txt` and a static `seed/seed.img` are not required.
 
 ## Local Repository Layout (`--repo-dir`)
 
@@ -70,14 +70,15 @@ python3 testing/vm/run-autoupdate-proof.py \
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--kit DIR` | Script directory | Path to the VM proof kit (`iso/f`, `boot/f`, `seed/`). |
+| `--kit DIR` | Script directory | Path to the VM proof kit (`iso/f`, `boot/f`). |
 | `--repo-dir DIR` | Auto-detected in `--kit` | Local HTTPS repository served on `127.0.0.1:18443`. |
 | `--out DIR` | `<kit>/out-autoupdate-<timestamp>` | Output directory for evidence, screenshots, `RESULT.json`, and `SHA256SUMS`. |
 | `--install-timeout SEC` | `3600` | Timeout in seconds for the fresh UEFI installation (1–86400). |
 | `--keep-disks` | off | Retain `*.qcow2` disk images after the run (deleted by default). |
 | `--upgraded-040` | off | Optional separate VM scenario: install 0.4.0 TEST ISO (`iso/v040`, `boot/v040`), enable 0.4.5-b test repo (`gpgcheck=1`, `repo_gpgcheck=1`), CLI-upgrade `avalonos*`, reboot, verify Software Center Updates count == root `dnf5 check-update` count, drive UI Update all (`U` + confirm + polkit), and assert `/usr/lib/sysimage/libdnf5` dir `0755` / direct files `0644` owned `root`. |
-| `--stock-units` | off | Optional main-VM step: verify AvalonOS drop-ins refuse `dnf5-automatic.service` / `dnf-automatic.service` in mode `off` (reason in journal, no transaction) and route them through `/usr/libexec/avalonos/autoupdate-run --stock-unit` in modes `security` and `all` with status/history recorded. |
-| `--autoupdate-avalonos-repo` | off | Optional throwaway-disk check: mode `all` picks up a bumped test package from repo `avalonos` with `AVALONOS_AUTOUPDATE_OK` in the journal, and an unreachable `avalonos` repo variant produces `AVALONOS_AUTOUPDATE_FAIL` naming `avalonos`. |
+| `--stock-units` | off | Optional main-VM step: verify AvalonOS drop-ins refuse both `dnf5-automatic.service` and `dnf-automatic.service` in mode `off`, then run each unit separately in `security` and in `all`. |
+| `--autoupdate-avalonos-repo` | off | Optional throwaway-disk check: mode `all` upgrades a bumped package from repo `avalonos`, and an unreachable `avalonos` repo fails with `AVALONOS_AUTOUPDATE_FAIL` naming that repo. |
+| `--scan-only DIR` | | Read one password from stdin and scan `DIR` for it. Does not need the kit or QEMU. Exit `1` on a hit or an unreadable walk, exit `2` on usage. |
 | `--avalonos-bump-repo-dir DIR` | `<kit>/repo-avalonos-bump` or `--repo-dir` | Optional separate local HTTPS vmrepo directory served during `--autoupdate-avalonos-repo`. |
 | `--avalonos-test-pkg PKG` | Auto-detected | Optional package name expected to upgrade from repo `avalonos` during `--autoupdate-avalonos-repo`. |
 
@@ -87,9 +88,9 @@ Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All proof steps passed. |
-| `1` | One or more proof steps failed (see `RESULT.json` and `evidence-*.txt`). |
-| `2` | Missing host tool, OVMF firmware, `/dev/kvm` access, required kit/repo file, or invalid arguments. |
+| `0` | All proof steps passed and the plaintext scan found no password. |
+| `1` | One or more proof steps failed, or the plaintext scan failed (see `RESULT.json` and `evidence-*.txt`). |
+| `2` | Missing host tool, OVMF firmware, `/dev/kvm` access, required kit/repo file, invalid arguments, or bad `--scan-only` usage. |
 
 ## Proof Flow
 
@@ -121,11 +122,15 @@ Optional validated environment overrides: `VM_MEM` (MiB, default `4096`, range `
 
 All existing steps above keep their exact default order and behaviour when no optional flags are passed. Selecting any of the flags below adds the corresponding step(s) to `RESULT.json` and writes per-step evidence, screenshots, and JSON verdicts (`verdict-*.json`):
 
-- **`--autoupdate-avalonos-repo` (`autoupdate_avalonos_repo`)**: Runs on a throwaway copy of the fresh-booted disk (`avalonos-repo-fresh.qcow2`, deleted in `finally`). Serves `--avalonos-bump-repo-dir` (or `<kit>/repo-avalonos-bump` / `--repo-dir`) over the local HTTPS vmrepo, verifies `[avalonos]` keeps `gpgcheck=1`/`repo_gpgcheck=1`/`sslverify=1`, prepares a bumped test package in repo `avalonos`, switches mode to `all` via `pkexec-pty-driver.py`, runs `avalonos-autoupdate.service`, and asserts the upgraded installed version plus `AVALONOS_AUTOUPDATE_OK` in the journal and ok status/history. It then cleans DNF metadata, sets the local HTTPS repository unreachable on the host without altering guest repo configuration, runs `avalonos-autoupdate.service` again, and asserts nonzero exit, `AVALONOS_AUTOUPDATE_FAIL` naming `avalonos` in the journal, and failed status/history.
-- **`--stock-units` (`stock_units`)**: Runs on the main VM after `post_reboot_all`. Verifies `systemctl cat dnf5-automatic.service` and `dnf-automatic.service` load `/usr/libexec/avalonos/autoupdate-run --stock-unit`. Switches mode to `off` via polkit, starts both stock units, and asserts nonzero exit, refusal reason (`reason=stock-unit`, `mode=off`) in the journal, no DNF transaction, and refused status/history. Then switches to `security` and `all` via polkit, runs the stock units, and asserts `rc=0`, AvalonOS runner journal lines, and status/history entries.
-- **`--upgraded-040` (`upgraded_040`)**: Boots a separate UEFI VM (`upgraded-040-uefi.qcow2`) from `<kit>/iso/v040/AvalonOS-netinst-x86_64-TEST.iso` and `<kit>/boot/v040/*`, drives first-boot TUI, connects to the kit's 0.4.5-b test repo (`gpgcheck=1`, `repo_gpgcheck=1`, test key), upgrades `avalonos*` packages to `0.4.5` via the CLI, and reboots. After reboot, verifies root and non-root `dnf5 check-update` parity, launches `/usr/bin/avalonos-software-center` headless on VT2 through `sc-ui-pty-driver.py`, asserts the Software Center Updates tab count matches root `dnf5 check-update`, drives Update all through the UI (`U` -> Review -> `Tab` -> `Enter` confirm, handling both polkit prompts from `0600` per-call password files deleted on read), captures QEMU screendumps (`upgraded-040-updates-before.png`, `upgraded-040-polkit-plan.png`, `upgraded-040-review.png`, `upgraded-040-confirm.png`, `upgraded-040-updates-during.png`, `upgraded-040-result.png`, `upgraded-040-updates-after.png`), asserts UI success + `history.jsonl` `update-all` `result: ok`, and verifies `/usr/lib/sysimage/libdnf5` is `0755` owned `root:root` and every direct file under it is `0644` owned `root:root`.
+- **`--autoupdate-avalonos-repo` (`autoupdate_avalonos_repo`)**: Runs on a throwaway copy of the fresh-booted disk (`avalonos-repo-fresh.qcow2`, deleted in `finally`). Serves `--avalonos-bump-repo-dir` (or `<kit>/repo-avalonos-bump` / `--repo-dir`) over the local HTTPS vmrepo, verifies `[avalonos]` keeps `gpgcheck=1`/`repo_gpgcheck=1`/`sslverify=1`, prepares a bumped test package in repo `avalonos`, switches mode to `all` via `pkexec-pty-driver.py`, and runs `avalonos-autoupdate.service`. While the repo is still reachable, the guest records `dnf5 repoinfo` (`skip_if_unavailable=1`, bounded) into `effective_url`, `baseurl`, `metalink`, and `hosts_line`, then runs `dnf5 clean metadata --repo=avalonos`. The host then makes the repository unreachable and the guest cleans metadata again and probes with `/usr/bin/timeout` and `dnf5 repoquery`. PASS requires both metadata cleans to exit 0, the effective URL and hosts line to be the controlled `avalonwavesoftware.github.io` / `10.0.2.100` repo (no static baseurl fallback), a probe exit other than 0 or 99, `AVALONOS_AUTOUPDATE_OK` on the reachable run, and `AVALONOS_AUTOUPDATE_FAIL` followed by a structured `repo=avalonos` or `repository=avalonos` token on the unreachable run. `failed refreshing 'avalonos'` does not count.
+- **`--stock-units` (`stock_units`)**: Runs on the main VM after `post_reboot_all`. Verifies `systemctl cat` for `dnf5-automatic.service` and `dnf-automatic.service` loads `/usr/libexec/avalonos/autoupdate-run --stock-unit`. An absent unit (`systemctl cat` fails) is recorded as `*_unit_rc=absent` and does not fail that unit's checks. Mode `off` starts both units and requires refusal (`reason=stock-unit`, `mode=off`) plus a fail-closed DNF history check: `dnf5 history list` before and after must both exit 0, both snapshots must be valid Fedora 44 history text (or empty), the snapshots must be identical, and the first transaction ids must match. Non-empty history stderr fails the check. Mode `security` then runs `dnf5-automatic.service` (`su-run-sec.sh`) and, separately, `dnf-automatic.service` (`su-run-sec-dnf.sh`). Mode `all` runs `dnf-automatic.service` (`su-run-all.sh`) and, separately, `dnf5-automatic.service` (`su-run-all-dnf5.sh`). Each of those runs is still `sudo bash` on VT2 after `sudo -v`. Each present unit must exit 0 with runner journal, status, and history recorded.
+- **`--upgraded-040` (`upgraded_040`)**: Boots a separate UEFI VM (`upgraded-040-uefi.qcow2`) from `<kit>/iso/v040/AvalonOS-netinst-x86_64-TEST.iso` and `<kit>/boot/v040/*`, drives first-boot TUI, connects to the kit's 0.4.5-b test repo (`gpgcheck=1`, `repo_gpgcheck=1`, test key), upgrades `avalonos*` packages to `0.4.5` via the CLI, and reboots. After reboot, verifies root and non-root `dnf5 check-update` parity, launches `/usr/bin/avalonos-software-center` headless on VT2 through `sc-ui-pty-driver.py`, asserts the Software Center Updates tab count matches root `dnf5 check-update`, drives Update all through the UI (`U` -> Review -> `Tab` -> `Enter` confirm, handling both polkit prompts from `0600` per-call password files deleted on read), captures all seven QEMU screendumps (`upgraded-040-updates-before.png`, `upgraded-040-polkit-plan.png`, `upgraded-040-review.png`, `upgraded-040-confirm.png`, `upgraded-040-updates-during.png`, `upgraded-040-result.png`, `upgraded-040-updates-after.png`), and fails the step if any one of them is missing, including the plan prompt. It asserts UI success + `history.jsonl` `update-all` `result: ok`, and verifies `/usr/lib/sysimage/libdnf5` is `0755` owned `root:root` and every direct file under it is `0644` owned `root:root`.
 
 ## Script delivery and diagnostics
+
+Before a mode switch, root `mode-pre.sh` (mounted and run with `sudo bash`) sets `/mnt/aosproof` to `root:qa` mode `1775` and `pkexec-pty-driver.py` to `0644` when those paths are not symlinks. The non-root mode scripts do not chmod the proof directory.
+
+`qemu-img create` for the install disk has a finite timeout and fails the step before `make_proof` or QEMU starts. Every host `run_cmd` requires a finite positive timeout (`True`, `None`, NaN, and infinity are rejected). `LocalRepoServer.stop` bounds both the shutdown wait and the serve-thread join. QEMU's own QMP accept loop and `VM.stop` waits stay bounded.
 
 Before each VM boot, the host formats the AOSPROOF ext4 image and uses `debugfs` to put the TLS setup, Update all scripts (`updateall-*.sh`), both PREP variants, PREP removal, both mode scripts, and collection script on it. The TLS script includes the public TEST CA. VT2 receives only the login, authentication, mount, and short script invocation commands; the guest mounts by label with synchronous writes. TLS setup produces `TLS.txt` on the proof disk. Each script writes a `*.started` marker. The `EXIT` trap runs `sync` and `sync -f` on the proof mount, writes the `*.done` marker, then syncs again. The host polls that marker with read-only `debugfs` and does not `cat` evidence until the marker is present. A missing file, or a transient bitmap-checksum mismatch while the guest still has the image mounted, is not ready and the poll continues until the step timeout. A regular file larger than 4 MiB fails immediately. After the VM is off, one read-only `debugfs -c` fallback is allowed if the image is still inconsistent, and that fallback is logged. The existing structured evidence is checked separately. The explicit PREP reboot, PREP poweroff, and post-update manual reboot are sent by the driver after successful checks; `fresh_boot`, `update_all`, and post-reboot checks use QMP `system_powerdown` on the host side.
 
@@ -134,8 +139,8 @@ The driver captures numbered `screen-<tag>-<n>.png` images after login and scrip
 ## Output Artifacts (`--out`)
 
 - `tls/ca.pem`: Public TEST CA certificate used by the proof VM.
-- `RESULT.json`: Overall `PASS`/`FAIL` and per-step `PASS`/`FAIL`/`SKIP` status with full check lists.
-- `SHA256SUMS`: SHA-256 digests of all saved evidence, screenshots, logs, and `RESULT.json` (excludes `.qcow2`, `.fd`, `.sock`, `.img`, and `SHA256SUMS` itself).
+- `RESULT.json`: Overall `PASS`/`FAIL` and per-step `PASS`/`FAIL`/`SKIP` status with full check lists. `password_scan` is recorded after the proof steps. Overall `PASS` requires every proof step `PASS` and a clean scan. A failed proof step stays `FAIL` when the scan is clean. Evidence, verdicts, `RESULT.json`, and `SHA256SUMS` are created mode `0600`. Step errors are scrubbed before they are written.
+- `SHA256SUMS`: SHA-256 digests of saved evidence, screenshots, logs, and `RESULT.json` (excludes `.qcow2`, `.fd`, `.sock`, `.img`, `.pw`, paths that contain the run password, and `SHA256SUMS` itself).
 - `evidence-fresh.txt`, `evidence-update-all.txt`, `evidence-prep-*.txt`, `evidence-autoupdate-{security,all}.txt`, `evidence-post-{security,all}.txt`: Structured guest output plus per-check `PASS`/`FAIL` summary.
 - Optional 0.4.5-b evidence & JSON verdicts (when selected): `evidence-upgraded-040-upgrade.txt`, `evidence-upgraded-040.txt`, `verdict-upgraded-040.json`, `upgraded-040-{updates-before,polkit-plan,review,confirm,updates-during,result,updates-after}.png`, `evidence-stock-units.txt`, `verdict-stock-units.json`, `pkexec-prompt-stock-{off,security,all}.png`, `final-stock-units.png`, `evidence-avalonos-repo.txt`, `verdict-avalonos-repo.json`, `pkexec-prompt-avalonos-repo.png`, `final-avalonos-repo.png`.
 - `greeter-fresh.png`, `greeter-post-security.png`, `greeter-post-all.png`: VT1 greeter screenshots.
@@ -144,3 +149,5 @@ The driver captures numbered `screen-<tag>-<n>.png` images after login and scrip
 - `screen-<tag>-<n>.png`: Numbered VT diagnostics during script steps.
 - `serial-*.log`, `qemu-*.out`: Serial and QEMU diagnostic logs per boot stage.
 - `*.qcow2`: Deleted automatically at the end of the run unless `--keep-disks` is passed.
+
+At the end of the run the driver stops the repo server, fills skipped steps, shreds remaining `proof*.img` and `*.pw` files under `--out` plus the private seed, then scans every regular file under `--out` for the password as UTF-8, UTF-16-LE, UTF-16-BE, and base64 (standard and urlsafe, three alignments). Symlinks and walk errors fail closed. Closed `qmp-*.sock` sockets are removed before the scan. `RESULT.json` is written after the scan. `python3 run-autoupdate-proof.py --scan-only DIR` repeats that scan: the password is one stdin line (a trailing newline, and a preceding CR, are stripped) and is not echoed. A hit prints only the relative path, or `redacted` when the path itself contains the password.

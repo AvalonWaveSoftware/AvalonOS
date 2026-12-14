@@ -46,13 +46,16 @@ Exit codes:
   1  one or more proof steps failed
   2  missing host tool, firmware, KVM access, kit file, or invalid arguments
 
-<kit>/seed/pw.txt holds a throwaway password for the test user qa (test VMs
-only). The password is never passed in argv, environment, scripts, or logs.
+Each run draws a throwaway password in memory (secrets.token_urlsafe(24)) and
+builds a private AVTESTSEED image that carries only a SHA-512 crypt hash. The
+password is never read from the kit, never passed in argv or the environment,
+and is shredded off proof images before the end-of-run plaintext scan.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.server
 import inspect
@@ -60,6 +63,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -111,6 +115,14 @@ DNF_CONFIG_SCAN_BIN = "/usr/libexec/avalonos/dnf-config-scan"
 HARDENING_RECOVERY_BIN = "/usr/libexec/avalonos/hardening-recovery"
 AVALONOS_REPO_PATH = "/etc/yum.repos.d/avalonos.repo"
 AVALONOS_TEST_GPGKEY = "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test"
+CONTROLLED_AVALONOS_HOST = "avalonwavesoftware.github.io"
+CONTROLLED_AVALONOS_ADDR = "10.0.2.100"
+CONTROLLED_AVALONOS_BASEURL = "https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/"
+CONTROLLED_AVALONOS_BASEURL_TEMPLATE = (
+    "https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/"
+)
+AR_PROBE_TIMEOUT = 60
+AR_REPOINFO_TIMEOUT = 60
 LIBDNF5_SYSIMAGE_DIR = "/usr/lib/sysimage/libdnf5"
 REBASELINE_PROMPT = "Type REBASELINE to accept: "
 REBASELINE_OUTPUT_CAP = 65536
@@ -182,10 +194,41 @@ SC_RESULT_RPM_RE = re.compile(r"RPM:\s+updated\s+([0-9]{1,6}),\s+failed\s+([0-9]
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
 MAX_JSON_BYTES = 65536
 MAX_PW_BYTES = 256
+SHA512_CRYPT_ROUNDS = 5000
+CRYPT_SALT_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./"
+SHA512_CRYPT_RE = re.compile(r"^\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{86}$")
+SEED_USER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+RUN_SEED_NAME = "run-seed.img"
+SEED_CONF_NAME = "avalonos-seed.conf"
+SEED_IMAGE_BYTES = 8 * 1024 * 1024
+_SHA512_B64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+CONTROLLED_AVALONOS_HOST = "avalonwavesoftware.github.io"
+CONTROLLED_AVALONOS_ADDR = "10.0.2.100"
+CONTROLLED_AVALONOS_BASEURL = "https://avalonwavesoftware.github.io/AvalonOS/repo/44/x86_64/"
+CONTROLLED_AVALONOS_BASEURL_TEMPLATE = "https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/"
+AR_PROBE_TIMEOUT = 60
+AR_REPOINFO_TIMEOUT = 60
+DNF5_HISTORY_MAX = 1024 * 1024
+DNF5_HISTORY_STDERR_MAX = 64 * 1024
+_DNF5_HISTORY_HEADER_RE = re.compile(
+    r"^ID\s+Command line\s+Date and time\s+Action\(s\)\s+Altered\s*$"
+)
+_DNF5_HISTORY_ROW_RE = re.compile(
+    r"^(\d+)\s+(.+?)\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(\S+(?:,\s*\S+)*)\s+(\d+)\s*$"
+)
+SCAN_CHUNK_BYTES = 1024 * 1024
 # Host poll interval while a guest marker is absent or the mounted proof image
 # is transiently inconsistent. The wait itself is still bounded by the step timeout.
 PROOF_POLL_SECONDS = 5
 DEBUGFS_READ_TIMEOUT = 60
+DEBUGFS_WRITE_TIMEOUT = 60
+OPENSSL_TIMEOUT = 60
+MKE2FS_TIMEOUT = 60
+QEMU_IMG_CREATE_TIMEOUT = 120
+REPO_SERVER_STOP_TIMEOUT = 10
+# Per-run AVTESTSEED path. Set by main before any VM starts. Never the kit seed.
+_ACTIVE_SEED_IMAGE: str | None = None
+DEFAULT_HOST_TIMEOUT = 120
 # debugfs stat/stderr is metadata, not evidence. Reject anything larger before matching.
 _MAX_DEBUGFS_META = 65536
 # c33 diagnostics: one producer must not be able to push evidence over MAX_EVIDENCE_BYTES.
@@ -230,13 +273,33 @@ def mask_secret(text: str, secret: str) -> str:
     return text
 
 
+def scrub_guest_text(raw: str | None, secret: str) -> tuple[str, bool]:
+    """Mask guest text and report whether the raw password was present.
+
+    A hit must fail the step. The saved text is the masked form only.
+    """
+    text = "" if raw is None else raw
+    leaked = bool(secret) and secret in text
+    return mask_secret(text, secret), leaked
+
+
+def note_guest_leak(err_msg: str, leaked: bool) -> str:
+    if not leaked:
+        return err_msg
+    leak = "guest evidence contained the test password"
+    return (err_msg + "; " + leak) if err_msg else leak
+
+
 def log(msg: str, secret: str = "") -> None:
     print(time.strftime("%H:%M:%S"), mask_secret(msg, secret), flush=True)
 
 
 def run_cmd(args: list[str], *, check: bool = False, capture_output: bool = False,
-            text: bool = False, timeout: int | None = None) -> subprocess.CompletedProcess:
-    """Execute a fixed-path host command with clean environment and checked rc (ENV03-C, ERR33-C)."""
+            text: bool = False, timeout: int | float = DEFAULT_HOST_TIMEOUT) -> subprocess.CompletedProcess:
+    """Execute a fixed-path host command with a finite timeout (ENV03-C, ERR33-C)."""
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not (timeout > 0) or timeout != timeout or timeout == float("inf")):
+        raise ValueError("host command requires a finite positive timeout")
     if not args or not args[0].startswith("/"):
         raise ValueError("host command must use a fixed absolute path")
     proc = subprocess.run(
@@ -280,8 +343,6 @@ def check_host_prereqs(
         os.path.join(kit, "boot", "f", "vmlinuz"),
         os.path.join(kit, "boot", "f", "initrd.img"),
         os.path.join(kit, "boot", "f", "cmdline.txt"),
-        os.path.join(kit, "seed", "seed.img"),
-        os.path.join(kit, "seed", "pw.txt"),
     ]
     if upgraded_040:
         required_kit_files.extend([
@@ -487,11 +548,22 @@ class LocalRepoServer:
             return None
         return self.wait_exit(timeout)
 
-    def stop(self) -> None:
+    def _request_shutdown(self) -> None:
         try:
             self.srv.shutdown()
-        finally:
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        """Stop the serve loop. The shutdown wait and the serve-thread join are both bounded."""
+        worker = threading.Thread(target=self._request_shutdown, daemon=True)
+        worker.start()
+        worker.join(REPO_SERVER_STOP_TIMEOUT)
+        try:
             self.srv.server_close()
+        finally:
+            if self.thread.is_alive():
+                self.thread.join(REPO_SERVER_STOP_TIMEOUT)
 
 
 def validate_typeable(text: str, label: str, *, is_secret: bool = False) -> None:
@@ -504,15 +576,437 @@ def validate_typeable(text: str, label: str, *, is_secret: bool = False) -> None
         raise ValueError("%s contains untypeable character %r" % (label, ch))
 
 
-def read_test_password(kit: str) -> str:
-    """Read the throwaway VM password from <kit>/seed/pw.txt without logging it (MSC41-C)."""
-    pw_path = os.path.join(kit, "seed", "pw.txt")
-    with open(pw_path, "r", encoding="utf-8") as fh:
-        pw = fh.read(MAX_PW_BYTES + 1).strip()
-    if not pw or len(pw) > MAX_PW_BYTES:
-        raise ValueError("seed/pw.txt must contain a non-empty password within %d bytes" % MAX_PW_BYTES)
-    validate_typeable(pw, "seed/pw.txt", is_secret=True)
-    return pw
+def generate_run_password() -> str:
+    """Draw a disposable QMP-typeable password and keep it only in memory."""
+    for _ in range(8):
+        password = secrets.token_urlsafe(24)
+        if not password or len(password.encode("utf-8")) > MAX_PW_BYTES:
+            continue
+        if any(ch in password for ch in ("\n", "\r", "\x00")):
+            continue
+        try:
+            validate_typeable(password, "run password", is_secret=True)
+        except ValueError:
+            continue
+        return password
+    raise RuntimeError("could not generate a typeable run password")
+
+
+def _sha512_b64_24(b2: int, b1: int, b0: int, n: int) -> str:
+    word = ((b2 & 0xFF) << 16) | ((b1 & 0xFF) << 8) | (b0 & 0xFF)
+    chars = []
+    for _ in range(n):
+        chars.append(_SHA512_B64[word & 0x3F])
+        word >>= 6
+    return "".join(chars)
+
+
+def _sha512_crypt_digest(key: bytes, salt: bytes, rounds: int) -> bytes:
+    """glibc sha512_crypt_r intermediate digest (Ulrich Drepper's SHA-crypt)."""
+    alt_result = hashlib.sha512(key + salt + key).digest()
+    ctx = hashlib.sha512()
+    ctx.update(key)
+    ctx.update(salt)
+    remaining = len(key)
+    while remaining > 64:
+        ctx.update(alt_result)
+        remaining -= 64
+    ctx.update(alt_result[:remaining])
+    bit_len = len(key)
+    while bit_len > 0:
+        ctx.update(alt_result if (bit_len & 1) else key)
+        bit_len >>= 1
+    alt_result = bytearray(ctx.digest())
+
+    temp = hashlib.sha512(key * len(key)).digest()
+    p_bytes = bytearray()
+    remaining = len(key)
+    while remaining >= 64:
+        p_bytes.extend(temp)
+        remaining -= 64
+    p_bytes.extend(temp[:remaining])
+
+    temp = hashlib.sha512(salt * (16 + alt_result[0])).digest()
+    s_bytes = bytearray()
+    remaining = len(salt)
+    while remaining >= 64:
+        s_bytes.extend(temp)
+        remaining -= 64
+    s_bytes.extend(temp[:remaining])
+
+    for rnd in range(rounds):
+        ctx = hashlib.sha512()
+        ctx.update(p_bytes if (rnd & 1) else alt_result)
+        if rnd % 3 != 0:
+            ctx.update(s_bytes)
+        if rnd % 7 != 0:
+            ctx.update(p_bytes)
+        ctx.update(alt_result if (rnd & 1) else p_bytes)
+        alt_result = bytearray(ctx.digest())
+    return bytes(alt_result)
+
+
+def _sha512_crypt_encode(digest: bytes) -> str:
+    r = digest
+    groups = (
+        (r[0], r[21], r[42], 4),
+        (r[22], r[43], r[1], 4),
+        (r[44], r[2], r[23], 4),
+        (r[3], r[24], r[45], 4),
+        (r[25], r[46], r[4], 4),
+        (r[47], r[5], r[26], 4),
+        (r[6], r[27], r[48], 4),
+        (r[28], r[49], r[7], 4),
+        (r[50], r[8], r[29], 4),
+        (r[9], r[30], r[51], 4),
+        (r[31], r[52], r[10], 4),
+        (r[53], r[11], r[32], 4),
+        (r[12], r[33], r[54], 4),
+        (r[34], r[55], r[13], 4),
+        (r[56], r[14], r[35], 4),
+        (r[15], r[36], r[57], 4),
+        (r[37], r[58], r[16], 4),
+        (r[59], r[17], r[38], 4),
+        (r[18], r[39], r[60], 4),
+        (r[40], r[61], r[19], 4),
+        (r[62], r[20], r[41], 4),
+        (0, 0, r[63], 2),
+    )
+    return "".join(_sha512_b64_24(*group) for group in groups)
+
+
+def sha512_crypt(password: str, salt: str | None = None) -> str:
+    """Return a glibc SHA-512 crypt hash ($6$, 5000 rounds). Never logs the password."""
+    if not isinstance(password, str) or not password or len(password.encode("utf-8")) > MAX_PW_BYTES:
+        raise ValueError("invalid password for crypt")
+    if "\x00" in password:
+        raise ValueError("invalid password for crypt")
+    if salt is None:
+        salt = "".join(secrets.choice(CRYPT_SALT_ALPHABET) for _ in range(16))
+    if not re.fullmatch(r"[A-Za-z0-9./]{1,16}", salt):
+        raise ValueError("invalid SHA-512 crypt salt")
+    encoded = _sha512_crypt_encode(
+        _sha512_crypt_digest(password.encode("utf-8"), salt.encode("ascii"), SHA512_CRYPT_ROUNDS)
+    )
+    hashed = "$6$%s$%s" % (salt, encoded)
+    if not SHA512_CRYPT_RE.fullmatch(hashed):
+        raise RuntimeError("SHA-512 crypt encoding failed")
+    return hashed
+
+
+def password_needles(password: str) -> tuple[bytes, ...]:
+    """UTF-8, UTF-16, and complete-interior base64 forms of the password."""
+    if not isinstance(password, str) or password == "":
+        raise ValueError("empty password")
+    raw = password.encode("utf-8")
+    found: list[bytes] = []
+    seen: set[bytes] = set()
+
+    def add(blob: bytes) -> None:
+        if blob and blob not in seen:
+            seen.add(blob)
+            found.append(blob)
+
+    add(raw)
+    add(password.encode("utf-16-le"))
+    add(password.encode("utf-16-be"))
+    add(base64.b64encode(raw))
+    add(base64.urlsafe_b64encode(raw))
+    for align in (0, 1, 2):
+        start = (3 - align) % 3
+        if start >= len(raw):
+            continue
+        end = start + 3 * ((len(raw) - start) // 3)
+        if end <= start:
+            continue
+        piece = raw[start:end]
+        add(base64.b64encode(piece))
+        add(base64.urlsafe_b64encode(piece))
+    return tuple(found)
+
+
+def file_contains_password(path: str, password: str) -> bool:
+    """Scan one regular file for the password, including a match split across reads."""
+    needles = password_needles(password)
+    overlap = max(len(needle) for needle in needles) - 1
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        prev = b""
+        while True:
+            chunk = os.read(fd, SCAN_CHUNK_BYTES)
+            if not chunk:
+                return False
+            buf = prev + chunk
+            if any(needle in buf for needle in needles):
+                return True
+            prev = buf[-overlap:] if overlap > 0 else b""
+    finally:
+        os.close(fd)
+
+
+def _safe_rel(rel: str, password: str) -> str:
+    if password and password in rel:
+        return "redacted"
+    return rel
+
+
+def shred_file(path: str) -> None:
+    """Overwrite a regular file with zeros, fsync, and unlink. Refuses symlinks."""
+    if os.path.islink(path):
+        raise OSError("refusing to shred a symlink")
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("refusing to shred a non-regular file")
+        remaining = st.st_size
+        os.lseek(fd, 0, os.SEEK_SET)
+        zeros = b"\x00" * 65536
+        while remaining > 0:
+            n = os.write(fd, zeros[:min(len(zeros), remaining)])
+            if n <= 0:
+                raise OSError("short write while shredding")
+            remaining -= n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.unlink(path)
+
+
+def retire_proof_image(path: str) -> str:
+    """Shred one proof or seed image. Missing paths are clean. Errors name no secret."""
+    if not path or not os.path.lexists(path):
+        return ""
+    try:
+        shred_file(path)
+    except OSError as exc:
+        return "failed to shred sensitive image (%s)" % type(exc).__name__
+    return ""
+
+
+def shred_sensitive_outputs(out: str) -> list[str]:
+    """Zero proof images and leftover *.pw files under --out. Never follows symlinks."""
+    errors: list[str] = []
+    if not out or os.path.islink(out) or not os.path.isdir(out):
+        return ["sensitive sweep skipped (output is not a directory)"]
+    for dirpath, dirnames, filenames in os.walk(out, followlinks=False):
+        dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            if name.endswith(".pw") or name in ("proof.img", "proof-upgraded-040.img") or (
+                name.startswith("proof") and name.endswith(".img")
+            ):
+                note = retire_proof_image(full)
+                if note:
+                    errors.append("%s (%s)" % (name, note))
+    return errors
+
+
+def _unlink_closed_qmp_socket(full: str) -> bool:
+    if os.path.islink(full):
+        return False
+    base = os.path.basename(full)
+    if not (base.startswith("qmp-") and base.endswith(".sock")):
+        return False
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    try:
+        os.unlink(full)
+    except OSError:
+        return False
+    return not os.path.lexists(full)
+
+
+def scan_run_artifacts(root: str, password: str) -> list[str]:
+    """Return redacted relative paths under root that leak the plaintext password.
+
+    Walk errors and symlinks fail closed. Closed qmp-*.sock sockets are removed
+    first. Unexpected non-regular files also fail closed.
+    """
+    if not isinstance(password, str) or password == "":
+        raise ValueError("empty password")
+    if os.path.islink(root) or not os.path.isdir(root):
+        kind = "symlink" if os.path.islink(root) else "not a directory"
+        raise RuntimeError("artifact unreadable: . (%s)" % kind)
+
+    def onerror(err: OSError) -> None:
+        raw = err.filename
+        if isinstance(raw, bytes):
+            shown = raw.decode("utf-8", "replace")
+        elif isinstance(raw, str):
+            shown = raw
+        else:
+            shown = "."
+        try:
+            rel = os.path.relpath(shown, root) if shown not in ("", ".") else "."
+        except (TypeError, ValueError):
+            rel = os.path.basename(str(shown))
+        text = "artifact unreadable: %s (%s)" % (_safe_rel(rel, password), type(err).__name__)
+        raise RuntimeError(mask_secret(text, password)) from None
+
+    hits: list[str] = []
+    seen: set[str] = set()
+
+    def record(rel: str) -> None:
+        safe = _safe_rel(rel, password)
+        if safe not in seen:
+            seen.add(safe)
+            hits.append(safe)
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
+        for dname in list(dirnames):
+            full = os.path.join(dirpath, dname)
+            rel = os.path.relpath(full, root)
+            if os.path.islink(full):
+                raise RuntimeError("artifact unreadable: %s (symlink)" % _safe_rel(rel, password))
+            if password in dname or password in rel:
+                record(rel)
+        for fname in filenames:
+            full = os.path.join(dirpath, fname)
+            rel = os.path.relpath(full, root)
+            safe = _safe_rel(rel, password)
+            if fname.startswith("qmp-") and fname.endswith(".sock") and _unlink_closed_qmp_socket(full):
+                continue
+            if os.path.islink(full):
+                raise RuntimeError("artifact unreadable: %s (symlink)" % safe)
+            try:
+                st = os.lstat(full)
+            except OSError as exc:
+                raise RuntimeError("artifact unreadable: %s (%s)" % (safe, type(exc).__name__)) from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("artifact unreadable: %s (not a regular file)" % safe)
+            if password in fname or password in rel:
+                record(rel)
+            try:
+                found = file_contains_password(full, password)
+            except OSError as exc:
+                raise RuntimeError("artifact unreadable: %s (%s)" % (safe, type(exc).__name__)) from exc
+            if found:
+                record(rel)
+    hits.sort()
+    return hits
+
+
+def format_scan_failure(hits: list[str], password: str) -> str:
+    shown: list[str] = []
+    for rel in hits:
+        item = _safe_rel(rel, password)
+        if item not in shown:
+            shown.append(item)
+    return "artifact scan hit: " + ", ".join(shown)
+
+
+def write_run_seed_image(path: str, user: str, pw_hash: str) -> None:
+    """Write an AVTESTSEED image that contains the crypt hash and not the plaintext."""
+    if not SEED_USER_RE.fullmatch(user):
+        raise ValueError("invalid seed user")
+    if not isinstance(pw_hash, str) or not SHA512_CRYPT_RE.fullmatch(pw_hash):
+        raise ValueError("seed hash must be a SHA-512 crypt string")
+    parent = os.path.dirname(path) or "."
+    if os.path.islink(parent) or not os.path.isdir(parent):
+        raise ValueError("seed image directory is missing")
+    if os.path.lexists(path):
+        if os.path.islink(path):
+            raise ValueError("refusing to write seed image through a symlink")
+        os.unlink(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, SEED_IMAGE_BYTES)
+    finally:
+        os.close(fd)
+    try:
+        run_cmd(
+            [MKE2FS, "-q", "-t", "ext4", "-L", "AVTESTSEED", "-b", "1024", path],
+            check=True,
+            timeout=MKE2FS_TIMEOUT,
+        )
+        body = (
+            "# AvalonOS test seed (per-run). TEST HARNESS ONLY.\n"
+            "user=%s\n"
+            "hash=%s\n"
+            "upgrade=0\n" % (user, pw_hash)
+        )
+        write_proof_text_file(path, SEED_CONF_NAME, body)
+    except Exception:
+        try:
+            shred_file(path)
+        except OSError:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+
+
+def prepare_run_credentials(seed_dir: str, user: str = "qa") -> tuple[str, str]:
+    """Generate the in-memory password and a private seed image outside --out."""
+    if not seed_dir or os.path.islink(seed_dir) or not os.path.isdir(seed_dir):
+        raise ValueError("seed directory is missing")
+    password = generate_run_password()
+    pw_hash = sha512_crypt(password)
+    if password.encode("utf-8") in pw_hash.encode("ascii"):
+        raise RuntimeError("crypt hash contains the plaintext password")
+    seed_path = os.path.join(seed_dir, RUN_SEED_NAME)
+    write_run_seed_image(seed_path, user, pw_hash)
+    try:
+        if file_contains_password(seed_path, password):
+            raise RuntimeError("seed image contains the plaintext password")
+    except Exception:
+        try:
+            if os.path.lexists(seed_path) and not os.path.islink(seed_path):
+                shred_file(seed_path)
+        except OSError:
+            try:
+                os.unlink(seed_path)
+            except OSError:
+                pass
+        raise
+    return password, seed_path
+
+
+def cmd_scan_only(argv: list[str]) -> int:
+    """Rescan one directory. The password is read from stdin and is not echoed."""
+    if len(argv) != 1 or not argv[0] or argv[0].startswith("-"):
+        log("FAIL: usage: --scan-only DIR")
+        return 2
+    root = argv[0]
+    try:
+        raw = sys.stdin.buffer.read()
+    except (OSError, ValueError) as exc:
+        log("FAIL: could not read scan password: %s" % type(exc).__name__)
+        return 2
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+    try:
+        password = raw.decode("utf-8")
+    except UnicodeError:
+        log("FAIL: scan password is not UTF-8")
+        return 2
+    if password == "" or "\n" in password or "\r" in password or "\x00" in password:
+        log("FAIL: scan password is empty or contains a newline or NUL")
+        return 2
+    try:
+        hits = scan_run_artifacts(root, password)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log("FAIL: %s" % mask_secret(str(exc), password))
+        return 1
+    if hits:
+        log("FAIL: %s" % format_scan_failure(hits, password))
+        return 1
+    log("password scan: PASS")
+    return 0
 
 
 def make_tls_server(repo_dir: str, out: str) -> LocalRepoServer:
@@ -534,13 +1028,14 @@ def make_tls_server(repo_dir: str, out: str) -> LocalRepoServer:
             run_cmd([OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                      "-nodes", "-keyout", ca_key, "-out", ca_cert, "-days", "2",
                      "-subj", "/CN=AvalonOS VM proof TEST CA", "-addext", "basicConstraints=critical,CA:TRUE"],
-                    check=True, capture_output=True)
+                    check=True, capture_output=True, timeout=OPENSSL_TIMEOUT)
             run_cmd([OPENSSL, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                      "-nodes", "-keyout", server_key, "-out", csr,
-                     "-subj", "/CN=avalonwavesoftware.github.io"], check=True, capture_output=True)
+                     "-subj", "/CN=avalonwavesoftware.github.io"], check=True, capture_output=True,
+                    timeout=OPENSSL_TIMEOUT)
             run_cmd([OPENSSL, "x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key,
                      "-CAcreateserial", "-out", cert, "-days", "2", "-extfile", ext],
-                    check=True, capture_output=True)
+                    check=True, capture_output=True, timeout=OPENSSL_TIMEOUT)
             os.chmod(ca_key, 0o600)
             os.chmod(server_key, 0o600)
             return LocalRepoServer(repo_dir, HTTPS_PORT, cert, server_key)
@@ -552,7 +1047,14 @@ class VM:
     """Headless UEFI KVM virtual machine driven via QMP."""
 
     def __init__(self, name: str, fw_pair: tuple[str, str], disk: str, out: str,
-                 tag: str, extra: list[str], proof: str, kit: str, mem_mb: int):
+                 tag: str, extra: list[str], proof: str, kit: str, mem_mb: int,
+                 seed_image: str | None = None):
+        if not seed_image:
+            seed_image = _ACTIVE_SEED_IMAGE
+        if not isinstance(seed_image, str) or not seed_image:
+            raise ValueError("per-run seed image is required")
+        if os.path.islink(seed_image) or not os.path.isfile(seed_image):
+            raise ValueError("per-run seed image is missing")
         self.out = out
         self.tag = tag
         self.name = name
@@ -579,7 +1081,7 @@ class VM:
             "-serial", "file:%s" % self.ser,
             "-drive", "file=%s,format=qcow2,if=none,id=d0" % disk,
             "-device", "virtio-blk-pci,drive=d0,bootindex=1",
-            "-drive", "file=%s,format=raw,if=none,id=seed,readonly=on" % os.path.join(kit, "seed", "seed.img"),
+            "-drive", "file=%s,format=raw,if=none,id=seed,readonly=on" % seed_image,
             "-device", "virtio-blk-pci,drive=seed",
             "-drive", "file=%s,format=raw,if=none,id=proof" % proof,
             "-device", "virtio-blk-pci,drive=proof",
@@ -594,7 +1096,7 @@ class VM:
     def start(self) -> None:
         if os.path.exists(self.qmp):
             os.unlink(self.qmp)
-        self._log_fh = open(self.qemu_out, "w", encoding="utf-8")
+        self._log_fh = open_private_text(self.qemu_out)
         try:
             self.p = subprocess.Popen(
                 self.args,
@@ -742,11 +1244,17 @@ class VM:
 
 def make_proof(path: str, out: str) -> None:
     """Create and populate the unmounted ext4 proof image before QEMU starts."""
-    if os.path.exists(path):
-        os.unlink(path)
-    with open(path, "wb") as fh:
-        fh.truncate(64 * 1024 * 1024)
-    run_cmd([MKE2FS, "-q", "-t", "ext4", "-L", "AOSPROOF", path], check=True)
+    if os.path.lexists(path):
+        if os.path.islink(path):
+            raise ValueError("refusing to replace a symlinked proof image")
+        shred_file(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 64 * 1024 * 1024)
+    finally:
+        os.close(fd)
+    run_cmd([MKE2FS, "-q", "-t", "ext4", "-L", "AOSPROOF", path], check=True, timeout=MKE2FS_TIMEOUT)
     with open(os.path.join(out, "tls", "ca.pem"), encoding="ascii") as fh:
         pem = fh.read(16385)
     if len(pem) > 16384 or not re.fullmatch(r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n", pem):
@@ -757,7 +1265,12 @@ def make_proof(path: str, out: str) -> None:
         "prep-a-existing.sh": wrap_guest_script(GUEST_PREP_SET_619_EXISTING, "PREP_A"),
         "prep-b.sh": wrap_guest_script(GUEST_PREP_REMOVE_738, "PREP_B"),
         "collect.sh": wrap_guest_script(GUEST_COLLECT, "COLLECT"),
-        "mode-pre.sh": wrap_guest_script("{\n" + build_mode_snapshot("before") + "} > \"$P/MODE_PRE.txt\" 2>&1\n", "MODE_PRE"),
+        "mode-pre.sh": wrap_guest_script(
+            "if [ -d \"$P\" ] && [ ! -L \"$P\" ]; then chown root:qa \"$P\"; chmod 1775 \"$P\"; fi\n"
+            "if [ -f \"$P/pkexec-pty-driver.py\" ] && [ ! -L \"$P/pkexec-pty-driver.py\" ]; then chmod 0644 \"$P/pkexec-pty-driver.py\"; fi\n"
+            "{\n" + build_mode_snapshot("before") + "} > \"$P/MODE_PRE.txt\" 2>&1\n",
+            "MODE_PRE",
+        ),
         "mode-security.sh": wrap_guest_script(build_guest_mode_script("security"), "AUTOUPDATE"),
         "mode-all.sh": wrap_guest_script(build_guest_mode_script("all"), "AUTOUPDATE"),
         "updateall-pre.sh": wrap_guest_script(build_guest_updateall_pre_script(), "UA_PRE"),
@@ -776,8 +1289,10 @@ def make_proof(path: str, out: str) -> None:
         "su-run-off.sh": wrap_guest_script(build_guest_su_run_off_script(), "SU_RUN_OFF"),
         "su-set-sec.sh": wrap_guest_script(build_guest_autoupdate_set_script("SU_SET_SEC", "security", "set_sec_prompt_state"), "SU_SET_SEC"),
         "su-run-sec.sh": wrap_guest_script(build_guest_su_run_mode_script("security", "dnf5-automatic.service", "SEC"), "SU_RUN_SEC"),
+        "su-run-sec-dnf.sh": wrap_guest_script(build_guest_su_run_mode_script("security", "dnf-automatic.service", "SECDNF"), "SU_RUN_SECDNF"),
         "su-set-all.sh": wrap_guest_script(build_guest_autoupdate_set_script("SU_SET_ALL", "all", "set_all_prompt_state"), "SU_SET_ALL"),
         "su-run-all.sh": wrap_guest_script(build_guest_su_run_mode_script("all", "dnf-automatic.service", "ALL"), "SU_RUN_ALL"),
+        "su-run-all-dnf5.sh": wrap_guest_script(build_guest_su_run_mode_script("all", "dnf5-automatic.service", "ALLDNF5"), "SU_RUN_ALLDNF5"),
         "su-collect.sh": wrap_guest_script(build_guest_su_collect_script(), "SU_COLLECT"),
         "ar-prep.sh": wrap_guest_script(build_guest_ar_prep_script(), "AR_PREP"),
         "ar-set-all.sh": wrap_guest_script(build_guest_autoupdate_set_script("AR_SET_ALL", "all", "ar_set_all_prompt_state"), "AR_SET_ALL"),
@@ -797,7 +1312,7 @@ def make_proof(path: str, out: str) -> None:
             if not re.fullmatch(r"[A-Za-z0-9_./-]+", source):
                 raise ValueError("unsafe temporary path for debugfs")
             proc = run_cmd([DEBUGFS, "-w", "-R", "write %s /%s" % (source, name), path],
-                           capture_output=True, text=True, check=True)
+                           capture_output=True, text=True, check=True, timeout=DEBUGFS_WRITE_TIMEOUT)
             if not re.fullmatch(r"Allocated inode: [0-9]+\n", proc.stdout) or not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr):
                 raise RuntimeError("debugfs failed to write proof script")
 
@@ -832,14 +1347,14 @@ def write_proof_secret_files(path: str, pw: str, names: tuple[str, ...] = UPDATE
         try:
             for name in names:
                 proc = run_cmd([DEBUGFS, "-w", "-R", "write %s /%s" % (source, name), path],
-                               capture_output=True, text=True, check=True)
+                               capture_output=True, text=True, check=True, timeout=DEBUGFS_WRITE_TIMEOUT)
                 if (not re.fullmatch(r"Allocated inode: [0-9]+\n", proc.stdout)
                         or not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr)):
                     raise RuntimeError("debugfs failed to write proof secret file %s" % name)
                 for field, value in (("mode", "0100600"), ("uid", str(QA_UID)), ("gid", str(QA_GID))):
                     sif = run_cmd(
                         [DEBUGFS, "-w", "-R", "set_inode_field /%s %s %s" % (name, field, value), path],
-                        capture_output=True, text=True, check=True,
+                        capture_output=True, text=True, check=True, timeout=DEBUGFS_WRITE_TIMEOUT,
                     )
                     if not re.fullmatch(r"(?:debugfs [^\n]*\n)?", sif.stderr):
                         raise RuntimeError("debugfs failed to set %s on %s" % (field, name))
@@ -866,15 +1381,15 @@ def remove_proof_secret_files(path: str, names: tuple[str, ...] = UPDATEALL_PW_F
             continue
         try:
             st = run_cmd([DEBUGFS, "-R", "stat /%s" % name, path],
-                         capture_output=True, text=True, check=True)
+                         capture_output=True, text=True, check=True, timeout=DEBUGFS_READ_TIMEOUT)
             if "File not found by ext2_lookup" in st.stderr:
                 continue
             rm_proc = run_cmd([DEBUGFS, "-w", "-R", "rm /%s" % name, path],
-                              capture_output=True, text=True, check=True)
+                              capture_output=True, text=True, check=True, timeout=DEBUGFS_WRITE_TIMEOUT)
             if not re.fullmatch(r"(?:debugfs [^\n]*\n)?", rm_proc.stderr):
                 raise RuntimeError("debugfs rm failed for %s" % name)
             verify = run_cmd([DEBUGFS, "-R", "stat /%s" % name, path],
-                             capture_output=True, text=True, check=True)
+                             capture_output=True, text=True, check=True, timeout=DEBUGFS_READ_TIMEOUT)
             if "File not found by ext2_lookup" not in verify.stderr:
                 raise RuntimeError("proof secret file still present after rm: %s" % name)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -897,7 +1412,7 @@ def write_proof_text_file(path: str, name: str, content: str) -> None:
         with open(source, "wb") as fh:
             fh.write(data)
         proc = run_cmd([DEBUGFS, "-w", "-R", "write %s /%s" % (source, name), path],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, text=True, check=True, timeout=DEBUGFS_WRITE_TIMEOUT)
         if (not re.fullmatch(r"Allocated inode: [0-9]+\n", proc.stdout)
                 or not re.fullmatch(r"(?:debugfs [^\n]*\n)?", proc.stderr)):
             raise RuntimeError("debugfs failed to write proof file %s" % name)
@@ -1815,14 +2330,71 @@ def journal_has_autoupdate_ok(journal: str) -> bool:
 
 
 def journal_has_autoupdate_fail_avalonos(journal: str) -> bool:
-    """Return True if journal contains AVALONOS_AUTOUPDATE_FAIL explicitly naming the avalonos repo."""
+    """Return True if AVALONOS_AUTOUPDATE_FAIL names repo avalonos as a structured token."""
     if not isinstance(journal, str) or not journal:
         return False
     for ln in journal.splitlines():
         m = re.search(r"\bAVALONOS_AUTOUPDATE_FAIL\b(.*)$", ln)
-        if m is not None and re.search(r"(?<![A-Za-z0-9])avalonos(?![A-Za-z0-9])", m.group(1), re.IGNORECASE):
+        if m is not None and re.search(
+            r"\brepo(?:sitory)?[= ]+['\"]?avalonos(?![A-Za-z0-9_.-])",
+            m.group(1),
+            re.IGNORECASE,
+        ):
             return True
     return False
+
+
+def section_raw_value(text: str, key: str) -> str | None:
+    """Return the last key=value payload, or None when the key is absent."""
+    if not isinstance(text, str):
+        return None
+    pat = re.compile(r"^%s=(.*)$" % re.escape(key))
+    found = None
+    for ln in text.splitlines():
+        m = pat.match(ln.strip())
+        if m:
+            found = m.group(1).strip()
+    if found is not None and len(found) > 1024:
+        return None
+    return found
+
+
+def _norm_repo_url(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def avalonos_controlled_repo_ok(section: str) -> bool:
+    """True when repoinfo resolved the controlled avalonos URL and /etc/hosts points at it."""
+    if not isinstance(section, str) or not section or len(section) > MAX_JSON_BYTES or "\x00" in section:
+        return False
+    if parse_rc(section, "repoinfo_rc") != 0:
+        return False
+    effective = section_raw_value(section, "effective_url")
+    if effective is None or not effective or _norm_repo_url(effective) != _norm_repo_url(CONTROLLED_AVALONOS_BASEURL):
+        return False
+    baseurl = section_raw_value(section, "baseurl")
+    metalink = section_raw_value(section, "metalink")
+    if baseurl is None or metalink is None:
+        return False
+    allowed_base = {
+        _norm_repo_url(CONTROLLED_AVALONOS_BASEURL),
+        _norm_repo_url(CONTROLLED_AVALONOS_BASEURL_TEMPLATE),
+    }
+    if baseurl:
+        if _norm_repo_url(baseurl) not in allowed_base:
+            return False
+    elif not metalink:
+        return False
+    if metalink:
+        parsed = urllib.parse.urlparse(metalink)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host != CONTROLLED_AVALONOS_HOST or parsed.username or parsed.password:
+            return False
+    hosts = section_raw_value(section, "hosts_line")
+    if not hosts:
+        return False
+    tokens = hosts.split("#", 1)[0].split()
+    return tokens == [CONTROLLED_AVALONOS_ADDR, CONTROLLED_AVALONOS_HOST]
 
 
 def journal_has_stock_refusal(journal: str) -> bool:
@@ -4700,7 +5272,9 @@ def build_guest_su_run_off_script() -> str:
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
         "{\n"
-        "  tx_before=$(/usr/bin/dnf5 history list 2>/dev/null | /usr/bin/awk '$1 ~ /^[0-9]+$/ {print $1; exit}')\n"
+        "  /usr/bin/dnf5 history list > \"$P/SU_TX_BEFORE.txt\" 2> \"$P/SU_TX_BEFORE.err\"\n"
+        "  printf 'before_rc=%s\\n' \"$?\" > \"$P/SU_TX_RC.txt\"\n"
+        "  tx_before=$(/usr/bin/awk '$1 ~ /^[0-9]+$/ {print $1; exit}' \"$P/SU_TX_BEFORE.txt\")\n"
         "  printf 'tx_before_off=%s\\n' \"${tx_before:-0}\" > \"$P/SU_OFF_TX.txt\"\n"
         "  if [ -f \"" + SC_HISTORY_PATH + "\" ]; then\n"
         "    if ! hb=$(/usr/bin/awk 'END{print NR+0}' \"" + SC_HISTORY_PATH + "\"); then hb=-1; fi\n"
@@ -4726,7 +5300,9 @@ def build_guest_su_run_off_script() -> str:
         "    journalctl -b --no-pager -n 80 -u dnf5-automatic.service -u dnf-automatic.service > \"$P/SU_OFF_DNF_JOURNAL.txt\" 2>&1\n"
         "  fi\n"
         "  if [ -f \"" + AUTOUPDATE_STATUS_PATH + "\" ]; then cat \"" + AUTOUPDATE_STATUS_PATH + "\" > \"$P/SU_OFF_DNF_STATUS.json\"; fi\n"
-        "  tx_after=$(/usr/bin/dnf5 history list 2>/dev/null | /usr/bin/awk '$1 ~ /^[0-9]+$/ {print $1; exit}')\n"
+        "  /usr/bin/dnf5 history list > \"$P/SU_TX_AFTER.txt\" 2> \"$P/SU_TX_AFTER.err\"\n"
+        "  printf 'after_rc=%s\\n' \"$?\" >> \"$P/SU_TX_RC.txt\"\n"
+        "  tx_after=$(/usr/bin/awk '$1 ~ /^[0-9]+$/ {print $1; exit}' \"$P/SU_TX_AFTER.txt\")\n"
         "  printf 'tx_after_off=%s\\n' \"${tx_after:-0}\" >> \"$P/SU_OFF_TX.txt\"\n"
         "  if [ -f \"" + SC_HISTORY_PATH + "\" ]; then\n"
         "    if ! ha=$(/usr/bin/awk 'END{print NR+0}' \"" + SC_HISTORY_PATH + "\"); then ha=-1; fi\n"
@@ -4740,12 +5316,14 @@ def build_guest_su_run_off_script() -> str:
 
 def build_guest_su_run_mode_script(mode: str, unit: str, tag: str) -> str:
     """Start a stock unit in mode security or all and record runner journal, status, and history."""
-    if mode not in AUTOUPDATE_TARGETS:
-        raise ValueError("invalid mode for stock unit run")
-    if unit not in ("dnf5-automatic.service", "dnf-automatic.service"):
-        raise ValueError("invalid stock unit")
-    if tag not in ("SEC", "ALL"):
-        raise ValueError("invalid stock unit tag")
+    allowed = {
+        ("security", "dnf5-automatic.service", "SEC"),
+        ("security", "dnf-automatic.service", "SECDNF"),
+        ("all", "dnf-automatic.service", "ALL"),
+        ("all", "dnf5-automatic.service", "ALLDNF5"),
+    }
+    if (mode, unit, tag) not in allowed:
+        raise ValueError("invalid stock unit run")
     low = tag.lower()
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
@@ -4808,6 +5386,16 @@ def build_guest_su_collect_script() -> str:
         "  if [ -f \"$P/SU_OFF_RC.txt\" ]; then cat \"$P/SU_OFF_RC.txt\"; fi\n"
         "  echo \"=== SECTION: off_tx ===\"\n"
         "  if [ -f \"$P/SU_OFF_TX.txt\" ]; then cat \"$P/SU_OFF_TX.txt\"; fi\n"
+        "  echo \"=== SECTION: tx_query_rc ===\"\n"
+        "  if [ -f \"$P/SU_TX_RC.txt\" ]; then cat \"$P/SU_TX_RC.txt\"; fi\n"
+        "  echo \"=== SECTION: tx_before_stderr ===\"\n"
+        "  if [ -f \"$P/SU_TX_BEFORE.err\" ]; then cat \"$P/SU_TX_BEFORE.err\"; fi\n"
+        "  echo \"=== SECTION: tx_after_stderr ===\"\n"
+        "  if [ -f \"$P/SU_TX_AFTER.err\" ]; then cat \"$P/SU_TX_AFTER.err\"; fi\n"
+        "  echo \"=== SECTION: tx_before_snapshot ===\"\n"
+        "  if [ -f \"$P/SU_TX_BEFORE.txt\" ]; then cat \"$P/SU_TX_BEFORE.txt\"; fi\n"
+        "  echo \"=== SECTION: tx_after_snapshot ===\"\n"
+        "  if [ -f \"$P/SU_TX_AFTER.txt\" ]; then cat \"$P/SU_TX_AFTER.txt\"; fi\n"
         "  echo \"=== SECTION: off_hist_count ===\"\n"
         "  if [ -f \"$P/SU_OFF_HIST.count\" ]; then cat \"$P/SU_OFF_HIST.count\"; fi\n"
         "  echo \"=== SECTION: off_hist_tail ===\"\n"
@@ -4834,6 +5422,16 @@ def build_guest_su_collect_script() -> str:
         "  if [ -f \"$P/SU_SEC_HIST.count\" ]; then cat \"$P/SU_SEC_HIST.count\"; fi\n"
         "  echo \"=== SECTION: sec_hist_tail ===\"\n"
         "  if [ -f \"$P/SU_SEC_HIST.txt\" ]; then cat \"$P/SU_SEC_HIST.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: secdnf_rc ===\"\n"
+        "  if [ -f \"$P/SU_SECDNF.rc\" ]; then cat \"$P/SU_SECDNF.rc\"; else echo \"secdnf_unit_rc=-1\"; fi\n"
+        "  echo \"=== SECTION: secdnf_journal ===\"\n"
+        "  if [ -f \"$P/SU_SECDNF_JOURNAL.txt\" ]; then cat \"$P/SU_SECDNF_JOURNAL.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: secdnf_status ===\"\n"
+        "  if [ -f \"$P/SU_SECDNF_STATUS.json\" ]; then cat \"$P/SU_SECDNF_STATUS.json\"; echo; fi\n"
+        "  echo \"=== SECTION: secdnf_hist_count ===\"\n"
+        "  if [ -f \"$P/SU_SECDNF_HIST.count\" ]; then cat \"$P/SU_SECDNF_HIST.count\"; fi\n"
+        "  echo \"=== SECTION: secdnf_hist_tail ===\"\n"
+        "  if [ -f \"$P/SU_SECDNF_HIST.txt\" ]; then cat \"$P/SU_SECDNF_HIST.txt\"; echo; fi\n"
         "  echo \"=== SECTION: set_all_rc ===\"\n"
         "  if [ -f \"$P/SU_SET_ALL.rc\" ]; then cat \"$P/SU_SET_ALL.rc\"; else echo \"set_rc=-1\"; fi\n"
         "  echo \"=== SECTION: set_all_json ===\"\n"
@@ -4848,6 +5446,16 @@ def build_guest_su_collect_script() -> str:
         "  if [ -f \"$P/SU_ALL_HIST.count\" ]; then cat \"$P/SU_ALL_HIST.count\"; fi\n"
         "  echo \"=== SECTION: all_hist_tail ===\"\n"
         "  if [ -f \"$P/SU_ALL_HIST.txt\" ]; then cat \"$P/SU_ALL_HIST.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: alldnf5_rc ===\"\n"
+        "  if [ -f \"$P/SU_ALLDNF5.rc\" ]; then cat \"$P/SU_ALLDNF5.rc\"; else echo \"alldnf5_unit_rc=-1\"; fi\n"
+        "  echo \"=== SECTION: alldnf5_journal ===\"\n"
+        "  if [ -f \"$P/SU_ALLDNF5_JOURNAL.txt\" ]; then cat \"$P/SU_ALLDNF5_JOURNAL.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: alldnf5_status ===\"\n"
+        "  if [ -f \"$P/SU_ALLDNF5_STATUS.json\" ]; then cat \"$P/SU_ALLDNF5_STATUS.json\"; echo; fi\n"
+        "  echo \"=== SECTION: alldnf5_hist_count ===\"\n"
+        "  if [ -f \"$P/SU_ALLDNF5_HIST.count\" ]; then cat \"$P/SU_ALLDNF5_HIST.count\"; fi\n"
+        "  echo \"=== SECTION: alldnf5_hist_tail ===\"\n"
+        "  if [ -f \"$P/SU_ALLDNF5_HIST.txt\" ]; then cat \"$P/SU_ALLDNF5_HIST.txt\"; echo; fi\n"
         "  echo \"=== SECTION: boot_baseline ===\"\n"
         "  /usr/libexec/avalonos/boot-baseline verify 2>&1\n"
         "  echo \"baseline_rc=$?\"\n"
@@ -5007,19 +5615,127 @@ def build_guest_ar_run_ok_script() -> str:
         "  /usr/libexec/avalonos/boot-baseline verify > \"$P/AR_OK_BASELINE.txt\" 2>&1\n"
         "  echo \"baseline_rc=$?\" >> \"$P/AR_OK_BASELINE.txt\"\n"
         "  cat /proc/sys/kernel/random/boot_id > \"$P/AR_BOOT_MID.txt\"\n"
-        "  /usr/bin/dnf5 clean metadata >/dev/null 2>&1 || true\n"
+        "  /usr/bin/python3 - \"$P/AR_EFFECTIVE.txt\" <<'PYEOF'\n"
+        + build_guest_ar_effective_py() +
+        "PYEOF\n"
+        "  eff_rc=$?\n"
+        "  if [ \"$eff_rc\" -ne 0 ]; then exit \"$eff_rc\"; fi\n"
+        "  /usr/bin/dnf5 clean metadata --repo=avalonos > \"$P/AR_OK_CLEAN.out\" 2>&1\n"
+        "  clean_rc=$?\n"
+        "  printf 'clean_rc=%s\\n' \"$clean_rc\" > \"$P/AR_OK_CLEAN.rc\"\n"
+        "  if [ \"$clean_rc\" -ne 0 ]; then exit \"$clean_rc\"; fi\n"
         "  cat \"$P/AR_OK.rc\" \"$P/AR_INSTALLED_AFTER.txt\"\n"
         "} > \"$P/AR_RUN_OK.txt\" 2>&1\n"
     )
 
 
+def build_guest_ar_effective_py() -> str:
+    """Guest Python that records the effective avalonos URL while the repo is reachable."""
+    return (
+        "import os, re, subprocess, sys\n"
+        "out_path = sys.argv[1]\n"
+        "repo_path = %s\n"
+        "hosts_path = '/etc/hosts'\n"
+        "addr = %s\n"
+        "host = %s\n"
+        "env = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}\n"
+        "baseurl = ''\n"
+        "metalink = ''\n"
+        "in_sec = False\n"
+        "if os.path.isfile(repo_path) and not os.path.islink(repo_path):\n"
+        "    with open(repo_path, 'r', encoding='utf-8', errors='replace') as fh:\n"
+        "        text = fh.read(65536)\n"
+        "    for raw in text.splitlines():\n"
+        "        line = raw.strip()\n"
+        "        if not line or line.startswith('#') or line.startswith(';'):\n"
+        "            continue\n"
+        "        if line.startswith('[') and line.endswith(']'):\n"
+        "            in_sec = line[1:-1].strip() == 'avalonos'\n"
+        "            continue\n"
+        "        if (not in_sec) or ('=' not in line):\n"
+        "            continue\n"
+        "        key, val = line.split('=', 1)\n"
+        "        key = key.strip().lower()\n"
+        "        val = val.strip()\n"
+        "        if key == 'baseurl' and not baseurl:\n"
+        "            baseurl = val\n"
+        "        elif key == 'metalink' and not metalink:\n"
+        "            metalink = val\n"
+        "repoinfo_rc = 1\n"
+        "repoinfo = ''\n"
+        "try:\n"
+        "    proc = subprocess.run(\n"
+        "        ['/usr/bin/dnf5', '--setopt=skip_if_unavailable=1', 'repoinfo', '--', 'avalonos'],\n"
+        "        env=env, capture_output=True, text=True, timeout=%d, check=False,\n"
+        "    )\n"
+        "    repoinfo_rc = proc.returncode\n"
+        "    repoinfo = (proc.stdout or '') + '\\n' + (proc.stderr or '')\n"
+        "except (OSError, subprocess.TimeoutExpired):\n"
+        "    repoinfo_rc = 124\n"
+        "effective = ''\n"
+        "info_metalink = ''\n"
+        "url_re = re.compile(r'https://\\S+')\n"
+        "for raw in repoinfo.splitlines():\n"
+        "    line = raw.strip()\n"
+        "    low = line.lower()\n"
+        "    found = url_re.search(line)\n"
+        "    if found is None:\n"
+        "        continue\n"
+        "    url = found.group(0).rstrip('),;')\n"
+        "    if (('base url' in low) or ('baseurl' in low) or ('repo url' in low)) and ('metalink' not in low) and (not effective):\n"
+        "        effective = url\n"
+        "    if ('metalink' in low) and (not info_metalink):\n"
+        "        info_metalink = url\n"
+        "if info_metalink:\n"
+        "    metalink = info_metalink\n"
+        "hosts_line = ''\n"
+        "if os.path.isfile(hosts_path) and not os.path.islink(hosts_path):\n"
+        "    with open(hosts_path, 'r', encoding='utf-8', errors='replace') as fh:\n"
+        "        for raw in fh:\n"
+        "            tokens = raw.split('#', 1)[0].split()\n"
+        "            if addr in tokens and host in tokens:\n"
+        "                hosts_line = ' '.join(tokens)\n"
+        "                break\n"
+        "def one_line(value):\n"
+        "    value = value.replace('\\n', ' ').replace('\\r', ' ').strip()\n"
+        "    if len(value) > 512:\n"
+        "        value = value[:512]\n"
+        "    return value\n"
+        "with open(out_path, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write('repoinfo_rc=%%s\\n' %% repoinfo_rc)\n"
+        "    fh.write('baseurl=%%s\\n' %% one_line(baseurl))\n"
+        "    fh.write('metalink=%%s\\n' %% one_line(metalink))\n"
+        "    fh.write('effective_url=%%s\\n' %% one_line(effective))\n"
+        "    fh.write('hosts_line=%%s\\n' %% one_line(hosts_line))\n"
+    ) % (
+        json.dumps(AVALONOS_REPO_PATH),
+        json.dumps(CONTROLLED_AVALONOS_ADDR),
+        json.dumps(CONTROLLED_AVALONOS_HOST),
+        AR_REPOINFO_TIMEOUT,
+    )
+
+
 def build_guest_ar_run_unreach_script() -> str:
-    """Run avalonos-autoupdate.service while avalonos repo is unreachable; capture failure journal."""
+    """Clean metadata, probe the unreachable avalonos repo, then capture the failure journal."""
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
         "{\n"
+        "  if [ ! -f \"$P/AR_EFFECTIVE.txt\" ]; then\n"
+        "    printf 'repoinfo_rc=1\\n' > \"$P/AR_EFFECTIVE.txt\"\n"
+        "    exit 1\n"
+        "  fi\n"
+        "  /usr/bin/dnf5 clean metadata --repo=avalonos > \"$P/AR_CLEAN.out\" 2>&1\n"
+        "  clean_rc=$?\n"
+        "  printf 'clean_rc=%s\\n' \"$clean_rc\" > \"$P/AR_CLEAN.rc\"\n"
+        "  probe_rc=99\n"
+        "  if [ \"$clean_rc\" -eq 0 ]; then\n"
+        "    /usr/bin/timeout " + str(AR_PROBE_TIMEOUT) + " /usr/bin/dnf5 --setopt=skip_if_unavailable=0 -q repoquery --repo=avalonos --queryformat '%{name}\\n' --available > \"$P/AR_PROBE.out\" 2>&1\n"
+        "    probe_rc=$?\n"
+        "  fi\n"
+        "  printf 'probe_rc=%s\\n' \"$probe_rc\" > \"$P/AR_PROBE.rc\"\n"
+        "  if [ \"$clean_rc\" -ne 0 ]; then exit \"$clean_rc\"; fi\n"
         "  if [ -f \"" + SC_HISTORY_PATH + "\" ]; then\n"
         "    if ! hb=$(/usr/bin/awk 'END{print NR+0}' \"" + SC_HISTORY_PATH + "\"); then hb=-1; fi\n"
         "  else hb=0; fi\n"
@@ -5084,6 +5800,14 @@ def build_guest_ar_collect_script() -> str:
         "  if [ -f \"$P/AR_OK_HIST.txt\" ]; then cat \"$P/AR_OK_HIST.txt\"; echo; fi\n"
         "  echo \"=== SECTION: boot_baseline ===\"\n"
         "  if [ -f \"$P/AR_OK_BASELINE.txt\" ]; then cat \"$P/AR_OK_BASELINE.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: clean_ok ===\"\n"
+        "  if [ -f \"$P/AR_OK_CLEAN.rc\" ]; then cat \"$P/AR_OK_CLEAN.rc\"; else echo \"clean_rc=-1\"; fi\n"
+        "  echo \"=== SECTION: effective_repo ===\"\n"
+        "  if [ -f \"$P/AR_EFFECTIVE.txt\" ]; then cat \"$P/AR_EFFECTIVE.txt\"; echo; fi\n"
+        "  echo \"=== SECTION: clean_unreach ===\"\n"
+        "  if [ -f \"$P/AR_CLEAN.rc\" ]; then cat \"$P/AR_CLEAN.rc\"; else echo \"clean_rc=-1\"; fi\n"
+        "  echo \"=== SECTION: probe_unreach ===\"\n"
+        "  if [ -f \"$P/AR_PROBE.rc\" ]; then cat \"$P/AR_PROBE.rc\"; else echo \"probe_rc=-1\"; fi\n"
         "  echo \"=== SECTION: unreach_service ===\"\n"
         "  if [ -f \"$P/AR_UNREACH.rc\" ]; then cat \"$P/AR_UNREACH.rc\"; else echo \"unreach_service_rc=-1\"; fi\n"
         "  echo \"=== SECTION: journal_unreach ===\"\n"
@@ -5133,8 +5857,10 @@ def wrap_guest_script(body: str, marker: str) -> str:
         "SU_RUN_OFF": "SU_RUN_OFF",
         "SU_SET_SEC": "SU_SET_SEC",
         "SU_RUN_SEC": "SU_RUN_SEC",
+        "SU_RUN_SECDNF": "SU_RUN_SECDNF",
         "SU_SET_ALL": "SU_SET_ALL",
         "SU_RUN_ALL": "SU_RUN_ALL",
+        "SU_RUN_ALLDNF5": "SU_RUN_ALLDNF5",
         "SU_COLLECT": "STOCK_UNITS",
         "AR_PREP": "AR_PREP",
         "AR_SET_ALL": "AR_SET_ALL",
@@ -5618,6 +6344,7 @@ def evaluate_upgraded_040_evidence(
         "no new boot in list-boots": no_new_boot,
         "baseline verify rc 0": parse_rc(sec.get("boot_baseline", ""), "baseline_rc") == 0,
         "screenshot updates before": bool(shots.get("updates_before")),
+        "screenshot plan prompt": bool(shots.get("polkit_plan")),
         "screenshot updates during": bool(shots.get("polkit_apply")),
         "screenshot updates after": bool(shots.get("updates_after")),
         "screenshot review": bool(shots.get("review")),
@@ -5649,6 +6376,26 @@ def _valid_autoupdate_set_result(rc_sec: str, json_sec: str, mode: str) -> bool:
     )
 
 
+def valid_history_snapshot(snapshot: str, stderr: str = "") -> bool:
+    """Accept Fedora 44 dnf5 history list output, or empty stdout with empty stderr.
+
+    Empty stdout means the guest has no transactions yet. Pipe-style dnf4 tables
+    and any non-empty stderr are rejected.
+    """
+    if not isinstance(snapshot, str) or not isinstance(stderr, str):
+        return False
+    if len(snapshot) > DNF5_HISTORY_MAX or len(stderr) > DNF5_HISTORY_STDERR_MAX:
+        return False
+    if stderr.strip():
+        return False
+    lines = [line.strip() for line in snapshot.splitlines() if line.strip()]
+    if not lines:
+        return True
+    if _DNF5_HISTORY_HEADER_RE.fullmatch(lines[0]) is None:
+        return False
+    return all(_DNF5_HISTORY_ROW_RE.fullmatch(line) is not None for line in lines[1:])
+
+
 def evaluate_stock_units_evidence(
     ev: str,
     got: bool,
@@ -5659,9 +6406,11 @@ def evaluate_stock_units_evidence(
 ) -> dict[str, bool]:
     """Evaluate stock dnf5-automatic/dnf-automatic drop-in refusal (off) and runner execution (security/all)."""
     sec = parse_sections(ev)
+    dnf5_present = parse_rc(sec.get("cat_dnf5", ""), "cat_dnf5_rc") == 0
+    dnf_present = parse_rc(sec.get("cat_dnf", ""), "cat_dnf_rc") == 0
     dropins_ok = (
-        parse_rc(sec.get("cat_dnf5", ""), "cat_dnf5_rc") == 0
-        and parse_rc(sec.get("cat_dnf", ""), "cat_dnf_rc") == 0
+        dnf5_present
+        and dnf_present
         and _has_stock_dropin_execstart(sec.get("cat_dnf5", ""))
         and _has_stock_dropin_execstart(sec.get("cat_dnf", ""))
     )
@@ -5688,13 +6437,20 @@ def evaluate_stock_units_evidence(
     )
 
     off_rc_sec = sec.get("off_rc", "")
-    off_dnf5_rc = parse_rc(off_rc_sec, "off_dnf5_rc")
-    off_dnf_rc = parse_rc(off_rc_sec, "off_dnf_rc")
     off_tx_sec = sec.get("off_tx", "")
     tx_before_off = parse_rc(off_tx_sec, "tx_before_off")
     tx_after_off = parse_rc(off_tx_sec, "tx_after_off")
+    before_snapshot = sec.get("tx_before_snapshot", "")
+    after_snapshot = sec.get("tx_after_snapshot", "")
+    before_err = sec.get("tx_before_stderr", "")
+    after_err = sec.get("tx_after_stderr", "")
     off_no_tx = (
-        tx_before_off is not None
+        parse_rc(sec.get("tx_query_rc", ""), "before_rc") == 0
+        and parse_rc(sec.get("tx_query_rc", ""), "after_rc") == 0
+        and valid_history_snapshot(before_snapshot, before_err)
+        and valid_history_snapshot(after_snapshot, after_err)
+        and before_snapshot == after_snapshot
+        and tx_before_off is not None
         and tx_after_off is not None
         and tx_before_off == tx_after_off
     )
@@ -5716,20 +6472,45 @@ def evaluate_stock_units_evidence(
     off_hist_before = parse_rc(sec.get("off_hist_count", ""), "hist_before_off")
     off_hist_after = parse_rc(sec.get("off_hist_count", ""), "hist_after_off")
     off_hist = parse_history_lines(sec.get("off_hist_tail", ""))
+    expected_refusals = int(dnf5_present) + int(dnf_present)
     off_hist_ok = (
-        off_hist_before is not None
+        expected_refusals > 0
+        and off_hist_before is not None
         and off_hist_after is not None
-        and off_hist_after == off_hist_before + 2
+        and off_hist_after == off_hist_before + expected_refusals
         and off_hist is not None
-        and len(off_hist) >= 2
+        and len(off_hist) >= expected_refusals
         and all(
             e.get("verb") == "autoupdate"
             and e.get("mode") == "off"
             and e.get("result") == "refused"
             and e.get("reason") == "stock-unit"
-            for e in off_hist[-2:]
+            for e in off_hist[-expected_refusals:]
         )
     )
+
+    def _off_refused(rc_key: str, journal: str, status: str, present: bool) -> bool:
+        if not present:
+            return False
+        rc = parse_rc(off_rc_sec, rc_key)
+        return (
+            rc is not None and rc != 0
+            and journal_has_stock_refusal(journal)
+            and _status_refused_stock(status)
+        )
+
+    def _mode_ran(rc_text: str, rc_key: str, journal: str, mode: str, present: bool) -> bool:
+        if not present or parse_rc(rc_text, rc_key) != 0:
+            return False
+        return journal_has_stock_runner_ok(journal, mode)
+
+    def _mode_recorded(
+        rc_text: str, rc_key: str, status: str, count: str, tail: str,
+        suffix: str, mode: str, present: bool,
+    ) -> bool:
+        if not present or parse_rc(rc_text, rc_key) != 0:
+            return False
+        return _mode_status_ok(status, mode) and _mode_hist_ok(count, tail, suffix, mode)
 
     def _mode_status_ok(text: str, mode: str) -> bool:
         obj = parse_json_object(text)
@@ -5775,35 +6556,43 @@ def evaluate_stock_units_evidence(
         "guest collected evidence": got,
         "stock unit AvalonOS drop-ins active": dropins_ok,
         "polkit set mode off ok": set_off_ok and bool(prompt_shots.get("off")),
-        "mode off dnf5-automatic refused in journal": (
-            off_dnf5_rc is not None and off_dnf5_rc != 0
-            and journal_has_stock_refusal(sec.get("off_dnf5_journal", ""))
-            and _status_refused_stock(sec.get("off_dnf5_status", ""))
+        "mode off dnf5-automatic refused in journal": _off_refused(
+            "off_dnf5_rc", sec.get("off_dnf5_journal", ""), sec.get("off_dnf5_status", ""), dnf5_present,
         ),
-        "mode off dnf-automatic refused in journal": (
-            off_dnf_rc is not None and off_dnf_rc != 0
-            and journal_has_stock_refusal(sec.get("off_dnf_journal", ""))
-            and _status_refused_stock(sec.get("off_dnf_status", ""))
+        "mode off dnf-automatic refused in journal": _off_refused(
+            "off_dnf_rc", sec.get("off_dnf_journal", ""), sec.get("off_dnf_status", ""), dnf_present,
         ),
         "mode off no dnf transaction": off_no_tx,
         "mode off history records stock-unit refusal": off_hist_ok,
         "polkit set mode security ok": set_sec_ok and bool(prompt_shots.get("security")),
-        "mode security stock unit ran through AvalonOS runner": (
-            parse_rc(sec.get("sec_rc", ""), "sec_unit_rc") == 0
-            and journal_has_stock_runner_ok(sec.get("sec_journal", ""), "security")
+        "mode security stock unit ran through AvalonOS runner": _mode_ran(
+            sec.get("sec_rc", ""), "sec_unit_rc", sec.get("sec_journal", ""), "security", dnf5_present,
         ),
-        "mode security status and history recorded": (
-            _mode_status_ok(sec.get("sec_status", ""), "security")
-            and _mode_hist_ok(sec.get("sec_hist_count", ""), sec.get("sec_hist_tail", ""), "sec", "security")
+        "mode security status and history recorded": _mode_recorded(
+            sec.get("sec_rc", ""), "sec_unit_rc", sec.get("sec_status", ""),
+            sec.get("sec_hist_count", ""), sec.get("sec_hist_tail", ""), "sec", "security", dnf5_present,
+        ),
+        "mode security dnf-automatic ran through AvalonOS runner": _mode_ran(
+            sec.get("secdnf_rc", ""), "secdnf_unit_rc", sec.get("secdnf_journal", ""), "security", dnf_present,
+        ),
+        "mode security dnf-automatic status and history recorded": _mode_recorded(
+            sec.get("secdnf_rc", ""), "secdnf_unit_rc", sec.get("secdnf_status", ""),
+            sec.get("secdnf_hist_count", ""), sec.get("secdnf_hist_tail", ""), "secdnf", "security", dnf_present,
         ),
         "polkit set mode all ok": set_all_ok and bool(prompt_shots.get("all")),
-        "mode all stock unit ran through AvalonOS runner": (
-            parse_rc(sec.get("all_rc", ""), "all_unit_rc") == 0
-            and journal_has_stock_runner_ok(sec.get("all_journal", ""), "all")
+        "mode all stock unit ran through AvalonOS runner": _mode_ran(
+            sec.get("all_rc", ""), "all_unit_rc", sec.get("all_journal", ""), "all", dnf_present,
         ),
-        "mode all status and history recorded": (
-            _mode_status_ok(sec.get("all_status", ""), "all")
-            and _mode_hist_ok(sec.get("all_hist_count", ""), sec.get("all_hist_tail", ""), "all", "all")
+        "mode all status and history recorded": _mode_recorded(
+            sec.get("all_rc", ""), "all_unit_rc", sec.get("all_status", ""),
+            sec.get("all_hist_count", ""), sec.get("all_hist_tail", ""), "all", "all", dnf_present,
+        ),
+        "mode all dnf5-automatic ran through AvalonOS runner": _mode_ran(
+            sec.get("alldnf5_rc", ""), "alldnf5_unit_rc", sec.get("alldnf5_journal", ""), "all", dnf5_present,
+        ),
+        "mode all dnf5-automatic status and history recorded": _mode_recorded(
+            sec.get("alldnf5_rc", ""), "alldnf5_unit_rc", sec.get("alldnf5_status", ""),
+            sec.get("alldnf5_hist_count", ""), sec.get("alldnf5_hist_tail", ""), "alldnf5", "all", dnf5_present,
         ),
         "boot_id unchanged": boot_before is not None and boot_before == boot_after,
         "no new boot in list-boots": no_new_boot,
@@ -5925,6 +6714,15 @@ def evaluate_avalonos_repo_evidence(
         "journal records AVALONOS_AUTOUPDATE_OK": journal_has_autoupdate_ok(sec.get("journal_ok", "")),
         "reachable run status and history ok": ok_status_valid and ok_hist_valid,
         "baseline verify rc 0": parse_rc(sec.get("boot_baseline", ""), "baseline_rc") == 0,
+        "avalonos metadata clean rc 0": (
+            parse_rc(sec.get("clean_ok", ""), "clean_rc") == 0
+            and parse_rc(sec.get("clean_unreach", ""), "clean_rc") == 0
+        ),
+        "effective avalonos url is controlled repo": avalonos_controlled_repo_ok(sec.get("effective_repo", "")),
+        "unreachable avalonos probe failed": (
+            (probe_rc := parse_rc(sec.get("probe_unreach", ""), "probe_rc")) is not None
+            and probe_rc not in (0, 99)
+        ),
         "unreachable run service failed nonzero": unreach_rc is not None and unreach_rc != 0,
         "journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos": journal_has_autoupdate_fail_avalonos(
             sec.get("journal_unreach", ""),
@@ -5983,9 +6781,20 @@ def format_serial_console_diag(path: str, secret: str = "") -> str:
     return "=== SECTION: serial_console ===\n" + body.rstrip("\n") + "\n"
 
 
+def open_private_text(path: str):
+    """Create or replace a regular text file at mode 0600 without following a symlink."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def write_evidence_file(path: str, raw: str, checks: dict[str, bool], note: str = "",
                         extra_diag: str = "") -> None:
-    with open(path, "w", encoding="utf-8") as fh:
+    with open_private_text(path) as fh:
         if note:
             fh.write(note.rstrip("\n") + "\n")
         fh.write(raw)
@@ -6004,7 +6813,7 @@ def write_step_verdict(out: str, step_name: str, res: dict) -> None:
     if not re.fullmatch(r"[a-z0-9_-]{1,64}", step_name):
         raise ValueError("invalid step name for verdict file")
     path = os.path.join(out, "verdict-%s.json" % step_name.replace("_", "-"))
-    with open(path, "w", encoding="utf-8") as fh:
+    with open_private_text(path) as fh:
         json.dump(res, fh, indent=2)
         fh.write("\n")
 
@@ -6013,17 +6822,62 @@ def write_step_verdict(out: str, step_name: str, res: dict) -> None:
 # VM lifecycle steps
 # ---------------------------------------------------------------------------
 
+def _note_partial_disk(disk: str) -> str:
+    if not os.path.lexists(disk):
+        return ""
+    try:
+        if os.path.islink(disk):
+            os.unlink(disk)
+        else:
+            os.unlink(disk)
+    except OSError as exc:
+        return "failed to remove partial disk (%s)" % type(exc).__name__
+    return ""
+
+
 def step_install(name: str, fw_pair: tuple[str, str], kit: str, out: str,
                  timeout: int, proof: str, mem_mb: int, *,
-                 iso_subdir: str = "f", tag: str = "install") -> tuple[str | None, dict]:
+                 iso_subdir: str = "f", tag: str = "install",
+                 seed_image: str = "") -> tuple[str | None, dict]:
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", iso_subdir):
         raise ValueError("invalid iso_subdir")
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", tag):
         raise ValueError("invalid install tag")
     disk = os.path.join(out, "%s.qcow2" % name)
-    if os.path.exists(disk):
-        os.unlink(disk)
-    run_cmd([QEMU_IMG, "create", "-q", "-f", "qcow2", disk, "40G"], check=True)
+    if os.path.lexists(disk):
+        unlink_note = _note_partial_disk(disk)
+        if unlink_note:
+            return None, {
+                "status": "FAIL",
+                "error": unlink_note,
+                "checks": {"install completed rc 0": False},
+            }
+    try:
+        run_cmd(
+            [QEMU_IMG, "create", "-q", "-f", "qcow2", disk, "40G"],
+            check=True,
+            timeout=QEMU_IMG_CREATE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        err = "qemu-img create timed out after %ds" % QEMU_IMG_CREATE_TIMEOUT
+        extra = _note_partial_disk(disk)
+        if extra:
+            err = err + "; " + extra
+        return None, {
+            "status": "FAIL",
+            "error": err,
+            "checks": {"install completed rc 0": False},
+        }
+    except (RuntimeError, OSError) as exc:
+        err = "qemu-img create failed: %s" % type(exc).__name__
+        extra = _note_partial_disk(disk)
+        if extra:
+            err = err + "; " + extra
+        return None, {
+            "status": "FAIL",
+            "error": err,
+            "checks": {"install completed rc 0": False},
+        }
     boot_dir = os.path.join(kit, "boot", iso_subdir)
     with open(os.path.join(boot_dir, "cmdline.txt"), "r", encoding="utf-8") as fh:
         cmdline = fh.read().strip() + " console=ttyS0,115200 console=tty0 avalonos.testseed=1"
@@ -6036,36 +6890,58 @@ def step_install(name: str, fw_pair: tuple[str, str], kit: str, out: str,
         "-append", cmdline,
         "-no-reboot",
     ]
-    make_proof(proof, out)
+    try:
+        make_proof(proof, out)
+    except subprocess.TimeoutExpired:
+        return None, {
+            "status": "FAIL",
+            "error": "proof image setup timed out",
+            "checks": {"install completed rc 0": False},
+        }
     vm = VM(name, fw_pair, disk, out, tag, extra, proof, kit, mem_mb)
     log("%s: installing from iso/%s (timeout %ds)" % (name, iso_subdir, timeout))
     vm.start()
+    pair: tuple[str | None, dict]
     try:
         rc = vm.wait_exit(timeout)
         if rc is None:
-            return None, {
+            pair = (None, {
                 "status": "FAIL",
                 "error": "install timed out after %ds" % timeout,
                 "checks": {"install completed rc 0": False},
-            }
-        if rc != 0:
-            return None, {
+            })
+        elif rc != 0:
+            pair = (None, {
                 "status": "FAIL",
                 "error": "qemu install exited with rc=%d (see qemu-%s.out)" % (rc, tag),
                 "checks": {"install completed rc 0": False},
-            }
-        return disk, {
-            "status": "PASS",
-            "checks": {"install completed rc 0": True},
-        }
+            })
+        else:
+            pair = (disk, {
+                "status": "PASS",
+                "checks": {"install completed rc 0": True},
+            })
     finally:
         vm.stop()
+    shred_note = retire_proof_image(proof)
+    if shred_note:
+        _disk_out, res = pair
+        res = dict(res)
+        res["status"] = "FAIL"
+        prev = res.get("error", "")
+        res["error"] = (prev + "; " + shred_note).strip("; ") if prev else shred_note
+        checks = dict(res.get("checks") or {})
+        checks["proof image shredded"] = False
+        res["checks"] = checks
+        return None, res
+    return pair
 
 
 def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                         out: str, tag: str, user: str, pw: str, proof: str,
                         mem_mb: int, boot_wait: int, *, first_boot: bool = True,
-                        expect_kernel_vr: str | None = None) -> dict:
+                        expect_kernel_vr: str | None = None,
+                        seed_image: str = "") -> dict:
     make_proof(proof, out)
     vm = VM(name, fw_pair, disk, out, tag, [], proof, kit, mem_mb)
     vm.start()
@@ -6094,14 +6970,23 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         if vm.alive():
             log("powerdown left the VM running; stopping before the final proof read")
             vm.stop()
-        ev = read_proof_final(proof, "EVIDENCE.txt") or ""
+        ev, leaked = scrub_guest_text(read_proof_final(proof, "EVIDENCE.txt"), pw)
         checks = evaluate_boot_evidence(ev, got, shot_ok, expect_kernel_vr=expect_kernel_vr)
-        note = ("FAIL: %s" % err_msg) if (not got and err_msg) else ""
+        if leaked:
+            checks = dict(checks)
+            checks["guest text has no password"] = False
+            err_msg = note_guest_leak(err_msg, True)
+        note = ("FAIL: %s" % mask_secret(err_msg, pw)) if err_msg else ""
         write_evidence_file(os.path.join(out, "evidence-%s.txt" % tag), ev, checks, note=note)
-        ok = all(checks.values())
+        shred_note = retire_proof_image(proof)
+        ok = all(checks.values()) and not shred_note
         res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
-        if not ok and err_msg:
-            res["error"] = err_msg
+        if shred_note:
+            res["error"] = shred_note
+            res["checks"] = dict(checks)
+            res["checks"]["proof image shredded"] = False
+        elif not ok and err_msg:
+            res["error"] = mask_secret(err_msg, pw)
         return res
     except Exception:
         screen(vm)
@@ -6112,7 +6997,7 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
 
 def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                     out: str, user: str, pw: str, proof: str,
-                    mem_mb: int, boot_wait: int) -> dict:
+                    mem_mb: int, boot_wait: int, seed_image: str = "") -> dict:
     """Prove Software Center 'Update all' on a throwaway copy of the fresh-booted disk."""
     tag = "update-all"
     copy_disk = os.path.join(out, "update-all-fresh.qcow2")
@@ -6272,7 +7157,9 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     ev = ""
     if proof_ready:
         try:
-            ev = mask_secret(read_proof_final(proof, "UPDATE_ALL.txt") or "", pw)
+            ev, leaked = scrub_guest_text(read_proof_final(proof, "UPDATE_ALL.txt"), pw)
+            if leaked:
+                err_msg = note_guest_leak(err_msg, True)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             read_err = "failed to read UPDATE_ALL.txt: %s" % type(exc).__name__
             err_msg = (err_msg + "; " + read_err) if err_msg else read_err
@@ -6297,14 +7184,23 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
     )
     ok = all(checks.values()) and not err_msg
     res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
-    if not ok and err_msg:
+    shred_note = retire_proof_image(proof)
+    if shred_note:
+        err_msg = (err_msg + "; " + shred_note) if err_msg else shred_note
+        ok = False
+        res["status"] = "FAIL"
+        res["error"] = mask_secret(err_msg, pw)
+        res["checks"] = dict(checks)
+        res["checks"]["proof image shredded"] = False
+    elif not ok and err_msg:
         res["error"] = mask_secret(err_msg, pw)
     return res
 
 
 def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                         out: str, label: str, user: str, pw: str, proof: str,
-                        mem_mb: int, boot_wait: int, *, install_619: bool) -> dict:
+                        mem_mb: int, boot_wait: int, *, install_619: bool,
+                        seed_image: str = "") -> dict:
     """Manual setup step (not part of the automatic proof): boot into 6.19 and remove 7.3.8."""
     # Boot A: install 6.19 (if requested), set default to 6.19, manual reboot.
     tag_a = "prep-%s-set619" % label
@@ -6336,23 +7232,33 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         raise
     finally:
         vm_a.stop()
-    ev_a = read_proof_final(proof, "PREP_A.txt") or ""
+    ev_a, leaked_a = scrub_guest_text(read_proof_final(proof, "PREP_A.txt"), pw)
     checks_a = evaluate_prep_a(ev_a, rc_a, require_rebaseline=not install_619)
+    if leaked_a:
+        checks_a = dict(checks_a)
+        checks_a["guest text has no password"] = False
+        err_a = note_guest_leak(err_a, True)
     serial_a = "" if got_a else format_serial_console_diag(vm_a.ser, pw)
     write_evidence_file(
         os.path.join(out, "evidence-%s.txt" % tag_a),
         ev_a,
         checks_a,
-        note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + err_a) if err_a else ""),
+        note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + mask_secret(err_a, pw)) if err_a else ""),
         extra_diag=serial_a,
     )
-    if not all(checks_a.values()):
-        return {
+    shred_a = retire_proof_image(proof)
+    if not all(checks_a.values()) or shred_a:
+        fail = {
             "status": "FAIL",
             "note": "manual setup (not part of automatic proof)",
-            "error": err_a or "PREP boot A failed (see evidence-%s.txt)" % tag_a,
+            "error": mask_secret(err_a, pw) or "PREP boot A failed (see evidence-%s.txt)" % tag_a,
             "checks": checks_a,
         }
+        if shred_a:
+            fail["error"] = (fail["error"] + "; " + shred_a).strip("; ")
+            fail["checks"] = dict(checks_a)
+            fail["checks"]["proof image shredded"] = False
+        return fail
 
     # Boot B: verify running 6.19, remove non-running 7.3.8, verify baseline rc=0, poweroff.
     tag_b = "prep-%s-remove738" % label
@@ -6377,35 +7283,44 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         raise
     finally:
         vm_b.stop()
-    ev_b = read_proof_final(proof, "PREP_B.txt") or ""
+    ev_b, leaked_b = scrub_guest_text(read_proof_final(proof, "PREP_B.txt"), pw)
     checks_b = evaluate_prep_b(ev_b, rc_b)
+    if leaked_b:
+        checks_b = dict(checks_b)
+        checks_b["guest text has no password"] = False
+        err_b = note_guest_leak(err_b, True)
     serial_b = format_serial_console_diag(vm_b.ser, pw)
     write_evidence_file(
         os.path.join(out, "evidence-%s.txt" % tag_b),
         ev_b,
         checks_b,
-        note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + err_b) if err_b else ""),
+        note="NOTE: PREP manual setup (not part of automatic proof)" + (("; FAIL: " + mask_secret(err_b, pw)) if err_b else ""),
         extra_diag=serial_b,
     )
+    shred_b = retire_proof_image(proof)
     combined = {}
     for k, v in checks_a.items():
         combined["bootA: " + k] = v
     for k, v in checks_b.items():
         combined["bootB: " + k] = v
-    ok = all(combined.values())
+    ok = all(combined.values()) and not shred_b
     res: dict = {
         "status": "PASS" if ok else "FAIL",
         "note": "manual setup (not part of automatic proof)",
         "checks": combined,
     }
-    if not ok:
-        res["error"] = err_b or "PREP boot B failed (see evidence-%s.txt)" % tag_b
+    if shred_b:
+        res["error"] = shred_b
+        res["checks"] = dict(combined)
+        res["checks"]["proof image shredded"] = False
+    elif not ok:
+        res["error"] = mask_secret(err_b, pw) or "PREP boot B failed (see evidence-%s.txt)" % tag_b
     return res
 
 
 def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                          out: str, mode: str, user: str, pw: str, proof: str,
-                         mem_mb: int, boot_wait: int) -> dict:
+                         mem_mb: int, boot_wait: int, seed_image: str = "") -> dict:
     """Enable mode through polkit (admin auth), run avalonos-autoupdate.service, prove no auto-reboot, then manually reboot."""
     tag = "autoupdate-%s" % mode
     make_proof(proof, out)
@@ -6471,14 +7386,23 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
     finally:
         vm.stop()
 
-    ev = read_proof_final(proof, "AUTOUPDATE.txt") or ""
+    ev, leaked = scrub_guest_text(read_proof_final(proof, "AUTOUPDATE.txt"), pw)
     checks = evaluate_mode_evidence(mode, ev, got, pkexec_shot_ok, reboot_exit_rc)
-    note = ("FAIL: %s" % err_msg) if err_msg else ""
+    if leaked:
+        checks = dict(checks)
+        checks["guest text has no password"] = False
+        err_msg = note_guest_leak(err_msg, True)
+    note = ("FAIL: %s" % mask_secret(err_msg, pw)) if err_msg else ""
     write_evidence_file(os.path.join(out, "evidence-%s.txt" % tag), ev, checks, note=note)
-    ok = all(checks.values())
+    shred_note = retire_proof_image(proof)
+    ok = all(checks.values()) and not shred_note
     res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
-    if not ok and err_msg:
-        res["error"] = err_msg
+    if shred_note:
+        res["error"] = shred_note
+        res["checks"] = dict(checks)
+        res["checks"]["proof image shredded"] = False
+    elif not ok and err_msg:
+        res["error"] = mask_secret(err_msg, pw)
     return res
 
 
@@ -6491,6 +7415,7 @@ def step_upgraded_040(
     pw: str,
     mem_mb: int,
     boot_wait: int,
+    seed_image: str = "",
 ) -> dict:
     """Separate VM proof: install 0.4.0 TEST ISO, CLI upgrade to 0.4.5-b, verify Software Center UI & libdnf5 perms."""
     vm_name = "upgraded-040-uefi"
@@ -6500,7 +7425,7 @@ def step_upgraded_040(
     # Phase 1: Install 0.4.0 TEST ISO onto a separate UEFI VM disk.
     disk, inst_res = step_install(
         vm_name, fw_pair, kit, out, install_timeout, proof_040, mem_mb,
-        iso_subdir="v040", tag="upgraded-040-install",
+        iso_subdir="v040", tag="upgraded-040-install", seed_image=seed_image,
     )
     for k, v in inst_res.get("checks", {}).items():
         combined_checks["install: " + k] = v
@@ -6550,21 +7475,33 @@ def step_upgraded_040(
     finally:
         vm_upg.stop()
 
-    ev_upg = read_proof_final(proof_040, "UPG_UPGRADE.txt") or ""
+    ev_upg, leaked_upg = scrub_guest_text(read_proof_final(proof_040, "UPG_UPGRADE.txt"), pw)
     upg_checks = evaluate_upgraded_040_upgrade(ev_upg, reboot_rc)
+    if leaked_upg:
+        upg_checks = dict(upg_checks)
+        upg_checks["guest text has no password"] = False
+        err_upg = note_guest_leak(err_upg, True)
     write_evidence_file(
         os.path.join(out, "evidence-%s.txt" % tag_upg),
         ev_upg,
         upg_checks,
-        note=("FAIL: " + err_upg) if err_upg else "",
+        note=("FAIL: " + mask_secret(err_upg, pw)) if err_upg else "",
         extra_diag="" if got_upg else format_serial_console_diag(vm_upg.ser, pw),
     )
     for k, v in upg_checks.items():
         combined_checks["upgrade: " + k] = v
-    if not all(upg_checks.values()):
+    shred_upg = retire_proof_image(proof_040)
+    if shred_upg:
+        combined_checks["proof image shredded"] = False
+    if not all(upg_checks.values()) or shred_upg:
+        err = mask_secret(err_upg, pw) or (
+            "0.4.0 -> 0.4.5-b CLI upgrade failed (see evidence-%s.txt)" % tag_upg
+        )
+        if shred_upg:
+            err = (err + "; " + shred_upg).strip("; ")
         res = {
             "status": "FAIL",
-            "error": err_upg or "0.4.0 -> 0.4.5-b CLI upgrade failed (see evidence-%s.txt)" % tag_upg,
+            "error": err,
             "checks": combined_checks,
         }
         write_step_verdict(out, "upgraded_040", res)
@@ -6634,7 +7571,9 @@ def step_upgraded_040(
     ev_post = ""
     if proof_ready:
         try:
-            ev_post = mask_secret(read_proof_final(proof_040, "UPG_POST.txt") or "", pw)
+            ev_post, leaked_post = scrub_guest_text(read_proof_final(proof_040, "UPG_POST.txt"), pw)
+            if leaked_post:
+                err_msg = note_guest_leak(err_msg, True)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             rerr = "failed to read UPG_POST.txt: %s" % type(exc).__name__
             err_msg = (err_msg + "; " + rerr) if err_msg else rerr
@@ -6648,6 +7587,10 @@ def step_upgraded_040(
     )
     for k, v in sc_checks.items():
         combined_checks["sc: " + k] = v
+    shred_sc = retire_proof_image(proof_040) if proof_ready else ""
+    if shred_sc:
+        combined_checks["proof image shredded"] = False
+        err_msg = (err_msg + "; " + shred_sc) if err_msg else shred_sc
     ok = all(combined_checks.values()) and not err_msg
     res = {"status": "PASS" if ok else "FAIL", "checks": combined_checks}
     if not ok and err_msg:
@@ -6667,6 +7610,7 @@ def step_stock_units(
     proof: str,
     mem_mb: int,
     boot_wait: int,
+    seed_image: str = "",
 ) -> dict:
     """Main-VM proof of dnf5-automatic.service / dnf-automatic.service drop-ins in off, security, and all modes."""
     tag = "stock-units"
@@ -6721,6 +7665,13 @@ def step_stock_units(
                     got_sec, err_sec = wait_done(vm, proof, "SU_RUN_SEC.done", 1800)
                     if not got_sec:
                         err_msg = "stock-units mode security run failed: " + err_sec
+                    else:
+                        sudo_auth_vt(vm, pw)
+                        vm.line("sudo bash /mnt/aosproof/su-run-sec-dnf.sh")
+                        screen(vm)
+                        got_secdnf, err_secdnf = wait_done(vm, proof, "SU_RUN_SECDNF.done", 1800)
+                        if not got_secdnf:
+                            err_msg = "stock-units mode security dnf-automatic run failed: " + err_secdnf
 
             # Mode all: stock unit runs through AvalonOS runner.
             if not err_msg:
@@ -6737,6 +7688,13 @@ def step_stock_units(
                     got_all, err_all = wait_done(vm, proof, "SU_RUN_ALL.done", 1800)
                     if not got_all:
                         err_msg = "stock-units mode all run failed: " + err_all
+                    else:
+                        sudo_auth_vt(vm, pw)
+                        vm.line("sudo bash /mnt/aosproof/su-run-all-dnf5.sh")
+                        screen(vm)
+                        got_alldnf5, err_alldnf5 = wait_done(vm, proof, "SU_RUN_ALLDNF5.done", 1800)
+                        if not got_alldnf5:
+                            err_msg = "stock-units mode all dnf5-automatic run failed: " + err_alldnf5
 
         if vm.alive():
             sudo_auth_vt(vm, pw)
@@ -6775,7 +7733,9 @@ def step_stock_units(
     ev = ""
     if proof_ready:
         try:
-            ev = mask_secret(read_proof_final(proof, "STOCK_UNITS.txt") or "", pw)
+            ev, leaked = scrub_guest_text(read_proof_final(proof, "STOCK_UNITS.txt"), pw)
+            if leaked:
+                err_msg = note_guest_leak(err_msg, True)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             rerr = "failed to read STOCK_UNITS.txt: %s" % type(exc).__name__
             err_msg = (err_msg + "; " + rerr) if err_msg else rerr
@@ -6789,6 +7749,11 @@ def step_stock_units(
         checks,
         note=("FAIL: " + mask_secret(err_msg, pw)) if err_msg else "",
     )
+    shred_note = retire_proof_image(proof) if proof_ready else ""
+    if shred_note:
+        checks = dict(checks)
+        checks["proof image shredded"] = False
+        err_msg = (err_msg + "; " + shred_note) if err_msg else shred_note
     ok = all(checks.values()) and not err_msg
     res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
     if not ok and err_msg:
@@ -6811,6 +7776,7 @@ def step_autoupdate_avalonos_repo(
     repo_srv: LocalRepoServer,
     bump_repo_dir: str,
     target_pkg: str | None = None,
+    seed_image: str = "",
 ) -> dict:
     """Throwaway fresh-disk proof: mode all upgrades bumped avalonos repo pkg + unreachable repo fails naming avalonos."""
     tag = "avalonos-repo"
@@ -6952,7 +7918,9 @@ def step_autoupdate_avalonos_repo(
     ev = ""
     if proof_ready:
         try:
-            ev = mask_secret(read_proof_final(proof, "AVALONOS_REPO.txt") or "", pw)
+            ev, leaked = scrub_guest_text(read_proof_final(proof, "AVALONOS_REPO.txt"), pw)
+            if leaked:
+                err_msg = note_guest_leak(err_msg, True)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             rerr = "failed to read AVALONOS_REPO.txt: %s" % type(exc).__name__
             err_msg = (err_msg + "; " + rerr) if err_msg else rerr
@@ -6966,6 +7934,11 @@ def step_autoupdate_avalonos_repo(
         checks,
         note=("FAIL: " + mask_secret(err_msg, pw)) if err_msg else "",
     )
+    shred_note = retire_proof_image(proof) if proof_ready else ""
+    if shred_note:
+        checks = dict(checks)
+        checks["proof image shredded"] = False
+        err_msg = (err_msg + "; " + shred_note) if err_msg else shred_note
     ok = all(checks.values()) and not err_msg
     res: dict = {"status": "PASS" if ok else "FAIL", "checks": checks}
     if not ok and err_msg:
@@ -6989,20 +7962,22 @@ def cleanup_qcow2_disks(out: str) -> list[str]:
     return removed
 
 
-def write_sha256sums(out: str) -> None:
+def write_sha256sums(out: str, password: str = "") -> None:
     entries: list[str] = []
     for root, _, files in os.walk(out):
         for fname in sorted(files):
-            if fname.endswith((".qcow2", ".fd", ".sock", ".img")) or fname == "SHA256SUMS":
+            if fname.endswith((".qcow2", ".fd", ".sock", ".img", ".pw")) or fname == "SHA256SUMS":
                 continue
             full = os.path.join(root, fname)
             if not os.path.isfile(full) or os.path.islink(full):
                 continue
             rel = os.path.relpath(full, out)
+            if password and password in rel:
+                continue
             entries.append(rel)
     entries.sort()
     sums_path = os.path.join(out, "SHA256SUMS")
-    with open(sums_path, "w", encoding="utf-8") as fh:
+    with open_private_text(sums_path) as fh:
         for rel in entries:
             full = os.path.join(out, rel)
             digest = hashlib.sha256()
@@ -7103,7 +8078,41 @@ def build_arg_parser(default_kit: str) -> argparse.ArgumentParser:
     return ap
 
 
+def scrub_json_value(value, password: str):
+    """Remove a run password from JSON-able result text before it is published."""
+    if isinstance(value, str):
+        return mask_secret(value, password)
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            new_key = mask_secret(key, password) if isinstance(key, str) else key
+            cleaned[new_key] = scrub_json_value(item, password)
+        return cleaned
+    if isinstance(value, list):
+        return [scrub_json_value(item, password) for item in value]
+    return value
+
+
+def _release_seed(seed_dir: str, seed_path: str) -> str:
+    """Shred the per-run seed image. Leave it in place when shredding fails."""
+    note = retire_proof_image(seed_path) if seed_path else ""
+    if not note and seed_dir:
+        shutil.rmtree(seed_dir, ignore_errors=True)
+    return note
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw and raw[0] == "--scan-only":
+        return cmd_scan_only(raw[1:])
+    old_umask = os.umask(0o077)
+    try:
+        return _run_autoupdate_proof(raw)
+    finally:
+        os.umask(old_umask)
+
+
+def _run_autoupdate_proof(argv: list[str]) -> int:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     ap = build_arg_parser(script_dir)
     args = ap.parse_args(argv)
@@ -7143,18 +8152,34 @@ def main(argv: list[str] | None = None) -> int:
     if fw_pair is None:
         return 2
 
+    global _ACTIVE_SEED_IMAGE
+    seed_dir = tempfile.mkdtemp(prefix="vmproof-seed-", dir="/tmp")
+    os.chmod(seed_dir, 0o700)
+    seed_path = ""
+    out_real = os.path.realpath(out)
+    seed_real = os.path.realpath(seed_dir)
+    if seed_real == out_real or seed_real.startswith(out_real + os.sep):
+        log("FAIL: seed directory must stay outside --out")
+        _release_seed(seed_dir, seed_path)
+        return 2
     try:
-        pw = read_test_password(kit)
-    except (OSError, ValueError) as exc:
-        log("FAIL: could not read test password: %s" % exc)
+        pw, seed_path = prepare_run_credentials(seed_dir, user="qa")
+        _ACTIVE_SEED_IMAGE = seed_path
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        log("FAIL: could not prepare run credentials")
+        _ACTIVE_SEED_IMAGE = None
+        _release_seed(seed_dir, seed_path)
         return 2
 
     try:
         os.makedirs(out, exist_ok=True)
+        os.chmod(out, 0o700)
         repo_srv = make_tls_server(repo_dir, out)
         repo_srv.start()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        log("FAIL: could not start local HTTPS repository: %s" % exc)
+        log("FAIL: could not start local HTTPS repository: %s" % type(exc).__name__)
+        _ACTIVE_SEED_IMAGE = None
+        _release_seed(seed_dir, seed_path)
         return 2
     log("serving --repo-dir (%s layout) on 127.0.0.1:%d" % (repo_srv.layout, HTTPS_PORT))
 
@@ -7165,14 +8190,17 @@ def main(argv: list[str] | None = None) -> int:
     all_step_names = resolve_active_step_names(args)
 
     try:
-        disk, res = step_install(vm_name, fw_pair, kit, out, args.install_timeout, proof, mem_mb)
+        disk, res = step_install(
+            vm_name, fw_pair, kit, out, args.install_timeout, proof, mem_mb,
+            seed_image=seed_path,
+        )
         steps["fresh_install"] = res
         log("fresh_install: %s" % res["status"], pw)
 
         if disk is not None and res["status"] == "PASS":
             res = step_boot_and_check(
                 vm_name, fw_pair, disk, kit, out, "fresh", user, pw, proof,
-                mem_mb, boot_wait, first_boot=True,
+                mem_mb, boot_wait, first_boot=True, seed_image=seed_path,
             )
             steps["fresh_boot"] = res
             log("fresh_boot: %s" % res["status"], pw)
@@ -7181,7 +8209,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 res = step_update_all(
                     vm_name, fw_pair, disk, kit, out, user, pw, proof,
-                    mem_mb, boot_wait,
+                    mem_mb, boot_wait, seed_image=seed_path,
                 )
             except Exception as exc:
                 safe_err = mask_secret("exception: %r" % (exc,), pw)
@@ -7195,7 +8223,7 @@ def main(argv: list[str] | None = None) -> int:
                 res = step_autoupdate_avalonos_repo(
                     vm_name, fw_pair, disk, kit, out, user, pw, proof,
                     mem_mb, boot_wait, repo_srv, bump_repo_dir,
-                    target_pkg=args.avalonos_test_pkg,
+                    target_pkg=args.avalonos_test_pkg, seed_image=seed_path,
                 )
             except Exception as exc:
                 safe_err = mask_secret("exception: %r" % (exc,), pw)
@@ -7208,7 +8236,7 @@ def main(argv: list[str] | None = None) -> int:
         if disk is not None and steps.get("fresh_boot", {}).get("status") == "PASS":
             res = step_prep_downgrade(
                 vm_name, fw_pair, disk, kit, out, "security", user, pw, proof,
-                mem_mb, boot_wait, install_619=True,
+                mem_mb, boot_wait, install_619=True, seed_image=seed_path,
             )
             steps["prep_security"] = res
             log("prep_security: %s" % res["status"], pw)
@@ -7216,7 +8244,7 @@ def main(argv: list[str] | None = None) -> int:
         if disk is not None and steps.get("prep_security", {}).get("status") == "PASS":
             res = step_autoupdate_mode(
                 vm_name, fw_pair, disk, kit, out, "security", user, pw, proof,
-                mem_mb, boot_wait,
+                mem_mb, boot_wait, seed_image=seed_path,
             )
             steps["mode_security"] = res
             log("mode_security: %s" % res["status"], pw)
@@ -7225,6 +8253,7 @@ def main(argv: list[str] | None = None) -> int:
             res = step_boot_and_check(
                 vm_name, fw_pair, disk, kit, out, "post-security", user, pw, proof,
                 mem_mb, boot_wait, first_boot=False, expect_kernel_vr=NEW_KERNEL_VR,
+                seed_image=seed_path,
             )
             steps["post_reboot_security"] = res
             log("post_reboot_security: %s" % res["status"], pw)
@@ -7232,7 +8261,7 @@ def main(argv: list[str] | None = None) -> int:
         if disk is not None and steps.get("post_reboot_security", {}).get("status") == "PASS":
             res = step_prep_downgrade(
                 vm_name, fw_pair, disk, kit, out, "all", user, pw, proof,
-                mem_mb, boot_wait, install_619=False,
+                mem_mb, boot_wait, install_619=False, seed_image=seed_path,
             )
             steps["prep_all"] = res
             log("prep_all: %s" % res["status"], pw)
@@ -7240,7 +8269,7 @@ def main(argv: list[str] | None = None) -> int:
         if disk is not None and steps.get("prep_all", {}).get("status") == "PASS":
             res = step_autoupdate_mode(
                 vm_name, fw_pair, disk, kit, out, "all", user, pw, proof,
-                mem_mb, boot_wait,
+                mem_mb, boot_wait, seed_image=seed_path,
             )
             steps["mode_all"] = res
             log("mode_all: %s" % res["status"], pw)
@@ -7249,6 +8278,7 @@ def main(argv: list[str] | None = None) -> int:
             res = step_boot_and_check(
                 vm_name, fw_pair, disk, kit, out, "post-all", user, pw, proof,
                 mem_mb, boot_wait, first_boot=False, expect_kernel_vr=NEW_KERNEL_VR,
+                seed_image=seed_path,
             )
             steps["post_reboot_all"] = res
             log("post_reboot_all: %s" % res["status"], pw)
@@ -7257,7 +8287,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 res = step_stock_units(
                     vm_name, fw_pair, disk, kit, out, user, pw, proof,
-                    mem_mb, boot_wait,
+                    mem_mb, boot_wait, seed_image=seed_path,
                 )
             except Exception as exc:
                 safe_err = mask_secret("exception: %r" % (exc,), pw)
@@ -7271,7 +8301,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 res = step_upgraded_040(
                     fw_pair, kit, out, args.install_timeout, user, pw,
-                    mem_mb, boot_wait,
+                    mem_mb, boot_wait, seed_image=seed_path,
                 )
             except Exception as exc:
                 safe_err = mask_secret("exception: %r" % (exc,), pw)
@@ -7293,21 +8323,58 @@ def main(argv: list[str] | None = None) -> int:
         for name in all_step_names:
             if name not in steps:
                 steps[name] = {"status": "SKIP", "checks": {}}
-        overall_pass = all(steps[name]["status"] == "PASS" for name in all_step_names)
-        result_doc = {
-            "overall": "PASS" if overall_pass else "FAIL",
-            "steps": {name: steps[name] for name in all_step_names},
-        }
-        with open(os.path.join(out, "RESULT.json"), "w", encoding="utf-8") as fh:
-            json.dump(result_doc, fh, indent=2)
-            fh.write("\n")
+        shred_errors = shred_sensitive_outputs(out)
+        seed_note = _release_seed(seed_dir, seed_path)
+        _ACTIVE_SEED_IMAGE = None
+        if seed_note:
+            shred_errors.append(seed_note)
         if not args.keep_disks:
-            removed = cleanup_qcow2_disks(out)
+            try:
+                removed = cleanup_qcow2_disks(out)
+            except OSError as exc:
+                shred_errors.append("qcow2 cleanup (%s)" % type(exc).__name__)
+                removed = []
             if removed:
                 log("deleted VM disks: %s" % ", ".join(removed))
-        write_sha256sums(out)
+        scan_res: dict = {
+            "status": "PASS",
+            "checks": {"no plaintext password in artifacts": True},
+        }
+        try:
+            hits = scan_run_artifacts(out, pw)
+        except (OSError, RuntimeError, ValueError) as exc:
+            scan_res = {
+                "status": "FAIL",
+                "error": mask_secret(str(exc), pw),
+                "checks": {"no plaintext password in artifacts": False},
+            }
+        else:
+            if hits or shred_errors:
+                parts: list[str] = []
+                if hits:
+                    parts.append(format_scan_failure(hits, pw))
+                if shred_errors:
+                    parts.append("failed to shred sensitive output")
+                scan_res = {
+                    "status": "FAIL",
+                    "error": mask_secret("; ".join(parts), pw),
+                    "checks": {"no plaintext password in artifacts": not bool(hits)},
+                }
+        proof_pass = all(steps[name]["status"] == "PASS" for name in all_step_names)
+        scan_pass = scan_res["status"] == "PASS"
+        steps["password_scan"] = scan_res
+        ordered = {name: steps[name] for name in all_step_names}
+        ordered["password_scan"] = scan_res
+        result_doc = scrub_json_value(
+            {"overall": "PASS" if proof_pass and scan_pass else "FAIL", "steps": ordered},
+            pw,
+        )
+        with open_private_text(os.path.join(out, "RESULT.json")) as fh:
+            json.dump(result_doc, fh, indent=2)
+            fh.write("\n")
+        write_sha256sums(out, pw)
 
-    return 0 if all(steps[name]["status"] == "PASS" for name in all_step_names) else 1
+    return 0 if proof_pass and scan_pass else 1
 
 
 if __name__ == "__main__":
