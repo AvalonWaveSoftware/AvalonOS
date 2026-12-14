@@ -4,7 +4,7 @@ use ratatui::{Frame, layout::Rect, widgets::{Block, Borders, Paragraph, Wrap}};
 use super::{hints, tabs::Action};
 
 pub fn render_help(f: &mut Frame<'_>, area: Rect) {
-    let text = "Moving around\n  Left/Right or Tab  Switch tabs     Up/Down  Select a row\n  /  Search     Enter  Open     Esc  Back or cancel     q  Quit\nApps\n  i  Install    r  Remove    u  Update    U  Update all    d  Documentation\nSources\n  a  Add    e  Edit    o  Turn on/off    r  Remove\nSettings (More > Settings)\n  Up/Down  Select setting    Space/Enter  Change    r  Restore defaults\n  Automatic updates: Off (default), Security updates only, or All updates;\n  AvalonOS never restarts automatically.\nOther\n  z  Review undo of the last change    m  More: Settings and History\n  ?  This help\n\nChanges need an administrator, who approves each change with the system\npassword. You can look at every screen without being an administrator.\n\nEsc close  q quit";
+    let text = "Moving around\n  Left/Right or Tab  Switch tabs     Up/Down  Select a row\n  /  Search     Enter  Open     Esc  Back or cancel     q  Quit\nApps\n  i  Install    r  Remove    u  Update    U  Update all    d  Documentation\nSources\n  a  Add    e  Edit    o  Turn on/off    r  Remove\nSettings (More > Settings)\n  Up/Down  Select setting    Space/Enter  Change    a  Apply    r  Restore defaults\n  Automatic updates: Off (default), Security updates only, or All updates;\n  AvalonOS never restarts automatically.\nOther\n  z  Review undo of the last change    m  More: Settings and History    ?  This help\nCommand line\n  System upgrades: sudo dnf upgrade --refresh\n  Running pkexec sc-autoupdate autoupdate-set as root via sudo is refused by design\n  (unauthorized from=unknown); use More > Settings or pkexec as a wheel user.\n\nChanges need an administrator, who approves each change with the system password.\nYou can look at every screen without being an administrator.\nEsc close  q quit";
     f.render_widget(Paragraph::new(text).block(Block::default().title("Help: keys").borders(Borders::ALL)).wrap(Wrap { trim: false }), area);
 }
 pub fn help_key(key: KeyEvent) -> Action {
@@ -85,8 +85,11 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("Settings (More > Settings)"));
         assert!(rendered.contains("Space/Enter  Change"));
+        assert!(rendered.contains("a  Apply"));
         assert!(rendered.contains("Restore defaults"));
         assert!(rendered.contains("Automatic updates: Off (default)"));
         assert!(rendered.contains("never restarts automatically"));
+        assert!(rendered.contains("sudo dnf upgrade --refresh"));
+        assert!(rendered.contains("unauthorized from=unknown"));
     }
 }

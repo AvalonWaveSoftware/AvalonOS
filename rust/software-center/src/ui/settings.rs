@@ -95,6 +95,23 @@ fn parse_last_run(value: Option<&Value>) -> LastRun {
     }
 }
 
+fn part_label(result: &str) -> &'static str {
+    match result {
+        "ok" => "saved",
+        "restored" => "restored to the previous value",
+        "unchanged" => "unchanged",
+        "rollback-failed" => "could not be restored",
+        _ => "failed",
+    }
+}
+
+fn describe_part_results(detail: &Value) -> String {
+    let base = detail.get("message").and_then(Value::as_str).unwrap_or("Could not apply settings.");
+    let mode_label = part_label(detail.get("mode_result").and_then(Value::as_str).unwrap_or("failed"));
+    let docs_label = part_label(detail.get("docs_result").and_then(Value::as_str).unwrap_or("failed"));
+    format!("{base} Automatic updates: {mode_label}. Documentation: {docs_label}.")
+}
+
 fn combine_messages(first: Option<String>, second: Option<String>) -> String {
     match (first, second) {
         (None, None) => String::new(),
@@ -107,7 +124,9 @@ fn combine_messages(first: Option<String>, second: Option<String>) -> String {
 #[derive(Default)]
 pub struct Settings {
     enabled: Option<bool>,
+    pending_enabled: Option<bool>,
     autoupdate: Option<AutoUpdateMode>,
+    pending_autoupdate: Option<AutoUpdateMode>,
     last_run: LastRun,
     selected: SettingItem,
     message: String,
@@ -118,26 +137,34 @@ impl Settings {
         self.load_with(helper_client::call);
     }
 
+    fn displayed_enabled(&self) -> Option<bool> {
+        self.pending_enabled.or(self.enabled)
+    }
+
+    fn displayed_autoupdate(&self) -> Option<AutoUpdateMode> {
+        self.pending_autoupdate.or(self.autoupdate)
+    }
+
+    fn has_pending_changes(&self) -> bool {
+        (self.pending_enabled.is_some() && self.pending_enabled != self.enabled)
+            || (self.pending_autoupdate.is_some() && self.pending_autoupdate != self.autoupdate)
+    }
+
     fn load_with(&mut self, call: HelperCall) {
-        let docs_msg = match call(Wrapper::Docs, "docs-state", &json!({})) {
-            Ok(out) => {
-                self.enabled = if out.success { out.result["detail"]["enabled"].as_bool() } else { None };
-                if self.enabled.is_none() { Some("Could not check documentation settings.".into()) } else { None }
-            }
-            Err(error) => {
-                self.enabled = None;
-                Some(helper_client::describe("Settings change", &error))
-            }
-        };
-        let auto_msg = match call(Wrapper::AutoUpdate, "autoupdate-state", &json!({})) {
-            Ok(out) => {
-                let mode = if out.success {
-                    out.result["detail"]["mode"].as_str().and_then(AutoUpdateMode::parse)
+        match call(Wrapper::AutoUpdate, "autoupdate-state", &json!({})) {
+            Ok(out) if out.success => {
+                let docs = out.result["detail"]["docs"]["enabled"].as_bool();
+                self.enabled = docs;
+                self.pending_enabled = docs;
+                let docs_msg = if docs.is_none() {
+                    Some("Could not check documentation settings.".into())
                 } else {
                     None
                 };
+                let mode = out.result["detail"]["mode"].as_str().and_then(AutoUpdateMode::parse);
                 self.autoupdate = mode;
-                match mode {
+                self.pending_autoupdate = mode;
+                let auto_msg = match mode {
                     Some(_) => {
                         self.last_run = parse_last_run(out.result["detail"].get("last"));
                         if self.last_run == LastRun::Invalid {
@@ -148,35 +175,45 @@ impl Settings {
                     }
                     None => {
                         self.last_run = LastRun::None;
-                        Some(if out.success {
-                            "Automatic updates state is unknown or tampered. Press r to restore defaults.".into()
-                        } else {
-                            "Could not check automatic updates settings.".into()
-                        })
+                        Some("Automatic updates state is unknown or tampered. Press r to restore defaults.".into())
                     }
-                }
+                };
+                self.message = combine_messages(docs_msg, auto_msg);
+            }
+            Ok(_) => {
+                self.enabled = None;
+                self.pending_enabled = None;
+                self.autoupdate = None;
+                self.pending_autoupdate = None;
+                self.last_run = LastRun::None;
+                self.message = "Could not check system settings.".into();
             }
             Err(error) => {
+                self.enabled = None;
+                self.pending_enabled = None;
                 self.autoupdate = None;
+                self.pending_autoupdate = None;
                 self.last_run = LastRun::None;
-                Some(helper_client::describe("Settings change", &error))
+                self.message = helper_client::describe("Settings change", &error);
             }
-        };
-        self.message = combine_messages(docs_msg, auto_msg);
+        }
     }
 
     fn set_with(&mut self, enabled: bool, call: HelperCall) {
         match call(Wrapper::Docs, "docs-default", &json!({"always": enabled})) {
             Ok(out) if out.success && out.result["detail"]["always"].as_bool() == Some(enabled) => {
                 self.enabled = Some(enabled);
+                self.pending_enabled = Some(enabled);
                 self.message = "Setting updated.".into();
             }
             Ok(_) => {
                 self.enabled = None;
+                self.pending_enabled = None;
                 self.message = "Could not change documentation settings. Reload to check the current setting.".into();
             }
             Err(error) => {
                 self.enabled = None;
+                self.pending_enabled = None;
                 self.message = helper_client::describe("Settings change", &error);
             }
         }
@@ -186,6 +223,7 @@ impl Settings {
         match call(Wrapper::AutoUpdate, "autoupdate-set", &json!({"mode": mode.as_str()})) {
             Ok(out) if out.success && out.result["detail"]["mode"].as_str().and_then(AutoUpdateMode::parse) == Some(mode) => {
                 self.autoupdate = Some(mode);
+                self.pending_autoupdate = Some(mode);
                 if out.result["detail"].get("last").is_some() {
                     self.last_run = parse_last_run(out.result["detail"].get("last"));
                 }
@@ -193,49 +231,110 @@ impl Settings {
             }
             Ok(_) => {
                 self.autoupdate = None;
+                self.pending_autoupdate = None;
                 self.message = "Could not change automatic updates settings. Reload to check the current setting.".into();
             }
             Err(error) => {
                 self.autoupdate = None;
+                self.pending_autoupdate = None;
                 self.message = helper_client::describe("Settings change", &error);
             }
         }
     }
 
-    fn reset_with(&mut self, call: HelperCall) {
-        let docs_msg = match call(Wrapper::Docs, "docs-default", &json!({"always": false})) {
-            Ok(out) if out.success && out.result["detail"]["always"].as_bool() == Some(false) => {
-                self.enabled = Some(false);
-                None
-            }
-            Ok(_) => {
-                self.enabled = None;
-                Some("Could not reset documentation settings. Reload to check the current setting.".into())
-            }
-            Err(error) => {
-                self.enabled = None;
-                Some(helper_client::describe("Settings change", &error))
-            }
-        };
-        let auto_msg = match call(Wrapper::AutoUpdate, "autoupdate-reset", &json!({})) {
-            Ok(out) if out.success && out.result["detail"]["mode"].as_str().and_then(AutoUpdateMode::parse) == Some(AutoUpdateMode::Off) => {
-                self.autoupdate = Some(AutoUpdateMode::Off);
+    fn reload_reported_parts(&mut self, detail: &Value) -> bool {
+        if detail.get("mode_result").is_none() && detail.get("docs_result").is_none() {
+            return false;
+        }
+        let mode = detail.get("mode").and_then(Value::as_str).and_then(AutoUpdateMode::parse);
+        let docs = detail.get("docs").and_then(|value| value.get("enabled")).and_then(Value::as_bool);
+        self.autoupdate = mode;
+        self.pending_autoupdate = mode;
+        self.enabled = docs;
+        self.pending_enabled = docs;
+        self.message = describe_part_results(detail);
+        true
+    }
+
+    fn apply_both_with(&mut self, mode: AutoUpdateMode, enabled: bool, call: HelperCall) {
+        match call(Wrapper::AutoUpdate, "autoupdate-set", &json!({"mode": mode.as_str(), "docs_always": enabled})) {
+            Ok(out)
+                if out.success
+                    && out.result["detail"]["mode"].as_str().and_then(AutoUpdateMode::parse) == Some(mode)
+                    && out.result["detail"]["docs"]["enabled"].as_bool() == Some(enabled) =>
+            {
+                self.enabled = Some(enabled);
+                self.pending_enabled = Some(enabled);
+                self.autoupdate = Some(mode);
+                self.pending_autoupdate = Some(mode);
                 if out.result["detail"].get("last").is_some() {
                     self.last_run = parse_last_run(out.result["detail"].get("last"));
                 }
-                None
+                self.message = "Settings updated.".into();
             }
-            Ok(_) => {
-                self.autoupdate = None;
-                Some("Could not reset automatic updates settings. Reload to check the current setting.".into())
+            Ok(out) => {
+                if !self.reload_reported_parts(&out.result["detail"]) {
+                    self.enabled = None;
+                    self.pending_enabled = None;
+                    self.autoupdate = None;
+                    self.pending_autoupdate = None;
+                    self.message = "Could not apply settings. Reload to check the current settings.".into();
+                }
             }
             Err(error) => {
+                self.enabled = None;
+                self.pending_enabled = None;
                 self.autoupdate = None;
-                Some(helper_client::describe("Settings change", &error))
+                self.pending_autoupdate = None;
+                self.message = helper_client::describe("Settings change", &error);
             }
-        };
-        let combined = combine_messages(docs_msg, auto_msg);
-        self.message = if combined.is_empty() { "Defaults restored.".into() } else { combined };
+        }
+    }
+
+    fn apply_with(&mut self, call: HelperCall) {
+        let docs_change = self.pending_enabled.filter(|&v| Some(v) != self.enabled);
+        let auto_change = self.pending_autoupdate.filter(|&v| Some(v) != self.autoupdate);
+        match (docs_change, auto_change) {
+            (None, None) => self.message = "No changes to apply.".into(),
+            (Some(enabled), None) => self.set_with(enabled, call),
+            (None, Some(mode)) => self.set_autoupdate_with(mode, call),
+            (Some(enabled), Some(mode)) => self.apply_both_with(mode, enabled, call),
+        }
+    }
+
+    fn reset_with(&mut self, call: HelperCall) {
+        match call(Wrapper::AutoUpdate, "autoupdate-reset", &json!({"docs_always": false})) {
+            Ok(out)
+                if out.success
+                    && out.result["detail"]["mode"].as_str().and_then(AutoUpdateMode::parse) == Some(AutoUpdateMode::Off)
+                    && out.result["detail"]["docs"]["enabled"].as_bool() == Some(false) =>
+            {
+                self.enabled = Some(false);
+                self.pending_enabled = Some(false);
+                self.autoupdate = Some(AutoUpdateMode::Off);
+                self.pending_autoupdate = Some(AutoUpdateMode::Off);
+                if out.result["detail"].get("last").is_some() {
+                    self.last_run = parse_last_run(out.result["detail"].get("last"));
+                }
+                self.message = "Defaults restored.".into();
+            }
+            Ok(out) => {
+                if !self.reload_reported_parts(&out.result["detail"]) {
+                    self.enabled = None;
+                    self.pending_enabled = None;
+                    self.autoupdate = None;
+                    self.pending_autoupdate = None;
+                    self.message = "Could not reset settings. Reload to check the current settings.".into();
+                }
+            }
+            Err(error) => {
+                self.enabled = None;
+                self.pending_enabled = None;
+                self.autoupdate = None;
+                self.pending_autoupdate = None;
+                self.message = helper_client::describe("Settings change", &error);
+            }
+        }
     }
 
     fn handle_key_with(&mut self, key: KeyEvent, call: HelperCall) -> Action {
@@ -244,22 +343,37 @@ impl Settings {
             KeyCode::Down => self.selected = SettingItem::AutoUpdate,
             KeyCode::Char(' ') | KeyCode::Enter => match self.selected {
                 SettingItem::Docs => {
-                    if let Some(on) = self.enabled {
-                        self.set_with(!on, call);
+                    if let Some(on) = self.displayed_enabled() {
+                        self.pending_enabled = Some(!on);
+                        self.message = if self.has_pending_changes() {
+                            "Unsaved changes. Press a to apply or Esc to discard.".into()
+                        } else {
+                            String::new()
+                        };
                     } else {
                         self.message = "Documentation state is unknown. Reload or press r to restore defaults.".into();
                     }
                 }
                 SettingItem::AutoUpdate => {
-                    if let Some(mode) = self.autoupdate {
-                        self.set_autoupdate_with(mode.next(), call);
+                    if let Some(mode) = self.displayed_autoupdate() {
+                        self.pending_autoupdate = Some(mode.next());
+                        self.message = if self.has_pending_changes() {
+                            "Unsaved changes. Press a to apply or Esc to discard.".into()
+                        } else {
+                            String::new()
+                        };
                     } else {
                         self.message = "Automatic updates state is unknown. Reload or press r to restore defaults.".into();
                     }
                 }
             },
+            KeyCode::Char('a') => self.apply_with(call),
             KeyCode::Char('r') => self.reset_with(call),
-            KeyCode::Esc => return Action::Close,
+            KeyCode::Esc => {
+                self.pending_enabled = self.enabled;
+                self.pending_autoupdate = self.autoupdate;
+                return Action::Close;
+            }
             KeyCode::Char('?') => return Action::OpenHelp,
             KeyCode::Char('q') => return Action::Quit,
             _ => {}
@@ -276,13 +390,15 @@ impl TabView for Settings {
     fn render(&self, f: &mut Frame<'_>, area: Rect) {
         let docs_mark = if self.selected == SettingItem::Docs { ">" } else { " " };
         let auto_mark = if self.selected == SettingItem::AutoUpdate { ">" } else { " " };
-        let state = match self.enabled {
+        let displayed_docs = self.displayed_enabled();
+        let displayed_auto = self.displayed_autoupdate();
+        let state = match displayed_docs {
             Some(true) => "x",
             Some(false) => " ",
             None => "?",
         };
-        let radio = |target: AutoUpdateMode| if self.autoupdate == Some(target) { "*" } else { " " };
-        let auto_line = match self.autoupdate {
+        let radio = |target: AutoUpdateMode| if displayed_auto == Some(target) { "*" } else { " " };
+        let auto_line = match displayed_auto {
             Some(_) => format!(
                 "{auto_mark}Automatic updates: ({}) Off  ({}) Security updates only  ({}) All updates",
                 radio(AutoUpdateMode::Off),
@@ -319,8 +435,8 @@ impl TabView for Settings {
              AvalonOS never restarts automatically - you will be told when a restart is needed.\n\
              {last_line}\n\
              \n\
-             Changing settings asks for the system password and affects every user.\n\
-             Up/Down move  Space/Enter change  r Restore defaults  Esc back\n\
+             Applying settings asks for the system password once and affects every user.\n\
+             Up/Down move  Space/Enter toggle  a Apply  r Restore defaults  Esc back\n\
              {status}"
         );
         f.render_widget(
@@ -336,7 +452,7 @@ impl TabView for Settings {
     }
 
     fn hints(&self) -> &'static str {
-        "Up/Down move  Space/Enter change  r Restore defaults  Esc back  ? help  q quit"
+        "Up/Down move  Space/Enter toggle  a Apply  r Restore defaults  Esc back  ? help  q quit"
     }
 }
 
@@ -415,10 +531,6 @@ mod tests {
     fn fake_helper_reads_changes_and_resets_defaults() {
         fn fake(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
             let detail = match (wrapper, verb) {
-                (Wrapper::Docs, "docs-state") => {
-                    assert_eq!(request, &json!({}));
-                    json!({"enabled": false})
-                }
                 (Wrapper::Docs, "docs-default") => {
                     let always = request["always"].as_bool().expect("always must be bool");
                     json!({"always": always})
@@ -427,6 +539,7 @@ mod tests {
                     assert_eq!(request, &json!({}));
                     json!({
                         "mode": "security",
+                        "docs": {"enabled": false},
                         "last": {
                             "time": "2026-12-12T06:15:00Z",
                             "result": "ok",
@@ -437,11 +550,15 @@ mod tests {
                 (Wrapper::AutoUpdate, "autoupdate-set") => {
                     let mode = request["mode"].as_str().expect("mode must be str");
                     assert!(["off", "security", "all"].contains(&mode));
-                    json!({"mode": mode})
+                    if let Some(always) = request.get("docs_always").and_then(Value::as_bool) {
+                        json!({"mode": mode, "docs": {"enabled": always}})
+                    } else {
+                        json!({"mode": mode})
+                    }
                 }
                 (Wrapper::AutoUpdate, "autoupdate-reset") => {
-                    assert_eq!(request, &json!({}));
-                    json!({"mode": "off"})
+                    assert_eq!(request, &json!({"docs_always": false}));
+                    json!({"mode": "off", "docs": {"enabled": false}})
                 }
                 _ => panic!("unexpected wrapper/verb: {wrapper:?} {verb}"),
             };
@@ -472,6 +589,11 @@ mod tests {
 
         view.set_autoupdate_with(AutoUpdateMode::Off, fake);
         assert_eq!(view.autoupdate, Some(AutoUpdateMode::Off));
+
+        view.apply_both_with(AutoUpdateMode::Security, false, fake);
+        assert_eq!(view.autoupdate, Some(AutoUpdateMode::Security));
+        assert_eq!(view.enabled, Some(false));
+        assert_eq!(view.message, "Settings updated.");
 
         view.reset_with(fake);
         assert_eq!(view.enabled, Some(false));
@@ -548,8 +670,7 @@ mod tests {
 
         fn tampered_mode(wrapper: Wrapper, _: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
             let detail = match wrapper {
-                Wrapper::Docs => json!({"enabled": false}),
-                Wrapper::AutoUpdate => json!({"mode": "untrusted-mode", "last": {"time": "2026-12-12T06:00:00Z", "result": "ok", "reboot_pending": false}}),
+                Wrapper::AutoUpdate => json!({"mode": "untrusted-mode", "docs": {"enabled": false}, "last": {"time": "2026-12-12T06:00:00Z", "result": "ok", "reboot_pending": false}}),
                 _ => panic!("unexpected wrapper"),
             };
             Ok(HelperOutcome { progress: vec![], result: json!({"detail": detail}), success: true })
@@ -567,8 +688,7 @@ mod tests {
 
         fn bad_last(wrapper: Wrapper, _: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
             let detail = match wrapper {
-                Wrapper::Docs => json!({"enabled": false}),
-                Wrapper::AutoUpdate => json!({"mode": "security", "last": {"time": "2026-12-12\u{1b}[31mevil", "result": "rebooted", "reboot_pending": false}}),
+                Wrapper::AutoUpdate => json!({"mode": "security", "docs": {"enabled": false}, "last": {"time": "2026-12-12\u{1b}[31mevil", "result": "rebooted", "reboot_pending": false}}),
                 _ => panic!("unexpected wrapper"),
             };
             Ok(HelperOutcome { progress: vec![], result: json!({"detail": detail}), success: true })
@@ -595,18 +715,89 @@ mod tests {
     }
 
     #[test]
+    fn failed_batch_reloads_each_reported_part() {
+        fn failed(_: Wrapper, verb: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
+            let detail = if verb == "autoupdate-reset" {
+                json!({
+                    "message": "docs failed; previous mode restored",
+                    "mode": "security",
+                    "docs": {"enabled": true},
+                    "mode_result": "restored",
+                    "docs_result": "restored"
+                })
+            } else {
+                json!({
+                    "message": "docs failed; previous mode restored",
+                    "mode": "off",
+                    "docs": {"enabled": false},
+                    "mode_result": "restored",
+                    "docs_result": "rollback-failed"
+                })
+            };
+            Ok(HelperOutcome { progress: vec![], result: json!({"detail": detail}), success: false })
+        }
+        let mut view = Settings::default();
+        view.enabled = Some(true);
+        view.pending_enabled = Some(true);
+        view.autoupdate = Some(AutoUpdateMode::All);
+        view.pending_autoupdate = Some(AutoUpdateMode::All);
+        view.apply_both_with(AutoUpdateMode::All, true, failed);
+        assert_eq!(view.autoupdate, Some(AutoUpdateMode::Off));
+        assert_eq!(view.pending_autoupdate, Some(AutoUpdateMode::Off));
+        assert_eq!(view.enabled, Some(false));
+        assert_eq!(view.pending_enabled, Some(false));
+        assert!(view.message.contains("docs failed; previous mode restored"));
+        assert!(view.message.contains("Automatic updates: restored to the previous value."));
+        assert!(view.message.contains("Documentation: could not be restored."));
+
+        view.reset_with(failed);
+        assert_eq!(view.autoupdate, Some(AutoUpdateMode::Security));
+        assert_eq!(view.pending_autoupdate, Some(AutoUpdateMode::Security));
+        assert_eq!(view.enabled, Some(true));
+        assert_eq!(view.pending_enabled, Some(true));
+        assert!(view.message.contains("Documentation: restored to the previous value."));
+
+        fn bare(_: Wrapper, _: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
+            Ok(HelperOutcome { progress: vec![], result: json!({"detail": {"message": "no parts"}}), success: false })
+        }
+        view.apply_both_with(AutoUpdateMode::All, true, bare);
+        assert!(view.autoupdate.is_none());
+        assert!(view.enabled.is_none());
+        assert!(view.message.contains("Could not apply settings"));
+        view.autoupdate = Some(AutoUpdateMode::Off);
+        view.enabled = Some(false);
+        view.reset_with(bare);
+        assert!(view.autoupdate.is_none());
+        assert!(view.enabled.is_none());
+        assert!(view.message.contains("Could not reset settings"));
+    }
+
+    #[test]
     fn key_handling_navigates_cycles_resets_and_closes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+
         fn fake(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
             let detail = match (wrapper, verb) {
+                (Wrapper::AutoUpdate, "autoupdate-state") => json!({"mode": "off", "docs": {"enabled": false}}),
                 (Wrapper::Docs, "docs-default") => json!({"always": request["always"].as_bool().unwrap()}),
-                (Wrapper::AutoUpdate, "autoupdate-set") => json!({"mode": request["mode"].as_str().unwrap()}),
-                (Wrapper::AutoUpdate, "autoupdate-reset") => json!({"mode": "off"}),
+                (Wrapper::AutoUpdate, "autoupdate-set") => {
+                    let mode = request["mode"].as_str().unwrap();
+                    if let Some(always) = request.get("docs_always").and_then(Value::as_bool) {
+                        json!({"mode": mode, "docs": {"enabled": always}})
+                    } else {
+                        json!({"mode": mode})
+                    }
+                }
+                (Wrapper::AutoUpdate, "autoupdate-reset") => json!({"mode": "off", "docs": {"enabled": false}}),
                 _ => panic!("unexpected call: {wrapper:?} {verb}"),
             };
             Ok(HelperOutcome { progress: vec![], result: json!({"detail": detail}), success: true })
         }
         fn must_not_call(_: Wrapper, _: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
-            panic!("must not call helper when state is unknown");
+            panic!("must not call helper while staging or when state is unknown");
         }
 
         let mut view = Settings::default();
@@ -618,29 +809,52 @@ mod tests {
         assert_eq!(view.handle_key_with(key(KeyCode::Enter), must_not_call), Action::None);
         assert!(view.message.contains("unknown"));
 
-        // 'r' restores defaults even from unknown state.
-        assert_eq!(view.handle_key_with(key(KeyCode::Char('r')), fake), Action::None);
+        // Opening Settings uses exactly ONE helper call for both docs and autoupdate state.
+        view.load_with(fake);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(view.enabled, Some(false));
         assert_eq!(view.autoupdate, Some(AutoUpdateMode::Off));
 
-        // Space/Enter on Automatic updates cycles Off -> Security -> All -> Off.
-        assert_eq!(view.handle_key_with(key(KeyCode::Char(' ')), fake), Action::None);
-        assert_eq!(view.autoupdate, Some(AutoUpdateMode::Security));
-        assert_eq!(view.handle_key_with(key(KeyCode::Enter), fake), Action::None);
-        assert_eq!(view.autoupdate, Some(AutoUpdateMode::All));
-        assert_eq!(view.handle_key_with(key(KeyCode::Char(' ')), fake), Action::None);
-        assert_eq!(view.autoupdate, Some(AutoUpdateMode::Off));
-
-        // Up moves back to Docs; Space and Enter toggle it.
-        assert_eq!(view.handle_key_with(key(KeyCode::Up), fake), Action::None);
+        // Staging multiple toggles across both rows makes ZERO helper calls.
+        assert_eq!(view.handle_key_with(key(KeyCode::Char(' ')), must_not_call), Action::None);
+        assert_eq!(view.pending_autoupdate, Some(AutoUpdateMode::Security));
+        assert_eq!(view.handle_key_with(key(KeyCode::Enter), must_not_call), Action::None);
+        assert_eq!(view.pending_autoupdate, Some(AutoUpdateMode::All));
+        assert_eq!(view.handle_key_with(key(KeyCode::Up), must_not_call), Action::None);
         assert_eq!(view.selected, SettingItem::Docs);
-        assert_eq!(view.handle_key_with(key(KeyCode::Enter), fake), Action::None);
-        assert_eq!(view.enabled, Some(true));
-        assert_eq!(view.handle_key_with(key(KeyCode::Char(' ')), fake), Action::None);
-        assert_eq!(view.enabled, Some(false));
+        assert_eq!(view.handle_key_with(key(KeyCode::Enter), must_not_call), Action::None);
+        assert_eq!(view.pending_enabled, Some(true));
+        assert!(view.has_pending_changes());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
 
-        // Escape, help, quit.
+        // Pressing 'a' applies BOTH changes in ONE helper call.
+        assert_eq!(view.handle_key_with(key(KeyCode::Char('a')), fake), Action::None);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(view.enabled, Some(true));
+        assert_eq!(view.autoupdate, Some(AutoUpdateMode::All));
+        assert!(!view.has_pending_changes());
+
+        // Applying again with no pending changes makes ZERO helper calls.
+        assert_eq!(view.handle_key_with(key(KeyCode::Char('a')), must_not_call), Action::None);
+        assert_eq!(view.message, "No changes to apply.");
+
+        // 'r' restores both defaults in ONE helper call.
+        assert_eq!(view.handle_key_with(key(KeyCode::Char('r')), fake), Action::None);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+        assert_eq!(view.enabled, Some(false));
+        assert_eq!(view.autoupdate, Some(AutoUpdateMode::Off));
+
+        // Single-item staged change uses its focused helper in ONE call.
+        assert_eq!(view.handle_key_with(key(KeyCode::Char(' ')), must_not_call), Action::None);
+        assert_eq!(view.handle_key_with(key(KeyCode::Char('a')), fake), Action::None);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 4);
+        assert_eq!(view.enabled, Some(true));
+
+        // Escape discards unsaved changes, help, quit.
+        assert_eq!(view.handle_key_with(key(KeyCode::Char(' ')), must_not_call), Action::None);
+        assert!(view.has_pending_changes());
         assert_eq!(view.handle_key_with(key(KeyCode::Esc), must_not_call), Action::Close);
+        assert!(!view.has_pending_changes());
         assert_eq!(view.handle_key_with(key(KeyCode::Char('?')), must_not_call), Action::OpenHelp);
         assert_eq!(view.handle_key_with(key(KeyCode::Char('q')), must_not_call), Action::Quit);
     }

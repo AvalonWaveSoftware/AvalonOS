@@ -305,6 +305,9 @@ Requires:       alacritty
 Requires:       flatpak
 Requires:       /usr/bin/notify-send
 Requires:       lxpolkit
+Requires(post): avalonos-rs = %{version}-%{release}
+Requires(post): coreutils
+Requires(post): findutils
 
 %description software-center
 A terminal interface for the Software Center in a floating Alacritty
@@ -500,6 +503,13 @@ done
 
 %post software-center
 systemctl --global preset avalonos-polkit-agent.service >/dev/null 2>&1 || :
+# Repair /usr/lib/sysimage/libdnf5 using descriptor-relative no-follow opens.
+# A failure is reported but must not abort the package transaction.
+/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state || {
+    echo "avalonos-software-center: libdnf5 state repair failed" >&2
+    logger -t avalonos-software-center "libdnf5 state repair failed" 2>/dev/null || :
+}
+:
 
 %post integrity
 # Apply the preset on both fresh installs and upgrades from before this package.

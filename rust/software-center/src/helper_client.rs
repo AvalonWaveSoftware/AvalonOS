@@ -1,10 +1,24 @@
 //! Bounded client for the privileged Software Center wrappers.
 use std::{env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc, thread, time::{Duration, Instant}};
-use crossterm::{execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
+    sync::{atomic::{AtomicBool, Ordering}, mpsc}, thread, time::{Duration, Instant}};
+use crossterm::{cursor::{Hide, Show}, event::{DisableMouseCapture, EnableMouseCapture}, execute,
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+static NEEDS_FULL_REDRAW: AtomicBool = AtomicBool::new(false);
+
+/// Mark that the terminal left and re-entered the alternate screen so the
+/// terminal-owner loop clears ratatui's diff buffer and forces a full repaint.
+pub fn mark_needs_full_redraw() {
+    NEEDS_FULL_REDRAW.store(true, Ordering::SeqCst);
+}
+
+/// Consume the pending full-redraw flag on the terminal-owner path.
+pub fn take_needs_full_redraw() -> bool {
+    NEEDS_FULL_REDRAW.swap(false, Ordering::SeqCst)
+}
 
 const LIMIT: usize = 1024 * 1024;
 const LINES: usize = 10_000;
@@ -343,12 +357,13 @@ fn run_args(program: &str, args: &[&str], wrapper: Wrapper, verb: &str, request:
 pub fn call(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
     if !wrapper.accepts(verb) { return Err(ClientError::InvalidInput); }
     disable_raw_mode().map_err(ClientError::Terminal)?;
-    if let Err(e) = execute!(io::stdout(), LeaveAlternateScreen) {
+    if let Err(e) = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen, Show) {
         let _ = enable_raw_mode(); return Err(ClientError::Terminal(e));
     }
     let outcome = run("/usr/bin/pkexec", wrapper.path(), wrapper, verb, request, CALL_TIMEOUT);
-    let screen = execute!(io::stdout(), EnterAlternateScreen);
+    let screen = execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All), Hide, EnableMouseCapture);
     let raw = enable_raw_mode();
+    mark_needs_full_redraw();
     screen.map_err(ClientError::Terminal)?;
     raw.map_err(ClientError::Terminal)?;
     outcome
@@ -515,6 +530,13 @@ mod tests {
         assert_eq!(ClientError::Timeout.to_string(), "The helper did not finish in time and may still be running. Check History before trying again.");
         assert_eq!(ClientError::Io(io::Error::other("secret\x1b[31m")).to_string(),
             "Could not communicate with the helper.");
+    }
+    #[test] fn full_redraw_flag_sets_and_consumes_once() {
+        let _ = take_needs_full_redraw();
+        assert!(!take_needs_full_redraw());
+        mark_needs_full_redraw();
+        assert!(take_needs_full_redraw());
+        assert!(!take_needs_full_redraw());
     }
 
 }

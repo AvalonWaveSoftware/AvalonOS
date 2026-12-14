@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 pub mod autoupdate;
+pub mod sysimage_repair;
 pub mod autorun;
 pub mod repo_keys;
 pub mod rpm_parse;
@@ -118,6 +119,8 @@ pub fn run(verbs: &[&str]) -> i32 {
     if std::env::set_current_dir("/").is_err() || !authorized() {
         result(false, "unauthorized", "Caller authorization failed"); return 1;
     }
+    // Keep sc.lock and non-dnf5 children under umask 077; readonly::SystemRunner sets 022 only for dnf5.
+    let _ = nix::sys::stat::umask(nix::sys::stat::Mode::S_IRWXG | nix::sys::stat::Mode::S_IRWXO);
     let mut input = Vec::new();
     if io::stdin().lock().take(MAX_REQUEST + 1).read_to_end(&mut input).is_err() || input.len() as u64 > MAX_REQUEST {
         result(false, "invalid-input", "Invalid request size"); return 2;

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::signal::{kill, killpg, Signal};
+use nix::sys::stat::{umask, Mode};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{getgrouplist, Group, Pid, Uid, User};
 use serde::de::DeserializeOwned;
@@ -44,7 +45,7 @@ const REAP_ITER_LIMIT: usize = 1024;
 
 static SUBPROCESS_GATE: Mutex<()> = Mutex::new(());
 
-fn lock_subprocess_gate() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_subprocess_gate() -> MutexGuard<'static, ()> {
     match SUBPROCESS_GATE.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -86,6 +87,9 @@ pub fn privileged_entry() -> Result<Caller, CoreError> {
     let name = CString::new(user.name.as_bytes()).map_err(|_| CoreError::Unauthorized)?;
     if !getgrouplist(&name, user.gid)?.contains(&wheel.gid) { return Err(CoreError::Unauthorized); }
     std::env::set_current_dir("/")?;
+    // Helper keeps umask 077 for sc.lock, history.jsonl, temp files and non-dnf5
+    // children; SystemRunner temporarily sets 022 only while spawning dnf5.
+    let _ = umask(Mode::S_IRWXG | Mode::S_IRWXO);
     Ok(Caller { uid, user })
 }
 fn read_limited<T: DeserializeOwned>(reader: impl Read, max: usize) -> Result<T, CoreError> {
@@ -888,6 +892,26 @@ fn quiesce_process_group(
     quiesce_with_ops(pgid_raw, self_pid, child_reaped, child_starttime, timeout, &mut ops)
 }
 
+static SPAWN_UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+struct UmaskGuard(Mode);
+impl UmaskGuard {
+    fn set(mode: Mode) -> Self { Self(umask(mode)) }
+}
+impl Drop for UmaskGuard {
+    fn drop(&mut self) { let _ = umask(self.0); }
+}
+
+fn child_umask(prog: &str) -> Option<Mode> {
+    (prog == DNF5).then_some(Mode::S_IWGRP | Mode::S_IWOTH)
+}
+
+fn spawn_with_umask(prog: &str, command: &mut Command) -> io::Result<Child> {
+    let _lock = SPAWN_UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = child_umask(prog).map(UmaskGuard::set);
+    command.spawn()
+}
+
 fn run_command_bounded(
     prog: &OsStr,
     args: &[String],
@@ -905,16 +929,17 @@ fn run_command_bounded(
     }
     let self_pid = i32::try_from(std::process::id()).map_err(|_| CoreError::QuiescenceFailed)?;
     let dedicated_cgroup = detect_dedicated_cgroup_dir(self_pid);
-    let mut child = Command::new(prog)
-        .args(args)
+    let prog_name = prog.to_str().ok_or(CoreError::Invalid("program not allowed"))?;
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin")
         .env("LC_ALL", "C.UTF-8")
         .process_group(0)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_with_umask(prog_name, &mut cmd)?;
     let pgid = child.id();
     let child_starttime = i32::try_from(pgid).ok().and_then(|pid| {
         match lookup_proc_info(Path::new("/proc"), pid) {
@@ -1054,7 +1079,7 @@ fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CoreError> {
         let mut f = match OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&tmp) {
             Ok(f) => f, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(e.into()),
         };
-        let res = (|| -> Result<(), CoreError> { f.write_all(bytes)?; f.sync_all()?; fs::rename(&tmp, path)?; directory.sync_all()?; Ok(()) })();
+        let res = (|| -> Result<(), CoreError> { f.write_all(bytes)?; f.set_permissions(fs::Permissions::from_mode(mode))?; f.sync_all()?; fs::rename(&tmp, path)?; directory.sync_all()?; Ok(()) })();
         if res.is_err() { let _ = fs::remove_file(&tmp); }
         return res;
     }
@@ -2309,5 +2334,60 @@ kill -9 "$$"
         assert!(!target.exists());
         std::thread::sleep(Duration::from_millis(1200));
         assert!(!target.exists(), "surviving delayed writer wrote after child was killed");
+    }
+    #[test] fn dnf5_spawn_uses_022_umask_and_restores_helper_umask() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+        use nix::sys::stat::{umask, Mode};
+        // Isolate process-wide umask changes in a child test process so parallel tests are unaffected.
+        const MARKER: &str = "AVALON_TEST_CORE_UMASK_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            // Quiescence fails closed if any other child is live. Hold the same
+            // gate as run_command_bounded for the whole probe process.
+            let _gate = lock_subprocess_gate();
+            let exe = std::env::current_exe().unwrap();
+            let status = Command::new(&exe)
+                .arg("dnf5_spawn_uses_022_umask_and_restores_helper_umask")
+                .env(MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child umask test failed");
+            return;
+        }
+        let private = Mode::S_IRWXG | Mode::S_IRWXO; // 0o077
+        let _ = umask(private);
+        assert_eq!(child_umask(DNF5), Some(Mode::S_IWGRP | Mode::S_IWOTH));
+        for prog in [RPM, RPMKEYS, FLATPAK, CURL, SETPRIV, SCAN, SYSTEMCTL, BOOT_BASELINE] {
+            assert_eq!(child_umask(prog), None, "{prog} must not inherit 022 umask");
+        }
+        let read_current_umask = || {
+            let current = umask(private);
+            let _ = umask(current);
+            current
+        };
+        let mut dnf_probe = Command::new("/bin/sh");
+        dnf_probe.args(["-c", "umask"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let dnf_out = spawn_with_umask(DNF5, &mut dnf_probe).unwrap().wait_with_output().unwrap();
+        assert!(dnf_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&dnf_out.stdout).trim(), "0022");
+        assert_eq!(read_current_umask(), private);
+
+        let mut other_probe = Command::new("/bin/sh");
+        other_probe.args(["-c", "umask"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let other_out = spawn_with_umask(RPM, &mut other_probe).unwrap().wait_with_output().unwrap();
+        assert!(other_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&other_out.stdout).trim(), "0077");
+        assert_eq!(read_current_umask(), private);
+
+        let mut bad = Command::new("/nonexistent-avalonos-umask-test");
+        assert!(spawn_with_umask(DNF5, &mut bad).is_err());
+        assert_eq!(read_current_umask(), private);
+
+        let d = tempfile::tempdir().unwrap();
+        write_config_atomic(d.path(), Path::new("/etc-test.conf"), b"ok\n", 0o644).unwrap();
+        assert_eq!(fs::metadata(d.path().join("etc-test.conf")).unwrap().mode() & 0o777, 0o644);
+        fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap();
+        history_append(d.path(), &serde_json::json!({"umask": "077"})).unwrap();
+        assert_eq!(fs::metadata(d.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap().mode() & 0o777, 0o600);
     }
 }

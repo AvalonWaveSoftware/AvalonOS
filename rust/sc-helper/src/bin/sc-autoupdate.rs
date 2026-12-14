@@ -2,6 +2,14 @@ use sc_helper::autoupdate::{self, core};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "repair-libdnf5-state" {
+        if !nix::unistd::geteuid().is_root() { std::process::exit(1); }
+        if let Err(error) = sc_helper::sysimage_repair::repair() {
+            eprintln!("libdnf5 state repair failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let verb = args.get(1).map(String::as_str).unwrap_or("unknown");
     let caller = match if nix::unistd::geteuid().is_root() { core::privileged_entry() } else { Err(core::CoreError::Unauthorized) } {
         Ok(caller) => caller,

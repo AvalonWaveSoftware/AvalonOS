@@ -1,6 +1,6 @@
 //! Add a repository after rechecking the key shown in the preview.
 use crate::{core::{self, Runner}, fetch};
-use std::{collections::BTreeSet, fs::{self, OpenOptions}, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}, time::Duration};
+use std::{collections::BTreeSet, fs::{self, OpenOptions}, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, time::Duration};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +36,7 @@ fn slug(name: &str) -> Option<String> {
 fn rooted(root: &Path, path: &str) -> PathBuf { root.join(path.trim_start_matches('/')) }
 fn reserve(path: &Path) -> Result<(), &'static str> {
     let f = OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).map_err(|_| "collision")?;
+    f.set_permissions(fs::Permissions::from_mode(0o644)).map_err(|_| "write-failed")?;
     f.sync_all().map_err(|_| "write-failed")
 }
 fn keys<R: Runner>(runner: &R) -> Result<BTreeSet<String>, &'static str> {

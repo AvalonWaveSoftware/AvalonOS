@@ -23,6 +23,18 @@
   baseline re-records through the normal update path; use `hardening-recovery`
   if the boot-integrity login gate shows). See `Automatic-Updates` and
   `Updates` in the docs vault.
+- **Manual CLI upgrades:** run `sudo dnf upgrade --refresh` so DNF refreshes
+  repository metadata before upgrading (running `dnf upgrade` without
+  `--refresh` can reuse stale cached metadata).
+- **Helper authorization by design:** invoking
+  `pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set` as `root` via
+  `sudo` is refused by design (`unauthorized`, logged with `from=unknown`)
+  because the helper requires a `wheel` caller (`PKEXEC_UID`). Use
+  **Software Center > More > Settings** or run `pkexec` as a `wheel` user.
+- **Build reproducibility note:** same-environment ISO builds are
+  byte-identical, while RPM rebuilds across different build environments are
+  currently non-reproducible in `avalonos-rs` payloads (embedded build path in
+  `avalonos-monitor-menu`). See `notes/RELEASE-NOTES-0.4.5.md`.
 
 # AvalonOS 0.3.2 (draft, unreleased)
 
@@ -31,7 +43,7 @@
 - Install filesystems are ext4 again for `/boot` and every LV; the ESP stays vfat. Sizes, CIS mount options, and the 32 GiB floor are unchanged. The audit volume has no root reserve. Only new installs change; existing XFS installs keep XFS.
 - **Email Alerts** (Master Chief, Dec 6, 2026): the network menu lets an administrator forward root mail to one address, configure a relay and login, and send a test. A relay is required for non-local addresses. TLS and certificate verification are required: Public CA (default), SHA-256 fingerprint pin, or custom CA file. Port 465 uses implicit TLS; ports 587 and 25 use STARTTLS. Verification failures leave mail queued and the test reports certificate failure; TLS and login failures and timeouts are also reported. Public-CA settings remain without a relay or after Clear. CIS apply retains the managed mode and warns about TLS policy overrides, which block Save and Test. The password remains in the root-only SASL file. See the Email-Alerts vault page and `docs/decisions/0023-email-alerts.md`.
 - **Zen replaces Firefox** (Master Chief, Dec 5, 2026). Zen (Flathub `app.zen_browser.zen`, labeled beta there) is installed on first boot when a network route is up, by `avalonos-flathub-zen.service` (same path as Obsidian, decision 0021: Flathub remote and GPG checked, retry every 120 s, never delays the login screen). Offline first boot means no browser until the network is up: there is no fallback browser, and no browser keybind. Zen uses its own defaults and theme. The `avalonos-firefox` package and its `/etc/firefox` policies are retired (a Firefox you already installed stays). Links and `.html` files open in Zen. Zen's Flatpak sees only `~/Downloads`, so a file elsewhere in your home folder may not open in it; copy it to Downloads. See `docs/decisions/0022-zen-browser-flathub.md`.
-- **Updates:** AvalonOS has no automatic or background update service. The only automatic update is the single `dnf upgrade` and restart on first boot. After that, install updates from the Update Center (or `sudo dnf upgrade`); nothing restarts the machine on its own. Docs now say so (no behaviour change).
+- **Updates:** AvalonOS has no automatic or background update service. The only automatic update is the single `dnf upgrade` and restart on first boot. After that, install updates from the Update Center (or `sudo dnf upgrade --refresh`); nothing restarts the machine on its own. Docs now say so (no behaviour change).
 - **QA Lows from 0.3.1-b:** `nightlight-migrate` now skips users without a live login (no D-Bus errors or timeouts for lingering-only users, QA-L5) and uses absolute paths with a 60 s overall budget (P-L39); `verify-iso.sh` no longer pipes into `cpio` for the RPM seed scan or `updates.img` (QA-L1); the offline gates now skip (exit 77) instead of failing when the host lacks ptrace, `/dev/uinput` or a usable private mount (QA-L2, QA-L3, QA-L4, P-L37). Test infrastructure only; no shipped behaviour changes except `nightlight-migrate`.
 
 # AvalonOS 0.3.1 (draft, unreleased)
