@@ -24,6 +24,7 @@ pub const EXIT_DRIFT: i32 = 75;
 pub const DNF5: &str = "/usr/bin/dnf5";
 pub const RPM: &str = "/usr/bin/rpm";
 pub const RPMKEYS: &str = "/usr/bin/rpmkeys";
+pub const GPG: &str = "/usr/bin/gpg";
 pub const FLATPAK: &str = "/usr/bin/flatpak";
 pub const CURL: &str = "/usr/bin/curl";
 pub const SETPRIV: &str = "/usr/bin/setpriv";
@@ -65,6 +66,7 @@ pub enum CoreError {
     Io(io::Error), Invalid(&'static str), Unauthorized, Timeout, OutputLimit,
     QuiescenceFailed,
     ScanFailed(String), ScanError, HistoryFailed, Json(serde_json::Error),
+    Untrusted(String),
 }
 impl From<io::Error> for CoreError { fn from(e: io::Error) -> Self { Self::Io(e) } }
 impl From<serde_json::Error> for CoreError { fn from(e: serde_json::Error) -> Self { Self::Json(e) } }
@@ -1027,7 +1029,7 @@ pub(crate) fn run_command_for_test(
 pub struct SystemRunner;
 impl Runner for SystemRunner {
     fn run(&self, prog: &'static str, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
-        if ![DNF5, RPM, RPMKEYS, FLATPAK, CURL, SETPRIV, SCAN, SYSTEMCTL, BOOT_BASELINE].contains(&prog) { return Err(CoreError::Invalid("program not allowed")); }
+        if ![DNF5, RPM, RPMKEYS, GPG, FLATPAK, CURL, SETPRIV, SCAN, SYSTEMCTL, BOOT_BASELINE].contains(&prog) { return Err(CoreError::Invalid("program not allowed")); }
         run_command_bounded(OsStr::new(prog), args, stdin, timeout, QUIESCE_TIMEOUT, PIPE_DRAIN_TIMEOUT)
     }
 }

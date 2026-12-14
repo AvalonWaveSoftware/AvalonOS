@@ -27,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 nix.workspace = true
 regex.workspace = true
+sc-helper = { path = "../sc-helper" }
 
 [dev-dependencies]
 tempfile.workspace = true

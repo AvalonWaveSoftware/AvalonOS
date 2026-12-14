@@ -4,9 +4,7 @@ QA-045-H1 part B adds a read-only helper, `/usr/libexec/avalonos/sc-update-list`
 
 ## Polkit default
 
-`org.avalonos.softwarecenter.update-list` is a new action. Its defaults are `allow_any=no`, `allow_inactive=no`, and `allow_active=yes`.
-
-`allow_active=yes` is the reviewed design for this action only. The binary accepts one verb, `list-updates`, reads only `{}`, and runs a fixed `dnf5` argv: `upgrade --assumeno` plus two `repoquery` calls with no package names. It does not download, apply, or write history. Refresh and startup can therefore list updates without an admin password, which matches the help line that you can look at every screen without being an administrator. Changing the system still uses the existing actions and still asks for a password.
+`org.avalonos.softwarecenter.update-list` is a new action. Its defaults are `allow_any=no`, `allow_inactive=no`, and `allow_active=auth_admin_keep`.
 
 This is not a weakening of those actions. `apps`, `docs`, `update-all`, `source`, `core-source`, and `autoupdate` stay `auth_admin`. The rules file was not edited. `50-avalonos-softwarecenter.rules` still returns `NO` for every `org.avalonos.softwarecenter.*` id unless the subject is in `wheel`, and `privileged_entry` checks `wheel` again. `allow_any` and `allow_inactive` stay `no`.
 

@@ -191,6 +191,7 @@ fn core_error_reason(err: &CoreError) -> String {
         CoreError::ScanError => "scan-error".into(),
         CoreError::HistoryFailed => "history-failed".into(),
         CoreError::Json(_) => "json-error".into(),
+        CoreError::Untrusted(_) => "untrusted-key".into(),
     }
 }
 
@@ -968,6 +969,18 @@ fn log_fail_line(step: &'static str, reason: &str, rc: &str, stdout: &mut dyn Wr
     log_fail_line_with_flags(step, reason, rc, false, stdout, stderr);
 }
 
+fn repository_keys_trusted(runner: &dyn Runner) -> Result<(), String> {
+    crate::repo_keys::ensure_trusted(|prog, args| {
+        let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
+        let out = runner.run(prog, &owned, None, SHORT).map_err(|_| ())?;
+        if !out.status.success() {
+            return Err(());
+        }
+        Ok(out.stdout)
+    })
+    .map_err(|error| error.message)
+}
+
 fn log_prepared_child_streams(
     step: &'static str,
     out_lines: &[String],
@@ -1143,7 +1156,15 @@ fn run_with_logs(
                 Ok(_) => {
                     result = "failed";
                     let mut update_quiesced = true;
-                    let update_ok = match runner.run(
+                    let update_ok = match repository_keys_trusted(runner) {
+                        Err(message) => {
+                            failed_step = Some("update");
+                            let reason = if message.starts_with("repository key not yet trusted:") { "untrusted_key" } else { "key-check-failed" };
+                            log_fail_line("update", reason, "none", stdout, stderr);
+                            log_both(&message, stdout, stderr);
+                            false
+                        }
+                        Ok(()) => match runner.run(
                         core::DNF5,
                         &["--setopt=avalonos.skip_if_unavailable=0".into(), "automatic".into(), "--downloadupdates".into(), "--installupdates".into()],
                         None,
@@ -1168,6 +1189,7 @@ fn run_with_logs(
                             log_child_error_failure("update", &err, stdout, stderr);
                             false
                         }
+                    },
                     };
                     // SP 800-193 Detect/Recover: after any attempted dnf transaction
                     // (succeeded, failed, killed, or timed out), run the bounded
@@ -1319,6 +1341,9 @@ mod tests {
     impl Runner for Fake {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+            if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
+            }
             let rc = if program == core::SCAN { self.scan } else if program == core::BOOT_BASELINE { assert_eq!(timeout, SHORT); self.verify } else if args.iter().any(|a| a == "automatic") { assert_eq!(timeout, LONG); self.update } else { self.reboot };
             Ok(Output { status: ExitStatus::from_raw(rc << 8), stdout: vec![], stderr: vec![] })
         }
@@ -1353,7 +1378,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(&history).unwrap()["reason"], "stock-unit");
         symlink(SECURITY, t.path().join("etc/dnf/automatic.conf.d").join(LINK)).unwrap();
         assert!(run(t.path(), &f, &d, true));
-        assert_eq!(f.calls.borrow().len(), 4);
+        assert_eq!(f.calls.borrow().len(), 5);
     }
     #[test] fn resolves_and_rejects_tampering() {
         let t = setup(); assert_eq!(config(t.path()).unwrap(), "security");
@@ -1523,6 +1548,9 @@ mod tests {
     impl Runner for Scripted {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+            if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
+            }
             if program == core::SCAN {
                 self.scan.to_result()
             } else if program == core::BOOT_BASELINE {
@@ -2018,6 +2046,7 @@ mod tests {
             calls,
             vec![
                 format!("{}:", core::SCAN),
+                format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
                 format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                 format!("{}:verify", core::BOOT_BASELINE),
             ]
@@ -2061,6 +2090,7 @@ mod tests {
                 *r2.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
+                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
                     format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
@@ -2082,7 +2112,7 @@ mod tests {
         r3.verify = StepOutcome::code(1, b"", b"verify mismatch\n");
         let (ok3, out3, err3) = run_captured(&t3, &r3, false);
         assert!(!ok3);
-        assert_eq!(r3.calls.borrow().len(), 3);
+        assert_eq!(r3.calls.borrow().len(), 4);
         assert!(err3.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=timeout rc=timeout\n"));
         assert!(err3.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=nonzero-exit rc=1 recovery_required=1\n"));
         assert!(out3.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=nonzero-exit rc=1 recovery_required=1\n"));
@@ -2105,6 +2135,7 @@ mod tests {
                 *r4.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
+                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
                     format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
@@ -2288,6 +2319,7 @@ mod tests {
             *r.calls.borrow(),
             vec![
                 format!("{}:", core::SCAN),
+                format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
                 format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
             ]
         );
@@ -2308,7 +2340,7 @@ mod tests {
         r2.verify = StepOutcome::QuiescenceFailed;
         let (ok2, out2, err2) = run_captured(&t2, &r2, false);
         assert!(!ok2);
-        assert_eq!(r2.calls.borrow().len(), 3);
+        assert_eq!(r2.calls.borrow().len(), 4);
         assert!(err2.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=quiescence-failed rc=quiescence recovery_required=1\n"));
         assert!(out2.ends_with("AVALONOS_AUTOUPDATE result=failed reason=verify mode=security reboot_pending=false recovery_required=1\n"));
         assert_eq!(read_status(&t2)["failed_step"], "verify");
@@ -2329,6 +2361,9 @@ mod tests {
         impl Runner for SubprocessRunner {
             fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
                 self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+                if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
+                    return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
+                }
                 if program == core::SCAN {
                     Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
                 } else if program == core::DNF5 && args.iter().any(|a| a == "automatic") {
@@ -2418,6 +2453,7 @@ kill -9 "$$"
                 *runner.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
+                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
                     format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
@@ -2441,6 +2477,9 @@ kill -9 "$$"
         impl Runner for DetachedRunner {
             fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
                 self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+                if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
+                    return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
+                }
                 if program == core::SCAN {
                     Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
                 } else if program == core::DNF5 && args.iter().any(|a| a == "automatic") {
@@ -2528,6 +2567,7 @@ kill -9 "$$"
                 *runner.calls.borrow(),
                 vec![
                     format!("{}:", core::SCAN),
+                    format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
                     format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
                 ],
                 "boot-baseline verify must not run after detached descendant detection"
@@ -2554,5 +2594,45 @@ kill -9 "$$"
             std::thread::sleep(Duration::from_millis(1200));
             assert!(!boot_file.exists(), "detached setsid writer modified boot file after fail-closed return");
         }
+    }
+
+    #[test]
+    fn untrusted_repository_key_refuses_before_automatic() {
+        struct Gate { calls: RefCell<Vec<String>>, dump: &'static str }
+        impl Runner for Gate {
+            fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+                if program == core::SCAN {
+                    Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
+                } else if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
+                    Ok(Output { status: ExitStatus::from_raw(0), stdout: self.dump.as_bytes().to_vec(), stderr: vec![] })
+                } else if program == core::BOOT_BASELINE {
+                    Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
+                } else {
+                    panic!("transaction must not start: {program}:{}", args.join(" "));
+                }
+            }
+        }
+        let hostile = "======== \"fedora\" repository configuration: ========\nenabled = 1\ngpgkey = https://example.invalid/key\n";
+        let t = setup();
+        let runner = Gate { calls: RefCell::new(vec![]), dump: hostile };
+        let (ok, out, err) = run_captured(&t, &runner, false);
+        assert!(!ok);
+        let phrase = crate::repo_keys::untrusted_message("fedora", crate::repo_keys::UNSUPPORTED_LOCATION);
+        assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=untrusted_key rc=none\n"));
+        assert!(err.contains(&phrase));
+        assert!(out.contains(&phrase));
+        assert!(runner.calls.borrow().iter().any(|call| call.contains(crate::repo_keys::DUMP_ARG)));
+        assert!(runner.calls.borrow().iter().all(|call| !call.contains("automatic")));
+        assert_eq!(read_status(&t)["failed_step"], "update");
+
+        let broken = "this is not a repository dump\n";
+        let t2 = setup();
+        let runner = Gate { calls: RefCell::new(vec![]), dump: broken };
+        let (ok, _out, err) = run_captured(&t2, &runner, false);
+        assert!(!ok);
+        assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=key-check-failed rc=none\n"));
+        assert!(err.contains(crate::repo_keys::CHECK_FAILED));
+        assert!(runner.calls.borrow().iter().all(|call| !call.contains("automatic")));
     }
 }

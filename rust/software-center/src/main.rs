@@ -332,6 +332,9 @@ mod tests {
         assert!(app.status.contains("Not authorized"));
         apply_reply(&mut app, Reply::Finished("Dependency resolution failed. — fake resolver problem".into()), &None);
         assert!(app.status.contains("fake resolver problem"));
+        let phrase = "repository key not yet trusted: fedora aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        apply_reply(&mut app, Reply::Finished(phrase.into()), &None);
+        assert_eq!(app.status, phrase);
     }
     #[test]
     fn completed_transactions_clear_only_the_affected_selection() {

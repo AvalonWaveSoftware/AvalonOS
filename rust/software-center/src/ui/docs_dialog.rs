@@ -18,7 +18,11 @@ pub(crate) fn bounded_text(s: &str) -> String {
     text
 }
 pub(crate) fn refusal(result: &serde_json::Value) -> String {
-    bounded_text(result.get("detail").and_then(|v| v.get("message")).and_then(|v| v.as_str()).unwrap_or("The helper refused the request."))
+    let detail = result.get("detail");
+    let text = detail.and_then(|v| v.as_str())
+        .or_else(|| detail.and_then(|v| v.get("message")).and_then(|v| v.as_str()))
+        .unwrap_or("The helper refused the request.");
+    bounded_text(text)
 }
 fn size(n: Option<u64>) -> String { n.map(|v| format!("{v} bytes")).unwrap_or_else(|| "Unknown".into()) }
 impl DocsDialog {
@@ -126,6 +130,9 @@ mod tests {
         assert!(!d.closed);
         assert!(d.status.contains("Denied"));
         assert!(!d.status.contains('\u{1b}') && !d.status.contains('\u{202e}'));
+        let phrase = "repository key not yet trusted: fedora aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(refusal(&serde_json::json!({"detail": phrase})), phrase);
+        assert_eq!(refusal(&serde_json::json!({"detail": {"message": phrase}})), phrase);
         let long = "a".repeat(1000);
         assert!(bounded_text(&long).ends_with("[truncated]"));
     }

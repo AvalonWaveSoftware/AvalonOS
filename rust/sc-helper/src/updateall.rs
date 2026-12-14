@@ -150,6 +150,14 @@ struct Counts { updated: usize, failed: usize }
 struct Outcome { rpm: Counts, flatpak: Counts, scan: core::ScanVerdict }
 #[derive(Debug, PartialEq, Eq)]
 struct ApplyReport { outcome: Outcome, verified: bool }
+fn require_trusted(runner: &dyn Runner) -> Result<(), CoreError> {
+    sc_helper::repo_keys::ensure_trusted(|prog, args| {
+        let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
+        let out = runner.run(prog, &owned, None, TIMEOUT).map_err(|_| ())?;
+        if !out.status.success() { return Err(()); }
+        Ok(out.stdout)
+    }).map_err(|error| CoreError::Untrusted(error.message))
+}
 fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> Result<Option<ApplyReport>, CoreError> {
     let scan = core::scan_gate(runner)?;
     let fresh = resolve(runner)?;
@@ -158,6 +166,7 @@ fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> R
     if !fresh.rpm.is_empty() {
         // Removal and replacement transactions cannot be expressed safely as pinned upgrades.
         if fresh.rpm.iter().any(|p| p.action != "upgrade" && p.action != "install") { return Err(CoreError::Invalid("unsupported transaction action")); }
+        require_trusted(runner)?;
         let mut argv = dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"]);
         argv.extend(fresh.rpm.iter().map(|p| p.nevra.clone()));
         match runner.run(core::DNF5, &argv, None, TIMEOUT) {
@@ -188,6 +197,7 @@ fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> R
 fn apply_and_record(runner: &dyn Runner, root: &Path, uid: u32, plan: &Plan, sink: &dyn LogSink) -> i32 {
     match apply_with_log(runner, plan, sink) {
         Ok(None) => failure("plan-drift", "Updates changed; review them again", core::EXIT_DRIFT),
+        Err(CoreError::Untrusted(message)) => failure("untrusted-key", &message, core::EXIT_FAIL),
         Err(_) => failure("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
         Ok(Some(report)) => {
             let outcome = report.outcome;
@@ -403,10 +413,18 @@ mod tests {
     impl CaptureLog { fn new() -> Self { Self(RefCell::new(Vec::new())) } }
     impl LogSink for CaptureLog { fn log(&self, message: &str) { self.0.borrow_mut().push(message.to_owned()); } }
     enum VerifyMode { Match, NevraMismatch, RepoMismatch, Empty, QueryFail }
-    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, fail_update: bool, scan_rc: i32, verify: VerifyMode, table: String, installed_qf: String, upgrades_qf: String, fail_listing: bool }
+    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, fail_update: bool, scan_rc: i32, verify: VerifyMode, table: String, installed_qf: String, upgrades_qf: String, fail_listing: bool, hostile_dump: bool }
     impl Runner for Fake {
         fn run(&self, prog: &'static str, argv: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push((prog.into(), argv.to_vec()));
+            if argv.iter().any(|arg| arg == sc_helper::repo_keys::DUMP_ARG) {
+                let stdout = if self.hostile_dump {
+                    b"======== \"fedora\" repository configuration: ========\nenabled = 1\ngpgkey = https://example.invalid/key\n".to_vec()
+                } else {
+                    sc_helper::repo_keys::BENIGN_DUMP.as_bytes().to_vec()
+                };
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout, stderr: vec![] });
+            }
             let is_update = prog == core::FLATPAK && argv.first().map(String::as_str) == Some("update");
             let is_verify = prog == core::DNF5 && argv.iter().any(|x| x == VERIFY_QF);
             let listing_failed = prog == core::FLATPAK && argv.first().map(String::as_str) == Some("remote-ls") && self.fail_listing;
@@ -438,7 +456,7 @@ mod tests {
             Ok(Output { status: ExitStatus::from_raw(if prog == core::SCAN { self.scan_rc << 8 } else if is_update && self.fail_update || listing_failed { 1 << 8 } else { 0 }), stdout: text.into_bytes(), stderr: vec![] })
         }
     }
-    fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update, scan_rc: 0, verify: VerifyMode::Match, table: TABLE.to_owned(), installed_qf: String::new(), upgrades_qf: String::new(), fail_listing: false } }
+    fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update, scan_rc: 0, verify: VerifyMode::Match, table: TABLE.to_owned(), installed_qf: String::new(), upgrades_qf: String::new(), fail_listing: false, hostile_dump: false } }
     fn apply(runner: &dyn Runner, reviewed: &Plan) -> Result<Option<Outcome>, CoreError> {
         Ok(apply_with_log(runner, reviewed, &CaptureLog::new())?.map(|r| r.outcome))
     }
@@ -598,6 +616,15 @@ Transaction Summary:"),
         f.calls.borrow_mut().clear(); f.scan_rc = 2;
         assert!(matches!(apply(&f, &plan), Err(CoreError::ScanError)));
         assert!(!f.calls.borrow().iter().any(|(p, _)| p == core::DNF5));
+    }
+    #[test] fn untrusted_key_refuses_before_upgrade() {
+        let mut f = fake(false);
+        f.hostile_dump = true;
+        let plan = resolve(&f).unwrap();
+        let err = apply_with_log(&f, &plan, &CaptureLog::new()).unwrap_err();
+        assert!(matches!(err, CoreError::Untrusted(message) if message == sc_helper::repo_keys::untrusted_message("fedora", sc_helper::repo_keys::UNSUPPORTED_LOCATION)));
+        assert!(!f.calls.borrow().iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "upgrade") && !a.iter().any(|x| x == "--assumeno")));
+        assert!(!f.calls.borrow().iter().any(|(p, _)| p == sc_helper::repo_keys::GPG));
     }
     #[test] fn permissions_diff_and_schema() {
         let old = metadata("[Context]\nshared=network;\n").unwrap();

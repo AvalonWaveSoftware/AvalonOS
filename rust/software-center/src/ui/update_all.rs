@@ -64,6 +64,11 @@ impl UpdateAll {
             Err(ClientError::PlanDrift) => { self.screen = Screen::Drift; self.selected = 0; }
             Ok(out) => {
                 let detail = &out.result["detail"];
+                if let Some(message) = detail.as_str() {
+                    self.message = text(message);
+                    self.screen = Screen::Result;
+                    return;
+                }
                 let counts = |name: &str| format!("{}: updated {}, failed {}", name, detail[name.to_lowercase().as_str()]["updated"].as_u64().unwrap_or(0), detail[name.to_lowercase().as_str()]["failed"].as_u64().unwrap_or(0));
                 let valid = ["rpm", "flatpak"].iter().all(|n| detail[*n]["updated"].as_u64().is_some() && detail[*n]["failed"].as_u64().is_some());
                 let complete = out.success && valid && detail["rpm"]["failed"].as_u64() == Some(0) && detail["flatpak"]["failed"].as_u64() == Some(0);
@@ -180,6 +185,23 @@ mod tests {
         view.handle_key(key(KeyCode::Esc));
         assert!(view.screen == Screen::Review);
         assert_eq!(view.scroll, 0);
+    }
+    #[test]
+    fn untrusted_repository_key_is_visible() {
+        const PHRASE: &str = "repository key not yet trusted: fedora aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fn refused(_: Wrapper, _: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
+            Ok(HelperOutcome { progress: vec![], success: false, result: json!({"detail": PHRASE}) })
+        }
+        let mut view = UpdateAll::default();
+        view.plan = Some(json!({}));
+        view.apply_with(refused);
+        assert!(view.screen == Screen::Result);
+        assert_eq!(view.body(), PHRASE);
+        let mut terminal = Terminal::new(TestBackend::new(160, 8)).unwrap();
+        terminal.draw(|f| { let area = f.area(); view.render(f, area); }).unwrap();
+        let buffer = terminal.backend().buffer();
+        let output = (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(output.contains(PHRASE));
     }
 
 }

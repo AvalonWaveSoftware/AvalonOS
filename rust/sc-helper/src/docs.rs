@@ -31,6 +31,14 @@ impl Runner for RunnerRef<'_> {
 fn run(runner: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<Output, CoreError> {
     runner.run(program, &args, None, TIMEOUT)
 }
+fn require_trusted(runner: &dyn Runner) -> Result<(), CoreError> {
+    sc_helper::repo_keys::ensure_trusted(|prog, args| {
+        let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
+        let out = runner.run(prog, &owned, None, Duration::from_secs(120)).map_err(|_| ())?;
+        if !out.status.success() { return Err(()); }
+        Ok(out.stdout)
+    }).map_err(|error| CoreError::Untrusted(error.message))
+}
 fn dnf(runner: &dyn Runner, extra: &[String]) -> Result<Output, CoreError> {
     let mode = if extra.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if extra.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
     let mut args = vec!["--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into()];
@@ -126,7 +134,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
     match verb {
         "docs-state" => { let _: Empty = serde_json::from_value(request)?; return match config_read(root)? { None => Ok(serde_json::json!({"enabled":false})), Some((data, _)) if data == TEMPLATE => Ok(serde_json::json!({"enabled":true})), _ => Err(CoreError::Invalid("unrecognized docs configuration")) }; }
         "docs-default" => { let req: DefaultRequest = serde_json::from_value(request)?; set_default(root, runner, req.always)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"always":req.always,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({"always":req.always})); }
-        "repair-dnf-config" => { let _: Empty = serde_json::from_value(request)?; success(dnf(runner, &["reinstall".into(), "--".into(), "avalonos-dnf-config".into()])?)?; success(run(runner, core::SCAN, vec![])?)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({})); }
+        "repair-dnf-config" => { let _: Empty = serde_json::from_value(request)?; require_trusted(runner)?; success(dnf(runner, &["reinstall".into(), "--".into(), "avalonos-dnf-config".into()])?)?; success(run(runner, core::SCAN, vec![])?)?; core::history_append(root, &serde_json::json!({"verb":verb,"uid":uid,"result":"ok"})).map_err(|_| CoreError::HistoryFailed)?; return Ok(serde_json::json!({})); }
         _ => ()
     }
     let (names, recorded) = if verb == "docs-restore" {
@@ -145,6 +153,7 @@ fn perform(root: &Path, runner: &dyn Runner, verb: &str, request: serde_json::Va
         replace_check(runner, &name, &repo)?;
         packages.push(Package { nevra: nevra.clone(), repo });
     }
+    require_trusted(runner)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| CoreError::Invalid("clock error"))?;
     let id = format!("{}-{}-{}", now.as_secs(), now.subsec_nanos(), std::process::id());
     let mut completed = Vec::new();
@@ -166,6 +175,7 @@ pub fn dispatch(root: &Path, runner: &dyn Runner, verb: &str, request: serde_jso
         Err(CoreError::HistoryFailed) => (core::EXIT_FAIL, serde_json::json!({"code":"history-failed", "message":"Operation completed but history could not be saved"})),
         Err(CoreError::Json(_)) => (core::EXIT_INVALID, serde_json::json!({"message":"Invalid request schema"})),
         Err(CoreError::Invalid(message)) => (core::EXIT_FAIL, serde_json::json!({"message":message})),
+        Err(CoreError::Untrusted(message)) => (core::EXIT_FAIL, serde_json::json!({"message":message})),
         Err(CoreError::ScanFailed(_)) => (core::EXIT_FAIL, serde_json::json!({"message":"Configuration scan failed; previous configuration restored"})),
         Err(_) => (core::EXIT_FAIL, serde_json::json!({"message":"Operation failed"})),
     }
@@ -210,6 +220,9 @@ mod tests {
     impl Runner for Fake {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push((program, args.to_vec()));
+            if args.iter().any(|a| a == sc_helper::repo_keys::DUMP_ARG) {
+                return Ok(Output { status: std::process::ExitStatus::from_raw(0), stdout: sc_helper::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
+            }
             let output = if program == core::RPM { b"pkg-1-1.x86_64\npkg-0:1-1.x86_64\npkg\n0\n".to_vec() }
                 else if program == core::SCAN { vec![] }
                 else if args.iter().any(|a| a == "--installed") {
@@ -265,6 +278,9 @@ mod tests {
         assert_eq!(dispatch(root.path(), &fake, "docs-default", serde_json::json!({"always":true,"extra":1}), 1).0, core::EXIT_INVALID);
         assert_eq!(dispatch(root.path(), &fake, "repair-dnf-config", serde_json::json!({}), 1).0, core::EXIT_OK);
         let calls = fake.calls.borrow();
-        assert_eq!(calls[0].1.last().unwrap(), "avalonos-dnf-config"); assert_eq!(calls[1].0, core::SCAN);
+        let reinstall = calls.iter().position(|(_, args)| args.last().map(String::as_str) == Some("avalonos-dnf-config")).unwrap();
+        let scan = calls.iter().position(|(program, _)| *program == core::SCAN).unwrap();
+        assert!(calls[..reinstall].iter().any(|(_, args)| args.iter().any(|arg| arg == sc_helper::repo_keys::DUMP_ARG)));
+        assert!(reinstall < scan);
     }
 }

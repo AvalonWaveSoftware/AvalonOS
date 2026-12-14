@@ -125,6 +125,18 @@ mod tests {
         let message = review.message.as_deref().unwrap();
         assert!(message.contains("Denied by policy"));
         assert!(!message.contains('\u{1b}') && !message.contains('\u{202e}'));
+        const PHRASE: &str = "repository key not yet trusted: fedora aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fn string_detail(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> {
+            Ok(HelperOutcome { progress: vec![], success: false, result: serde_json::json!({"detail": PHRASE}) })
+        }
+        review.install_with(string_detail);
+        let message = review.message.as_deref().unwrap();
+        assert!(message.contains(PHRASE));
+        let mut terminal = Terminal::new(TestBackend::new(180, 24)).unwrap();
+        terminal.draw(|f| { let area = f.area(); review.render(f, area); }).unwrap();
+        let buffer = terminal.backend().buffer();
+        let output = (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(output.contains(PHRASE));
     }
     #[test]
     fn flatpak_never_requests_separate_docs() {

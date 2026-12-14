@@ -4,7 +4,7 @@ This patch is incomplete and must not be treated as a release-ready fix. Rust an
 
 ## Test names for HANDOFF
 
-- C1, C2, C3, C4: `refresh_cache_failure_and_key_refusal` (mock, unrun); `policy_reference` (existing, unrun). The signal mock uses `(osassx)` and the only Rust `confirm_key` call passes false. Additional tests covering every key and failure path are still needed.
+- C1, C2, C3, C4: `refresh_cache_failure_and_key_refusal` (mock, unrun); `policy_reference` (existing, unrun). The signal mock uses `(osasssx)` and the only Rust `confirm_key` call passes false. Additional tests covering every key and failure path are still needed.
 - C5: `list_request_rejects_extra_keys_and_oversize`, `list_scans_before_fixed_dnf_queries_and_stops_on_fatal_scan`, `repoquery_evr_keeps_epoch_that_the_table_omits` (unrun); further environment and fixed-argv negative tests are needed.
 - Silent drop: no new complete test; existing fail-safe UI tests require revalidation.
 - Polkit: `testing/offline/update-list-policy-test.sh` passed. `testing/vm/sc-polkit-check.sh` was updated but not run.

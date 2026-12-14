@@ -178,6 +178,16 @@ pub struct Dnf5DaemonBackend {
     events_tx: std::sync::mpsc::Sender<DaemonEvent>,
     events_rx: std::sync::mpsc::Receiver<DaemonEvent>,
     listener: Option<Listener>,
+    /// Runs immediately before `do_transaction`. Production checks repository keys.
+    key_gate: fn() -> std::result::Result<(), String>,
+}
+
+fn host_transaction_keys() -> std::result::Result<(), String> {
+    sc_helper::repo_keys::ensure_trusted(|prog, args| {
+        let stdout = crate::process::run_stdout(prog, args, Duration::from_secs(120)).map_err(|_| ())?;
+        if stdout.len() > 1024 * 1024 { return Err(()); }
+        Ok(stdout)
+    }).map_err(|error| error.message)
 }
 impl Dnf5DaemonBackend {
     /// Connect to the system bus. Opening the daemon session is lazy.
@@ -187,10 +197,17 @@ impl Dnf5DaemonBackend {
             .map_err(|e| BackendError::Unavailable(format!("Cannot reach the system bus: {e}")))?;
         Ok(Self::with_connection(conn, None))
     }
-    /// Construct using an existing connection, for isolated bus tests.
+    /// Construct using an existing connection. A transaction checks repository keys.
     pub fn with_connection(conn: Connection, locale: Option<String>) -> Self {
+        Self::assemble(conn, locale, host_transaction_keys)
+    }
+    /// Private-bus tests. They do not consult the host repository keys.
+    pub fn with_mocked_bus(conn: Connection, locale: Option<String>) -> Self {
+        Self::assemble(conn, locale, || Ok(()))
+    }
+    fn assemble(conn: Connection, locale: Option<String>, key_gate: fn() -> std::result::Result<(), String>) -> Self {
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        Self { conn, session: None, locale, pending: None, pending_path: None, advisory_error: String::new(), refused_keys: Vec::new(), events_tx, events_rx, listener: None }
+        Self { conn, session: None, locale, pending: None, pending_path: None, advisory_error: String::new(), refused_keys: Vec::new(), events_tx, events_rx, listener: None, key_gate }
     }
     fn proxy<'a>(&'a self, path: &'a str, iface: &'a str) -> Result<Proxy<'a>> {
         Proxy::new(&self.conn, SERVICE, path, iface).map_err(|e| map_error(&e.to_string()))
@@ -427,6 +444,10 @@ impl Backend for Dnf5DaemonBackend {
         if !preview.ok { return Err(BackendError::Error("Cannot commit a failed preview".into())); }
         let mut pkgs: Vec<String> = preview.items.iter().filter(|it| it.object_type == "Package" && (it.action == "Upgrade" || it.action == "Install")).map(|it| format!("{}-{}.{}", it.name, it.evr, it.arch)).collect();
         if pkgs.is_empty() { if let Some(path) = path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } } return Ok(TransactionResult { ok: true, message: "Nothing to update.".into(), ..Default::default() }); }
+        if let Err(message) = (self.key_gate)() {
+            if let Some(path) = &path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } }
+            return Err(BackendError::Error(message));
+        }
         let mut progress = progress;
         if let Some(cb) = progress.as_deref_mut() { cb("Waiting for administrator authorization", None); }
         let path = path.ok_or_else(|| BackendError::Error("No pending preview".into()))?;

@@ -1547,6 +1547,7 @@ dependencies = [
  "nix",
  "ratatui",
  "regex",
+ "sc-helper",
  "serde",
  "serde_json",
  "tempfile",

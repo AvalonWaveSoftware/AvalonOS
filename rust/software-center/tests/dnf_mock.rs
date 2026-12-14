@@ -29,7 +29,7 @@ fn start(scenario: &str) -> (std::sync::MutexGuard<'static, ()>, Dnf5DaemonBacke
     let processes = Processes { bus, service, log, address: address.to_owned() };
     assert_eq!(ready.trim(), "READY");
     let client = Builder::address(address).unwrap().method_timeout(Duration::from_secs(5)).build().unwrap();
-    (lock, Dnf5DaemonBackend::with_connection(client, None), processes)
+    (lock, Dnf5DaemonBackend::with_mocked_bus(client, None), processes)
 }
 fn calls(processes: &Processes) -> Vec<serde_json::Value> {
     fs::read_to_string(&processes.log).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
