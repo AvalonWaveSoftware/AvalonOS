@@ -84,7 +84,7 @@ fn dispatch(effect: Effect, app: &mut App, worker: &Worker) -> bool {
 }
 fn query_status_locked(app: &App) -> bool {
     matches!(app.query, ui::Query::Unknown | ui::Query::Disagree)
-        && (app.status.contains("Pending updates are unknown.") || app.status.contains("Update lists disagree."))
+        && matches!(&app.rpm_state, ui::RpmState::Failed(_))
 }
 fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
     match reply {
@@ -168,7 +168,7 @@ fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>, demo: bool) -> R
         loop { match worker.receiver.try_recv() {
             Ok(reply) => apply_reply(tabs.apply_update_effect_target(), reply, &theme.warning),
             Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => { if !disconnected { let app = tabs.apply_update_effect_target(); if !matches!(app.rpm_state, ui::RpmState::Failed(_)) { app.fail_rpm("Backend worker disconnected."); } app.fail_flatpak("Backend worker disconnected."); app.set_status("Backend worker disconnected."); app.loading = false; app.busy = false; disconnected = true; } break; }
+            Err(mpsc::TryRecvError::Disconnected) => { if !disconnected { let app = tabs.apply_update_effect_target(); if !matches!(&app.rpm_state, ui::RpmState::Failed(_)) { app.fail_rpm("Backend worker disconnected."); } app.fail_flatpak("Backend worker disconnected."); app.set_status("Backend worker disconnected."); app.loading = false; app.busy = false; disconnected = true; } break; }
         } }
         tabs.poll();
         let force_redraw = software_center::helper_client::take_needs_full_redraw();
@@ -194,7 +194,7 @@ fn run() -> i32 {
         match arg.as_str() {
             "--demo" => demo = true,
             "--version" => { println!("0.1.0"); software_center::backend::stop_helper_daemons(); return 0; },
-            "-h" | "--help" => { println!("usage: avalonos-software-center [-h] [--demo] [--version]\n\nAvalonOS Software Center (dnf5daemon + Flatpak)\n\noptions:\n  -h, --help  show this help message and exit\n  --demo      run against built-in sample data\n  --version   show program's version number and exit"); software_center::backend::stop_helper_daemons(); return 0; },
+            "-h" | "--help" => { println!("usage: avalonos-software-center [-h] [--demo] [--version]\n\nAvalonOS Software Center (helpers + Flatpak)\n\noptions:\n  -h, --help  show this help message and exit\n  --demo      run against built-in sample data\n  --version   show program's version number and exit"); software_center::backend::stop_helper_daemons(); return 0; },
             _ => { eprintln!("usage: avalonos-software-center [-h] [--demo] [--version]\navalonos-software-center: error: unrecognized arguments: {}", arg); software_center::backend::stop_helper_daemons(); return 2; }
         }
     }
@@ -712,7 +712,7 @@ mod extra_parity {
             if done { break; }
         }
         assert!(app.rpm.is_empty());
-        assert!(matches!(app.rpm_state, ui::RpmState::Failed(_)));
+        assert!(matches!(&app.rpm_state, ui::RpmState::Failed(_)));
         let text = render(&app);
         assert!(text.contains("Unexpected error: fake refresh panic"));
         assert!(text.contains("update state unknown"));
@@ -733,7 +733,7 @@ mod extra_parity {
             if done { break; }
         }
         assert!(app.rpm.is_empty() && app.selected.is_empty());
-        assert!(matches!(app.rpm_state, ui::RpmState::Failed(_)));
+        assert!(matches!(&app.rpm_state, ui::RpmState::Failed(_)));
         assert!(!render(&app).contains("0 updates"));
         worker.close();
     }

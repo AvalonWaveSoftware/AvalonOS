@@ -80,7 +80,7 @@ impl App {
     }
     pub fn fail_rpm(&mut self, error: &str) {
         self.rpm.clear(); self.selected.clear(); self.advisory_error.clear();
-        self.rpm_state = RpmState::Failed(single_line(error)); self.clamp_cursor();
+        self.rpm_state = RpmState::Failed(single_line(error)); self.query = Query::Unknown; self.clamp_cursor();
     }
     pub fn replace_flatpak(&mut self, rows: Vec<Row>) {
         self.flatpak_selected.retain(|key| rows.iter().any(|row| &row.key == key));

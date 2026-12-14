@@ -1,7 +1,7 @@
 //! The worker owns the services, serializes daemon calls, and closes the
 //! session only after any in-flight call has returned.
-use std::{collections::BTreeSet, sync::mpsc::{self, Receiver, Sender}, thread::{self, JoinHandle}};
-use crate::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, dnf5daemon::Dnf5DaemonBackend, flatpak::FlatpakCliBackend, helper_client::UpdateListPackage, restart};
+use std::{sync::mpsc::{self, Receiver, Sender}, thread::{self, JoinHandle}};
+use crate::{backend::{Backend, FlatpakBackend, PackageInfo, RestartStatus, TransactionPreview, TransactionResult, UpdateItem, FlatpakUpdate}, fake::{FakeBackend, FakeFlatpakBackend}, helper_backend::HelperBackend, flatpak::FlatpakCliBackend, restart};
 use super::{Preview, PreviewItem, Query, Row};
 
 pub enum Command { Load, Info(String), Preview(Vec<String>), FullPreview, Commit, Cancel, Flatpak(Vec<String>), Close }
@@ -12,7 +12,6 @@ pub enum Reply {
     Loaded(String), Info(String), Preview(TransactionPreview), Finished(String),
     RpmDone(Vec<Row>, String), FlatpakDone(Vec<Row>),
 }
-type UpdateLister = Box<dyn Fn(&Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, String> + Send>;
 pub struct Worker { pub sender: Sender<Command>, pub receiver: Receiver<Reply>, thread: Option<JoinHandle<()>> }
 
 fn rpm_rows(items: Vec<UpdateItem>) -> Vec<Row> {
@@ -26,45 +25,11 @@ fn rpm_rows(items: Vec<UpdateItem>) -> Vec<Row> {
         Row { key: u.key(), cells: vec![u.name, u.installed_evr, u.available_evr, u.repo_id, kind], security }
     }).collect()
 }
-fn valid_helper_list(list: &[UpdateListPackage]) -> bool {
-    if list.len() > 200 { return false; }
-    let mut seen = BTreeSet::new();
-    list.iter().all(|p| p.action == "upgrade" && !p.name.is_empty() && !p.arch.is_empty() && !p.installed_evr.is_empty() && !p.available_evr.is_empty() && !p.repo.is_empty()
-        && seen.insert((p.name.clone(), p.arch.clone(), p.available_evr.clone())))
-}
-fn merge_system_query(daemon: &Result<(Vec<UpdateItem>, String), String>, helper: &Result<Vec<UpdateListPackage>, String>) -> (Query, Vec<Row>, String, String) {
-    let (items, advisory) = match daemon {
-        Ok(value) => value,
-        Err(error) => return (Query::Unknown, Vec::new(), String::new(), error.clone()),
-    };
-    let packages = match helper {
-        Ok(packages) if valid_helper_list(packages) => packages,
-        Ok(_) => return (Query::Unknown, Vec::new(), String::new(), "Invalid update list response".into()),
-        Err(error) => return (Query::Unknown, Vec::new(), String::new(), error.clone()),
-    };
-    let daemon_set: BTreeSet<_> = items.iter().map(|u| (u.name.clone(), u.arch.clone(), u.available_evr.clone(), u.repo_id.clone())).collect();
-    let helper_set: BTreeSet<_> = packages.iter().map(|p| (p.name.clone(), p.arch.clone(), p.available_evr.clone(), p.repo.clone())).collect();
-    if daemon_set == helper_set && items.len() == packages.len() {
-        (Query::Ready, rpm_rows(items.clone()), advisory.clone(), "Updates loaded.".into())
-    } else {
-        (Query::Disagree, Vec::new(), String::new(), "Update lists disagree. Pending updates are unknown.".into())
+fn system_query(result: Result<(Vec<UpdateItem>, String), String>) -> (Query, Vec<Row>, String, String) {
+    match result {
+        Ok((items, advisory)) => (Query::Ready, rpm_rows(items), advisory, "Updates loaded.".into()),
+        Err(error) => (Query::Unknown, Vec::new(), String::new(), error),
     }
-}
-/// Demo and `AVALONOS_TEST_HOOKS` may copy the daemon list only in a test
-/// build. A release or rpm binary always asks the read-only helper, including
-/// when `--demo` selected the sample backend.
-fn use_agreeing_helper(demo: bool) -> bool {
-    #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
-    { demo || crate::test_hooks_enabled() }
-    #[cfg(not(any(test, feature = "test-hooks", avalonos_test_hooks)))]
-    { let _ = demo; false }
-}
-fn agreeing_helper(daemon: &Result<Vec<UpdateItem>, String>) -> Result<Vec<UpdateListPackage>, String> {
-    let items = daemon.as_ref().map_err(Clone::clone)?;
-    Ok(items.iter().map(|u| UpdateListPackage {
-        name: u.name.clone(), arch: u.arch.clone(), installed_evr: u.installed_evr.clone(),
-        available_evr: u.available_evr.clone(), repo: u.repo_id.clone(), action: "upgrade".into(),
-    }).collect())
 }
 fn flatpak_rows(items: Vec<FlatpakUpdate>) -> Vec<Row> {
     items.into_iter().map(|u| Row { key: u.key(), cells: vec![u.name, u.branch, u.origin, u.installation, u.new_version], security: false }).collect()
@@ -105,24 +70,26 @@ fn date(timestamp: i64) -> String {
 }
 impl Worker {
     pub fn start(demo: bool) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
+        let hooks = crate::test_hooks_enabled();
+        #[cfg(not(any(test, feature = "test-hooks", avalonos_test_hooks)))]
+        let hooks = false;
         let rpm: Box<dyn Backend + Send> = if demo {
             let mut backend = FakeBackend::new();
             backend.delay = std::time::Duration::from_millis(200);
             Box::new(backend)
+        } else if hooks {
+            #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
+            { Box::new(crate::dnf5daemon::Dnf5DaemonBackend::new().map_err(|e| e.to_string())?) }
+            #[cfg(not(any(test, feature = "test-hooks", avalonos_test_hooks)))]
+            { Box::new(HelperBackend::new()) }
         } else {
-            Box::new(Dnf5DaemonBackend::new().map_err(|e| e.to_string())?)
+            Box::new(HelperBackend::new())
         };
         let flatpak: Box<dyn FlatpakBackend + Send> = if demo { Box::new(FakeFlatpakBackend::new()) } else { Box::new(FlatpakCliBackend::new()) };
         let (tx, commands) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
-        // Test builds may agree with the daemon list so a harness can drive a
-        // transaction without pkexec. Release and rpm binaries always call the helper.
-        let lister: UpdateLister = if use_agreeing_helper(demo) {
-            Box::new(agreeing_helper)
-        } else {
-            Box::new(|_| crate::helper_client::query_update_list())
-        };
-        let handle = thread::spawn(move || run(rpm, flatpak, demo, commands, replies, lister));
+        let handle = thread::spawn(move || run(rpm, flatpak, demo, commands, replies));
         Ok(Self { sender: tx, receiver: rx, thread: Some(handle) })
     }
     #[doc(hidden)]
@@ -133,14 +100,7 @@ impl Worker {
     pub fn with_flatpak(rpm: FakeBackend, flatpak: Box<dyn FlatpakBackend + Send>) -> Self {
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run(Box::new(rpm), flatpak, true, commands, replies, Box::new(agreeing_helper)));
-        Self { sender, receiver, thread: Some(thread) }
-    }
-    #[cfg(test)]
-    fn with_helper(rpm: FakeBackend, lister: UpdateLister) -> Self {
-        let (sender, commands) = mpsc::channel();
-        let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run(Box::new(rpm), Box::new(FakeFlatpakBackend::new()), true, commands, replies, lister));
+        let thread = thread::spawn(move || run(Box::new(rpm), flatpak, true, commands, replies));
         Self { sender, receiver, thread: Some(thread) }
     }
     pub fn close(&mut self) {
@@ -149,16 +109,16 @@ impl Worker {
     }
 }
 impl Drop for Worker { fn drop(&mut self) { self.close(); } }
-fn run(rpm: Box<dyn Backend + Send>, flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>, lister: UpdateLister) {
+fn run(rpm: Box<dyn Backend + Send>, flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>) {
     let notify: Box<dyn Fn(&RestartStatus) + Send> = if demo {
         Box::new(|_| {})
     } else {
         Box::new(restart::notify_reboot)
     };
-    run_with_notifier(rpm, flatpak, demo, commands, replies, notify, lister);
+    run_with_notifier(rpm, flatpak, demo, commands, replies, notify);
 }
 
-fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>, notify: Box<dyn Fn(&RestartStatus) + Send>, lister: UpdateLister) {
+fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn FlatpakBackend + Send>, demo: bool, commands: Receiver<Command>, replies: Sender<Reply>, notify: Box<dyn Fn(&RestartStatus) + Send>) {
     let progress_tx = replies.clone();
     let mut progress = move |message: &str, fraction: Option<f64>| { let _ = progress_tx.send(Reply::Progress(message.to_owned(), fraction)); };
     while let Ok(command) = commands.recv() {
@@ -175,9 +135,7 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
                     Ok(items) => { let advisory = Backend::advisory_error(&*rpm).to_owned(); invalidate_rpm_on_panic = false; Ok((items, advisory)) }
                     Err(error) => { invalidate_rpm_on_panic = false; Err(error.to_string()) }
                 };
-                let helper_input = daemon_result.as_ref().map(|(items, _)| items.clone()).map_err(Clone::clone);
-                let listed = lister(&helper_input);
-                let (query, rows, advisory, status) = merge_system_query(&daemon_result, &listed);
+                let (query, rows, advisory, status) = system_query(daemon_result);
                 let loaded_query = query;
                 let _ = replies.send(Reply::SystemQuery { query, rows, advisory, status });
                 let mut flatpak_problem = None;
@@ -191,9 +149,9 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
                 let loaded = if loaded_query == Query::Ready { flatpak_problem.unwrap_or_else(|| "Updates loaded.".into()) } else { "Updates loaded.".into() };
                 let _ = replies.send(Reply::Loaded(loaded));
             }
-            Command::Info(key) => { let body = match rpm.package_info(&key) { Ok(i) => info_body(i), Err(e) => e.to_string() }; let _ = replies.send(Reply::Info(body)); }
-            Command::Preview(keys) => match rpm.preview_update(&keys) { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); } },
-            Command::FullPreview => match rpm.preview_full_update() { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let _ = replies.send(Reply::Finished(e.to_string())); } },
+            Command::Info(key) => { let body = match rpm.package_info(&key) { Ok(i) => info_body(i), Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); message } }; let _ = replies.send(Reply::Info(body)); }
+            Command::Preview(keys) => match rpm.preview_update(&keys) { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); let _ = replies.send(Reply::Finished(message)); } },
+            Command::FullPreview => match rpm.preview_full_update() { Ok(p) => { let _ = replies.send(Reply::Preview(p)); }, Err(e) => { let message = e.to_string(); let _ = replies.send(Reply::RpmError(message.clone())); let _ = replies.send(Reply::Finished(message)); } },
             Command::Cancel => { rpm.cancel_preview(); let _ = replies.send(Reply::Finished("Transaction cancelled.".into())); }
             Command::Commit => match rpm.commit_preview(Some(&mut progress)) {
                 Ok(result) if result.ok => {
@@ -201,9 +159,7 @@ fn run_with_notifier(mut rpm: Box<dyn Backend + Send>, mut flatpak: Box<dyn Flat
                     let _ = replies.send(Reply::SystemQuery { query: Query::Unknown, rows: Vec::new(), advisory: String::new(), status: "Checking updates...".into() });
                     let daemon_result = rpm.refresh(Some(&mut progress)).and_then(|()| rpm.list_updates())
                         .map(|items| (items, Backend::advisory_error(&*rpm).to_owned())).map_err(|error| error.to_string());
-                    let helper_input = daemon_result.as_ref().map(|(items, _)| items.clone()).map_err(Clone::clone);
-                    let listed = lister(&helper_input);
-                    let (query, rows, advisory, status) = merge_system_query(&daemon_result, &listed);
+                    let (query, rows, advisory, status) = system_query(daemon_result);
                     if query != Query::Ready { reload_error = Some(status.clone()); }
                     let _ = replies.send(Reply::SystemQuery { query, rows, advisory, status });
                     invalidate_rpm_on_panic = false;
@@ -361,26 +317,6 @@ mod tests {
         assert!(failed && restarted && notified.load(std::sync::atomic::Ordering::SeqCst)); worker.close();
     }
     #[test]
-    fn post_commit_helper_failure_keeps_count_unknown() {
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = calls.clone();
-        let mut worker = Worker::with_helper(FakeBackend::new(), Box::new(move |daemon| {
-            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { agreeing_helper(daemon) }
-            else { Err("helper failed after commit".into()) }
-        }));
-        let (rows, _, _) = load(&worker);
-        worker.sender.send(Command::Preview(vec![rows[0].key.clone()])).unwrap();
-        loop { if let Reply::Preview(_) = next(&worker) { break; } }
-        worker.sender.send(Command::Commit).unwrap();
-        let mut failed = false;
-        loop { match next(&worker) {
-            Reply::SystemQuery { query: Query::Unknown, rows, status, .. } if status.contains("helper failed") => { assert!(rows.is_empty()); failed = true; },
-            Reply::Finished(_) => break, _ => {}
-        } }
-        assert!(failed);
-        worker.close();
-    }
-    #[test]
     fn failure_details_are_limited_and_ignore_empty_entries() {
         assert_eq!(failure_message("resolver failed", &["".into(), "first".into(), "second".into(), "third".into(), "fourth".into()]), "resolver failed — first; second; third");
         assert_eq!(failure_message("Not authorized", &[]), "Not authorized");
@@ -388,7 +324,7 @@ mod tests {
     fn configured(fake: FakeBackend) -> Worker {
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run(Box::new(fake), Box::new(FakeFlatpakBackend::new()), true, commands, replies, Box::new(agreeing_helper)));
+        let thread = thread::spawn(move || run(Box::new(fake), Box::new(FakeFlatpakBackend::new()), true, commands, replies));
         Worker { sender, receiver, thread: Some(thread) }
     }
     fn preview_and_commit(worker: &Worker, key: String) -> (String, bool) {
@@ -489,81 +425,7 @@ mod tests {
         assert!(remaining.unwrap().is_empty());
         worker.close();
     }
-    fn pkg(name: &str, available: &str) -> UpdateListPackage {
-        UpdateListPackage { name: name.into(), arch: "x86_64".into(), installed_evr: "1:3.5.1-1.fc44".into(), available_evr: available.into(), repo: "updates".into(), action: "upgrade".into() }
-    }
-    fn daemon_item(name: &str, available: &str, security: bool) -> UpdateItem {
-        UpdateItem { name: name.into(), arch: "x86_64".into(), available_evr: available.into(), repo_id: "updates".into(), advisories: if security { vec![crate::backend::Advisory { r#type: crate::backend::SECURITY.into(), ..Default::default() }] } else { vec![] }, ..UpdateItem::default() }
-    }
-    #[test]
-    fn merge_table_keeps_epochs_and_legal_zeros() {
-        let daemon = |evr: &str| Ok((vec![daemon_item("openssl-libs", evr, true)], String::new()));
-        let helper = |evr: &str| Ok(vec![pkg("openssl-libs", evr)]);
-        let (query, rows, _, status) = merge_system_query(&daemon("1:3.5.1-3.fc44"), &helper("1:3.5.1-3.fc44"));
-        assert_eq!(query, Query::Ready);
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].security);
-        assert_eq!(status, "Updates loaded.");
-        let (query, rows, _, status) = merge_system_query(&daemon("3.5.1-3.fc44"), &helper("3.5.1-4.fc44"));
-        assert_eq!((query, rows.len(), status.as_str()), (Query::Disagree, 0, "Update lists disagree. Pending updates are unknown."));
-        let (query, rows, _, _) = merge_system_query(&daemon("3.5.1-3.fc44"), &helper("1:3.5.1-3.fc44"));
-        assert_eq!(query, Query::Disagree);
-        assert_eq!(rows.len(), 0);
-        let (query, _, _, _) = merge_system_query(&daemon("1:1.0-1"), &helper("2:1.0-1"));
-        assert_eq!(query, Query::Disagree);
-        let (query, rows, advisory, status) = merge_system_query(&Err("down".into()), &Ok(vec![]));
-        assert_eq!(query, Query::Unknown);
-        assert!(rows.is_empty());
-        assert_eq!(advisory, "");
-        assert_eq!(status, "down");
-        let (query, rows, _, _) = merge_system_query(&Ok((vec![], String::new())), &Ok(vec![]));
-        assert_eq!(query, Query::Ready);
-        assert!(rows.is_empty());
-        let (query, rows, _, _) = merge_system_query(&Ok((vec![], String::new())), &helper("1:1.0-1"));
-        assert_eq!(query, Query::Disagree);
-        assert_eq!(rows.len(), 0);
-        let (query, rows, _, _) = merge_system_query(&daemon("1:1.0-1"), &Ok(vec![]));
-        assert_eq!(query, Query::Disagree);
-        assert!(rows.is_empty());
-        let (query, rows, _, status) = merge_system_query(&daemon("1:1.0-1"), &Err("helper failed".into()));
-        assert_eq!(query, Query::Unknown);
-        assert!(rows.is_empty());
-        assert_eq!(status, "helper failed");
-        let dup = Ok(vec![pkg("openssl-libs", "1:3.5.1-3.fc44"), pkg("openssl-libs", "1:3.5.1-3.fc44")]);
-        assert_eq!(merge_system_query(&daemon("1:3.5.1-3.fc44"), &dup).0, Query::Unknown);
-        let mut install = pkg("openssl-libs", "1:3.5.1-3.fc44");
-        install.action = "install".into();
-        assert_eq!(merge_system_query(&daemon("1:3.5.1-3.fc44"), &Ok(vec![install])).0, Query::Unknown);
-    }
-    #[test]
-    fn injected_helper_disagreement_and_helper_only_do_not_spawn() {
-        let mut worker = Worker::with_helper(FakeBackend::new(), Box::new(|_| Ok(vec![pkg("openssl-libs", "1:3.5.1-4.fc44")])));
-        worker.sender.send(Command::Load).unwrap();
-        let (mut query, mut rows, mut loaded) = (Query::Unknown, 1, String::new());
-        loop { match next(&worker) {
-            Reply::SystemQuery { query: q, rows: r, .. } => { query = q; rows = r.len(); },
-            Reply::Loaded(message) => { loaded = message; break; },
-            _ => {}
-        } }
-        assert_eq!(query, Query::Disagree);
-        assert_eq!(rows, 0);
-        assert_eq!(loaded, "Updates loaded.");
-        worker.close();
-        let mut fake = FakeBackend::new();
-        fake.fail_refresh_at = Some(1);
-        let mut worker = Worker::with_helper(fake, Box::new(|daemon| { assert!(daemon.is_err()); Ok(vec![]) }));
-        worker.sender.send(Command::Load).unwrap();
-        let (mut query, mut rows, mut advisory) = (Query::Unknown, 1, String::new());
-        loop { match next(&worker) {
-            Reply::SystemQuery { query: q, rows: r, advisory: a, .. } => { query = q; rows = r.len(); advisory = a; },
-            Reply::Loaded(message) => { assert_eq!(message, "Updates loaded."); break; },
-            _ => {}
-        } }
-        assert_eq!(query, Query::Unknown);
-        assert_eq!(rows, 0);
-        assert_eq!(advisory, "");
-        worker.close();
-    }
+
 }
 
 #[doc(hidden)]
@@ -623,7 +485,7 @@ pub mod test_support {
         let flatpak = RecordingFlatpak { inner: FakeFlatpakBackend::new(), trace: Arc::clone(&trace) };
         let (sender, commands) = mpsc::channel();
         let (replies, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || run_with_notifier(Box::new(rpm), Box::new(flatpak), true, commands, replies, notify, Box::new(agreeing_helper)));
+        let thread = thread::spawn(move || run_with_notifier(Box::new(rpm), Box::new(flatpak), true, commands, replies, notify));
         (Worker { sender, receiver, thread: Some(thread) }, trace)
     }
 }
