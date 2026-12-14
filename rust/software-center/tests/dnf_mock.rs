@@ -36,6 +36,27 @@ fn calls(processes: &Processes) -> Vec<serde_json::Value> {
     fs::read_to_string(&processes.log).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 fn has(calls: &[serde_json::Value], name: &str) -> bool { calls.iter().any(|call| call["method"] == name) }
+// `pthread_setname_np` runs in the new thread after `spawn` returns, and a
+// joined thread stays in `/proc` until it is scheduled to exit. One sample is
+// a race under the rpm profile. Wait until the count matches.
+fn listener_count() -> usize {
+    let mut count = 0usize;
+    for entry in fs::read_dir("/proc/self/task").expect("read /proc/self/task") {
+        let entry = entry.expect("read /proc/self/task entry");
+        // The task can exit between readdir and the comm read.
+        let Ok(name) = fs::read_to_string(entry.path().join("comm")) else { continue };
+        if name.trim() == "uc-dnf-signals" { count += 1; }
+    }
+    count
+}
+fn await_listeners(expected: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let count = listener_count();
+        if count == expected || Instant::now() >= deadline { return count; }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[test]
 fn discovery_preview_commit_and_exact_wire_signatures() {
@@ -183,27 +204,23 @@ fn invalid_specs_full_update_and_idempotent_close() {
 #[test]
 fn close_stops_listener_before_reopening_session() {
     let (_lock, mut backend, process) = start("normal");
-    let listener_count = || -> usize {
-        fs::read_dir("/proc/self/task").unwrap().filter_map(std::result::Result::ok)
-            .filter(|entry| fs::read_to_string(entry.path().join("comm")).map(|s| s.trim() == "uc-dnf-signals").unwrap_or(false)).count()
-    };
     // list_updates joins the listener before returning so a refusal cannot sit
     // on a detached thread. Repeating that, then close, must not leak a thread.
     for _ in 0..3 {
         assert_eq!(backend.list_updates().unwrap().len(), 2);
-        assert_eq!(listener_count(), 0, "list_updates left a signal listener running");
+        assert_eq!(await_listeners(0), 0, "list_updates left a signal listener running");
         backend.close();
-        assert_eq!(listener_count(), 0, "listener survived close_session");
+        assert_eq!(await_listeners(0), 0, "listener survived close_session");
     }
     // preview keeps the session listener. close must stop it before the next session.
     assert!(backend.preview_full_update().unwrap().ok);
-    assert_eq!(listener_count(), 1, "preview did not keep the signal listener");
+    assert_eq!(await_listeners(1), 1, "preview did not keep the signal listener");
     backend.close();
-    assert_eq!(listener_count(), 0, "listener survived close_session");
+    assert_eq!(await_listeners(0), 0, "listener survived close_session");
     assert_eq!(backend.list_updates().unwrap().len(), 2);
-    assert_eq!(listener_count(), 0, "reopen leaked a signal listener");
+    assert_eq!(await_listeners(0), 0, "reopen leaked a signal listener");
     backend.close();
-    assert_eq!(listener_count(), 0, "listener survived close_session");
+    assert_eq!(await_listeners(0), 0, "listener survived close_session");
     let calls = calls(&process);
     assert_eq!(calls.iter().filter(|c| c["method"] == "open_session").count(), 5);
     assert_eq!(calls.iter().filter(|c| c["method"] == "close_session").count(), 5);
