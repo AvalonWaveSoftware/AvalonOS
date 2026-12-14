@@ -153,6 +153,17 @@ U040_SC_STAGE_PNGS = {
 U040_SC_LOAD_TIMEOUT = 300
 U040_SC_APPLY_TIMEOUT = 1800
 U040_SC_HOST_TIMEOUT = 2400
+# Bound upgraded-040 check-update and repolist. GNU timeout reports 124.
+U040_CU_TIMEOUT = 600
+U040_CU_STDERR_LINES = 40
+U040_CU_STDERR_CAP = 8192
+# Two check-update bounds plus margin. Repolist uses the same cap but is normally
+# seconds; if repolist and both check-updates all stall for the full cap, the host
+# wait can still fire, and that timeout locks credentials instead of typing a password.
+U040_PRE_HOST_TIMEOUT = 2 * U040_CU_TIMEOUT + 300
+U040_POST_HOST_TIMEOUT = 2 * U040_CU_TIMEOUT + 300
+CREDENTIAL_LOCK_MESSAGE = "credential entry refused: VT2 state unverified"
+POST_CHECK_SKIPPED_MESSAGE = "post-check skipped: credentials locked"
 DEFAULT_U040_HELD_PKG = "avalonos-docs"
 DEFAULT_U040_HELD_OLD_VERSION = "0.4.0"
 U040_HELD_OLD_VERSION_MAX = 32
@@ -1118,6 +1129,7 @@ class VM:
             raise ValueError("per-run seed image is missing")
         self.out = out
         self.tag = tag
+        self.credentials_locked = False
         self.name = name
         self.qmp = os.path.join(out, "qmp-%s.sock" % tag)
         self.ser = os.path.join(out, "serial-%s.log" % tag)
@@ -1282,6 +1294,8 @@ class VM:
         self.keys(list(ks))
 
     def type_text(self, text: str, *, secret: bool = False) -> None:
+        if secret:
+            refuse_locked_credentials(self)
         validate_typeable(text, "secret input" if secret else "guest input", is_secret=secret)
         for ch in text:
             if ch.isalpha():
@@ -1300,6 +1314,7 @@ class VM:
 
     def line_secret(self, secret_text: str) -> None:
         """Send a password line over QMP without logging or echoing it (MSC41-C)."""
+        refuse_locked_credentials(self)
         self.line(secret_text, secret=True)
 
 
@@ -1646,6 +1661,65 @@ def screen(vm: VM) -> None:
         log("screenshot failed for %s: %s" % (vm.tag, type(exc).__name__))
 
 
+def credentials_locked(vm: VM) -> bool:
+    """True only for an explicit lock. A missing attribute stays unlocked."""
+    return getattr(vm, "credentials_locked", False) is True
+
+
+def lock_credentials(vm: VM) -> None:
+    vm.credentials_locked = True
+
+
+def refuse_locked_credentials(vm: VM) -> None:
+    if credentials_locked(vm):
+        raise RuntimeError(CREDENTIAL_LOCK_MESSAGE)
+
+
+def lock_credentials_on_exception(vm: VM | None) -> None:
+    """Lock when a live VM's VT2 state is unverified. Do not replace the active exception."""
+    if vm is None:
+        return
+    try:
+        alive = bool(vm.alive())
+    except Exception as exc:
+        log("credential lock: liveness probe failed (%s)" % type(exc).__name__)
+        alive = True
+    if alive:
+        lock_credentials(vm)
+
+
+def note_post_check_skipped(err_msg: str) -> str:
+    note = POST_CHECK_SKIPPED_MESSAGE
+    if not err_msg:
+        return note
+    if note in err_msg:
+        return err_msg
+    return err_msg + "; " + note
+
+
+def begin_post_check(vm: VM, pw: str, command: str, err_msg: str) -> tuple[str, bool]:
+    """Run a post-failure sudo script, or skip credential entry when VT2 is unverified.
+
+    Returns (error, started). started is False when no key was sent. Callers still
+    take screendumps and power the VM down.
+    """
+    if (not isinstance(command, str) or not command
+            or "\n" in command or "\r" in command or "\x00" in command):
+        raise ValueError("invalid post-check command")
+    if credentials_locked(vm):
+        return note_post_check_skipped(err_msg), False
+    sudo_auth_vt(vm, pw)
+    vm.line(command)
+    return err_msg, True
+
+
+def _guest_failure(vm: VM, message: str) -> str:
+    """Lock before the diagnostic screenshot so a shot failure cannot skip the lock."""
+    lock_credentials(vm)
+    screen(vm)
+    return message
+
+
 def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]:
     if not isinstance(marker, str) or not MARKER_DONE_RE.fullmatch(marker):
         raise ValueError("invalid marker")
@@ -1661,21 +1735,16 @@ def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]
         done = poll_proof(proof, marker)
         if done is not None:
             if not seen or not re.fullmatch(r"rc=[0-9]{1,3}\n", done):
-                screen(vm)
-                return False, "invalid script markers"
+                return False, _guest_failure(vm, "invalid script markers")
             if done != "rc=0\n":
-                screen(vm)
-                return False, "guest script failed (" + done.strip() + ")"
+                return False, _guest_failure(vm, "guest script failed (" + done.strip() + ")")
             return True, ""
         if not vm.alive():
-            screen(vm)
-            return False, "VM exited unexpectedly before writing %s" % marker
+            return False, _guest_failure(vm, "VM exited unexpectedly before writing %s" % marker)
         if not seen and now >= start_deadline:
-            screen(vm)
-            return False, "guest script never started"
+            return False, _guest_failure(vm, "guest script never started")
         if now >= deadline:
-            screen(vm)
-            return False, "timed out after %ds waiting for %s" % (timeout, marker)
+            return False, _guest_failure(vm, "timed out after %ds waiting for %s" % (timeout, marker))
         if now >= next_shot:
             screen(vm)
             next_shot = now + 300
@@ -1687,11 +1756,15 @@ def run_guest(vm: VM, proof: str, script: str, marker: str, timeout: int) -> tup
         raise ValueError("invalid guest script name")
     if not isinstance(marker, str) or not MARKER_DONE_RE.fullmatch(marker):
         raise ValueError("invalid marker")
-    vm.line("sudo mkdir -p /mnt/aosproof")
-    vm.line("sudo mount -o sync -L AOSPROOF /mnt/aosproof 2>/dev/null || sudo mount -o sync /dev/disk/by-label/AOSPROOF /mnt/aosproof")
-    vm.line("sudo bash /mnt/aosproof/%s" % script)
-    screen(vm)
-    return wait_done(vm, proof, marker, timeout)
+    try:
+        vm.line("sudo mkdir -p /mnt/aosproof")
+        vm.line("sudo mount -o sync -L AOSPROOF /mnt/aosproof 2>/dev/null || sudo mount -o sync /dev/disk/by-label/AOSPROOF /mnt/aosproof")
+        vm.line("sudo bash /mnt/aosproof/%s" % script)
+        screen(vm)
+        return wait_done(vm, proof, marker, timeout)
+    except Exception:
+        lock_credentials_on_exception(vm)
+        raise
 
 
 def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
@@ -1706,6 +1779,21 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
     started = base + ".started"
     waiting = base + ".waiting"
     noprompt = base + ".noprompt"
+    try:
+        return _run_guest_pkexec_body(
+            vm, proof, script, marker, timeout, base, started, waiting, noprompt,
+            prompt_png, prompt_wait_timeout,
+        )
+    except Exception:
+        lock_credentials_on_exception(vm)
+        raise
+
+
+def _run_guest_pkexec_body(
+    vm: VM, proof: str, script: str, marker: str, timeout: int,
+    base: str, started: str, waiting: str, noprompt: str,
+    prompt_png: str | None, prompt_wait_timeout: int,
+) -> tuple[bool, str, bool, bool]:
     vm.line("clear")
     time.sleep(1)
     vm.line("bash /mnt/aosproof/%s" % script)
@@ -1714,12 +1802,10 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
         if poll_proof(proof, started) == "STARTED\n":
             break
         if not vm.alive():
-            screen(vm)
-            return False, "VM exited unexpectedly before starting %s" % script, False, False
+            return False, _guest_failure(vm, "VM exited unexpectedly before starting %s" % script), False, False
         time.sleep(1)
     else:
-        screen(vm)
-        return False, "guest script never started", False, False
+        return False, _guest_failure(vm, "guest script never started"), False, False
 
     # Wait for the guest PTY driver to verify the exact polkit action line and
     # trailing Password: prompt before capturing the prompt screendump.
@@ -1732,8 +1818,7 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
         if poll_proof(proof, noprompt) == "NO_PROMPT\n" or poll_proof(proof, marker) is not None:
             break
         if not vm.alive():
-            screen(vm)
-            return False, "VM exited unexpectedly while waiting for polkit prompt (%s)" % script, False, False
+            return False, _guest_failure(vm, "VM exited unexpectedly while waiting for polkit prompt (%s)" % script), False, False
         time.sleep(0.5)
 
     prompt_shot_ok = False
@@ -1776,7 +1861,27 @@ def run_guest_sc_ui(
     stage_file = base + ".stage"
     shots: dict[str, bool] = {stage: False for stage in stage_pngs}
     acked_stages: set[str] = set()
+    try:
+        return _run_guest_sc_ui_body(
+            vm, proof, script, marker, timeout, stage_pngs, started, stage_file, shots, acked_stages,
+        )
+    except Exception:
+        lock_credentials_on_exception(vm)
+        raise
 
+
+def _run_guest_sc_ui_body(
+    vm: VM,
+    proof: str,
+    script: str,
+    marker: str,
+    timeout: int,
+    stage_pngs: dict[str, str],
+    started: str,
+    stage_file: str,
+    shots: dict[str, bool],
+    acked_stages: set[str],
+) -> tuple[bool, str, dict[str, bool]]:
     vm.line("clear")
     time.sleep(1)
     vm.line("bash /mnt/aosproof/%s" % script)
@@ -1786,12 +1891,10 @@ def run_guest_sc_ui(
         if poll_proof(proof, started) == "STARTED\n":
             break
         if not vm.alive():
-            screen(vm)
-            return False, "VM exited unexpectedly before starting %s" % script, shots
+            return False, _guest_failure(vm, "VM exited unexpectedly before starting %s" % script), shots
         time.sleep(1)
     else:
-        screen(vm)
-        return False, "guest script never started", shots
+        return False, _guest_failure(vm, "guest script never started"), shots
 
     deadline = time.monotonic() + timeout
     next_diag = time.monotonic() + 300
@@ -1800,16 +1903,13 @@ def run_guest_sc_ui(
         done = poll_proof(proof, marker)
         if done is not None:
             if not re.fullmatch(r"rc=[0-9]{1,3}\n", done):
-                screen(vm)
-                return False, "invalid script markers", shots
+                return False, _guest_failure(vm, "invalid script markers"), shots
             if done != "rc=0\n":
-                screen(vm)
-                return False, "guest script failed (" + done.strip() + ")", shots
+                return False, _guest_failure(vm, "guest script failed (" + done.strip() + ")"), shots
             return True, "", shots
 
         if not vm.alive():
-            screen(vm)
-            return False, "VM exited unexpectedly before writing %s" % marker, shots
+            return False, _guest_failure(vm, "VM exited unexpectedly before writing %s" % marker), shots
 
         stage_raw = poll_proof(proof, stage_file)
         if stage_raw is not None:
@@ -1840,8 +1940,7 @@ def run_guest_sc_ui(
                         log("Software Center stage %s closed during screendump" % stage_name)
 
         if now >= deadline:
-            screen(vm)
-            return False, "timed out after %ds waiting for %s" % (timeout, marker), shots
+            return False, _guest_failure(vm, "timed out after %ds waiting for %s" % (timeout, marker)), shots
         if now >= next_diag:
             screen(vm)
             next_diag = now + 300
@@ -1850,6 +1949,7 @@ def run_guest_sc_ui(
 
 def firstboot_tui(vm: VM, user: str, pw: str, tz: bool = True) -> None:
     """Drive the real first-boot UI on tty1 (root stays locked; GRUB pw set)."""
+    refuse_locked_credentials(vm)
     vm.combo("ctrl", "alt", "f1")
     time.sleep(3)
     if tz:
@@ -1878,6 +1978,7 @@ def sudo_auth_vt(vm: VM, pw: str) -> None:
     prompts on /dev/tty with echo off and never lets the password leak to bash
     or to the VT framebuffer.
     """
+    refuse_locked_credentials(vm)
     vm.line("sudo -k && sudo -v")
     time.sleep(2)
     vm.line_secret(pw)
@@ -1951,6 +2052,7 @@ def vt2_console_visible(vm: VM) -> bool:
 
 def vt2_login(vm: VM, user: str, pw: str, *, auth_sudo: bool = True) -> None:
     """Verify the VT2 switch before entering credentials, then log in once."""
+    refuse_locked_credentials(vm)
     for attempt in range(VT2_SWITCH_ATTEMPTS):
         if attempt:
             log("vt2 switch retry %d for %s" % (attempt, vm.tag))
@@ -2894,7 +2996,7 @@ mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPRO
   rpm -q kernel-core
   echo "=== SECTION: install_619 ==="
   if grep -qx "curl_rc=0" /tmp/avalonos-vmproof-tls-result; then
-    /usr/bin/dnf5 -y install kernel-core-6.19.10-300.fc44 kernel-modules-core-6.19.10-300.fc44 kernel-modules-6.19.10-300.fc44
+    /usr/bin/dnf5 -y install kernel-core-6.19.10-300.fc44 kernel-modules-core-6.19.10-300.fc44 kernel-modules-6.19.10-300.fc44 </dev/null
     echo "install_rc=$?"
   else echo "install_rc=99"; fi
   echo "=== SECTION: grubby_set_default ==="
@@ -2977,7 +3079,7 @@ mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPRO
   rpm -q kernel-core
   echo "=== SECTION: remove_738 ==="
   if uname -r | grep -q '^6\.19\.10-300\.fc44'; then
-    /usr/bin/dnf5 -y remove 'kernel*-7.3.8-200.fc44*'
+    /usr/bin/dnf5 -y remove 'kernel*-7.3.8-200.fc44*' </dev/null
     echo "remove_rc=$?"
   else
     echo "REFUSED: running kernel is not 6.19.10-300.fc44"
@@ -3334,11 +3436,11 @@ def build_diagnostic_sections(*, mode: bool) -> str:
   echo
   echo "audit_journal_rc=${diagnostic_rc[0]} grep_rc=${diagnostic_rc[1]} tail_rc=${diagnostic_rc[2]} cap_rc=${diagnostic_rc[3]}"
   echo "=== SECTION: dnf_history ==="
-  dnf5 history list 2>&1 | head -20 | head -c __SECTION_CAP__
+  dnf5 history list </dev/null 2>&1 | head -20 | head -c __SECTION_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
   echo
   echo "history_list_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]} cap_rc=${diagnostic_rc[2]}"
-  dnf5 history info last 2>&1 | tail -200 | tail -c__SECTION_CAP__
+  dnf5 history info last </dev/null 2>&1 | tail -200 | tail -c__SECTION_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
   echo
   echo "history_info_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]} cap_rc=${diagnostic_rc[2]}"
@@ -3454,7 +3556,7 @@ def build_guest_mode_script(mode: str) -> str:
         "  echo \"=== SECTION: list_boots_tail ===\"\n"
         "  journalctl --list-boots --no-pager | tail -3\n"
         "  echo \"=== SECTION: needs_restarting ===\"\n"
-        "  /usr/bin/dnf5 needs-restarting -r 2>&1\n"
+        "  /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " /usr/bin/dnf5 needs-restarting -r </dev/null 2>&1\n"
         "  echo \"nr_rc=$?\"\n"
         "  echo \"=== SECTION: status_json ===\"\n"
         "  cat %s 2>&1\n"
@@ -4296,7 +4398,7 @@ def build_guest_updateall_remediate_script() -> str:
         "    else:\n"
         "        eff = min(float(max_timeout), max(rem, 15.0))\n"
         "    try:\n"
-        "        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=eff, check=False)\n"
+        "        return subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=eff, check=False)\n"
         "    except subprocess.TimeoutExpired:\n"
         "        if remaining() < 1.0:\n"
         "            timed_out = True\n"
@@ -4579,7 +4681,7 @@ def build_guest_updateall_script() -> str:
         "  echo \"=== SECTION: list_boots_after ===\"\n"
         "  journalctl --list-boots --no-pager 2>&1\n"
         "  echo \"=== SECTION: needs_restarting ===\"\n"
-        "  /usr/bin/dnf5 needs-restarting -r 2>&1\n"
+        "  /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " /usr/bin/dnf5 needs-restarting -r </dev/null 2>&1\n"
         "  echo \"nr_rc=$?\"\n"
         "  echo \"=== SECTION: boot_baseline ===\"\n"
         "  /usr/libexec/avalonos/boot-baseline verify 2>&1\n"
@@ -5541,14 +5643,14 @@ def build_guest_u040_upgrade_script(held_pkg: str | None = None) -> str:
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: cli_upgrade ===\"\n"
         "  if [ -f \"$P/TLS.txt\" ] && grep -qx \"curl_rc=0\" \"$P/TLS.txt\"; then\n"
-        "    /usr/bin/dnf5 config-manager setopt avalonos.enabled=1 >/dev/null 2>&1 || true\n"
+        "    /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " /usr/bin/dnf5 config-manager setopt avalonos.enabled=1 </dev/null >/dev/null 2>&1 || true\n"
         "    /usr/bin/dnf5 -y --refresh --enablerepo=avalonos \\\n"
         "      --setopt=avalonos.skip_if_unavailable=0 \\\n"
         "      --setopt=avalonos.gpgcheck=1 \\\n"
         "      --setopt=avalonos.repo_gpgcheck=1 \\\n"
         "      --setopt=avalonos.sslverify=1 \\\n"
         "      " + q_exclude + " \\\n"
-        "      upgrade 'avalonos*' 2>&1 | /usr/bin/tail -c 262144\n"
+        "      upgrade 'avalonos*' </dev/null 2>&1 | /usr/bin/tail -c 262144\n"
         "    upg_pipe=(\"${PIPESTATUS[@]}\")\n"
         "    upgrade_rc=\"${upg_pipe[0]}\"\n"
         "    echo\n"
@@ -5568,6 +5670,70 @@ def build_guest_u040_upgrade_script(held_pkg: str | None = None) -> str:
         "  echo \"baseline_rc=$?\"\n"
         "} > \"$P/UPG_UPGRADE.txt\" 2>&1\n"
     )
+
+
+_U040_FILE_RE = re.compile(r"\A[A-Z][A-Za-z0-9._]{0,63}\Z")
+_U040_RC_VAR_RE = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
+_U040_SECTION_RE = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
+_U040_CMD_RE = re.compile(r"\A/usr/(?:bin|sbin)/[A-Za-z0-9._/= -]+\Z")
+_U040_CU_AWK = (
+    "  /usr/bin/awk 'NF >= 3 && $1 ~ /\\./ && $1 !~ /^Obsoleting/ && $1 !~ /^Security:/ { print $1 }' "
+)
+
+
+def _u040_ident(value: str, pattern: re.Pattern[str], what: str) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise ValueError("invalid upgraded-040 %s" % what)
+    return value
+
+
+def _u040_bounded_dnf(rc_var: str, command: str, *, outfile: str | None, errfile: str) -> str:
+    """Run one dnf5 under timeout with stdin from /dev/null and record its rc."""
+    rc_var = _u040_ident(rc_var, _U040_RC_VAR_RE, "rc variable")
+    errfile = _u040_ident(errfile, _U040_FILE_RE, "stderr file")
+    if not isinstance(command, str) or _U040_CMD_RE.fullmatch(command) is None:
+        raise ValueError("invalid upgraded-040 dnf5 command")
+    if outfile is None:
+        redir = "</dev/null >/dev/null 2> \"$P/" + errfile + "\""
+    else:
+        outfile = _u040_ident(outfile, _U040_FILE_RE, "stdout file")
+        redir = "</dev/null > \"$P/" + outfile + "\" 2> \"$P/" + errfile + "\""
+    return (
+        "  /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " " + command + " " + redir + "\n"
+        "  " + rc_var + "=$?\n"
+    )
+
+
+def _u040_stderr_tail(errfile: str) -> str:
+    errfile = _u040_ident(errfile, _U040_FILE_RE, "stderr file")
+    return (
+        "  if [ -f \"$P/" + errfile + "\" ]; then\n"
+        "    /usr/bin/tail -n " + str(U040_CU_STDERR_LINES) + " \"$P/" + errfile
+        + "\" | /usr/bin/head -c " + str(U040_CU_STDERR_CAP) + "\n"
+        "    echo\n"
+        "  else\n"
+        "    printf '%s\\n' 'stderr_missing=1'\n"
+        "  fi\n"
+    )
+
+
+def _u040_stderr_section(section: str, errfile: str) -> str:
+    section = _u040_ident(section, _U040_SECTION_RE, "section")
+    return "  echo \"=== SECTION: " + section + " ===\"\n" + _u040_stderr_tail(errfile)
+
+
+def _u040_rc_fail_closed(*rc_vars: str) -> str:
+    """Exit 124 on timeout and 1 when an rc is missing or not numeric. Other rcs stay recorded."""
+    parts: list[str] = []
+    for var in rc_vars:
+        var = _u040_ident(var, _U040_RC_VAR_RE, "rc variable")
+        parts.append(
+            "  case \"${" + var + "-}\" in\n"
+            "    \"\"|*[!0-9]*) exit 1 ;;\n"
+            "  esac\n"
+            "  if [ \"$" + var + "\" -eq 124 ]; then exit 124; fi\n"
+        )
+    return "".join(parts)
 
 
 def build_guest_u040_pre_script() -> str:
@@ -5596,19 +5762,38 @@ def build_guest_u040_pre_script() -> str:
         "    hist_before=0\n"
         "  fi\n"
         "  printf 'history_count_before=%s\\n' \"${hist_before:--1}\" > \"$P/UPG_HISTORY_BEFORE.count\"\n"
-        "  /usr/bin/dnf5 -q check-update > \"$P/UPG_ROOT_CU.out\" 2> \"$P/UPG_ROOT_CU.err\"\n"
-        "  root_rc=$?\n"
-        "  /usr/bin/awk 'NF >= 3 && $1 ~ /\\./ && $1 !~ /^Obsoleting/ && $1 !~ /^Security:/ { print $1 }' \"$P/UPG_ROOT_CU.out\" | /usr/bin/sort -u > \"$P/UPG_ROOT_CU.keys\"\n"
+        + _u040_bounded_dnf(
+            "repolist_rc", "/usr/bin/dnf5 -q repolist --enabled",
+            outfile="UPG_REPOLIST.out", errfile="UPG_REPOLIST.err",
+        )
+        + _u040_bounded_dnf(
+            "root_rc", "/usr/bin/dnf5 -q check-update",
+            outfile="UPG_ROOT_CU.out", errfile="UPG_ROOT_CU.err",
+        )
+        + _U040_CU_AWK + "\"$P/UPG_ROOT_CU.out\" | /usr/bin/sort -u > \"$P/UPG_ROOT_CU.keys\"\n"
         "  root_count=$(/usr/bin/wc -l < \"$P/UPG_ROOT_CU.keys\")\n"
-        "  /usr/sbin/runuser -u qa -- /usr/bin/dnf5 -q check-update > \"$P/UPG_USER_CU.out\" 2> \"$P/UPG_USER_CU.err\"\n"
-        "  user_rc=$?\n"
-        "  /usr/bin/awk 'NF >= 3 && $1 ~ /\\./ && $1 !~ /^Obsoleting/ && $1 !~ /^Security:/ { print $1 }' \"$P/UPG_USER_CU.out\" | /usr/bin/sort -u > \"$P/UPG_USER_CU.keys\"\n"
+        + _u040_bounded_dnf(
+            "user_rc", "/usr/sbin/runuser -u qa -- /usr/bin/dnf5 -q check-update",
+            outfile="UPG_USER_CU.out", errfile="UPG_USER_CU.err",
+        )
+        + _U040_CU_AWK + "\"$P/UPG_USER_CU.out\" | /usr/bin/sort -u > \"$P/UPG_USER_CU.keys\"\n"
         "  user_count=$(/usr/bin/wc -l < \"$P/UPG_USER_CU.keys\")\n"
         "  /usr/bin/diff -u \"$P/UPG_ROOT_CU.keys\" \"$P/UPG_USER_CU.keys\" >/dev/null 2>&1\n"
         "  diff_rc=$?\n"
-        "  printf 'root_rc=%s\\nroot_count=%s\\nuser_rc=%s\\nuser_count=%s\\nuser_diff_rc=%s\\n' \"$root_rc\" \"$root_count\" \"$user_rc\" \"$user_count\" \"$diff_rc\" > \"$P/UPG_PRE_COUNTS.txt\"\n"
+        "  printf 'root_rc=%s\\nroot_count=%s\\nuser_rc=%s\\nuser_count=%s\\nuser_diff_rc=%s\\nrepolist_rc=%s\\n' "
+        "\"$root_rc\" \"$root_count\" \"$user_rc\" \"$user_count\" \"$diff_rc\" \"$repolist_rc\" > \"$P/UPG_PRE_COUNTS.txt\"\n"
+        "  echo \"=== SECTION: repolist_enabled ===\"\n"
+        "  printf 'repolist_rc=%s\\n' \"${repolist_rc-}\"\n"
+        "  if [ -f \"$P/UPG_REPOLIST.out\" ]; then /usr/bin/tail -n " + str(U040_CU_STDERR_LINES)
+        + " \"$P/UPG_REPOLIST.out\" | /usr/bin/head -c " + str(U040_CU_STDERR_CAP) + "; echo; fi\n"
+        + _u040_stderr_tail("UPG_REPOLIST.err")
+        + "  echo \"=== SECTION: pre_counts ===\"\n"
         "  cat \"$P/UPG_PRE_COUNTS.txt\"\n"
-        "} > \"$P/UPG_PRE.txt\" 2>&1\n"
+        "  echo\n"
+        + _u040_stderr_section("root_cu_stderr", "UPG_ROOT_CU.err")
+        + _u040_stderr_section("user_cu_stderr", "UPG_USER_CU.err")
+        + _u040_rc_fail_closed("repolist_rc", "root_rc", "user_rc")
+        + "} > \"$P/UPG_PRE.txt\" 2>&1\n"
     )
 
 
@@ -5662,9 +5847,13 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: pre_counts ===\"\n"
         "  if [ -f \"$P/UPG_PRE_COUNTS.txt\" ]; then cat \"$P/UPG_PRE_COUNTS.txt\"; echo; fi\n"
-        "  echo \"=== SECTION: user_cu_stderr ===\"\n"
-        "  if [ -f \"$P/UPG_USER_CU.err\" ]; then /usr/bin/head -c 8192 \"$P/UPG_USER_CU.err\"; echo; fi\n"
-        "  echo \"=== SECTION: sc_driver_rc ===\"\n"
+        "  echo \"=== SECTION: repolist_enabled ===\"\n"
+        "  if [ -f \"$P/UPG_REPOLIST.out\" ]; then /usr/bin/tail -n " + str(U040_CU_STDERR_LINES)
+        + " \"$P/UPG_REPOLIST.out\" | /usr/bin/head -c " + str(U040_CU_STDERR_CAP) + "; echo; fi\n"
+        + _u040_stderr_tail("UPG_REPOLIST.err")
+        + _u040_stderr_section("root_cu_stderr", "UPG_ROOT_CU.err")
+        + _u040_stderr_section("user_cu_stderr", "UPG_USER_CU.err")
+        + "  echo \"=== SECTION: sc_driver_rc ===\"\n"
         "  if [ -f \"$P/UPG_SC.rc\" ]; then cat \"$P/UPG_SC.rc\"; echo; else echo \"sc_driver_rc=-1\"; fi\n"
         "  echo \"=== SECTION: sc_result_json ===\"\n"
         "  if [ -f \"$P/UPG_SC_RESULT.json\" ]; then cat \"$P/UPG_SC_RESULT.json\"; echo; fi\n"
@@ -5673,11 +5862,24 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
         "  echo \"=== SECTION: sc_screens ===\"\n"
         "  if [ -f \"$P/UPG_SC_SCREENS.txt\" ]; then /usr/bin/head -c 65536 \"$P/UPG_SC_SCREENS.txt\"; echo; fi\n"
         "  echo \"=== SECTION: post_check_update ===\"\n"
-        "  /usr/bin/dnf5 -q check-update >/dev/null 2>&1\n"
-        "  echo \"post_root_rc=$?\"\n"
-        "  /usr/sbin/runuser -u qa -- /usr/bin/dnf5 -q check-update >/dev/null 2>&1\n"
-        "  echo \"post_user_rc=$?\"\n"
-        "  echo \"=== SECTION: history_before ===\"\n"
+        + _u040_bounded_dnf(
+            "post_repolist_rc", "/usr/bin/dnf5 -q repolist --enabled",
+            outfile="UPG_POST_REPOLIST.out", errfile="UPG_POST_REPOLIST.err",
+        )
+        + _u040_bounded_dnf(
+            "post_root_rc", "/usr/bin/dnf5 -q check-update",
+            outfile=None, errfile="UPG_POST_ROOT_CU.err",
+        )
+        + _u040_bounded_dnf(
+            "post_user_rc", "/usr/sbin/runuser -u qa -- /usr/bin/dnf5 -q check-update",
+            outfile=None, errfile="UPG_POST_USER_CU.err",
+        )
+        + "  printf 'post_repolist_rc=%s\\npost_root_rc=%s\\npost_user_rc=%s\\n' "
+        "\"${post_repolist_rc-}\" \"${post_root_rc-}\" \"${post_user_rc-}\"\n"
+        + _u040_stderr_section("post_repolist_stderr", "UPG_POST_REPOLIST.err")
+        + _u040_stderr_section("post_root_cu_stderr", "UPG_POST_ROOT_CU.err")
+        + _u040_stderr_section("post_user_cu_stderr", "UPG_POST_USER_CU.err")
+        + "  echo \"=== SECTION: history_before ===\"\n"
         "  if [ -f \"$P/UPG_HISTORY_BEFORE.count\" ]; then cat \"$P/UPG_HISTORY_BEFORE.count\"; echo; else echo \"history_count_before=-1\"; fi\n"
         "  echo \"=== SECTION: history_after ===\"\n"
         "  if [ -f \"" + SC_HISTORY_PATH + "\" ]; then\n"
@@ -5723,8 +5925,9 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
         "  cat /proc/sys/kernel/random/boot_id\n"
         "  echo \"=== SECTION: list_boots_after ===\"\n"
         "  journalctl --list-boots --no-pager 2>&1\n"
-        + build_diagnostic_sections(mode=False) +
-        "} > \"$P/UPG_POST.txt\" 2>&1\n"
+        + build_diagnostic_sections(mode=False)
+        + _u040_rc_fail_closed("post_repolist_rc", "post_root_rc", "post_user_rc")
+        + "} > \"$P/UPG_POST.txt\" 2>&1\n"
     )
 
 
@@ -5804,7 +6007,7 @@ def build_guest_su_run_off_script() -> str:
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
         "{\n"
-        "  /usr/bin/dnf5 history list > \"$P/SU_TX_BEFORE.txt\" 2> \"$P/SU_TX_BEFORE.err\"\n"
+        "  /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " /usr/bin/dnf5 history list </dev/null > \"$P/SU_TX_BEFORE.txt\" 2> \"$P/SU_TX_BEFORE.err\"\n"
         "  printf 'before_rc=%s\\n' \"$?\" > \"$P/SU_TX_RC.txt\"\n"
         "  tx_before=$(/usr/bin/awk '$1 ~ /^[0-9]+$/ {print $1; exit}' \"$P/SU_TX_BEFORE.txt\")\n"
         "  printf 'tx_before_off=%s\\n' \"${tx_before:-0}\" > \"$P/SU_OFF_TX.txt\"\n"
@@ -5832,7 +6035,7 @@ def build_guest_su_run_off_script() -> str:
         "    journalctl -b --no-pager -n 80 -u dnf5-automatic.service -u dnf-automatic.service > \"$P/SU_OFF_DNF_JOURNAL.txt\" 2>&1\n"
         "  fi\n"
         "  if [ -f \"" + AUTOUPDATE_STATUS_PATH + "\" ]; then cat \"" + AUTOUPDATE_STATUS_PATH + "\" > \"$P/SU_OFF_DNF_STATUS.json\"; fi\n"
-        "  /usr/bin/dnf5 history list > \"$P/SU_TX_AFTER.txt\" 2> \"$P/SU_TX_AFTER.err\"\n"
+        "  /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " /usr/bin/dnf5 history list </dev/null > \"$P/SU_TX_AFTER.txt\" 2> \"$P/SU_TX_AFTER.err\"\n"
         "  printf 'after_rc=%s\\n' \"$?\" >> \"$P/SU_TX_RC.txt\"\n"
         "  tx_after=$(/usr/bin/awk '$1 ~ /^[0-9]+$/ {print $1; exit}' \"$P/SU_TX_AFTER.txt\")\n"
         "  printf 'tx_after_off=%s\\n' \"${tx_after:-0}\" >> \"$P/SU_OFF_TX.txt\"\n"
@@ -6039,7 +6242,7 @@ def build_guest_ar_prep_script() -> str:
         "        requested = cand\n"
         "\n"
         "def run(argv, timeout=180):\n"
-        "    p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout, check=False)\n"
+        "    p = subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout, check=False)\n"
         "    # Diagnostics for AR_PREP.txt (run-045c gap): argv words, rc and a bounded tail.\n"
         "    print('cmd=%s rc=%d' % (' '.join(a for a in argv[1:] if re.fullmatch(r'[A-Za-z0-9=._+,:/-]{1,64}', a)), p.returncode))\n"
         "    for ln in (p.stdout.splitlines() + p.stderr.splitlines())[-15:]:\n"
@@ -6157,7 +6360,7 @@ def build_guest_ar_run_ok_script() -> str:
         "PYEOF\n"
         "  eff_rc=$?\n"
         "  if [ \"$eff_rc\" -ne 0 ]; then exit \"$eff_rc\"; fi\n"
-        "  /usr/bin/dnf5 clean metadata --repo=avalonos > \"$P/AR_OK_CLEAN.out\" 2>&1\n"
+        "  /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " /usr/bin/dnf5 clean metadata --repo=avalonos </dev/null > \"$P/AR_OK_CLEAN.out\" 2>&1\n"
         "  clean_rc=$?\n"
         "  printf 'clean_rc=%s\\n' \"$clean_rc\" > \"$P/AR_OK_CLEAN.rc\"\n"
         "  if [ \"$clean_rc\" -ne 0 ]; then exit \"$clean_rc\"; fi\n"
@@ -6203,7 +6406,7 @@ def build_guest_ar_effective_py() -> str:
         "try:\n"
         "    proc = subprocess.run(\n"
         "        ['/usr/bin/dnf5', '--setopt=skip_if_unavailable=1', 'repoinfo', '--', 'avalonos'],\n"
-        "        env=env, capture_output=True, text=True, timeout=%d, check=False,\n"
+        "        env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=%d, check=False,\n"
         "    )\n"
         "    repoinfo_rc = proc.returncode\n"
         "    repoinfo = (proc.stdout or '') + '\\n' + (proc.stderr or '')\n"
@@ -6263,12 +6466,12 @@ def build_guest_ar_run_unreach_script() -> str:
         "    printf 'repoinfo_rc=1\\n' > \"$P/AR_EFFECTIVE.txt\"\n"
         "    exit 1\n"
         "  fi\n"
-        "  /usr/bin/dnf5 clean metadata --repo=avalonos > \"$P/AR_CLEAN.out\" 2>&1\n"
+        "  /usr/bin/timeout " + str(U040_CU_TIMEOUT) + " /usr/bin/dnf5 clean metadata --repo=avalonos </dev/null > \"$P/AR_CLEAN.out\" 2>&1\n"
         "  clean_rc=$?\n"
         "  printf 'clean_rc=%s\\n' \"$clean_rc\" > \"$P/AR_CLEAN.rc\"\n"
         "  probe_rc=99\n"
         "  if [ \"$clean_rc\" -eq 0 ]; then\n"
-        "    /usr/bin/timeout " + str(AR_PROBE_TIMEOUT) + " /usr/bin/dnf5 --setopt=skip_if_unavailable=0 --setopt=avalonos.skip_if_unavailable=0 -q repoquery --repo=avalonos --queryformat '%{name}\\n' --available > \"$P/AR_PROBE.out\" 2>&1\n"
+        "    /usr/bin/timeout " + str(AR_PROBE_TIMEOUT) + " /usr/bin/dnf5 --setopt=skip_if_unavailable=0 --setopt=avalonos.skip_if_unavailable=0 -q repoquery --repo=avalonos --queryformat '%{name}\\n' --available </dev/null > \"$P/AR_PROBE.out\" 2>&1\n"
         "    probe_rc=$?\n"
         "  fi\n"
         "  printf 'probe_rc=%s\\n' \"$probe_rc\" > \"$P/AR_PROBE.rc\"\n"
@@ -6897,6 +7100,11 @@ def evaluate_upgraded_040_upgrade(
     }
 
 
+def _u040_rc_not_timed_out(value: int | None) -> bool:
+    """Fail closed on a missing rc, a bool, or GNU timeout's 124."""
+    return type(value) is int and value != 124
+
+
 def evaluate_upgraded_040_evidence(
     ev: str,
     got: bool,
@@ -6914,6 +7122,7 @@ def evaluate_upgraded_040_evidence(
     user_rc = parse_rc(pre_counts, "user_rc")
     user_count = parse_rc(pre_counts, "user_count")
     user_diff_rc = parse_rc(pre_counts, "user_diff_rc")
+    repolist_rc = parse_rc(pre_counts, "repolist_rc")
     user_err = sec.get("user_cu_stderr", "").lower()
     user_no_toml_err = "packages.toml" not in user_err and "error opening file" not in user_err
 
@@ -6957,6 +7166,7 @@ def evaluate_upgraded_040_evidence(
     post_cu = sec.get("post_check_update", "")
     post_root_rc = parse_rc(post_cu, "post_root_rc")
     post_user_rc = parse_rc(post_cu, "post_user_rc")
+    post_repolist_rc = parse_rc(post_cu, "post_repolist_rc")
 
     history_before = parse_rc(sec.get("history_before", ""), "history_count_before")
     history_after = parse_rc(sec.get("history_after", ""), "history_count_after")
@@ -7008,6 +7218,11 @@ def evaluate_upgraded_040_evidence(
         "avalonos repo gpgcheck and repo_gpgcheck 1": evaluate_avalonos_repo_config(
             sec.get("avalonos_repo", ""), require_enabled=True, require_test_key=True,
         ),
+        "dnf5 check-update rc present and not timed out": (
+            _u040_rc_not_timed_out(root_rc)
+            and _u040_rc_not_timed_out(user_rc)
+            and _u040_rc_not_timed_out(repolist_rc)
+        ),
         "root dnf5 check-update rc 0 or 100 with updates": (
             root_rc in (0, 100) and root_count is not None and root_count > 0
         ),
@@ -7018,6 +7233,11 @@ def evaluate_upgraded_040_evidence(
         "Software Center polkit prompts verified": prompts_ok,
         "Software Center UI Update all succeeded": ui_update_all_ok,
         "history update-all result ok": history_ok,
+        "post-run dnf5 check-update rc present and not timed out": (
+            _u040_rc_not_timed_out(post_root_rc)
+            and _u040_rc_not_timed_out(post_user_rc)
+            and _u040_rc_not_timed_out(post_repolist_rc)
+        ),
         "post-run root and non-root check-update 0 pending": post_root_rc == 0 and post_user_rc == 0,
         "libdnf5 dir 0755 and all direct files 0644 owned root": evaluate_libdnf5_perms(
             sec.get("libdnf5_perms", ""),
@@ -8405,6 +8625,7 @@ def step_boot_and_check(name: str, fw_pair: tuple[str, str], disk: str, kit: str
             res["error"] = mask_secret(err_msg, pw)
         return res
     except Exception:
+        lock_credentials_on_exception(vm)
         screen(vm)
         raise
     finally:
@@ -8527,18 +8748,23 @@ def step_update_all(name: str, fw_pair: tuple[str, str], disk: str, kit: str,
                                     err_msg = "update-all plan was invalid or empty (extract_rc=%s)" % extract_rc
 
                 if vm.alive():
-                    sudo_auth_vt(vm, pw)
-                    vm.line("sudo bash /mnt/aosproof/updateall-collect.sh")
-                    screen(vm)
-                    got, err_col = wait_done(vm, proof, "UPDATE_ALL.done", 300)
-                    if not got and not err_msg:
-                        err_msg = "update-all evidence collection failed: " + err_col
+                    err_msg, collect_started = begin_post_check(
+                        vm, pw, "sudo bash /mnt/aosproof/updateall-collect.sh", err_msg,
+                    )
+                    if collect_started:
+                        screen(vm)
+                        got, err_col = wait_done(vm, proof, "UPDATE_ALL.done", 300)
+                        if not got and not err_msg:
+                            err_msg = "update-all evidence collection failed: " + err_col
+                    else:
+                        screen(vm)
                     if vm.alive():
                         time.sleep(2)
                         final_shot_ok = vm.shot(os.path.join(out, "final-update-all.png"))
             if vm.alive():
                 vm.powerdown(90)
     except Exception as exc:
+        lock_credentials_on_exception(vm)
         if vm is not None:
             try:
                 screen(vm)
@@ -8644,6 +8870,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         if not got_a or rc_a != 0:
             screen(vm_a)
     except Exception:
+        lock_credentials_on_exception(vm_a)
         screen(vm_a)
         raise
     finally:
@@ -8695,6 +8922,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
         if not got_b or rc_b != 0:
             screen(vm_b)
     except Exception:
+        lock_credentials_on_exception(vm_b)
         screen(vm_b)
         raise
     finally:
@@ -8797,6 +9025,7 @@ def step_autoupdate_mode(name: str, fw_pair: tuple[str, str], disk: str, kit: st
         if not got or reboot_exit_rc != 0:
             screen(vm)
     except Exception:
+        lock_credentials_on_exception(vm)
         screen(vm)
         raise
     finally:
@@ -8893,6 +9122,7 @@ def step_upgraded_040(
         if not got_upg or reboot_rc != 0:
             screen(vm_upg)
     except Exception:
+        lock_credentials_on_exception(vm_upg)
         screen(vm_upg)
         raise
     finally:
@@ -8952,7 +9182,7 @@ def step_upgraded_040(
         vm_sc.shot(os.path.join(out, "greeter-upgraded-040-after-upgrade.png"))
         vt2_login(vm_sc, user, pw, auth_sudo=True)
         screen(vm_sc)
-        got_pre, err_pre = run_guest(vm_sc, proof_040, "u040-pre.sh", "UPG_PRE.done", 300)
+        got_pre, err_pre = run_guest(vm_sc, proof_040, "u040-pre.sh", "UPG_PRE.done", U040_PRE_HOST_TIMEOUT)
         if not got_pre:
             err_msg = "upgraded-040 pre-check failed: " + err_pre
         else:
@@ -8962,15 +9192,20 @@ def step_upgraded_040(
             if not got_sc:
                 err_msg = "Software Center UI run failed: " + err_sc
         if vm_sc.alive():
-            sudo_auth_vt(vm_sc, pw)
-            vm_sc.line("sudo bash /mnt/aosproof/u040-post.sh")
-            screen(vm_sc)
-            got_post, err_post = wait_done(vm_sc, proof_040, "UPG_POST.done", 300)
-            if not got_post and not err_msg:
-                err_msg = "upgraded-040 post-check failed: " + err_post
+            err_msg, post_started = begin_post_check(
+                vm_sc, pw, "sudo bash /mnt/aosproof/u040-post.sh", err_msg,
+            )
+            if post_started:
+                screen(vm_sc)
+                got_post, err_post = wait_done(vm_sc, proof_040, "UPG_POST.done", U040_POST_HOST_TIMEOUT)
+                if not got_post and not err_msg:
+                    err_msg = "upgraded-040 post-check failed: " + err_post
+            else:
+                screen(vm_sc)
             if vm_sc.alive():
                 vm_sc.powerdown(90)
     except Exception as exc:
+        lock_credentials_on_exception(vm_sc)
         if vm_sc is not None:
             try:
                 screen(vm_sc)
@@ -8996,12 +9231,22 @@ def step_upgraded_040(
     ev_post = ""
     if proof_ready:
         try:
-            ev_post, leaked_post = scrub_guest_text(read_proof_final(proof_040, "UPG_POST.txt"), pw)
-            if leaked_post:
-                err_msg = note_guest_leak(err_msg, True)
+            raw_post = read_proof_final(proof_040, "UPG_POST.txt")
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             rerr = "failed to read UPG_POST.txt: %s" % type(exc).__name__
             err_msg = (err_msg + "; " + rerr) if err_msg else rerr
+        else:
+            if not raw_post:
+                try:
+                    raw_post = read_proof_final(proof_040, "UPG_PRE.txt")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    rerr = "failed to read UPG_PRE.txt: %s" % type(exc).__name__
+                    err_msg = (err_msg + "; " + rerr) if err_msg else rerr
+                    raw_post = None
+            if raw_post:
+                ev_post, leaked_post = scrub_guest_text(raw_post, pw)
+                if leaked_post:
+                    err_msg = note_guest_leak(err_msg, True)
 
     sc_checks = evaluate_upgraded_040_evidence(ev_post, got_post, shots, cleanup_ok=cleanup_ok, held_pkg=held)
     write_evidence_file(
@@ -9122,17 +9367,22 @@ def step_stock_units(
                             err_msg = "stock-units mode all dnf5-automatic run failed: " + err_alldnf5
 
         if vm.alive():
-            sudo_auth_vt(vm, pw)
-            vm.line("sudo bash /mnt/aosproof/su-collect.sh")
-            screen(vm)
-            got, err_col = wait_done(vm, proof, "SU_COLLECT.done", 300)
-            if not got and not err_msg:
-                err_msg = "stock-units collect failed: " + err_col
+            err_msg, collect_started = begin_post_check(
+                vm, pw, "sudo bash /mnt/aosproof/su-collect.sh", err_msg,
+            )
+            if collect_started:
+                screen(vm)
+                got, err_col = wait_done(vm, proof, "SU_COLLECT.done", 300)
+                if not got and not err_msg:
+                    err_msg = "stock-units collect failed: " + err_col
+            else:
+                screen(vm)
             if vm.alive():
                 time.sleep(2)
                 final_shot_ok = vm.shot(os.path.join(out, "final-stock-units.png"))
                 vm.powerdown(90)
     except Exception as exc:
+        lock_credentials_on_exception(vm)
         if vm is not None:
             try:
                 screen(vm)
@@ -9293,17 +9543,22 @@ def step_autoupdate_avalonos_repo(
                                 repo_srv.set_reachable(True)
 
             if vm.alive():
-                sudo_auth_vt(vm, pw)
-                vm.line("sudo bash /mnt/aosproof/ar-collect.sh")
-                screen(vm)
-                got, err_col = wait_done(vm, proof, "AR_COLLECT.done", 300)
-                if not got and not err_msg:
-                    err_msg = "avalonos-repo collect failed: " + err_col
+                err_msg, collect_started = begin_post_check(
+                    vm, pw, "sudo bash /mnt/aosproof/ar-collect.sh", err_msg,
+                )
+                if collect_started:
+                    screen(vm)
+                    got, err_col = wait_done(vm, proof, "AR_COLLECT.done", 300)
+                    if not got and not err_msg:
+                        err_msg = "avalonos-repo collect failed: " + err_col
+                else:
+                    screen(vm)
                 if vm.alive():
                     time.sleep(2)
                     final_shot_ok = vm.shot(os.path.join(out, "final-avalonos-repo.png"))
                     vm.powerdown(90)
     except Exception as exc:
+        lock_credentials_on_exception(vm)
         if vm is not None:
             try:
                 screen(vm)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for VM proof delivery and lifecycle handling."""
 import ast
+import collections
 import concurrent.futures
 import http.client
 import inspect
@@ -104,9 +105,11 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
              mock.patch.object(proof.time, 'sleep'), mock.patch.object(proof, 'screen') as screen:
             self.assertEqual(proof.wait_done(vm, 'disk', 'PREP_A.done', 1800), (False, 'guest script never started'))
             screen.assert_called_once()
+            self.assertIs(proof.credentials_locked(vm), True)
         with mock.patch.object(proof, 'read_proof', side_effect=['STARTED\n', 'rc=garbage\n']), \
              mock.patch.object(proof, 'screen'):
             self.assertEqual(proof.wait_done(vm, 'disk', 'PREP_A.done', 1800), (False, 'invalid script markers'))
+            self.assertIs(proof.credentials_locked(vm), True)
 
     def test_console_ppm_classifier(self):
         bg, fg = bytes(proof.VT2_BG_RGB), bytes(proof.VT2_FG_RGB)
@@ -299,6 +302,7 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
         screen.assert_not_called()
         sleep_mock.assert_called_with(proof.PROOF_POLL_SECONDS)
         self.assertGreaterEqual(reads["n"], 3)
+        self.assertIs(proof.credentials_locked(vm), False)
 
     def test_wait_retries_absent_marker_then_succeeds(self):
         vm = mock.Mock()
@@ -317,6 +321,7 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
         self.assertEqual(answers, [])
         self.assertGreaterEqual(sleep_mock.call_count, 1)
         sleep_mock.assert_called_with(proof.PROOF_POLL_SECONDS)
+        self.assertIs(proof.credentials_locked(vm), False)
 
     def test_wait_oversized_marker_fails_without_polling_out(self):
         vm = mock.Mock()
@@ -334,6 +339,7 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             with self.assertRaises(ValueError):
                 proof.wait_done(vm, "disk", "AUTOUPDATE.done", 1800)
         sleep_mock.assert_not_called()
+        self.assertIs(proof.credentials_locked(vm), False)
 
     def test_wait_times_out_while_image_stays_unreadable(self):
         vm = mock.Mock()
@@ -354,6 +360,7 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             )
         screen.assert_called_once()
         sleep_mock.assert_called_with(proof.PROOF_POLL_SECONDS)
+        self.assertIs(proof.credentials_locked(vm), True)
 
     def test_guest_finish_syncs_proof_mount_around_done_marker(self):
         wrapped = proof.wrap_guest_script("printf 'evidence\\n' > \"$P/COLLECT.txt\"\n", "COLLECT")
@@ -3378,12 +3385,12 @@ class V045bExtensionsTests(unittest.TestCase):
             "avalonos_rpm_reader_rc=0",
             "=== SECTION: avalonos_repo ===", repo_conf,
             "=== SECTION: pre_counts ===",
-            "root_rc=100\nroot_count=3\nuser_rc=100\nuser_count=3\nuser_diff_rc=0",
+            "root_rc=100\nroot_count=3\nuser_rc=100\nuser_count=3\nuser_diff_rc=0\nrepolist_rc=0",
             "=== SECTION: user_cu_stderr ===", "",
             "=== SECTION: sc_driver_rc ===", "sc_driver_rc=0",
             "=== SECTION: sc_result_json ===", sc_res,
             "=== SECTION: prompt_transcript ===", transcript,
-            "=== SECTION: post_check_update ===", "post_root_rc=0\npost_user_rc=0",
+            "=== SECTION: post_check_update ===", "post_root_rc=0\npost_user_rc=0\npost_repolist_rc=0",
             "=== SECTION: history_before ===", "history_count_before=1",
             "=== SECTION: history_after ===", "history_count_after=2",
             "=== SECTION: history_tail ===", hist_entry,
@@ -4801,12 +4808,13 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             "=== SECTION: avalonos_rpm ===", *rpm_lines, *rpm_meta,
             "=== SECTION: avalonos_repo ===", self._repo_conf(),
             "=== SECTION: pre_counts ===",
-            f"root_rc=100\nroot_count={root_count}\nuser_rc=100\nuser_count={root_count}\nuser_diff_rc=0",
+            f"root_rc=100\nroot_count={root_count}\nuser_rc=100\nuser_count={root_count}\nuser_diff_rc=0\nrepolist_rc=0",
             "=== SECTION: user_cu_stderr ===", "",
             "=== SECTION: sc_driver_rc ===", "sc_driver_rc=0",
             "=== SECTION: sc_result_json ===", sc_res,
             "=== SECTION: prompt_transcript ===", transcript,
-            "=== SECTION: post_check_update ===", f"post_root_rc={post_root_rc}\npost_user_rc=0",
+            "=== SECTION: post_check_update ===",
+            f"post_root_rc={post_root_rc}\npost_user_rc=0\npost_repolist_rc=0",
             "=== SECTION: history_before ===", "history_count_before=1",
             "=== SECTION: history_after ===", "history_count_after=2",
             "=== SECTION: history_tail ===", hist_entry,
@@ -4850,6 +4858,29 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             post_wrapped.encode("ascii")
             res = subprocess.run(["/bin/bash", "-n"], input=post_wrapped, text=True, capture_output=True, timeout=10)
             self.assertEqual(res.returncode, 0, res.stderr)
+
+        pre = proof.build_guest_u040_pre_script()
+        post = proof.build_guest_u040_post_script()
+        bound = "/usr/bin/timeout %d" % proof.U040_CU_TIMEOUT
+        for script in (pre, post):
+            self.assertIn(bound, script)
+            self.assertIn("</dev/null", script)
+            self.assertIn("dnf5 -q repolist --enabled", script)
+            self.assertIn("dnf5 -q check-update", script)
+            self.assertLess(script.index("dnf5 -q repolist --enabled"), script.index("dnf5 -q check-update"))
+            self.assertIn("tail -n %d" % proof.U040_CU_STDERR_LINES, script)
+            self.assertNotIn("--disablerepo", script)
+            self.assertNotIn("enabled=0", script)
+        self.assertEqual(proof.U040_CU_TIMEOUT, 600)
+        self.assertEqual(proof.U040_PRE_HOST_TIMEOUT, 2 * proof.U040_CU_TIMEOUT + 300)
+        self.assertEqual(proof.U040_POST_HOST_TIMEOUT, proof.U040_PRE_HOST_TIMEOUT)
+        step_src = inspect.getsource(proof.step_upgraded_040)
+        self.assertIn("U040_PRE_HOST_TIMEOUT", step_src)
+        self.assertIn("U040_POST_HOST_TIMEOUT", step_src)
+        self.assertIn("begin_post_check", step_src)
+        upgrade = proof.build_guest_u040_upgrade_script()
+        self.assertIn("upgrade 'avalonos*' </dev/null", upgrade)
+        self.assertNotIn(bound + " /usr/bin/dnf5 -y", upgrade)
 
     def test_invalid_held_pkg_names_rejected(self):
         bad_names = (
@@ -5041,6 +5072,35 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             shots,
         )
         self.assertFalse(checks_pending["post-run root and non-root check-update 0 pending"])
+
+        checks_cu_timeout = proof.evaluate_upgraded_040_evidence(
+            ev_ok.replace("root_rc=100", "root_rc=124"),
+            True,
+            shots,
+        )
+        self.assertFalse(checks_cu_timeout["dnf5 check-update rc present and not timed out"])
+        self.assertFalse(checks_cu_timeout["root dnf5 check-update rc 0 or 100 with updates"])
+        checks_missing_repolist = proof.evaluate_upgraded_040_evidence(
+            ev_ok.replace("repolist_rc=0\n", ""),
+            True,
+            shots,
+        )
+        self.assertFalse(checks_missing_repolist["dnf5 check-update rc present and not timed out"])
+        self.assertTrue(checks_missing_repolist["root dnf5 check-update rc 0 or 100 with updates"])
+        checks_post_timeout = proof.evaluate_upgraded_040_evidence(
+            ev_ok.replace("post_root_rc=0", "post_root_rc=124"),
+            True,
+            shots,
+        )
+        self.assertFalse(checks_post_timeout["post-run dnf5 check-update rc present and not timed out"])
+        self.assertFalse(checks_post_timeout["post-run root and non-root check-update 0 pending"])
+        checks_post_repolist_timeout = proof.evaluate_upgraded_040_evidence(
+            ev_ok.replace("post_repolist_rc=0", "post_repolist_rc=124"),
+            True,
+            shots,
+        )
+        self.assertFalse(checks_post_repolist_timeout["post-run dnf5 check-update rc present and not timed out"])
+        self.assertTrue(checks_post_repolist_timeout["post-run root and non-root check-update 0 pending"])
 
     def test_has_rpm_pkg_version_rejects_malformed_and_identical_duplicates(self):
         self.assertTrue(proof._has_rpm_pkg_version(["avalonos-docs-0.4.5-2.fc44.noarch"], "avalonos-docs", "0.4.5", exclusive=True))
@@ -5462,6 +5522,7 @@ class MarkerValidationTests(unittest.TestCase):
                 self.assertEqual(pk_res[:2], (True, ""), marker)
                 sc_res = proof.run_guest_sc_ui(fake_vm, "disk", "step.sh", marker, 10, {})
                 self.assertEqual(sc_res[:2], (True, ""), marker)
+                self.assertIs(proof.credentials_locked(fake_vm), False, marker)
 
         for base in sorted(base_markers):
             self.assertIsNotNone(proof.MARKER_NAME_RE.fullmatch(base), base)
@@ -5581,6 +5642,357 @@ class MarkerValidationTests(unittest.TestCase):
                 proof.build_guest_autoupdate_set_script(bad, "off", "prompt_key")
             with self.assertRaises(ValueError, msg="wrap_guest_script accepted %r" % (bad,)):
                 proof.wrap_guest_script("echo ok\n", bad)
+
+
+class CredentialLockTests(unittest.TestCase):
+    def test_wait_done_timeout_and_failed_script_lock_before_screenshot(self):
+        vm = mock.Mock()
+        vm.alive.return_value = True
+        vm.credentials_locked = False
+
+        def fail_screen(_vm):
+            self.assertIs(proof.credentials_locked(_vm), True)
+            raise RuntimeError("shot failed")
+
+        with mock.patch.object(proof, "poll_proof", side_effect=lambda _p, name: "STARTED\n" if name.endswith(".started") else None), \
+             mock.patch.object(proof.time, "monotonic", side_effect=[0, 0, 0, 0, 301]), \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "screen", side_effect=fail_screen):
+            with self.assertRaisesRegex(RuntimeError, "shot failed"):
+                proof.wait_done(vm, "disk", "UPG_PRE.done", 300)
+        self.assertIs(proof.credentials_locked(vm), True)
+
+        vm.credentials_locked = False
+        with mock.patch.object(proof, "poll_proof", side_effect=lambda _p, name: "STARTED\n" if name.endswith(".started") else "rc=7\n"), \
+             mock.patch.object(proof.time, "monotonic", return_value=0), \
+             mock.patch.object(proof, "screen") as screen:
+            self.assertEqual(
+                proof.wait_done(vm, "disk", "UPG_PRE.done", 300),
+                (False, "guest script failed (rc=7)"),
+            )
+        screen.assert_called_once()
+        self.assertIs(proof.credentials_locked(vm), True)
+
+    def test_password_entry_raises_before_any_key_when_locked(self):
+        vm = mock.Mock()
+        vm.credentials_locked = True
+        message = proof.CREDENTIAL_LOCK_MESSAGE
+        self.assertEqual(message, "credential entry refused: VT2 state unverified")
+        for call in (
+            lambda: proof.sudo_auth_vt(vm, "pw"),
+            lambda: proof.VM.line_secret(vm, "pw"),
+            lambda: proof.VM.type_text(vm, "pw", secret=True),
+            lambda: proof.firstboot_tui(vm, "qa", "pw"),
+            lambda: proof.vt2_login(vm, "qa", "pw"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, message):
+                call()
+        vm.keys.assert_not_called()
+        vm.line.assert_not_called()
+        vm.line_secret.assert_not_called()
+        vm.combo.assert_not_called()
+        vm.type_text.assert_not_called()
+        vm.ex.assert_not_called()
+
+    def test_begin_post_check_skips_sudo_when_locked_and_types_when_unlocked(self):
+        locked = mock.Mock()
+        locked.credentials_locked = True
+        with mock.patch.object(proof, "sudo_auth_vt") as sudo:
+            err, started = proof.begin_post_check(
+                locked, "pw", "sudo bash /mnt/aosproof/u040-post.sh", "upgraded-040 pre-check failed: timed out",
+            )
+        self.assertFalse(started)
+        self.assertEqual(
+            err,
+            "upgraded-040 pre-check failed: timed out; post-check skipped: credentials locked",
+        )
+        sudo.assert_not_called()
+        locked.line.assert_not_called()
+        locked.keys.assert_not_called()
+
+        open_vm = mock.Mock()
+        open_vm.credentials_locked = False
+        with mock.patch.object(proof, "sudo_auth_vt") as sudo:
+            err, started = proof.begin_post_check(
+                open_vm, "pw", "sudo bash /mnt/aosproof/updateall-collect.sh", "",
+            )
+        self.assertTrue(started)
+        self.assertEqual(err, "")
+        sudo.assert_called_once_with(open_vm, "pw")
+        open_vm.line.assert_called_once_with("sudo bash /mnt/aosproof/updateall-collect.sh")
+        with self.assertRaisesRegex(ValueError, "invalid post-check command"):
+            proof.begin_post_check(open_vm, "pw", "sudo bash\n/mnt/aosproof/u040-post.sh", "")
+        self.assertEqual(open_vm.line.call_count, 1)
+
+    def test_pty_failures_and_mid_step_exception_lock_a_live_vm(self):
+        exited = mock.Mock()
+        exited.alive.return_value = False
+        exited.credentials_locked = False
+        with mock.patch.object(proof, "poll_proof", return_value=None), \
+             mock.patch.object(proof.time, "monotonic", return_value=0), \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "screen"):
+            ok, err, _shot, _seen = proof.run_guest_pkexec(exited, "disk", "step.sh", "UA_PLAN.done", 10)
+        self.assertFalse(ok)
+        self.assertIn("VM exited unexpectedly", err)
+        self.assertIs(proof.credentials_locked(exited), True)
+        exited.keys.assert_not_called()
+        exited.line_secret.assert_not_called()
+
+        raising = mock.Mock()
+        raising.alive.return_value = True
+        raising.credentials_locked = False
+        raising.line.side_effect = RuntimeError("line failed")
+        with mock.patch.object(proof.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "line failed"):
+                proof.run_guest_pkexec(raising, "disk", "step.sh", "UA_PLAN.done", 10)
+        self.assertIs(proof.credentials_locked(raising), True)
+
+        stalled = mock.Mock()
+        stalled.alive.return_value = True
+        stalled.credentials_locked = False
+        with mock.patch.object(proof, "poll_proof", return_value=None), \
+             mock.patch.object(proof.time, "monotonic", side_effect=[0, 0, 121, 1000]), \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "screen"):
+            ok, err, _shots = proof.run_guest_sc_ui(stalled, "disk", "step.sh", "UPG_SC.done", 30, {})
+        self.assertFalse(ok)
+        self.assertEqual(err, "guest script never started")
+        self.assertIs(proof.credentials_locked(stalled), True)
+        stalled.keys.assert_not_called()
+
+        timed = mock.Mock()
+        timed.alive.return_value = True
+        timed.credentials_locked = False
+
+        def poll_started(_path, name):
+            if name.endswith(".started"):
+                return "STARTED\n"
+            return None
+
+        with mock.patch.object(proof, "poll_proof", side_effect=poll_started), \
+             mock.patch.object(proof.time, "monotonic", side_effect=[0, 0, 0, 0, 31, 1000]), \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "screen"):
+            ok, err, _shots = proof.run_guest_sc_ui(timed, "disk", "step.sh", "UPG_SC.done", 30, {})
+        self.assertFalse(ok)
+        self.assertEqual(err, "timed out after 30s waiting for UPG_SC.done")
+        self.assertIs(proof.credentials_locked(timed), True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            live = mock.Mock()
+            live.alive.return_value = True
+            live.credentials_locked = False
+            with mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "VM", return_value=live), \
+                 mock.patch.object(proof.time, "sleep"), \
+                 mock.patch.object(proof, "vt2_login", side_effect=RuntimeError("boom-mid-step")), \
+                 mock.patch.object(proof, "screen"):
+                with self.assertRaisesRegex(RuntimeError, "boom-mid-step"):
+                    proof.step_boot_and_check(
+                        "autoupdate-uefi", ("/c", "/v"), os.path.join(tmp, "disk"), tmp, tmp,
+                        "fresh", "qa", "pw", os.path.join(tmp, "proof.img"), 4096, 10,
+                        first_boot=False,
+                    )
+            self.assertIs(proof.credentials_locked(live), True)
+            live.stop.assert_called()
+
+    def test_step_upgraded_040_pre_timeout_never_types_sudo(self):
+        sudo_vms = []
+
+        def fake_sudo(vm, _pw):
+            if proof.credentials_locked(vm):
+                raise AssertionError("sudo_auth_vt called while credentials are locked")
+            sudo_vms.append(vm)
+
+        def fake_run_guest(vm, _proof, _script, marker, timeout):
+            if marker == "TLS.done":
+                return True, ""
+            if marker == "UPG_PRE.done":
+                self.assertEqual(timeout, proof.U040_PRE_HOST_TIMEOUT)
+                vm.credentials_locked = True
+                return False, "timed out after %ds waiting for UPG_PRE.done" % timeout
+            raise AssertionError("unexpected guest marker %s" % marker)
+
+        def fake_wait(_vm, _proof, marker, _timeout):
+            if marker == "UPG_UPGRADE.done":
+                return True, ""
+            raise AssertionError("unexpected wait %s" % marker)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vm_upg = mock.Mock(name="vm_upg")
+            vm_sc = mock.Mock(name="vm_sc")
+            vm_upg.wait_exit.return_value = 0
+            vm_upg.alive.return_value = True
+            vm_sc.alive.return_value = True
+            vm_upg.credentials_locked = False
+            vm_sc.credentials_locked = False
+            with mock.patch.object(proof, "step_install", return_value=(os.path.join(tmp, "disk.qcow2"), {"status": "PASS", "checks": {}})), \
+                 mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "VM", side_effect=[vm_upg, vm_sc]), \
+                 mock.patch.object(proof.time, "sleep"), \
+                 mock.patch.object(proof, "firstboot_tui"), \
+                 mock.patch.object(proof, "vt2_login"), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "write_proof_secret_files"), \
+                 mock.patch.object(proof, "remove_proof_secret_files", return_value=[]), \
+                 mock.patch.object(proof, "read_proof", return_value="BEFORE"), \
+                 mock.patch.object(proof, "read_proof_final", return_value="AFTER"), \
+                 mock.patch.object(proof, "evaluate_upgraded_040_upgrade", return_value={"upgrade": True}), \
+                 mock.patch.object(proof, "run_guest", side_effect=fake_run_guest), \
+                 mock.patch.object(proof, "run_guest_sc_ui", side_effect=AssertionError("sc ui must not run")), \
+                 mock.patch.object(proof, "sudo_auth_vt", side_effect=fake_sudo), \
+                 mock.patch.object(proof, "wait_done", side_effect=fake_wait):
+                res = proof.step_upgraded_040(
+                    ("/c", "/v"), "/kit", tmp, 60, "qa", "pw", 2048, 10,
+                )
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn(
+                "timed out after %ds waiting for UPG_PRE.done" % proof.U040_PRE_HOST_TIMEOUT,
+                res.get("error", ""),
+            )
+            self.assertIn("post-check skipped: credentials locked", res.get("error", ""))
+            self.assertEqual(sudo_vms, [vm_upg, vm_upg])
+            self.assertIs(proof.credentials_locked(vm_sc), True)
+            vm_sc.powerdown.assert_called()
+            vm_sc.line.assert_not_called()
+            vm_sc.keys.assert_not_called()
+            vm_sc.line_secret.assert_not_called()
+
+    def test_u040_pre_script_records_rc_and_fails_closed_on_timeout(self):
+        stubs = (
+            "timeout() { shift; \"$@\"; }\n"
+            "runuser() { shift 3; \"$@\"; }\n"
+            "dnf5() {\n"
+            "  if [ \"$1\" = \"-q\" ] && [ \"$2\" = \"repolist\" ]; then\n"
+            "    printf 'repo id repo name\\n'\n"
+            "    return 0\n"
+            "  fi\n"
+            "  if [ \"$1\" = \"-q\" ] && [ \"$2\" = \"check-update\" ]; then\n"
+            "    printf 'bash.x86_64 5.2-1 fedora\\n'\n"
+            "    printf 'still waiting on metadata\\n' >&2\n"
+            "    return \"${U040_DNF_RC:-100}\"\n"
+            "  fi\n"
+            "  return 99\n"
+            "}\n"
+        )
+        script = proof.wrap_guest_script(proof.build_guest_u040_pre_script(), "UPG_PRE")
+        for rc, expect in ((100, 0), (124, 124)):
+            with tempfile.TemporaryDirectory() as temp:
+                text = stubs + ("U040_DNF_RC=%d\n" % rc) + script
+                text = text.replace("P=/mnt/aosproof", "P=" + temp)
+                text = text.replace("/usr/bin/timeout", "timeout")
+                text = text.replace("/usr/sbin/runuser", "runuser")
+                text = text.replace("/usr/bin/dnf5", "dnf5")
+                text = text.replace("sync || rc=1", ":")
+                text = text.replace('sync -f "$P" || rc=1', ":")
+                res = subprocess.run(["/bin/bash"], input=text, text=True, capture_output=True, timeout=20)
+                self.assertEqual(res.returncode, expect, res.stderr)
+                self.assertEqual(Path(temp, "UPG_PRE.done").read_text(encoding="utf-8"), "rc=%d\n" % expect)
+                counts = Path(temp, "UPG_PRE_COUNTS.txt").read_text(encoding="utf-8")
+                self.assertIn("root_rc=%d\n" % rc, counts)
+                self.assertIn("repolist_rc=0\n", counts)
+                evidence = Path(temp, "UPG_PRE.txt").read_text(encoding="utf-8")
+                self.assertIn("still waiting on metadata", evidence)
+                self.assertIn("=== SECTION: repolist_enabled ===", evidence)
+                self.assertIn("=== SECTION: root_cu_stderr ===", evidence)
+
+        closed = proof._u040_rc_fail_closed("root_rc")
+        missing = subprocess.run(
+            ["/bin/bash"], input="set -u\nroot_rc=\n" + closed, text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        timed = subprocess.run(
+            ["/bin/bash"], input="set -u\nroot_rc=124\n" + closed, text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(timed.returncode, 124, timed.stderr)
+        ok = subprocess.run(
+            ["/bin/bash"], input="set -u\nroot_rc=100\n" + closed + "exit 0\n", text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_credential_call_sites_are_audited(self):
+        src_path = Path(__file__).with_name("run-autoupdate-proof.py")
+        source = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(src_path))
+
+        class Finder(ast.NodeVisitor):
+            def __init__(self):
+                self.stack = []
+                self.sudo = collections.Counter()
+                self.secret = collections.Counter()
+                self.post_commands = []
+
+            def visit_FunctionDef(self, node):
+                self.stack.append(node.name)
+                self.generic_visit(node)
+                self.stack.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_ClassDef(self, node):
+                self.stack.append(node.name)
+                self.generic_visit(node)
+                self.stack.pop()
+
+            def visit_Call(self, node):
+                func = node.func
+                if isinstance(func, ast.Name):
+                    name = func.id
+                elif isinstance(func, ast.Attribute):
+                    name = func.attr
+                else:
+                    name = None
+                owner = self.stack[-1] if self.stack else "<module>"
+                if name == "sudo_auth_vt":
+                    self.sudo[owner] += 1
+                if name == "line_secret":
+                    self.secret[owner] += 1
+                if name == "begin_post_check":
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            self.post_commands.append(arg.value)
+                self.generic_visit(node)
+
+        found = Finder()
+        found.visit(tree)
+        self.assertEqual(dict(found.sudo), {
+            "vt2_login": 1,
+            "begin_post_check": 1,
+            "step_update_all": 3,
+            "step_prep_downgrade": 2,
+            "step_autoupdate_mode": 3,
+            "step_upgraded_040": 2,
+            "step_stock_units": 5,
+            "step_autoupdate_avalonos_repo": 3,
+        })
+        self.assertEqual(sum(found.sudo.values()), 20)
+        self.assertEqual(dict(found.secret), {
+            "sudo_auth_vt": 1,
+            "vt2_login": 1,
+            "step_autoupdate_mode": 1,
+        })
+        commands = (
+            "sudo bash /mnt/aosproof/u040-post.sh",
+            "sudo bash /mnt/aosproof/updateall-collect.sh",
+            "sudo bash /mnt/aosproof/su-collect.sh",
+            "sudo bash /mnt/aosproof/ar-collect.sh",
+        )
+        self.assertEqual(sorted(found.post_commands), sorted(commands))
+        for command in commands:
+            self.assertEqual(source.count(command), 1, command)
+
+        def refuse_before(func, *later):
+            body = inspect.getsource(func)
+            refuse_at = body.index("refuse_locked_credentials")
+            for needle in later:
+                self.assertLess(refuse_at, body.index(needle), "%s before %s" % (func.__name__, needle))
+
+        refuse_before(proof.sudo_auth_vt, "vm.line", "vm.line_secret")
+        refuse_before(proof.VM.line_secret, "self.line")
+        refuse_before(proof.VM.type_text, "validate_typeable", "self.keys")
+        refuse_before(proof.firstboot_tui, "vm.combo", "vm.type_text")
+        refuse_before(proof.vt2_login, "vm.combo", "vm.line_secret", "sudo_auth_vt")
 
 
 if __name__ == '__main__':
