@@ -77,19 +77,31 @@ fn metadata(text: &str) -> Result<BTreeSet<String>, CoreError> {
     }
     Ok(out)
 }
-fn check_third_party_origins(runner: &dyn Runner, rpm: &[Rpm]) -> Result<(), CoreError> {
+fn origin_query(runner: &dyn Runner, argv: Vec<String>) -> Result<String, CoreError> {
+    let out = runner.run(core::DNF5, &argv, None, TIMEOUT)?;
+    if detect_repo_failure(&out.stdout, &out.stderr).is_some() {
+        return Err(CoreError::Invalid("repository query failed"));
+    }
+    if !out.status.success() { return Err(CoreError::Invalid("repository query failed")); }
+    String::from_utf8(out.stdout).map_err(|_| CoreError::Invalid("invalid command output"))
+}
+fn check_third_party_origins(runner: &dyn Runner, rpm: &[Rpm], cache_only: bool) -> Result<(), CoreError> {
     // Check both available built-in packages and the installed package's origin.
     for p in rpm.iter().filter(|p| p.repo.starts_with("avalonos-sc-")) {
-        let available = output(runner, core::DNF5, dnf(&["repoquery", "--available", "--repo=fedora,updates,avalonos", "--queryformat=%{name}\\n", "--", &p.name]), false)?;
+        let mut available_args = dnf(&["repoquery", "--available", "--repo=fedora,updates,avalonos", "--queryformat=%{name}\\n", "--", &p.name]);
+        if cache_only { available_args.insert(2, "--setopt=cacheonly=metadata".into()); available_args.insert(3, "--setopt=metadata_expire=never".into()); }
+        let available = origin_query(runner, available_args)?;
         if available.lines().any(|s| s.trim() == p.name) { return Err(CoreError::Invalid("source would replace a system package")); }
-        let installed = output(runner, core::DNF5, dnf(&["repoquery", "--installed", "--queryformat=%{from_repo}\\n", "--", &p.name]), false)?;
+        let mut installed_args = dnf(&["repoquery", "--installed", "--queryformat=%{from_repo}\\n", "--", &p.name]);
+        if cache_only { installed_args.insert(2, "--setopt=cacheonly=metadata".into()); installed_args.insert(3, "--setopt=metadata_expire=never".into()); }
+        let installed = origin_query(runner, installed_args)?;
         if installed.lines().any(|s| s.trim() != p.repo) { return Err(CoreError::Invalid("source would replace a system package")); }
     }
     Ok(())
 }
 fn resolve(runner: &dyn Runner) -> Result<Plan, CoreError> {
     let rpm = parse_rpm(&output(runner, core::DNF5, dnf(&["upgrade", "--assumeno", "--"]), true)?).map_err(CoreError::Invalid)?;
-    check_third_party_origins(runner, &rpm)?;
+    check_third_party_origins(runner, &rpm, false)?;
     let listing = output(runner, core::FLATPAK, args(&["remote-ls", "--system", "--updates", "--columns=ref,origin,commit"]), false)?;
     let mut flatpak = Vec::new();
     for line in listing.lines().filter(|l| !l.trim().is_empty()) {
@@ -119,10 +131,12 @@ fn resolve(runner: &dyn Runner) -> Result<Plan, CoreError> {
     Ok(Plan { rpm, flatpak, sources, third_party, components })
 }
 
-fn verify_installed<'a>(runner: &dyn Runner, expected: &'a [Rpm]) -> Result<(), (&'static str, &'a Rpm)> {
+fn verify_installed<'a>(runner: &dyn Runner, expected: &'a [Rpm], selected: bool) -> Result<(), (&'static str, &'a Rpm)> {
     for p in expected {
-        let argv = dnf(&["repoquery", "--installed", VERIFY_QF, "--", &p.nevra]);
-        let out = match output(runner, core::DNF5, argv, false) {
+        let mut argv = dnf(&["repoquery", "--installed", VERIFY_QF, "--", &p.nevra]);
+        if selected { argv.insert(2, "--setopt=cacheonly=metadata".into()); argv.insert(3, "--setopt=metadata_expire=never".into()); }
+        let result = if selected { origin_query(runner, argv) } else { output(runner, core::DNF5, argv, false) };
+        let out = match result {
             Ok(text) => text,
             Err(_) => return Err(("query-failed", p)),
         };
@@ -184,7 +198,7 @@ fn execute_rpm_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink
             sink.log("sc-update-all: avalonos repository failed during transaction");
             Ok(RpmTxStatus::AvalonosFailed)
         }
-        Ok(out) if out.status.success() => match verify_installed(runner, rpms) {
+        Ok(out) if out.status.success() => match verify_installed(runner, rpms, false) {
             Ok(()) => Ok(RpmTxStatus::Verified),
             Err((reason, pkg)) => {
                 sink.log(&format!(
@@ -195,6 +209,38 @@ fn execute_rpm_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink
             }
         },
         _ => Ok(RpmTxStatus::CommandFailed),
+    }
+}
+// The transaction table is checked after execution as well as the installed
+// origins. DNF may already have applied changes when a mismatch is detected.
+fn execute_selected_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink) -> Result<RpmTxStatus, CoreError> {
+    if rpms.iter().any(|p| p.action != "upgrade" && p.action != "install") {
+        return Err(CoreError::Invalid("unsupported transaction action"));
+    }
+    let mut argv = dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"]);
+    argv.extend(rpms.iter().map(|p| p.nevra.clone()));
+    let out = match runner.run(core::DNF5, &argv, None, TIMEOUT) {
+        Ok(out) => out,
+        Err(_) => return Ok(RpmTxStatus::CommandFailed),
+    };
+    if detect_repo_failure(&out.stdout, &out.stderr).is_some() {
+        sink.log("sc-update-all: repository failed during transaction");
+        return Ok(RpmTxStatus::AvalonosFailed);
+    }
+    if !out.status.success() { return Ok(RpmTxStatus::CommandFailed); }
+    let actual = std::str::from_utf8(&out.stdout).ok().and_then(|s| parse_rpm(s).ok());
+    let mut expected = rpms.to_vec();
+    expected.sort();
+    if actual.as_ref() != Some(&expected) {
+        sink.log("sc-update-all: post-transaction action verification failed");
+        return Ok(RpmTxStatus::VerifyFailed);
+    }
+    match verify_installed(runner, rpms, true) {
+        Ok(()) => Ok(RpmTxStatus::Verified),
+        Err((reason, pkg)) => {
+            sink.log(&format!("sc-update-all: post-transaction verification failed reason={reason} package={} expected_nevra={} expected_repo={}", pkg.name, pkg.nevra, pkg.repo));
+            Ok(RpmTxStatus::VerifyFailed)
+        }
     }
 }
 fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> Result<Option<ApplyReport>, CoreError> {
@@ -343,7 +389,7 @@ impl DispatchOutcome {
         Self { ok: false, code, detail: serde_json::json!(sanitize_short(message)), exit }
     }
     fn ok_bounded<T: Serialize>(value: &T) -> Self {
-        let bytes = match serde_json::to_vec(value) {
+        let bytes = match serde_json::to_vec(&serde_json::json!({"type":"result", "ok":true, "code":"ok", "detail":value})) {
             Ok(b) => b,
             Err(_) => return Self::err("resolve-failed", "Unable to encode response", core::EXIT_FAIL),
         };
@@ -553,7 +599,8 @@ fn detect_repo_failure(stdout: &[u8], stderr: &[u8]) -> Option<String> {
                 }
                 return Some("Repository metadata or signature check failed".to_owned());
             }
-            if let Some((_, list)) = line.split_once("Skipping repositories:") {
+            if lower.contains("skipping repositor") || lower.contains("repository is unavailable") || lower.contains("repository unavailable") {
+                let list = line.split_once(':').map(|(_, tail)| tail).unwrap_or("");
                 if let Some(id) = list.split(|c: char| c == ',' || c.is_whitespace()).find(|t| !t.is_empty() && repo(t)) {
                     return Some(sanitize_short(&format!("Repository \"{id}\" metadata or signature check failed")));
                 }
@@ -562,6 +609,12 @@ fn detect_repo_failure(stdout: &[u8], stderr: &[u8]) -> Option<String> {
             if (lower.contains("repomd.xml") && (lower.contains("signature") || lower.contains("gpg") || lower.contains("openpgp") || lower.contains("cannot download")))
                 || lower.contains("gpg check failed")
                 || lower.contains("signature verification failed")
+                || lower.contains("gpg verification failed")
+                || lower.contains("signature check failed")
+                || lower.contains("bad gpg signature")
+                || ((lower.contains("signature") || lower.contains("gpg")) && (lower.contains("error") || lower.contains("failed") || lower.contains("invalid") || lower.contains("bad")))
+                || ((lower.contains("repo") || lower.contains("repository")) && (lower.contains("unavailable") || lower.contains("failed") || lower.contains("skipped")))
+                || lower.contains("failed to download")
             {
                 return Some("Repository metadata or signature check failed".to_owned());
             }
@@ -640,6 +693,9 @@ struct CanonicalPlanHash<'a> {
     items: Vec<CanonicalHashItem<'a>>,
 }
 
+/// Opaque helper-internal binding: SHA-256 over canonical keys and items,
+/// including repository origin and a version tag. Clients must echo it verbatim
+/// and must never recompute it.
 fn compute_selected_plan_id(sorted_keys: &[String], resolved_rpm: &[Rpm]) -> Result<String, CoreError> {
     let mut rows: Vec<(&str, &str, &str, &str, &str, &str)> = Vec::with_capacity(resolved_rpm.len());
     for p in resolved_rpm {
@@ -667,8 +723,10 @@ struct ResolvedSelection {
     plan_id: String,
 }
 
-fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection) -> Result<ResolvedSelection, SelectedError> {
-    let pending_text = run_dnf_selected_readonly(runner, dnf(&["upgrade", "--assumeno", "--"]))?;
+fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_only: bool) -> Result<ResolvedSelection, SelectedError> {
+    let mut pending_args = dnf(&["upgrade", "--assumeno", "--"]);
+    if cache_only { pending_args.insert(2, "--setopt=cacheonly=metadata".into()); pending_args.insert(3, "--setopt=metadata_expire=never".into()); }
+    let pending_text = run_dnf_selected_readonly(runner, pending_args)?;
     let full_rpm = parse_rpm(&pending_text).map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
     let mut pending: BTreeMap<String, Rpm> = BTreeMap::new();
     for p in full_rpm.iter().filter(|p| p.action == "upgrade") {
@@ -710,12 +768,13 @@ fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection) -> Resul
         Vec::new()
     } else {
         let mut argv = dnf(&["upgrade", "--assumeno", "--"]);
+        if cache_only { argv.insert(2, "--setopt=cacheonly=metadata".into()); argv.insert(3, "--setopt=metadata_expire=never".into()); }
         argv.extend(selected_nevras);
         let text = run_dnf_selected_readonly(runner, argv)?;
         let rpm = parse_rpm(&text).map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
-        check_third_party_origins(runner, &rpm).map_err(|e| match e {
-            CoreError::Invalid("avalonos repository failed") => {
-                SelectedError::RepoFailed("Repository \"avalonos\" metadata or signature check failed".to_owned())
+        check_third_party_origins(runner, &rpm, cache_only).map_err(|e| match e {
+            CoreError::Invalid("repository query failed") => {
+                SelectedError::RepoFailed("Repository query failed".to_owned())
             }
             CoreError::OutputLimit => SelectedError::OutputLimit,
             other => SelectedError::Core(other),
@@ -751,7 +810,7 @@ fn run_selected_plan(runner: &dyn Runner, root: &Path, req: SelectedPlanRequest)
     if core::scan_gate(runner).is_err() {
         return DispatchOutcome::err("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL);
     }
-    match resolve_selected(runner, &selection) {
+    match resolve_selected(runner, &selection, false) {
         Ok(resolved) => {
             let response = SelectedPlanResponse {
                 keys: resolved.sorted_keys,
@@ -777,7 +836,7 @@ fn run_selected_apply(
     sink: &dyn LogSink,
     emit_progress: bool,
 ) -> DispatchOutcome {
-    let sorted_keys = match validate_key_list(&req.keys) {
+    let sorted_keys = match if req.keys.is_empty() { Ok(Vec::new()) } else { validate_key_list(&req.keys) } {
         Ok(keys) => keys,
         Err(_) => return DispatchOutcome::err("invalid-input", "Invalid request", core::EXIT_INVALID),
     };
@@ -795,9 +854,27 @@ fn run_selected_apply(
         Ok(verdict) => verdict,
         Err(_) => return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
     };
-    let resolved = match resolve_selected(runner, &SelectedSelection::Keys(sorted_keys)) {
+    // Establish trust and refresh before resolving against the frozen metadata cache.
+    let selection = match sc_helper::repository_arguments(&dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"])) {
+        Ok(s) => s,
+        Err(_) => return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
+    };
+    if let Err(err) = require_trusted(runner, &selection) {
+        return match err {
+            CoreError::Untrusted(message) => DispatchOutcome::err("untrusted-key", &message, core::EXIT_FAIL),
+            _ => DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
+        };
+    }
+    let refresh = sc_helper::metadata_refresh_args(&selection);
+    match runner.run(core::DNF5, &refresh, None, TIMEOUT) {
+        Ok(out) if sc_helper::metadata_refresh_ok(&out) && detect_repo_failure(&out.stdout, &out.stderr).is_none() => {},
+        Err(CoreError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+        _ => return DispatchOutcome::err("repo-failed", "Repository metadata refresh refused", core::EXIT_FAIL),
+    }
+    let selection = if sorted_keys.is_empty() { SelectedSelection::All } else { SelectedSelection::Keys(sorted_keys) };
+    let resolved = match resolve_selected(runner, &selection, true) {
         Ok(r) => r,
-        Err(SelectedError::InvalidInput(msg)) => return DispatchOutcome::err("invalid-input", msg, core::EXIT_INVALID),
+        Err(SelectedError::InvalidInput(_)) => return DispatchOutcome::err("plan-drift", "Updates changed; review them again", core::EXIT_DRIFT),
         Err(SelectedError::RepoFailed(msg)) => return DispatchOutcome::err("repo-failed", &msg, core::EXIT_FAIL),
         Err(SelectedError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
         Err(SelectedError::Untrusted(msg)) => return DispatchOutcome::err("untrusted-key", &msg, core::EXIT_FAIL),
@@ -806,11 +883,17 @@ fn run_selected_apply(
     if !constant_time_eq(resolved.plan_id.as_bytes(), req.plan_id.as_bytes()) {
         return DispatchOutcome::err("plan-drift", "Updates changed; review them again", core::EXIT_DRIFT);
     }
+    if resolved.sorted_keys.is_empty() && resolved.rpm.is_empty() {
+        return DispatchOutcome::ok_bounded(&SelectedOutcome { updated: 0, failed: 0, upgraded: Vec::new(), message: "No updates to apply.".into() });
+    }
+    if matches!(selection, SelectedSelection::All) {
+        return DispatchOutcome::err("plan-drift", "Updates changed; review them again", core::EXIT_DRIFT);
+    }
     if resolved.rpm.is_empty() || resolved.rpm.len() > MAX_ITEMS {
         return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL);
     }
 
-    let tx_status = match execute_rpm_transaction(runner, &resolved.rpm, sink) {
+    let tx_status = match execute_selected_transaction(runner, &resolved.rpm, sink) {
         Ok(status) => status,
         Err(CoreError::Untrusted(message)) => return DispatchOutcome::err("untrusted-key", &message, core::EXIT_FAIL),
         Err(CoreError::Invalid("repository metadata refresh refused")) => {
@@ -1487,7 +1570,7 @@ Transaction Summary:"),
 #[cfg(test)]
 mod selected_tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
@@ -1507,6 +1590,8 @@ mod selected_tests {
         calls: RefCell<Vec<(String, Vec<String>)>>,
         pending_table: String,
         selected_table: Option<String>,
+        after_refresh_table: Option<String>,
+        refreshed: Cell<bool>,
         pending_stderr: String,
         pending_rc: i32,
         selected_stderr: String,
@@ -1519,6 +1604,9 @@ mod selected_tests {
         verify: VerifyMode,
         third_party_available: String,
         third_party_installed: String,
+        origin_available_stderr: String,
+        origin_installed_stderr: String,
+        tx_table: Option<String>,
         output_limit: bool,
     }
 
@@ -1528,6 +1616,8 @@ mod selected_tests {
                 calls: RefCell::new(Vec::new()),
                 pending_table: PENDING_TABLE.to_owned(),
                 selected_table: None,
+                after_refresh_table: None,
+                refreshed: Cell::new(false),
                 pending_stderr: String::new(),
                 pending_rc: 1,
                 selected_stderr: String::new(),
@@ -1540,6 +1630,9 @@ mod selected_tests {
                 verify: VerifyMode::Match,
                 third_party_available: String::new(),
                 third_party_installed: String::new(),
+                origin_available_stderr: String::new(),
+                origin_installed_stderr: String::new(),
+                tx_table: None,
                 output_limit: false,
             }
         }
@@ -1567,6 +1660,7 @@ mod selected_tests {
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout, stderr: vec![] });
             }
             if argv.iter().any(|a| a == "makecache") {
+                self.refreshed.set(true);
                 let stderr = if self.refuse_makecache { b"Importing OpenPGP key 1234\n".to_vec() } else { vec![] };
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr });
             }
@@ -1589,10 +1683,10 @@ mod selected_tests {
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: stdout.as_bytes().to_vec(), stderr: vec![] });
             }
             if prog == core::DNF5 && argv.iter().any(|a| a == "--queryformat=%{name}\\n") {
-                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.third_party_available.as_bytes().to_vec(), stderr: vec![] });
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.third_party_available.as_bytes().to_vec(), stderr: self.origin_available_stderr.as_bytes().to_vec() });
             }
             if prog == core::DNF5 && argv.iter().any(|a| a == "--queryformat=%{from_repo}\\n") {
-                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.third_party_installed.as_bytes().to_vec(), stderr: vec![] });
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.third_party_installed.as_bytes().to_vec(), stderr: self.origin_installed_stderr.as_bytes().to_vec() });
             }
             if prog == core::DNF5 && argv.iter().any(|a| a == "upgrade") && argv.iter().any(|a| a == "--assumeno") {
                 let sep = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
@@ -1604,7 +1698,7 @@ mod selected_tests {
                         stderr: self.pending_stderr.as_bytes().to_vec(),
                     });
                 }
-                let table = self.selected_table.clone().unwrap_or_else(|| {
+                let table = (if self.refreshed.get() { self.after_refresh_table.clone() } else { None }).or_else(|| self.selected_table.clone()).unwrap_or_else(|| {
                     if targets == ["bash-5.2.32-1.fc41.x86_64"] {
                         BASH_ONLY_TABLE.to_owned()
                     } else {
@@ -1620,7 +1714,11 @@ mod selected_tests {
             if prog == core::DNF5 && argv.iter().any(|a| a == "upgrade") && argv.iter().any(|a| a == "-y") {
                 return Ok(Output {
                     status: ExitStatus::from_raw(self.tx_rc << 8),
-                    stdout: vec![],
+                    stdout: self.tx_table.clone().unwrap_or_else(|| {
+                        self.selected_table.clone().unwrap_or_else(|| {
+                            if argv.iter().any(|a| a.starts_with("nano-")) { self.pending_table.clone() } else { BASH_ONLY_TABLE.to_owned() }
+                        })
+                    }).into_bytes(),
                     stderr: self.tx_stderr.as_bytes().to_vec(),
                 });
             }
@@ -1642,6 +1740,7 @@ mod selected_tests {
 
     #[test]
     fn sha256_matches_nist_vectors() {
+        assert_eq!(compute_selected_plan_id(&[], &[]).unwrap(), "9177544e8fb819317b54670abbaa81fddff32ed53da2447fa3946291ef78d658");
         assert_eq!(sha256_hex(b"").unwrap(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(sha256_hex(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(
@@ -1753,8 +1852,8 @@ mod selected_tests {
         // Unknown key (not in pending list) and duplicate keys -> invalid-input.
         let unknown = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["notpending.x86_64"]}"#).unwrap());
         assert!(!unknown.ok);
-        assert_eq!(unknown.code, "invalid-input");
-        assert_eq!(unknown.exit, core::EXIT_INVALID);
+        assert_eq!(unknown.code, "plan-drift");
+        assert_eq!(unknown.exit, core::EXIT_DRIFT);
 
         let dup = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64","bash.x86_64"]}"#).unwrap());
         assert!(!dup.ok);
@@ -1893,6 +1992,9 @@ mod selected_tests {
 
         // Gates strictly precede -y; no -y appears anywhere before the transaction.
         assert!(dump_idx < refresh_idx && refresh_idx < tx_idx && tx_idx < verify_idx);
+        let resolves: Vec<_> = calls.iter().enumerate().filter(|(_, (_, a))| a.iter().any(|x| x == "upgrade") && a.iter().any(|x| x == "--assumeno")).collect();
+        assert_eq!(resolves.len(), 2);
+        assert!(resolves.iter().all(|(i, (_, a))| *i > refresh_idx && *i < tx_idx && a.iter().any(|x| x == "--setopt=cacheonly=metadata") && a.iter().any(|x| x == "--setopt=metadata_expire=never")));
         assert!(!has_affirmative_dnf(&calls[..tx_idx]));
         assert_eq!(calls[refresh_idx].1, args(sc_helper::METADATA_REFRESH));
         assert_eq!(calls[tx_idx].1, vec![
@@ -1922,7 +2024,7 @@ mod selected_tests {
     }
 
     #[test]
-    fn selected_apply_drift_stops_before_gates_and_applies_nothing() {
+    fn selected_apply_drift_after_refresh_applies_nothing() {
         let root = test_root();
         let mut r = MockRunner::new();
         let plan_res = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap());
@@ -1936,7 +2038,7 @@ mod selected_tests {
         assert_eq!(drift_evr.code, "plan-drift");
         assert_eq!(drift_evr.exit, core::EXIT_DRIFT);
         assert!(!has_affirmative_dnf(&r.calls.borrow()));
-        assert!(!r.calls.borrow().iter().any(|(_, a)| a.iter().any(|x| x == "makecache" || x == sc_helper::repo_keys::DUMP_ARG)));
+        assert!(r.calls.borrow().iter().any(|(_, a)| a.iter().any(|x| x == "makecache")));
 
         // Drift 2: repository changes for the same NEVRA.
         r.selected_table = Some("Upgrading:\n bash x86_64 5.2.32-1.fc41 fedora 2.0 MiB\nTransaction Summary:\n".into());
@@ -1965,10 +2067,10 @@ mod selected_tests {
         let plan_res = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap());
         let plan: SelectedPlanResponse = serde_json::from_value(plan_res.detail).unwrap();
 
-        // 1. Unknown key at apply time -> invalid-input, no -y.
+        // 1. Unknown key at apply time -> drift, no -y.
         let unknown = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: vec!["bogus.x86_64".into()], plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
-        assert_eq!(unknown.code, "invalid-input");
-        assert_eq!(unknown.exit, core::EXIT_INVALID);
+        assert_eq!(unknown.code, "plan-drift");
+        assert_eq!(unknown.exit, core::EXIT_DRIFT);
         assert!(!has_affirmative_dnf(&r.calls.borrow()));
 
         // 2. Fatal scan stops before dnf5.
@@ -2067,6 +2169,61 @@ mod selected_tests {
     }
 
     #[test]
+    fn refresh_changes_resolved_dependencies_before_commit() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        let plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&r, root.path(), SelectedPlanRequest { keys: Some(vec!["bash.x86_64".into()]), all: None }).detail).unwrap();
+        r.after_refresh_table = Some("Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 2 MiB\nInstalling dependencies:\n extra x86_64 1-1 updates 1 KiB\nTransaction Summary:\n".into());
+        let result = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys, plan_id: plan.plan_id }, &CaptureLog::new(), false);
+        assert_eq!((result.code, result.exit), ("plan-drift", core::EXIT_DRIFT));
+        assert!(r.refreshed.get());
+        assert!(!has_affirmative_dnf(&r.calls.borrow()));
+    }
+
+    #[test]
+    fn empty_all_commit_and_vanished_key_are_drift_safe() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        r.pending_table = "Nothing to do.\n".into();
+        let plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&r, root.path(), SelectedPlanRequest { keys: None, all: Some(true) }).detail).unwrap();
+        assert!(plan.keys.is_empty() && plan.items.is_empty() && plan.problems.is_empty());
+        let result = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: vec![], plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(result.detail, serde_json::json!({"updated":0,"failed":0,"upgraded":[],"message":"No updates to apply."}));
+        assert!(!has_affirmative_dnf(&r.calls.borrow()));
+        let wrong = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: vec![], plan_id: "0".repeat(64) }, &CaptureLog::new(), false);
+        assert_eq!((wrong.code, wrong.exit), ("plan-drift", core::EXIT_DRIFT));
+        r.pending_table = PENDING_TABLE.into();
+        let changed = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: vec![], plan_id: plan.plan_id }, &CaptureLog::new(), false);
+        assert_eq!((changed.code, changed.exit), ("plan-drift", core::EXIT_DRIFT));
+        r.pending_table = "Nothing to do.\n".into();
+        let vanished = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: vec!["bash.x86_64".into()], plan_id: "0".repeat(64) }, &CaptureLog::new(), false);
+        assert_eq!((vanished.code, vanished.exit), ("plan-drift", core::EXIT_DRIFT));
+    }
+
+    #[test]
+    fn origin_queries_reject_success_with_repository_or_key_warnings() {
+        let rpm = parse_rpm("Upgrading:\n curl x86_64 1-1 avalonos-sc-example 1 KiB\nTransaction Summary:\n").unwrap();
+        for warning in ["Skipping repositories: fedora, updates\n", "Failed to download metadata for repository updates\n", "Importing OpenPGP key\n", "GPG check FAILED\n", "Signature verification failed\n"] {
+            for installed in [false, true] {
+                let mut r = MockRunner::new();
+                r.third_party_installed = "avalonos-sc-example\n".into();
+                if installed { r.origin_installed_stderr = warning.into(); } else { r.origin_available_stderr = warning.into(); }
+                assert!(check_third_party_origins(&r, &rpm, true).is_err(), "{warning}");
+            }
+        }
+    }
+
+    #[test]
+    fn transaction_output_must_match_complete_reviewed_actions() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        let plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&r, root.path(), SelectedPlanRequest { keys: Some(vec!["bash.x86_64".into()]), all: None }).detail).unwrap();
+        r.tx_table = Some("Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 2 MiB\nInstalling dependencies:\n extra x86_64 1-1 updates 1 KiB\nTransaction Summary:\n".into());
+        let result = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys, plan_id: plan.plan_id }, &CaptureLog::new(), false);
+        assert_eq!((result.code, result.exit), ("failed", core::EXIT_FAIL));
+    }
+
+    #[test]
     fn update_all_behavior_remains_unchanged() {
         let root = test_root();
         let r = MockRunner::new();
@@ -2119,7 +2276,9 @@ mod selected_tests {
         assert!(!clean.chars().any(is_forbidden_char));
         assert!(clean.starts_with("ok??????"));
 
-        // Reply exceeding 512 KiB fails closed with output-limit.
+        // Include the result envelope when enforcing the reply cap.
+        let almost = "x".repeat(SELECTED_REPLY_MAX - 2);
+        assert_eq!(DispatchOutcome::ok_bounded(&almost).code, "output-limit");
         let huge = vec!["x".repeat(1024); 600];
         let capped = DispatchOutcome::ok_bounded(&huge);
         assert!(!capped.ok);
