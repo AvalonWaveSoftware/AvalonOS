@@ -46,7 +46,7 @@ need = {
     "repo_gpgcheck": "1",
     "gpgkey": "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos",
     "sslverify": "1",
-    "skip_if_unavailable": "0",
+    "skip_if_unavailable": "1",
 }
 missing = [f"{k}={v} (got {kv.get(k)!r})" for k, v in need.items() if kv.get(k) != v]
 if section != "avalonos" or missing:

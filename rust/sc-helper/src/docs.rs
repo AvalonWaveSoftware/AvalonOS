@@ -203,6 +203,7 @@ mod tests {
         impl Runner for Guard {
             fn run(&self, _: &'static str, a: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
                 use std::os::unix::process::ExitStatusExt;
+                assert!(a.iter().any(|v| v == "--setopt=avalonos.skip_if_unavailable=0"), "missing override: {a:?}");
                 self.calls.borrow_mut().push(a.to_vec());
                 Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: if self.refuse { b"Failed to download metadata for repository fedora".to_vec() } else { vec![] } })
             }
@@ -221,16 +222,16 @@ mod tests {
         impl Runner for Capture {
             fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
                 use std::os::unix::process::ExitStatusExt;
+                assert!(args.iter().any(|v| v == "--setopt=avalonos.skip_if_unavailable=0"), "missing override: {args:?}");
                 *self.0.borrow_mut() = args.to_vec();
                 Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
             }
         }
         let capture = Capture(std::cell::RefCell::new(Vec::new()));
-        dnf(&capture, &["repoquery".into()]).unwrap();
-        assert!(capture.0.borrow().iter().any(|a| a == "--assumeno"));
-        assert!(!capture.0.borrow().iter().any(|a| a == "-y"));
-        dnf(&capture, &["install".into()]).unwrap();
-        assert!(capture.0.borrow().iter().any(|a| a == "-y"));
+        for (command, expected_mode) in [("repoquery", "--assumeno"), ("install", "-y"), ("remove", "-y"), ("upgrade", "-y"), ("reinstall", "-y"), ("downgrade", "-y")] {
+            dnf(&capture, &[command.into()]).unwrap();
+            assert!(capture.0.borrow().iter().any(|a| a == expected_mode));
+        }
     }
     #[test] fn avalonos_repository_text_fails_even_when_dnf_exits_zero() {
         struct Script { stderr: &'static [u8] }
