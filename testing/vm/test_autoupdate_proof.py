@@ -2954,6 +2954,7 @@ class V045bExtensionsTests(unittest.TestCase):
         self.assertFalse(args_default.autoupdate_avalonos_repo)
         self.assertIsNone(args_default.avalonos_bump_repo_dir)
         self.assertIsNone(args_default.avalonos_test_pkg)
+        self.assertEqual(args_default.u040_held_old_version, "0.4.0")
         self.assertEqual(proof.resolve_active_step_names(args_default), proof.ALL_STEP_NAMES)
 
         args_all = ap.parse_args([
@@ -2962,12 +2963,14 @@ class V045bExtensionsTests(unittest.TestCase):
             "--autoupdate-avalonos-repo",
             "--avalonos-bump-repo-dir", "/tmp/bump",
             "--avalonos-test-pkg", "avalonos-docs",
+            "--u040-held-old-version", "0.1.0",
         ])
         self.assertTrue(args_all.upgraded_040)
         self.assertTrue(args_all.stock_units)
         self.assertTrue(args_all.autoupdate_avalonos_repo)
         self.assertEqual(args_all.avalonos_bump_repo_dir, "/tmp/bump")
         self.assertEqual(args_all.avalonos_test_pkg, "avalonos-docs")
+        self.assertEqual(args_all.u040_held_old_version, "0.1.0")
         expected_steps = (
             "fresh_install",
             "fresh_boot",
@@ -4631,18 +4634,19 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
         pkg: str = "avalonos-docs",
         before_body: str | None = None,
         after_body: str | None = None,
+        held_version: str = "0.4.0",
     ) -> str:
         repo_conf = self._repo_conf()
         if before_body is None:
             before_body = (
-                f"{pkg}-0.4.0-1.fc44.noarch\n"
+                f"{pkg}-{held_version}-1.fc44.noarch\n"
                 "held_before_truncated=0\n"
                 "held_before_rc=0\n"
                 "held_before_reader_rc=0"
             )
         if after_body is None:
             after_body = (
-                f"{pkg}-0.4.0-1.fc44.noarch\n"
+                f"{pkg}-{held_version}-1.fc44.noarch\n"
                 "held_after_truncated=0\n"
                 "held_after_rc=0\n"
                 "held_after_reader_rc=0"
@@ -4792,23 +4796,23 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
         ev_ok = self._make_upgrade_ev()
         checks_ok = proof.evaluate_upgraded_040_upgrade(ev_ok, 0)
         self.assertTrue(all(checks_ok.values()), checks_ok)
-        self.assertTrue(checks_ok["held-back avalonos-docs installed on 0.4.0"])
+        self.assertTrue(checks_ok["held-back avalonos-docs installed at 0.4.0"])
         self.assertTrue(checks_ok["held-back avalonos-docs still 0.4.0"])
 
         # Custom package passes with its own check names.
         ev_custom = self._make_upgrade_ev(pkg="avalonos-custom")
         checks_custom = proof.evaluate_upgraded_040_upgrade(ev_custom, 0, held_pkg="avalonos-custom")
         self.assertTrue(all(checks_custom.values()), checks_custom)
-        self.assertTrue(checks_custom["held-back avalonos-custom installed on 0.4.0"])
+        self.assertTrue(checks_custom["held-back avalonos-custom installed at 0.4.0"])
         self.assertTrue(checks_custom["held-back avalonos-custom still 0.4.0"])
 
-        # Not installed on 0.4.0 fails clearly rather than silently passing.
+        # Not installed at 0.4.0 fails clearly rather than silently passing.
         ev_missing_040 = self._make_upgrade_ev(
             before_body="package avalonos-docs is not installed\nheld_before_truncated=0\nheld_before_rc=1\nheld_before_reader_rc=0",
             after_body="package avalonos-docs is not installed\nheld_after_truncated=0\nheld_after_rc=1\nheld_after_reader_rc=0",
         )
         checks_missing = proof.evaluate_upgraded_040_upgrade(ev_missing_040, 0)
-        self.assertFalse(checks_missing["held-back avalonos-docs installed on 0.4.0"])
+        self.assertFalse(checks_missing["held-back avalonos-docs installed at 0.4.0"])
         self.assertFalse(checks_missing["held-back avalonos-docs still 0.4.0"])
         self.assertFalse(all(checks_missing.values()))
 
@@ -4817,14 +4821,14 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             after_body="avalonos-docs-0.4.5-2.fc44.noarch\nheld_after_truncated=0\nheld_after_rc=0\nheld_after_reader_rc=0",
         )
         checks_leaked = proof.evaluate_upgraded_040_upgrade(ev_leaked_upg, 0)
-        self.assertTrue(checks_leaked["held-back avalonos-docs installed on 0.4.0"])
+        self.assertTrue(checks_leaked["held-back avalonos-docs installed at 0.4.0"])
         self.assertFalse(checks_leaked["held-back avalonos-docs still 0.4.0"])
 
         # Fail closed on non-zero rpm rc, non-zero reader rc, truncation, missing markers,
         # malformed extra line, identical duplicate, different-version duplicate, prefix lookalike, or empty section
         # for BOTH held_pkg_before and held_pkg_after.
         for phase, prefix, check_key in (
-            ("before", "held_before", "held-back avalonos-docs installed on 0.4.0"),
+            ("before", "held_before", "held-back avalonos-docs installed at 0.4.0"),
             ("after", "held_after", "held-back avalonos-docs still 0.4.0"),
         ):
             ok_meta = f"{prefix}_truncated=0\n{prefix}_rc=0\n{prefix}_reader_rc=0"
@@ -5047,6 +5051,233 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
         self.assertIn("'--exclude=avalonos-custom'", written["/u040-upgrade.sh"])
         self.assertIn("rpm -q -- 'avalonos-custom'", written["/u040-upgrade.sh"])
         self.assertIn("'avalonos-custom'", written["/u040-post.sh"])
+
+    def test_held_old_version_default_unchanged_and_custom_010(self):
+        # Default (and explicit 0.4.0) still passes only 0.4.0 held-back evidence.
+        ev_040 = self._make_upgrade_ev()
+        checks_default = proof.evaluate_upgraded_040_upgrade(ev_040, 0)
+        checks_explicit = proof.evaluate_upgraded_040_upgrade(ev_040, 0, held_old_version="0.4.0")
+        self.assertEqual(checks_explicit, checks_default)
+        self.assertTrue(all(checks_default.values()), checks_default)
+        self.assertTrue(checks_default["held-back avalonos-docs installed at 0.4.0"])
+        self.assertTrue(checks_default["held-back avalonos-docs still 0.4.0"])
+        self.assertTrue(checks_default["started on 0.4.0 avalonos packages"])
+        self.assertTrue(checks_default["upgraded to 0.4.5 avalonos packages"])
+
+        # 0.1.0 evidence does not satisfy the default 0.4.0 held-back checks.
+        ev_010 = self._make_upgrade_ev(held_version="0.1.0")
+        checks_010_as_040 = proof.evaluate_upgraded_040_upgrade(ev_010, 0)
+        self.assertFalse(checks_010_as_040["held-back avalonos-docs installed at 0.4.0"])
+        self.assertFalse(checks_010_as_040["held-back avalonos-docs still 0.4.0"])
+        self.assertTrue(checks_010_as_040["started on 0.4.0 avalonos packages"])
+        self.assertTrue(checks_010_as_040["upgraded to 0.4.5 avalonos packages"])
+        self.assertFalse(all(checks_010_as_040.values()))
+
+        # Custom 0.1.0 passes with 0.1.0 evidence and fails with 0.4.0 evidence.
+        checks_010 = proof.evaluate_upgraded_040_upgrade(ev_010, 0, held_old_version="0.1.0")
+        self.assertTrue(checks_010["held-back avalonos-docs installed at 0.1.0"])
+        self.assertTrue(checks_010["held-back avalonos-docs still 0.1.0"])
+        self.assertNotIn("held-back avalonos-docs installed at 0.4.0", checks_010)
+        self.assertNotIn("held-back avalonos-docs still 0.4.0", checks_010)
+        self.assertTrue(checks_010["started on 0.4.0 avalonos packages"])
+        self.assertTrue(checks_010["upgraded to 0.4.5 avalonos packages"])
+        self.assertTrue(all(checks_010.values()), checks_010)
+
+        checks_040_as_010 = proof.evaluate_upgraded_040_upgrade(ev_040, 0, held_old_version="0.1.0")
+        self.assertFalse(checks_040_as_010["held-back avalonos-docs installed at 0.1.0"])
+        self.assertFalse(checks_040_as_010["held-back avalonos-docs still 0.1.0"])
+        self.assertTrue(checks_040_as_010["started on 0.4.0 avalonos packages"])
+        self.assertTrue(checks_040_as_010["upgraded to 0.4.5 avalonos packages"])
+        self.assertFalse(all(checks_040_as_010.values()))
+
+        # Core packages stay pinned: held 0.1.0 does not relax the 0.4.0 start or 0.4.5 upgrade.
+        ev_core_before = ev_010.replace(
+            "avalonos-0.4.0-1", "avalonos-0.1.0-1",
+        ).replace(
+            "avalonos-rs-0.4.0-1", "avalonos-rs-0.1.0-1",
+        ).replace(
+            "avalonos-integrity-0.4.0-1", "avalonos-integrity-0.1.0-1",
+        )
+        checks_core_before = proof.evaluate_upgraded_040_upgrade(ev_core_before, 0, held_old_version="0.1.0")
+        self.assertFalse(checks_core_before["started on 0.4.0 avalonos packages"])
+        self.assertTrue(checks_core_before["held-back avalonos-docs installed at 0.1.0"])
+        self.assertFalse(all(checks_core_before.values()))
+
+        checks_core_after = proof.evaluate_upgraded_040_upgrade(
+            ev_010.replace("0.4.5-2", "0.1.0-1"), 0, held_old_version="0.1.0",
+        )
+        self.assertFalse(checks_core_after["upgraded to 0.4.5 avalonos packages"])
+        self.assertTrue(checks_core_after["held-back avalonos-docs still 0.1.0"])
+        self.assertFalse(all(checks_core_after.values()))
+
+        # Package name and old version combine. 0.1.0 before, 0.4.5 after fails the still-check only.
+        ev_lsp = self._make_upgrade_ev(pkg="avalonos-nvim-lsp", held_version="0.1.0")
+        checks_lsp = proof.evaluate_upgraded_040_upgrade(
+            ev_lsp, 0, held_pkg="avalonos-nvim-lsp", held_old_version="0.1.0",
+        )
+        self.assertTrue(checks_lsp["held-back avalonos-nvim-lsp installed at 0.1.0"])
+        self.assertTrue(checks_lsp["held-back avalonos-nvim-lsp still 0.1.0"])
+        self.assertTrue(all(checks_lsp.values()), checks_lsp)
+        ev_lsp_leaked = self._make_upgrade_ev(
+            pkg="avalonos-nvim-lsp",
+            held_version="0.1.0",
+            after_body=(
+                "avalonos-nvim-lsp-0.4.5-2.fc44.noarch\n"
+                "held_after_truncated=0\n"
+                "held_after_rc=0\n"
+                "held_after_reader_rc=0"
+            ),
+        )
+        checks_lsp_leaked = proof.evaluate_upgraded_040_upgrade(
+            ev_lsp_leaked, 0, held_pkg="avalonos-nvim-lsp", held_old_version="0.1.0",
+        )
+        self.assertTrue(checks_lsp_leaked["held-back avalonos-nvim-lsp installed at 0.1.0"])
+        self.assertFalse(checks_lsp_leaked["held-back avalonos-nvim-lsp still 0.1.0"])
+        self.assertTrue(checks_lsp_leaked["upgraded to 0.4.5 avalonos packages"])
+
+    def test_invalid_u040_held_old_versions_rejected(self):
+        empty = ("",)
+        letters = ("abc", "0.4.0a", "v0.1.0", "0.1.0b1")
+        shell_metachars = (
+            "0.4.0;id",
+            "0.1.0$(id)",
+            "0.1.0`id`",
+            "0.1.0|id",
+            "0.1.0&&id",
+            "0.1.0'id",
+            '0.1.0"id',
+            "0.1.0\nid",
+            "0.1.0\rid",
+            "9" * 31 + "\n",
+            "0.1.0 ",
+            " 0.1.0",
+            "0.1.0;rm -rf /",
+            "$(uname)",
+            "`id`",
+            "*",
+            "?",
+        )
+        too_long = ("9" * 33, "1.2.3." + ("0" * 28), "0.1.0" + ("0" * 32))
+        other_bad = ("1.2.3.4.5", "-0.4.0", "0..1", ".1.0", "1.", "1.2.", 1, True, ["0.1.0"])
+        bad_versions = empty + letters + shell_metachars + too_long + other_bad
+
+        for bad in bad_versions:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                proof.validate_u040_held_old_version(bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                proof.evaluate_upgraded_040_upgrade("", 0, held_old_version=bad)
+            with mock.patch.object(proof, "step_install") as install:
+                with self.assertRaises(ValueError, msg=repr(bad)):
+                    proof.step_upgraded_040(
+                        ("/c", "/v"), "/kit", "/out", 60, "qa", "pw", 2048, 10,
+                        held_old_version=bad,
+                    )
+                install.assert_not_called()
+            if isinstance(bad, str):
+                with mock.patch.object(proof, "check_host_prereqs") as prereqs, \
+                     mock.patch.object(proof, "log") as log_fn:
+                    rc = proof.main(["--u040-held-old-version=" + bad])
+                self.assertEqual(rc, 2, repr(bad))
+                prereqs.assert_not_called()
+                self.assertTrue(log_fn.called, repr(bad))
+                self.assertIn("--u040-held-old-version", log_fn.call_args[0][0])
+
+        self.assertEqual(proof.validate_u040_held_old_version(None), "0.4.0")
+        self.assertEqual(proof.validate_u040_held_old_version(), "0.4.0")
+        self.assertEqual(proof.validate_u040_held_old_version("0.1.0"), "0.1.0")
+        self.assertEqual(proof.validate_u040_held_old_version("1"), "1")
+        self.assertEqual(proof.validate_u040_held_old_version("1.2.3.4"), "1.2.3.4")
+        self.assertEqual(proof.validate_u040_held_old_version("9" * 32), "9" * 32)
+
+    def test_main_wires_u040_held_old_version(self):
+        captured: list[tuple[str | None, str | None]] = []
+
+        def fake_step_u040(*args, **kwargs):
+            captured.append((kwargs.get("held_pkg"), kwargs.get("held_old_version")))
+            return {"status": "PASS", "checks": {"ok": True}}
+
+        fake_srv = mock.MagicMock()
+        fake_srv.layout = "webroot"
+        cases = (
+            ([], None, "0.4.0"),
+            (["--u040-held-old-version", "0.1.0"], None, "0.1.0"),
+            (["--u040-held-old-version=1.2.3"], None, "1.2.3"),
+            (
+                ["--avalonos-test-pkg", "avalonos-nvim-lsp", "--u040-held-old-version", "0.1.0"],
+                "avalonos-nvim-lsp",
+                "0.1.0",
+            ),
+        )
+        for extra_cli, expected_pkg, expected_ver in cases:
+            captured.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                out = os.path.join(tmp, "out")
+                with mock.patch.object(proof, "check_host_prereqs", return_value=("/c", "/v")), \
+                     mock.patch.object(proof, "prepare_run_credentials", return_value=("pw", os.path.join(tmp, "run-seed.img"))), \
+                     mock.patch.object(proof, "make_tls_server", return_value=fake_srv), \
+                     mock.patch.object(proof, "step_install", return_value=(os.path.join(out, "disk.qcow2"), {"status": "PASS", "checks": {"ok": True}})), \
+                     mock.patch.object(proof, "step_boot_and_check", return_value={"status": "PASS", "checks": {"ok": True}}), \
+                     mock.patch.object(proof, "step_update_all", return_value={"status": "PASS", "checks": {"ok": True}}), \
+                     mock.patch.object(proof, "step_prep_downgrade", return_value={"status": "PASS", "checks": {"ok": True}}), \
+                     mock.patch.object(proof, "step_autoupdate_mode", return_value={"status": "PASS", "checks": {"ok": True}}), \
+                     mock.patch.object(proof, "step_upgraded_040", side_effect=fake_step_u040), \
+                     mock.patch.object(proof, "cleanup_qcow2_disks", return_value=[]), \
+                     mock.patch.object(proof, "write_sha256sums"):
+                    rc = proof.main(["--kit", tmp, "--repo-dir", tmp, "--out", out, "--upgraded-040", *extra_cli])
+                self.assertEqual(rc, 0, extra_cli)
+            self.assertEqual(captured, [(expected_pkg, expected_ver)], extra_cli)
+
+    def test_step_upgraded_040_threads_held_old_version_to_evaluator(self):
+        calls: list[tuple[tuple, dict]] = []
+
+        def fake_eval(*args, **kwargs):
+            calls.append((args, kwargs))
+            if len(calls) == 1:
+                return {"wired": True}
+            return {"wired": False}
+
+        def run_step(held_pkg, held_old_version):
+            calls.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_vm = mock.MagicMock()
+                fake_vm.wait_exit.return_value = 0
+                with mock.patch.object(proof, "step_install", return_value=(os.path.join(tmp, "disk.qcow2"), {"status": "PASS", "checks": {}})), \
+                     mock.patch.object(proof, "make_proof"), \
+                     mock.patch.object(proof, "VM", return_value=fake_vm), \
+                     mock.patch.object(proof.time, "sleep"), \
+                     mock.patch.object(proof, "firstboot_tui"), \
+                     mock.patch.object(proof, "vt2_login"), \
+                     mock.patch.object(proof, "screen"), \
+                     mock.patch.object(proof, "run_guest", return_value=(True, "")), \
+                     mock.patch.object(proof, "sudo_auth_vt"), \
+                     mock.patch.object(proof, "wait_done", return_value=(True, "")), \
+                     mock.patch.object(proof, "read_proof", return_value="BEFORE"), \
+                     mock.patch.object(proof, "read_proof_final", return_value="AFTER"), \
+                     mock.patch.object(proof, "evaluate_upgraded_040_upgrade", side_effect=fake_eval):
+                    kwargs = {}
+                    if held_pkg is not None:
+                        kwargs["held_pkg"] = held_pkg
+                    if held_old_version is not None:
+                        kwargs["held_old_version"] = held_old_version
+                    res = proof.step_upgraded_040(
+                        ("/c", "/v"), "/kit", tmp, 60, "qa", "pw", 2048, 10, **kwargs,
+                    )
+                self.assertEqual(res["status"], "FAIL")
+            return list(calls)
+
+        for held_pkg, old_ver, expected_pkg, expected_ver in (
+            (None, None, "avalonos-docs", "0.4.0"),
+            ("avalonos-nvim-lsp", "0.1.0", "avalonos-nvim-lsp", "0.1.0"),
+        ):
+            seen = run_step(held_pkg, old_ver)
+            self.assertEqual(len(seen), 2, (held_pkg, old_ver, seen))
+            for args, kwargs in seen:
+                self.assertEqual(kwargs.get("held_pkg"), expected_pkg)
+                self.assertEqual(kwargs.get("held_old_version"), expected_ver)
+            self.assertEqual(seen[0][0][0], "BEFORE")
+            self.assertEqual(seen[0][0][1], 0)
+            self.assertEqual(seen[1][0][0], "AFTER")
+            self.assertEqual(seen[1][0][1], 0)
 
 
 if __name__ == '__main__':

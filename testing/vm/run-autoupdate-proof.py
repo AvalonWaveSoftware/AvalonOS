@@ -154,6 +154,8 @@ U040_SC_LOAD_TIMEOUT = 300
 U040_SC_APPLY_TIMEOUT = 1800
 U040_SC_HOST_TIMEOUT = 2400
 DEFAULT_U040_HELD_PKG = "avalonos-docs"
+DEFAULT_U040_HELD_OLD_VERSION = "0.4.0"
+U040_HELD_OLD_VERSION_MAX = 32
 CORE_AVALONOS_PKGS = ("avalonos", "avalonos-rs", "avalonos-integrity")
 RPM_QUERY_OUTPUT_CAP = 4096
 SU_SET_EXEC_TIMEOUT = 120
@@ -195,6 +197,8 @@ RPM_VERSION_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+~^:]{0,63}\Z")
 RPM_RELEASE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+~^]{0,63}\Z")
 RPM_ARCH_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_]{0,31}\Z")
 RPM_QUERY_PREFIX_RE = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
+# \A/\Z, not ^/$, so a trailing newline cannot satisfy the anchor (IDS00, fail closed).
+U040_HELD_OLD_VERSION_RE = re.compile(r"\A[0-9]+(\.[0-9]+){0,3}\Z")
 _RPM_META_INT_RE = re.compile(r"\A-?[0-9]{1,5}\Z")
 _BOUNDED_READER_PY = (
     'import sys; '
@@ -5386,6 +5390,21 @@ def validate_u040_held_pkg(pkg: str | None = None) -> str:
     return name
 
 
+def validate_u040_held_old_version(version: str | None = None) -> str:
+    """Resolve and validate the pre-upgrade version of the held-back package (IDS00).
+
+    Compared in Python only. Never interpolated into a shell command.
+    """
+    ver = DEFAULT_U040_HELD_OLD_VERSION if version is None else version
+    if (
+        not isinstance(ver, str)
+        or len(ver) > U040_HELD_OLD_VERSION_MAX
+        or U040_HELD_OLD_VERSION_RE.fullmatch(ver) is None
+    ):
+        raise ValueError("invalid old version for upgraded_040 held-back package")
+    return ver
+
+
 def _sh_single_quote(value: str) -> str:
     """Single-quote a string for POSIX sh / bash (IDS00)."""
     return "'" + value.replace("'", "'\"'\"'") + "'"
@@ -6759,9 +6778,11 @@ def evaluate_upgraded_040_upgrade(
     reboot_exit_rc: int | None,
     *,
     held_pkg: str | None = None,
+    held_old_version: str = DEFAULT_U040_HELD_OLD_VERSION,
 ) -> dict[str, bool]:
     """Evaluate the CLI upgrade phase of the 0.4.0 -> 0.4.5-b VM proof."""
     pkg = validate_u040_held_pkg(held_pkg)
+    old_ver = validate_u040_held_old_version(held_old_version)
     sec = parse_sections(ev)
     rpms_before = parse_rpm_lines(sec.get("avalonos_before", ""))
     rpms_after = parse_rpm_lines(sec.get("avalonos_after", ""))
@@ -6775,9 +6796,9 @@ def evaluate_upgraded_040_upgrade(
         "upgrade evidence present": bool(sec),
         "TEST-ONLY VM HTTPS probe rc 0": parse_rc(sec.get("vm_tls", ""), "curl_rc") == 0,
         "started on 0.4.0 avalonos packages": _has_avalonos_version_set(rpms_before, "0.4.0"),
-        "held-back %s installed on 0.4.0" % pkg: (
+        "held-back %s installed at %s" % (pkg, old_ver): (
             held_before_rpms is not None
-            and _has_rpm_pkg_version(held_before_rpms, pkg, "0.4.0", exclusive=True)
+            and _has_rpm_pkg_version(held_before_rpms, pkg, old_ver, exclusive=True)
         ),
         "avalonos repo gpgcheck and repo_gpgcheck 1": (
             evaluate_avalonos_repo_config(repo_before, require_enabled=False, require_test_key=True)
@@ -6785,9 +6806,9 @@ def evaluate_upgraded_040_upgrade(
         ),
         "CLI upgrade avalonos* rc 0": upgrade_rc == 0,
         "upgraded to 0.4.5 avalonos packages": _has_avalonos_version_set(rpms_after, "0.4.5"),
-        "held-back %s still 0.4.0" % pkg: (
+        "held-back %s still %s" % (pkg, old_ver): (
             held_after_rpms is not None
-            and _has_rpm_pkg_version(held_after_rpms, pkg, "0.4.0", exclusive=True)
+            and _has_rpm_pkg_version(held_after_rpms, pkg, old_ver, exclusive=True)
         ),
         "baseline verify rc 0": baseline_rc == 0,
         "manual reboot clean exit": reboot_exit_rc == 0,
@@ -8730,9 +8751,11 @@ def step_upgraded_040(
     boot_wait: int,
     seed_image: str = "",
     held_pkg: str | None = None,
+    held_old_version: str = DEFAULT_U040_HELD_OLD_VERSION,
 ) -> dict:
     """Separate VM proof: install 0.4.0 TEST ISO, CLI upgrade to 0.4.5-b, verify Software Center UI & libdnf5 perms."""
     held = validate_u040_held_pkg(held_pkg)
+    old_ver = validate_u040_held_old_version(held_old_version)
     vm_name = "upgraded-040-uefi"
     proof_040 = os.path.join(out, "proof-upgraded-040.img")
     combined_checks: dict[str, bool] = {}
@@ -8776,7 +8799,10 @@ def step_upgraded_040(
             vm_upg.line("sudo bash /mnt/aosproof/u040-upgrade.sh")
             screen(vm_upg)
             got_upg, err_upg = wait_done(vm_upg, proof_040, "UPG_UPGRADE.done", 1800)
-            if got_upg and all(evaluate_upgraded_040_upgrade(read_proof(proof_040, "UPG_UPGRADE.txt") or "", 0, held_pkg=held).values()):
+            if got_upg and all(evaluate_upgraded_040_upgrade(
+                read_proof(proof_040, "UPG_UPGRADE.txt") or "", 0,
+                held_pkg=held, held_old_version=old_ver,
+            ).values()):
                 sudo_auth_vt(vm_upg, pw)
                 vm_upg.line("sudo systemctl reboot")
                 reboot_rc = vm_upg.wait_exit(300)
@@ -8791,7 +8817,9 @@ def step_upgraded_040(
         vm_upg.stop()
 
     ev_upg, leaked_upg = scrub_guest_text(read_proof_final(proof_040, "UPG_UPGRADE.txt"), pw)
-    upg_checks = evaluate_upgraded_040_upgrade(ev_upg, reboot_rc, held_pkg=held)
+    upg_checks = evaluate_upgraded_040_upgrade(
+        ev_upg, reboot_rc, held_pkg=held, held_old_version=old_ver,
+    )
     if leaked_upg:
         upg_checks = dict(upg_checks)
         upg_checks["guest text has no password"] = False
@@ -9390,6 +9418,15 @@ def build_arg_parser(default_kit: str) -> argparse.ArgumentParser:
         default=None,
         help="Optional package name for --autoupdate-avalonos-repo and held back during --upgraded-040 CLI upgrade (default: avalonos-docs)",
     )
+    ap.add_argument(
+        "--u040-held-old-version",
+        default=DEFAULT_U040_HELD_OLD_VERSION,
+        help=(
+            "Version the package held back during --upgraded-040 must have before and after the CLI upgrade "
+            "(default: %s). Dotted numeric only, at most %d characters"
+            % (DEFAULT_U040_HELD_OLD_VERSION, U040_HELD_OLD_VERSION_MAX)
+        ),
+    )
     return ap
 
 
@@ -9438,6 +9475,15 @@ def _run_autoupdate_proof(argv: list[str]) -> int:
 
     if args.avalonos_test_pkg is not None and not RPM_NAME_RE.fullmatch(args.avalonos_test_pkg):
         log("FAIL: --avalonos-test-pkg contains invalid package name")
+        return 2
+
+    try:
+        u040_held_old_version = validate_u040_held_old_version(args.u040_held_old_version)
+    except ValueError:
+        log(
+            "FAIL: --u040-held-old-version must match ^[0-9]+(\\.[0-9]+){0,3}$ "
+            "and be at most %d characters" % U040_HELD_OLD_VERSION_MAX
+        )
         return 2
 
     try:
@@ -9618,6 +9664,7 @@ def _run_autoupdate_proof(argv: list[str]) -> int:
                     fw_pair, kit, out, args.install_timeout, user, pw,
                     mem_mb, boot_wait, seed_image=seed_path,
                     held_pkg=args.avalonos_test_pkg,
+                    held_old_version=u040_held_old_version,
                 )
             except Exception as exc:
                 safe_err = mask_secret("exception: %r" % (exc,), pw)
