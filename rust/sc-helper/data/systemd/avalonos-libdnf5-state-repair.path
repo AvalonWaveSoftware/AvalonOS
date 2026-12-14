@@ -1,0 +1,16 @@
+[Unit]
+Description=Watch libdnf5 state for permission repair
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Path]
+PathChanged=/usr/lib/sysimage/libdnf5/packages.toml
+PathChanged=/usr/lib/sysimage/libdnf5/nevras.toml
+PathChanged=/usr/lib/sysimage/libdnf5/groups.toml
+PathChanged=/usr/lib/sysimage/libdnf5/environments.toml
+PathChanged=/usr/lib/sysimage/libdnf5/modules.toml
+PathChanged=/usr/lib/sysimage/libdnf5/system.toml
+Unit=avalonos-libdnf5-state-repair.service
+
+[Install]
+WantedBy=paths.target

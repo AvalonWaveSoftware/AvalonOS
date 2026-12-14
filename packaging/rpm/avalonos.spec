@@ -305,6 +305,8 @@ Requires:       alacritty
 Requires:       flatpak
 Requires:       /usr/bin/notify-send
 Requires:       lxpolkit
+%{?systemd_requires}
+Requires(post): systemd
 Requires(post): avalonos-rs = %{version}-%{release}
 Requires(post): coreutils
 Requires(post): findutils
@@ -396,6 +398,9 @@ done
 # Nothing to build: scripts and data only.
 
 %install
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.path %{buildroot}%{_unitdir}/avalonos-libdnf5-state-repair.path
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.service %{buildroot}%{_unitdir}/avalonos-libdnf5-state-repair.service
+install -Dpm 0644 packaging/rpm/79-avalonos-libdnf5.preset %{buildroot}%{_presetdir}/79-avalonos-libdnf5.preset
 install -Dpm 0644 packaging/sc-helper/org.avalonos.softwarecenter.policy %{buildroot}%{_datadir}/polkit-1/actions/org.avalonos.softwarecenter.policy
 install -Dpm 0644 packaging/sc-helper/50-avalonos-softwarecenter.rules %{buildroot}%{_datadir}/polkit-1/rules.d/50-avalonos-softwarecenter.rules
 # Install the integrity gate, its transaction actions and PAM policy as plain files.
@@ -509,7 +514,18 @@ systemctl --global preset avalonos-polkit-agent.service >/dev/null 2>&1 || :
     echo "avalonos-software-center: libdnf5 state repair failed" >&2
     logger -t avalonos-software-center "libdnf5 state repair failed" 2>/dev/null || :
 }
+%systemd_post avalonos-libdnf5-state-repair.path
+# Load and start the watch before libdnf5 saves this transaction’s state.
+systemctl daemon-reload || :
+systemctl preset avalonos-libdnf5-state-repair.path || :
+systemctl start avalonos-libdnf5-state-repair.path || :
 :
+
+%preun software-center
+%systemd_preun avalonos-libdnf5-state-repair.path
+
+%postun software-center
+%systemd_postun avalonos-libdnf5-state-repair.path
 
 %post integrity
 # Apply the preset on both fresh installs and upgrades from before this package.
@@ -961,6 +977,9 @@ fi
 %{_bindir}/tailwhip
 
 %files software-center
+%attr(0644,root,root) %{_unitdir}/avalonos-libdnf5-state-repair.path
+%attr(0644,root,root) %{_unitdir}/avalonos-libdnf5-state-repair.service
+%attr(0644,root,root) %{_presetdir}/79-avalonos-libdnf5.preset
 %{_userunitdir}/avalonos-polkit-agent.service
 %{_userunitdir}/avalonos-polkit-lxpolkit.service
 %dir %attr(0755,root,root) %{_userpresetdir}
