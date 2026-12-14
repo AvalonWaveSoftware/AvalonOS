@@ -6028,5 +6028,349 @@ class U040FullStderrScanTests(unittest.TestCase):
             self.assertEqual(run(None), "-1")
 
 
+class FirstbootTuiClassifierAndWaitTests(unittest.TestCase):
+    """kh5: verify first-boot P6 page classification, bounded polling, and fail-closed errors."""
+
+    @staticmethod
+    def _make_ppm(width: int, height: int, segments: list[tuple[tuple[int, int, int], int]]) -> bytes:
+        total = width * height
+        body = bytearray()
+        count = 0
+        for rgb, n in segments:
+            body.extend(bytes(rgb) * n)
+            count += n
+        assert count == total, (count, total)
+        return ("P6\n%d %d\n255\n" % (width, height)).encode("ascii") + bytes(body)
+
+    def test_firstboot_ppm_measured_screen_signatures(self):
+        bg = proof.FIRSTBOOT_BG_RGB
+        forest = proof.FIRSTBOOT_FOREST_RGB
+        magenta = proof.FIRSTBOOT_MAGENTA_RGB
+        text = proof.VT2_FG_RGB
+        bright_green = (57, 255, 20)
+        teal = (26, 107, 74)
+        other = (80, 90, 100)
+
+        # Time-zone page: bg 97.4%, forest 0.88%, text 0.7%, bright green 0.6%, no magenta.
+        tz_img = self._make_ppm(100, 100, [
+            (bg, 9740), (forest, 88), (text, 70), (bright_green, 60), (other, 42),
+        ])
+        self.assertTrue(proof.is_firstboot_tz_ppm(tz_img))
+        self.assertFalse(proof.is_firstboot_user_page_ppm(tz_img))
+
+        # "create your user" page: bg 91.1%, forest 7.9%, teal 0.9%, no magenta.
+        user_img = self._make_ppm(100, 100, [
+            (bg, 9110), (forest, 790), (teal, 90), (other, 10),
+        ])
+        self.assertFalse(proof.is_firstboot_tz_ppm(user_img))
+        self.assertTrue(proof.is_firstboot_user_page_ppm(user_img))
+
+        # Greeter after first boot: bg 98.2%, bright green 0.69%, forest 0.60%, magenta 0.32%.
+        greeter_img = self._make_ppm(100, 100, [
+            (bg, 9820), (bright_green, 69), (forest, 60), (magenta, 32), (other, 19),
+        ])
+        self.assertFalse(proof.is_firstboot_tz_ppm(greeter_img))
+        self.assertFalse(proof.is_firstboot_user_page_ppm(greeter_img))
+
+        # Initrd / boot console: black ~90%, grey (170,170,170), white.
+        boot_img = self._make_ppm(100, 100, [
+            ((0, 0, 0), 9000), ((170, 170, 170), 800), ((255, 255, 255), 200),
+        ])
+        self.assertFalse(proof.is_firstboot_tz_ppm(boot_img))
+        self.assertFalse(proof.is_firstboot_user_page_ppm(boot_img))
+        self.assertFalse(proof.is_text_console_ppm(boot_img))
+
+        # VT2 getty/shell: bg ~97%, text ~3%, no forest green.
+        vt2_img = self._make_ppm(100, 100, [
+            (bg, 9700), (text, 300),
+        ])
+        self.assertFalse(proof.is_firstboot_tz_ppm(vt2_img))
+        self.assertFalse(proof.is_firstboot_user_page_ppm(vt2_img))
+        self.assertTrue(proof.is_text_console_ppm(vt2_img))
+
+    def test_firstboot_ppm_exact_thresholds_and_tolerance(self):
+        bg = proof.FIRSTBOOT_BG_RGB
+        forest = proof.FIRSTBOOT_FOREST_RGB
+        magenta = proof.FIRSTBOOT_MAGENTA_RGB
+        other = (80, 90, 100)
+
+        # TZ background boundary: >= 85% (8500/10000).
+        self.assertTrue(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg, 8500), (forest, 30), (other, 1470)]),
+        ))
+        self.assertFalse(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg, 8499), (forest, 30), (other, 1471)]),
+        ))
+
+        # TZ forest min boundary: >= 0.3% (30/10000).
+        self.assertTrue(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg, 9000), (forest, 30), (other, 970)]),
+        ))
+        self.assertFalse(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg, 9000), (forest, 29), (other, 971)]),
+        ))
+
+        # TZ forest max (< 3%) vs user forest min (>= 3%): mutually exclusive at 300/10000.
+        at_299 = self._make_ppm(100, 100, [(bg, 9000), (forest, 299), (other, 701)])
+        at_300 = self._make_ppm(100, 100, [(bg, 9000), (forest, 300), (other, 700)])
+        self.assertTrue(proof.is_firstboot_tz_ppm(at_299))
+        self.assertFalse(proof.is_firstboot_user_page_ppm(at_299))
+        self.assertFalse(proof.is_firstboot_tz_ppm(at_300))
+        self.assertTrue(proof.is_firstboot_user_page_ppm(at_300))
+
+        # User background boundary: >= 80% (8000/10000).
+        self.assertTrue(proof.is_firstboot_user_page_ppm(
+            self._make_ppm(100, 100, [(bg, 8000), (forest, 300), (other, 1700)]),
+        ))
+        self.assertFalse(proof.is_firstboot_user_page_ppm(
+            self._make_ppm(100, 100, [(bg, 7999), (forest, 300), (other, 1701)]),
+        ))
+
+        # Magenta boundary: < 0.05% (4/10000 passes, 5/10000 fails) for both pages.
+        self.assertTrue(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg, 9000), (forest, 100), (magenta, 4), (other, 896)]),
+        ))
+        self.assertFalse(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg, 9000), (forest, 100), (magenta, 5), (other, 895)]),
+        ))
+        self.assertTrue(proof.is_firstboot_user_page_ppm(
+            self._make_ppm(100, 100, [(bg, 9000), (forest, 500), (magenta, 4), (other, 496)]),
+        ))
+        self.assertFalse(proof.is_firstboot_user_page_ppm(
+            self._make_ppm(100, 100, [(bg, 9000), (forest, 500), (magenta, 5), (other, 495)]),
+        ))
+
+        # Tolerance boundary: +-8 per channel matches, +-9 does not.
+        tol = proof.FIRSTBOOT_COLOR_TOLERANCE
+        self.assertEqual(tol, 8)
+        bg_in = (bg[0] + tol, bg[1] - tol, bg[2] + tol)
+        bg_out = (bg[0] + tol + 1, bg[1], bg[2])
+        fg_in = (forest[0] - tol, forest[1] + tol, forest[2] - tol)
+        fg_out = (forest[0], forest[1] + tol + 1, forest[2])
+        mg_in = (magenta[0] + tol, magenta[1] - tol, magenta[2] + tol)
+        mg_out = (magenta[0], magenta[1], magenta[2] + tol + 1)
+
+        self.assertTrue(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg_in, 9500), (fg_in, 100), (other, 400)]),
+        ))
+        self.assertFalse(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg_out, 9500), (fg_in, 100), (other, 400)]),
+        ))
+        self.assertFalse(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg_in, 9500), (fg_out, 100), (other, 400)]),
+        ))
+        self.assertFalse(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg_in, 9500), (fg_in, 100), (mg_in, 5), (other, 395)]),
+        ))
+        self.assertTrue(proof.is_firstboot_tz_ppm(
+            self._make_ppm(100, 100, [(bg_in, 9500), (fg_in, 100), (mg_out, 5), (other, 395)]),
+        ))
+
+    def test_firstboot_ppm_malformed_and_bounded_inputs(self):
+        valid_tz = self._make_ppm(100, 100, [(proof.FIRSTBOOT_BG_RGB, 9900), (proof.FIRSTBOOT_FOREST_RGB, 100)])
+        bad_inputs = (
+            None,
+            "P6\n1 1\n255\nabc",
+            bytearray(valid_tz),
+            b"",
+            valid_tz[:-1],
+            valid_tz + b"x",
+            b"P6\n0 1\n255\n",
+            b"P6\n1 0\n255\n",
+            b"P3\n1 1\n255\nabc",
+            b"P6\n1 1\n65535\n" + b"\x00" * 6,
+            b"P6\n99999 99999\n255\n",
+            b"x" * (proof.VT2_PPM_MAX_BYTES + 1),
+        )
+        for bad in bad_inputs:
+            self.assertFalse(proof.is_firstboot_tz_ppm(bad))
+            self.assertFalse(proof.is_firstboot_user_page_ppm(bad))
+
+    def test_firstboot_screendump_cleanup_and_errors(self):
+        tz_img = self._make_ppm(100, 100, [(proof.FIRSTBOOT_BG_RGB, 9900), (proof.FIRSTBOOT_FOREST_RGB, 100)])
+        user_img = self._make_ppm(100, 100, [(proof.FIRSTBOOT_BG_RGB, 9200), (proof.FIRSTBOOT_FOREST_RGB, 800)])
+        with tempfile.TemporaryDirectory() as out:
+            vm = mock.Mock(out=out)
+
+            def write_img(payload):
+                def _capture(command, args):
+                    self.assertEqual(command, "screendump")
+                    self.assertEqual(args["format"], "ppm")
+                    Path(args["filename"]).write_bytes(payload)
+                    return {"return": {}}
+                return _capture
+
+            vm.ex.side_effect = write_img(tz_img)
+            self.assertTrue(proof.firstboot_tz_visible(vm))
+            self.assertFalse(proof.firstboot_user_page_visible(vm))
+            self.assertEqual(list(Path(out).iterdir()), [])
+
+            vm.ex.side_effect = write_img(user_img)
+            self.assertTrue(proof.firstboot_user_page_visible(vm))
+            self.assertFalse(proof.firstboot_tz_visible(vm))
+            self.assertEqual(list(Path(out).iterdir()), [])
+
+            def replace_file(_command, args):
+                target = Path(args["filename"])
+                target.unlink()
+                target.write_bytes(tz_img)
+                return {"return": {}}
+
+            vm.ex.side_effect = replace_file
+            with self.assertRaisesRegex(RuntimeError, "first-boot screendump file changed"):
+                proof.firstboot_tz_visible(vm)
+            self.assertEqual(list(Path(out).iterdir()), [])
+
+            def oversized(_command, args):
+                os.truncate(args["filename"], proof.VT2_PPM_MAX_BYTES + 1)
+                return {"return": {}}
+
+            vm.ex.side_effect = oversized
+            self.assertFalse(proof.firstboot_user_page_visible(vm))
+            self.assertEqual(list(Path(out).iterdir()), [])
+
+            vm.ex.side_effect = RuntimeError("QMP failure")
+            with self.assertRaisesRegex(RuntimeError, "QMP failure"):
+                proof.firstboot_tz_visible(vm)
+            self.assertEqual(list(Path(out).iterdir()), [])
+
+            vm.ex.side_effect = None
+            vm.ex.return_value = {"error": {}}
+            with self.assertRaisesRegex(RuntimeError, "first-boot screendump failed"):
+                proof.firstboot_user_page_visible(vm)
+            self.assertEqual(list(Path(out).iterdir()), [])
+
+    def test_firstboot_tui_waits_for_pages_before_typing(self):
+        vm = mock.Mock(tag="fresh", credentials_locked=False)
+        with mock.patch.object(proof, "firstboot_tz_visible", side_effect=[False, False, True]) as tz_vis, \
+             mock.patch.object(proof, "firstboot_user_page_visible", side_effect=[False, True]) as user_vis, \
+             mock.patch.object(proof.time, "sleep") as sleep, \
+             mock.patch.object(proof, "log") as log:
+            proof.firstboot_tui(vm, "qa", "pw", tz=True)
+        self.assertEqual(tz_vis.call_count, 3)
+        self.assertEqual(user_vis.call_count, 2)
+        self.assertEqual(log.call_args_list, [
+            mock.call("firstboot wait 1 for fresh"),
+            mock.call("firstboot wait 2 for fresh"),
+            mock.call("firstboot wait 1 for fresh"),
+        ])
+        self.assertEqual(vm.method_calls, [
+            mock.call.combo("ctrl", "alt", "f1"),
+            mock.call.combo("ctrl", "alt", "f1"),
+            mock.call.combo("ctrl", "alt", "f1"),
+            mock.call.keys(["ret"]),
+            mock.call.combo("ctrl", "alt", "f1"),
+            mock.call.type_text("qa"),
+            mock.call.keys(["tab"]),
+            mock.call.type_text("pw", secret=True),
+            mock.call.keys(["tab"]),
+            mock.call.type_text("pw", secret=True),
+            mock.call.keys(["tab"]),
+            mock.call.keys(["tab"]),
+            mock.call.keys(["tab"]),
+            mock.call.type_text("pw", secret=True),
+            mock.call.keys(["tab"]),
+            mock.call.type_text("pw", secret=True),
+            mock.call.keys(["ret"]),
+        ])
+        self.assertEqual(sleep.call_args_list, [
+            mock.call(proof.FIRSTBOOT_POLL_WAIT),
+            mock.call(proof.FIRSTBOOT_POLL_WAIT),
+            mock.call(proof.FIRSTBOOT_POLL_WAIT),
+            mock.call(proof.FIRSTBOOT_POLL_WAIT),
+            mock.call(proof.FIRSTBOOT_POLL_WAIT),
+            mock.call(1),
+            mock.call(40),
+        ])
+
+        # tz=False skips the time-zone poll and TZ Enter, and still waits for user page.
+        vm.reset_mock()
+        with mock.patch.object(proof, "firstboot_tz_visible") as tz_vis, \
+             mock.patch.object(proof, "firstboot_user_page_visible", side_effect=[False, True]) as user_vis, \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "log") as log:
+            proof.firstboot_tui(vm, "qa", "pw", tz=False)
+        tz_vis.assert_not_called()
+        self.assertEqual(user_vis.call_count, 2)
+        self.assertEqual(log.call_args_list, [mock.call("firstboot wait 1 for fresh")])
+        self.assertEqual(vm.method_calls[:2], [
+            mock.call.combo("ctrl", "alt", "f1"),
+            mock.call.combo("ctrl", "alt", "f1"),
+        ])
+        self.assertEqual(vm.method_calls[2], mock.call.type_text("qa"))
+
+    def test_firstboot_tui_fails_closed_before_typing_passwords(self):
+        # TZ page never appears.
+        vm = mock.Mock(tag="fresh", credentials_locked=False)
+        with mock.patch.object(proof, "firstboot_tz_visible", return_value=False) as tz_vis, \
+             mock.patch.object(proof, "firstboot_user_page_visible") as user_vis, \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "log") as log:
+            with self.assertRaisesRegex(RuntimeError, r"^first-boot TUI not reached$"):
+                proof.firstboot_tui(vm, "qa", "unused-test-value", tz=True)
+        self.assertEqual(tz_vis.call_count, proof.FIRSTBOOT_TZ_WAIT_ATTEMPTS)
+        user_vis.assert_not_called()
+        self.assertEqual(vm.combo.call_count, proof.FIRSTBOOT_TZ_WAIT_ATTEMPTS)
+        vm.keys.assert_not_called()
+        vm.type_text.assert_not_called()
+        vm.line.assert_not_called()
+        vm.line_secret.assert_not_called()
+        for call in log.call_args_list:
+            self.assertNotIn("unused-test-value", str(call))
+
+        # TZ page appears, user page never appears.
+        vm.reset_mock()
+        with mock.patch.object(proof, "firstboot_tz_visible", return_value=True) as tz_vis, \
+             mock.patch.object(proof, "firstboot_user_page_visible", return_value=False) as user_vis, \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "log") as log:
+            with self.assertRaisesRegex(RuntimeError, r"^first-boot TUI not reached$"):
+                proof.firstboot_tui(vm, "qa", "unused-test-value", tz=True)
+        self.assertEqual(tz_vis.call_count, 1)
+        self.assertEqual(user_vis.call_count, proof.FIRSTBOOT_USER_WAIT_ATTEMPTS)
+        self.assertEqual(vm.keys.call_args_list, [mock.call(["ret"])])
+        vm.type_text.assert_not_called()
+        vm.line.assert_not_called()
+        vm.line_secret.assert_not_called()
+        for call in log.call_args_list:
+            self.assertNotIn("unused-test-value", str(call))
+
+        # tz=False, user page never appears.
+        vm.reset_mock()
+        with mock.patch.object(proof, "firstboot_tz_visible") as tz_vis, \
+             mock.patch.object(proof, "firstboot_user_page_visible", return_value=False) as user_vis, \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "log"):
+            with self.assertRaisesRegex(RuntimeError, r"^first-boot TUI not reached$"):
+                proof.firstboot_tui(vm, "qa", "unused-test-value", tz=False)
+        tz_vis.assert_not_called()
+        self.assertEqual(user_vis.call_count, proof.FIRSTBOOT_USER_WAIT_ATTEMPTS)
+        vm.keys.assert_not_called()
+        vm.type_text.assert_not_called()
+
+    def test_step_boot_and_check_stops_vm_and_locks_when_firstboot_not_reached(self):
+        fake_vm = mock.Mock(tag="fresh", credentials_locked=False)
+        fake_vm.alive.return_value = True
+        with tempfile.TemporaryDirectory() as out, \
+             mock.patch.object(proof, "make_proof"), \
+             mock.patch.object(proof, "VM", return_value=fake_vm), \
+             mock.patch.object(proof, "firstboot_tz_visible", return_value=False), \
+             mock.patch.object(proof, "vt2_login") as vt2_login, \
+             mock.patch.object(proof, "screen") as screen, \
+             mock.patch.object(proof.time, "sleep"), \
+             mock.patch.object(proof, "log"):
+            with self.assertRaisesRegex(RuntimeError, r"^first-boot TUI not reached$"):
+                proof.step_boot_and_check(
+                    "autoupdate-uefi", ("code", "vars"), "disk.qcow2", "kit",
+                    out, "fresh", "qa", "unused-test-value", os.path.join(out, "proof.img"),
+                    4096, 1, first_boot=True,
+                )
+        self.assertTrue(fake_vm.credentials_locked)
+        fake_vm.type_text.assert_not_called()
+        vt2_login.assert_not_called()
+        screen.assert_called_once_with(fake_vm)
+        fake_vm.stop.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()

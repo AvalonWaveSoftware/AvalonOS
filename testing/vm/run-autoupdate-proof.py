@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Callable
 import hashlib
 import http.server
 import inspect
@@ -1947,14 +1948,203 @@ def _run_guest_sc_ui_body(
         time.sleep(0.5)
 
 
+# QEMU's P6 screendump is bounded before allocation and parsing (IDS).
+VT2_PPM_MAX_BYTES = 32 * 1024 * 1024
+# AvalonOS VT palette (measured from run-045e VT2 screendumps): background
+# (10,22,40), text (143,191,143). A console counts only when the background
+# dominates AND getty/shell text is drawn, so a blank VT, a lock screen or a
+# dark wallpaper never receives credentials.
+VT2_BG_RGB = (10, 22, 40)
+VT2_FG_RGB = (143, 191, 143)
+VT2_BG_TOLERANCE = 8
+VT2_FG_TOLERANCE = 40
+VT2_BG_PERCENT = 85
+VT2_FG_PERMILLE = 2
+VT2_SWITCH_ATTEMPTS = 6
+VT2_RETRY_WAIT = 5
+
+# First-boot TUI palette and thresholds (measured from 1280x800 screendumps):
+#   - time-zone page: background ~97.4%, forest green ~0.88%, magenta absent.
+#   - user-creation page: background ~91.1%, forest green ~7.9%, magenta absent.
+#   - greeter (after first boot): background ~98.2%, forest green ~0.60%,
+#     magenta ~0.32% (magenta rejects the greeter on both first-boot predicates).
+#   - initrd/boot console: black/grey/white (fails background share).
+#   - VT2 getty/shell: background + text, no forest green (fails forest share).
+# Thresholds are stored in basis points (100 bps = 1%, 1 bp = 0.01%) so all
+# comparisons stay in exact integer arithmetic.
+FIRSTBOOT_BG_RGB = VT2_BG_RGB
+FIRSTBOOT_FOREST_RGB = (34, 139, 34)
+FIRSTBOOT_MAGENTA_RGB = (194, 24, 91)
+FIRSTBOOT_COLOR_TOLERANCE = 8
+FIRSTBOOT_BPS_SCALE = 10_000
+FIRSTBOOT_TZ_BG_MIN_BPS = 8500
+FIRSTBOOT_TZ_FOREST_MIN_BPS = 30
+FIRSTBOOT_TZ_FOREST_MAX_BPS = 300
+FIRSTBOOT_USER_BG_MIN_BPS = 8000
+FIRSTBOOT_USER_FOREST_MIN_BPS = 300
+FIRSTBOOT_MAGENTA_MAX_BPS = 5
+FIRSTBOOT_TZ_WAIT_ATTEMPTS = 60
+FIRSTBOOT_USER_WAIT_ATTEMPTS = 24
+FIRSTBOOT_POLL_WAIT = 5
+FIRSTBOOT_NOT_REACHED_MESSAGE = "first-boot TUI not reached"
+
+
+def parse_p6_ppm(data: bytes) -> tuple[memoryview, int] | None:
+    """Validate a bounded, complete 8-bit P6 PPM image and return (raster, pixels)."""
+    if not isinstance(data, bytes) or len(data) > VT2_PPM_MAX_BYTES:
+        return None
+    # QEMU emits a P6 header; bound the header and dimensions before using them.
+    header = re.match(rb"P6[ \t\r\n]+([0-9]{1,5})[ \t\r\n]+([0-9]{1,5})[ \t\r\n]+255[ \t\r\n]", data[:256])
+    if header is None:
+        return None
+    width, height = int(header.group(1)), int(header.group(2))
+    pixels = width * height
+    if not pixels or pixels > VT2_PPM_MAX_BYTES // 3 or len(data) - header.end() != pixels * 3:
+        return None
+    return memoryview(data)[header.end():], pixels
+
+
+def is_text_console_ppm(data: bytes) -> bool:
+    """Classify a bounded, complete 8-bit P6 image as the AvalonOS VT with text drawn."""
+    parsed = parse_p6_ppm(data)
+    if parsed is None:
+        return False
+    raster, pixels = parsed
+    br, bg, bb = VT2_BG_RGB
+    fr, fg, fb = VT2_FG_RGB
+    bt, ft = VT2_BG_TOLERANCE, VT2_FG_TOLERANCE
+    back = text = 0
+    for i in range(0, len(raster), 3):
+        r, g, b = raster[i], raster[i + 1], raster[i + 2]
+        if abs(r - br) <= bt and abs(g - bg) <= bt and abs(b - bb) <= bt:
+            back += 1
+        elif abs(r - fr) <= ft and abs(g - fg) <= ft and abs(b - fb) <= ft:
+            text += 1
+    return back * 100 >= pixels * VT2_BG_PERCENT and text * 1000 >= pixels * VT2_FG_PERMILLE
+
+
+def _count_firstboot_ppm(data: bytes) -> tuple[int, int, int, int] | None:
+    """Count (pixels, background, forest_green, magenta) in a bounded P6 image."""
+    parsed = parse_p6_ppm(data)
+    if parsed is None:
+        return None
+    raster, pixels = parsed
+    br, bg, bb = FIRSTBOOT_BG_RGB
+    fr, fg, fb = FIRSTBOOT_FOREST_RGB
+    mr, mg, mb = FIRSTBOOT_MAGENTA_RGB
+    tol = FIRSTBOOT_COLOR_TOLERANCE
+    back = forest = magenta = 0
+    for i in range(0, len(raster), 3):
+        r, g, b = raster[i], raster[i + 1], raster[i + 2]
+        if abs(r - br) <= tol and abs(g - bg) <= tol and abs(b - bb) <= tol:
+            back += 1
+        elif abs(r - fr) <= tol and abs(g - fg) <= tol and abs(b - fb) <= tol:
+            forest += 1
+        elif abs(r - mr) <= tol and abs(g - mg) <= tol and abs(b - mb) <= tol:
+            magenta += 1
+    return pixels, back, forest, magenta
+
+
+def is_firstboot_tz_ppm(data: bytes) -> bool:
+    """Classify a bounded P6 image as the first-boot time-zone selection page."""
+    counts = _count_firstboot_ppm(data)
+    if counts is None:
+        return False
+    pixels, back, forest, magenta = counts
+    return (
+        back * FIRSTBOOT_BPS_SCALE >= pixels * FIRSTBOOT_TZ_BG_MIN_BPS
+        and forest * FIRSTBOOT_BPS_SCALE >= pixels * FIRSTBOOT_TZ_FOREST_MIN_BPS
+        and forest * FIRSTBOOT_BPS_SCALE < pixels * FIRSTBOOT_TZ_FOREST_MAX_BPS
+        and magenta * FIRSTBOOT_BPS_SCALE < pixels * FIRSTBOOT_MAGENTA_MAX_BPS
+    )
+
+
+def is_firstboot_user_page_ppm(data: bytes) -> bool:
+    """Classify a bounded P6 image as the first-boot user-creation page."""
+    counts = _count_firstboot_ppm(data)
+    if counts is None:
+        return False
+    pixels, back, forest, magenta = counts
+    return (
+        back * FIRSTBOOT_BPS_SCALE >= pixels * FIRSTBOOT_USER_BG_MIN_BPS
+        and forest * FIRSTBOOT_BPS_SCALE >= pixels * FIRSTBOOT_USER_FOREST_MIN_BPS
+        and magenta * FIRSTBOOT_BPS_SCALE < pixels * FIRSTBOOT_MAGENTA_MAX_BPS
+    )
+
+
+def _screendump_matches(
+    vm: VM,
+    classifier: Callable[[bytes], bool],
+    *,
+    prefix: str,
+    label: str,
+) -> bool:
+    """Capture a private temporary screendump, classify it, and always remove it (FIO/ERR)."""
+    # A private directory prevents another user from replacing the path that
+    # QEMU must open, while mkstemp creates the file exclusively (no symlinks).
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=vm.out) as temp_dir:
+        fd, path = tempfile.mkstemp(suffix=".ppm", dir=temp_dir)
+        try:
+            original = os.fstat(fd)
+            response = vm.ex("screendump", {"filename": path, "format": "ppm"})
+            if not isinstance(response, dict) or "error" in response:
+                raise RuntimeError("%s screendump failed" % label)
+            current = os.lstat(path)
+            if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                raise RuntimeError("%s screendump file changed" % label)
+            if current.st_size > VT2_PPM_MAX_BYTES:
+                return False
+            with os.fdopen(os.dup(fd), "rb") as image:
+                return bool(classifier(image.read(VT2_PPM_MAX_BYTES + 1)))
+        finally:
+            try:
+                os.close(fd)
+            finally:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+
+
+def vt2_console_visible(vm: VM) -> bool:
+    """Capture before credential entry, and always remove the private temporary file."""
+    return _screendump_matches(vm, is_text_console_ppm, prefix=".vt2-switch-", label="VT2")
+
+
+def firstboot_tz_visible(vm: VM) -> bool:
+    """Return True iff tty1 currently displays the first-boot time-zone page."""
+    return _screendump_matches(vm, is_firstboot_tz_ppm, prefix=".firstboot-", label="first-boot")
+
+
+def firstboot_user_page_visible(vm: VM) -> bool:
+    """Return True iff tty1 currently displays the first-boot user-creation page."""
+    return _screendump_matches(vm, is_firstboot_user_page_ppm, prefix=".firstboot-", label="first-boot")
+
+
 def firstboot_tui(vm: VM, user: str, pw: str, tz: bool = True) -> None:
     """Drive the real first-boot UI on tty1 (root stays locked; GRUB pw set)."""
     refuse_locked_credentials(vm)
     vm.combo("ctrl", "alt", "f1")
-    time.sleep(3)
     if tz:
+        for attempt in range(FIRSTBOOT_TZ_WAIT_ATTEMPTS):
+            if attempt:
+                log("firstboot wait %d for %s" % (attempt, vm.tag))
+                vm.combo("ctrl", "alt", "f1")
+            time.sleep(FIRSTBOOT_POLL_WAIT)
+            if firstboot_tz_visible(vm):
+                break
+        else:
+            raise RuntimeError(FIRSTBOOT_NOT_REACHED_MESSAGE)
         vm.keys(["ret"])
-        time.sleep(8)  # time zone: Accept
+    for attempt in range(FIRSTBOOT_USER_WAIT_ATTEMPTS):
+        if attempt:
+            log("firstboot wait %d for %s" % (attempt, vm.tag))
+            vm.combo("ctrl", "alt", "f1")
+        time.sleep(FIRSTBOOT_POLL_WAIT)
+        if firstboot_user_page_visible(vm):
+            break
+    else:
+        raise RuntimeError(FIRSTBOOT_NOT_REACHED_MESSAGE)
     vm.type_text(user)
     vm.keys(["tab"])
     vm.type_text(pw, secret=True)
@@ -1983,71 +2173,6 @@ def sudo_auth_vt(vm: VM, pw: str) -> None:
     time.sleep(2)
     vm.line_secret(pw)
     time.sleep(3)
-
-
-# QEMU's P6 screendump is bounded before allocation and parsing.
-VT2_PPM_MAX_BYTES = 32 * 1024 * 1024
-# AvalonOS VT palette (measured from run-045e VT2 screendumps): background
-# (10,22,40), text (143,191,143). A console counts only when the background
-# dominates AND getty/shell text is drawn, so a blank VT, a lock screen or a
-# dark wallpaper never receives credentials.
-VT2_BG_RGB = (10, 22, 40)
-VT2_FG_RGB = (143, 191, 143)
-VT2_BG_TOLERANCE = 8
-VT2_FG_TOLERANCE = 40
-VT2_BG_PERCENT = 85
-VT2_FG_PERMILLE = 2
-VT2_SWITCH_ATTEMPTS = 6
-VT2_RETRY_WAIT = 5
-
-
-def is_text_console_ppm(data: bytes) -> bool:
-    """Classify a bounded, complete 8-bit P6 image as the AvalonOS VT with text drawn."""
-    if not isinstance(data, bytes) or len(data) > VT2_PPM_MAX_BYTES:
-        return False
-    # QEMU emits a P6 header; bound the header and dimensions before using them.
-    header = re.match(rb"P6[ \t\r\n]+([0-9]{1,5})[ \t\r\n]+([0-9]{1,5})[ \t\r\n]+255[ \t\r\n]", data[:256])
-    if header is None:
-        return False
-    width, height = int(header.group(1)), int(header.group(2))
-    pixels = width * height
-    if not pixels or pixels > VT2_PPM_MAX_BYTES // 3 or len(data) - header.end() != pixels * 3:
-        return False
-    raster = memoryview(data)[header.end():]
-    br, bg, bb = VT2_BG_RGB
-    fr, fg, fb = VT2_FG_RGB
-    bt, ft = VT2_BG_TOLERANCE, VT2_FG_TOLERANCE
-    back = text = 0
-    for i in range(0, len(raster), 3):
-        r, g, b = raster[i], raster[i + 1], raster[i + 2]
-        if abs(r - br) <= bt and abs(g - bg) <= bt and abs(b - bb) <= bt:
-            back += 1
-        elif abs(r - fr) <= ft and abs(g - fg) <= ft and abs(b - fb) <= ft:
-            text += 1
-    return back * 100 >= pixels * VT2_BG_PERCENT and text * 1000 >= pixels * VT2_FG_PERMILLE
-
-
-def vt2_console_visible(vm: VM) -> bool:
-    """Capture before credential entry, and always remove the private temporary file."""
-    # A private directory prevents another user from replacing the path that
-    # QEMU must open, while mkstemp creates the file exclusively (no symlinks).
-    with tempfile.TemporaryDirectory(prefix=".vt2-switch-", dir=vm.out) as temp_dir:
-        fd, path = tempfile.mkstemp(suffix=".ppm", dir=temp_dir)
-        try:
-            original = os.fstat(fd)
-            response = vm.ex("screendump", {"filename": path, "format": "ppm"})
-            if "error" in response:
-                raise RuntimeError("VT2 screendump failed")
-            current = os.lstat(path)
-            if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
-                raise RuntimeError("VT2 screendump file changed")
-            if current.st_size > VT2_PPM_MAX_BYTES:
-                return False
-            with os.fdopen(os.dup(fd), "rb") as image:
-                return is_text_console_ppm(image.read(VT2_PPM_MAX_BYTES + 1))
-        finally:
-            os.close(fd)
-            os.unlink(path)
 
 
 def vt2_login(vm: VM, user: str, pw: str, *, auth_sudo: bool = True) -> None:
