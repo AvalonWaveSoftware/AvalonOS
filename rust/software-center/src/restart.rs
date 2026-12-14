@@ -1,7 +1,8 @@
 use crate::backend::RestartStatus;
 use std::{process::{Command, Stdio}, time::Duration};
 fn hook(name: &str, default: &str) -> String {
-    if std::env::var("AVALONOS_TEST_HOOKS").as_deref() == Ok("1") { if let Ok(s) = std::env::var(name) { if !s.is_empty() { return s; } } }
+    #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
+    if crate::test_hooks_enabled() { if let Ok(s) = std::env::var(name) { if !s.is_empty() { return s; } } }
     default.into()
 }
 pub fn parse_restart(stdout: &str, rc: i32) -> RestartStatus {

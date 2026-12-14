@@ -12,7 +12,7 @@ fn read_bounded(reader: impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+fn spawn_limited(command: &mut Command, timeout: Duration) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let mut child = command.env_clear().env("PATH", "/usr/sbin:/usr/bin")
         .env("LC_ALL", "C.UTF-8").stdin(Stdio::null())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -36,7 +36,21 @@ pub fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     };
     let stdout = out.join().map_err(|_| io::Error::other("stdout reader failed"))??;
     let stderr = err.join().map_err(|_| io::Error::other("stderr reader failed"))??;
-    Ok(Output { code: status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned() })
+    Ok((status.code().unwrap_or(-1), stdout, stderr))
+}
+
+pub fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let (code, stdout, stderr) = spawn_limited(command, timeout)?;
+    Ok(Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned() })
+}
+
+/// Cleared-environment fixed argv. Stdout stays bytes so a non-UTF-8 dump fails closed.
+pub(crate) fn run_stdout(program: &str, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut command = Command::new(program);
+    command.args(args);
+    let (code, stdout, _) = spawn_limited(&mut command, timeout)?;
+    if code != 0 { return Err(io::Error::other("child failed")); }
+    Ok(stdout)
 }
 
 #[cfg(test)]
@@ -55,5 +69,11 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines.contains(&"PATH=/usr/sbin:/usr/bin"));
         assert!(lines.contains(&"LC_ALL=C.UTF-8"));
+    }
+    #[test]
+    fn stdout_is_raw_and_failure_is_an_error() {
+        let out = run_stdout("/usr/bin/printf", &["%s", "ok"], Duration::from_secs(5)).unwrap();
+        assert_eq!(out, b"ok");
+        assert!(run_stdout("/usr/bin/false", &[], Duration::from_secs(5)).is_err());
     }
 }

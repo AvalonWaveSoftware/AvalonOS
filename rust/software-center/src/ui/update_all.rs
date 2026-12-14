@@ -7,7 +7,7 @@ use crate::helper_client::{self, ClientError, HelperOutcome, Wrapper};
 use super::{Action, TabView};
 
 #[derive(Default)]
-pub struct UpdateAll { plan: Option<Value>, screen: Screen, selected: usize, message: String, scroll: u16, source_names: BTreeMap<String, String> }
+pub struct UpdateAll { plan: Option<Value>, screen: Screen, selected: usize, message: String, scroll: u16, source_names: BTreeMap<String, String>, pending_count: Option<usize> }
 #[derive(Default, PartialEq, Eq)]
 enum Screen { #[default] Review, Changes, Drift, Result, Error }
 fn text(value: &str) -> String { crate::sanitize::strip_controls(value).replace(['\n', '\t'], " ") }
@@ -32,9 +32,15 @@ fn parse_source_names(output: &str) -> BTreeMap<String, String> {
 impl UpdateAll {
     pub fn load(&mut self) {
         self.load_with(helper_client::call);
+        if self.plan.is_some() {
+            match helper_client::query_update_list() {
+                Ok(packages) => self.pending_count = Some(packages.len()),
+                Err(error) => { self.plan = None; self.pending_count = None; self.message = error; self.screen = Screen::Error; }
+            }
+        }
     }
     fn load_with(&mut self, call: fn(Wrapper, &str, &Value) -> Result<HelperOutcome, ClientError>) {
-        self.plan = None; self.selected = 0; self.scroll = 0; self.message.clear(); self.source_names.clear();
+        self.plan = None; self.pending_count = None; self.selected = 0; self.scroll = 0; self.message.clear(); self.source_names.clear();
         match call(Wrapper::UpdateAll, "update-all-plan", &json!({})) {
             Ok(out) if out.success && valid_plan(&out.result["detail"]) => { self.plan = Some(out.result["detail"].clone()); self.screen = Screen::Review;
                 if self.plan.as_ref().is_some_and(|p| p["third_party"].as_array().is_some_and(|a| !a.is_empty())) {
@@ -58,6 +64,11 @@ impl UpdateAll {
             Err(ClientError::PlanDrift) => { self.screen = Screen::Drift; self.selected = 0; }
             Ok(out) => {
                 let detail = &out.result["detail"];
+                if let Some(message) = detail.as_str() {
+                    self.message = text(message);
+                    self.screen = Screen::Result;
+                    return;
+                }
                 let counts = |name: &str| format!("{}: updated {}, failed {}", name, detail[name.to_lowercase().as_str()]["updated"].as_u64().unwrap_or(0), detail[name.to_lowercase().as_str()]["failed"].as_u64().unwrap_or(0));
                 let valid = ["rpm", "flatpak"].iter().all(|n| detail[*n]["updated"].as_u64().is_some() && detail[*n]["failed"].as_u64().is_some());
                 let complete = out.success && valid && detail["rpm"]["failed"].as_u64() == Some(0) && detail["flatpak"]["failed"].as_u64() == Some(0);
@@ -73,7 +84,7 @@ impl UpdateAll {
             Screen::Result | Screen::Error => self.message.clone(),
             Screen::Review | Screen::Changes => {
                 let Some(p) = &self.plan else { return "Could not check updates.".into() };
-                let rpm = p["rpm"].as_array().map_or(0, Vec::len);
+                let rpm = self.pending_count.unwrap_or_else(|| p["rpm"].as_array().map_or(0, Vec::len));
                 let flatpak = p["flatpak"].as_array().map_or(0, Vec::len);
                 let mut lines = vec![format!("Update: {rpm} RPM packages, {flatpak} Flatpaks"), format!("Components: {}", p["components"].as_u64().unwrap_or(0))];
                 if let Some(sources) = p["sources"].as_object() { for (name, count) in sources { lines.push(format!("{}: {}", text(name), count.as_u64().unwrap_or(0))); } }
@@ -174,6 +185,23 @@ mod tests {
         view.handle_key(key(KeyCode::Esc));
         assert!(view.screen == Screen::Review);
         assert_eq!(view.scroll, 0);
+    }
+    #[test]
+    fn untrusted_repository_key_is_visible() {
+        const PHRASE: &str = "repository key not yet trusted: fedora aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fn refused(_: Wrapper, _: &str, _: &Value) -> Result<HelperOutcome, ClientError> {
+            Ok(HelperOutcome { progress: vec![], success: false, result: json!({"detail": PHRASE}) })
+        }
+        let mut view = UpdateAll::default();
+        view.plan = Some(json!({}));
+        view.apply_with(refused);
+        assert!(view.screen == Screen::Result);
+        assert_eq!(view.body(), PHRASE);
+        let mut terminal = Terminal::new(TestBackend::new(160, 8)).unwrap();
+        terminal.draw(|f| { let area = f.area(); view.render(f, area); }).unwrap();
+        let buffer = terminal.backend().buffer();
+        let output = (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(output.contains(PHRASE));
     }
 
 }

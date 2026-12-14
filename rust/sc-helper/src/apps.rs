@@ -27,9 +27,31 @@ fn err(code: &'static str, detail: &str) -> Error { Error { code, detail: detail
 fn call(r: &dyn Runner, program: &'static str, args: Vec<String>) -> Result<std::process::Output, Error> {
     r.run(program, &args, None, Duration::from_secs(1800)).map_err(|_| err("command-failed", "Unable to run package manager"))
 }
+fn require_trusted(r: &dyn Runner, selection: &[String]) -> Result<(), Error> {
+    sc_helper::repo_keys::ensure_trusted_for(|prog, args| {
+        let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
+        let out = r.run(prog, &owned, None, Duration::from_secs(120)).map_err(|_| ())?;
+        if !out.status.success() { return Err(()); }
+        Ok(out.stdout)
+    }, selection).map_err(|error| err(if error.message.starts_with("repository key not yet trusted:") { "untrusted-key" } else { "command-failed" }, &error.message))
+}
 fn dnf(r: &dyn Runner, tail: &[String]) -> Result<std::process::Output, Error> {
-    let mut args: Vec<String> = ["-y", "--setopt=skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
-    args.extend_from_slice(tail); call(r, core::DNF5, args)
+    let mode = if tail.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if tail.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
+    let mut args: Vec<String> = ["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
+    if mode == Some("-y") {
+        let mut selection = args.clone();
+        selection.extend(sc_helper::repository_arguments(tail).map_err(|_| err("command-failed", "Invalid repository options"))?);
+        let refresh = sc_helper::metadata_refresh_args(&selection);
+        let out = call(r, core::DNF5, refresh)?;
+        if !sc_helper::metadata_refresh_ok(&out) { return Err(err("command-failed", "Repository metadata refresh refused")); }
+        args.push("--setopt=metadata_expire=never".into());
+        args.push("--setopt=cacheonly=metadata".into());
+    }
+    if let Some(mode) = mode { args.push(mode.into()); }
+    args.extend_from_slice(tail);
+    let out = call(r, core::DNF5, args)?;
+    if sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) { return Err(err("command-failed", "avalonos repository failed")); }
+    Ok(out)
 }
 fn strings(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
 fn text(out: &[u8]) -> Result<&str, Error> { std::str::from_utf8(out).map_err(|_| err("command-failed", "Invalid package manager output")) }
@@ -154,7 +176,10 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u
     let out = if kind == "rpm" {
         let mut a = Vec::new(); if action == "install" { a.push(if request.with_docs.unwrap_or(false) { "--setopt=tsflags=" } else { "--setopt=tsflags=nodocs" }.into()); }
         a.push(if action == "update" { "upgrade".into() } else { action.clone() }); a.push("--".into());
-        a.extend_from_slice(if action == "downgrade" { &old_before } else { &names }); dnf(r, &a)
+        a.extend_from_slice(if action == "downgrade" { &old_before } else { &names });
+        let mut selected = strings(&["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"]);
+        selected.extend(sc_helper::repository_arguments(&a).map_err(|_| err("command-failed", "Invalid repository options"))?);
+        require_trusted(r, &selected)?; dnf(r, &a)
     } else {
         let mut a = strings(&[if action == "remove" { "uninstall" } else { &action }, "--system", "--noninteractive", "--"]); a.extend_from_slice(&names); call(r, core::FLATPAK, a)
     };
@@ -175,12 +200,69 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn refresh_precedes_each_transaction_and_refusal_stops_it() {
+        struct Guard { calls: std::cell::RefCell<Vec<Vec<String>>>, refuse: bool }
+        impl Runner for Guard {
+            fn run(&self, _: &'static str, a: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                self.calls.borrow_mut().push(a.to_vec());
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: if self.refuse { b"Failed to download metadata for repository fedora".to_vec() } else { vec![] } })
+            }
+        }
+        for refuse in [false, true] {
+            let guard = Guard { calls: std::cell::RefCell::new(vec![]), refuse };
+            assert_eq!(dnf(&guard, &["reinstall".into(), "pkg".into()]).is_err(), refuse);
+            let calls = guard.calls.borrow();
+            assert_eq!(calls[0], sc_helper::METADATA_REFRESH.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>());
+            assert_eq!(calls.len(), if refuse { 1 } else { 2 });
+            if !refuse { assert!(calls[1].contains(&"--setopt=metadata_expire=never".to_owned())); assert!(calls[1].contains(&"-y".to_owned())); }
+        }
+    }
+    #[test] fn read_only_dnf_arguments_refuse_prompts() {
+        struct Capture(std::cell::RefCell<Vec<String>>);
+        impl Runner for Capture {
+            fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                *self.0.borrow_mut() = args.to_vec();
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
+            }
+        }
+        let capture = Capture(std::cell::RefCell::new(Vec::new()));
+        dnf(&capture, &["repoquery".into()]).unwrap();
+        assert!(capture.0.borrow().iter().any(|a| a == "--assumeno"));
+        assert!(!capture.0.borrow().iter().any(|a| a == "-y"));
+        dnf(&capture, &["install".into()]).unwrap();
+        assert!(capture.0.borrow().iter().any(|a| a == "-y"));
+    }
+    #[test] fn avalonos_repository_text_fails_even_when_dnf_exits_zero() {
+        struct Script { stderr: &'static [u8] }
+        impl Runner for Script {
+            fn run(&self, _: &'static str, _: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: self.stderr.to_vec() })
+            }
+        }
+        let failed = dnf(&Script { stderr: b"Skipping repositories: fedora, avalonos, updates\n" }, &["repoquery".into()]).unwrap_err();
+        assert_eq!(failed.code, "command-failed");
+        assert_eq!(failed.detail, "avalonos repository failed");
+        assert!(dnf(&Script { stderr: b"Skipping repositories: avalonos-testing\n" }, &["repoquery".into()]).is_ok());
+        assert!(dnf(&Script { stderr: b"Error loading repo \"myavalonos\" (skipping due to \"skip_if_unavailable=true\"):\n" }, &["repoquery".into()]).is_ok());
+    }
+
     use std::cell::RefCell;
     use std::os::unix::process::ExitStatusExt;
-    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, replace: bool, ambiguous: bool, transaction_failure: Option<bool> }
+    struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, replace: bool, ambiguous: bool, transaction_failure: Option<bool>, hostile_dump: bool }
     impl Runner for Fake {
         fn run(&self, prog: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
             self.calls.borrow_mut().push((prog.into(), args.to_vec()));
+            if args.iter().any(|a| a == sc_helper::repo_keys::DUMP_ARG) {
+                let stdout = if self.hostile_dump {
+                    b"======== \"fedora\" repository configuration: ========\nenabled = 1\ngpgkey = https://example.invalid/key\n".to_vec()
+                } else {
+                    sc_helper::repo_keys::BENIGN_DUMP.as_bytes().to_vec()
+                };
+                return Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout, stderr: vec![] });
+            }
             let transaction = (prog == core::DNF5 && args.iter().any(|a| ["install", "remove", "upgrade", "downgrade"].contains(&a.as_str())) && !args.iter().any(|a| a == "--assumeno")) || prog == core::FLATPAK;
             if transaction && self.transaction_failure == Some(true) { return Err(core::CoreError::Timeout); }
             let output = if prog == core::RPM && args.iter().any(|a| a == "%{NAME}\\n") { "demo\n".to_string() }
@@ -194,7 +276,7 @@ mod tests {
             Ok(std::process::Output { status: std::process::ExitStatus::from_raw(if transaction && self.transaction_failure == Some(false) { 1 << 8 } else { 0 }), stdout: output.into_bytes(), stderr: vec![] })
         }
     }
-    fn fake() -> Fake { Fake { calls: RefCell::new(Vec::new()), replace: false, ambiguous: false, transaction_failure: None } }
+    fn fake() -> Fake { Fake { calls: RefCell::new(Vec::new()), replace: false, ambiguous: false, transaction_failure: None, hostile_dump: false } }
     fn root() -> tempfile::TempDir { let d = tempfile::tempdir().unwrap(); fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap(); d }
     fn request(names: &[&str], kind: &str) -> Request { Request { names: strings(names), kind: Some(kind.into()), with_docs: None, history_id: None } }
     fn history(d: &tempfile::TempDir) -> Vec<serde_json::Value> {
@@ -348,6 +430,20 @@ mod tests {
         let r = fake(); assert_eq!(execute(d.path(), &r, "install", request(&["demo"], "rpm"), 42).unwrap_err().code, "history-failed");
         assert!(r.calls.borrow().iter().any(|(_, a)| a.iter().any(|v| v == "install") && !a.iter().any(|v| v == "--assumeno")));
         assert!(!r.calls.borrow().iter().any(|(_, a)| a.iter().any(|v| v == "remove")));
+    }
+    #[test] fn untrusted_key_refuses_before_the_transaction() {
+        let d = root();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(d.path().join("var/lib/avalonos"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut r = fake();
+        r.hostile_dump = true;
+        let error = execute(d.path(), &r, "install", request(&["demo"], "rpm"), 42).unwrap_err();
+        assert_eq!(error.code, "untrusted-key");
+        assert_eq!(error.detail, sc_helper::repo_keys::untrusted_message("fedora", sc_helper::repo_keys::UNSUPPORTED_LOCATION));
+        assert!(!r.calls.borrow().iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|v| v == "install") && !a.iter().any(|v| v == "--assumeno")));
+        assert!(!r.calls.borrow().iter().any(|(p, _)| p == sc_helper::repo_keys::GPG));
+        let history = d.path().join("var/lib/avalonos/software-center/history.jsonl");
+        assert!(!history.exists());
     }
     #[test] fn refusals() {
         let d = root(); let r = fake();

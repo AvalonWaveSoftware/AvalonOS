@@ -178,6 +178,16 @@ pub struct Dnf5DaemonBackend {
     events_tx: std::sync::mpsc::Sender<DaemonEvent>,
     events_rx: std::sync::mpsc::Receiver<DaemonEvent>,
     listener: Option<Listener>,
+    /// Runs immediately before `do_transaction`. Production checks repository keys.
+    key_gate: fn() -> std::result::Result<(), String>,
+}
+
+fn host_transaction_keys() -> std::result::Result<(), String> {
+    sc_helper::repo_keys::ensure_trusted(|prog, args| {
+        let stdout = crate::process::run_stdout(prog, args, Duration::from_secs(120)).map_err(|_| ())?;
+        if stdout.len() > 1024 * 1024 { return Err(()); }
+        Ok(stdout)
+    }).map_err(|error| error.message)
 }
 impl Dnf5DaemonBackend {
     /// Connect to the system bus. Opening the daemon session is lazy.
@@ -187,10 +197,18 @@ impl Dnf5DaemonBackend {
             .map_err(|e| BackendError::Unavailable(format!("Cannot reach the system bus: {e}")))?;
         Ok(Self::with_connection(conn, None))
     }
-    /// Construct using an existing connection, for isolated bus tests.
+    /// Construct using an existing connection. A transaction checks repository keys.
     pub fn with_connection(conn: Connection, locale: Option<String>) -> Self {
+        Self::assemble(conn, locale, host_transaction_keys)
+    }
+    /// Private-bus tests. They do not consult the host repository keys.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_mocked_bus(conn: Connection, locale: Option<String>) -> Self {
+        Self::assemble(conn, locale, || Ok(()))
+    }
+    fn assemble(conn: Connection, locale: Option<String>, key_gate: fn() -> std::result::Result<(), String>) -> Self {
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        Self { conn, session: None, locale, pending: None, pending_path: None, advisory_error: String::new(), refused_keys: Vec::new(), events_tx, events_rx, listener: None }
+        Self { conn, session: None, locale, pending: None, pending_path: None, advisory_error: String::new(), refused_keys: Vec::new(), events_tx, events_rx, listener: None, key_gate }
     }
     fn proxy<'a>(&'a self, path: &'a str, iface: &'a str) -> Result<Proxy<'a>> {
         Proxy::new(&self.conn, SERVICE, path, iface).map_err(|e| map_error(&e.to_string()))
@@ -221,9 +239,11 @@ impl Dnf5DaemonBackend {
         let sender = self.events_tx.clone();
         let thread = std::thread::Builder::new().name("uc-dnf-signals".into()).spawn(move || {
             for message in stream {
-                if stop_thread.load(Ordering::Acquire) { break; }
                 let Ok(message) = message else { break; };
                 let header = message.header();
+                if stop_thread.load(Ordering::Acquire)
+                    && header.interface().map(|i| i.as_str()) == Some("org.avalonos.UpdateCenter.Internal")
+                    && header.member().map(|m| m.as_str()) == Some("Wake") { break; }
                 if header.sender().map(|s| s.as_str()) != Some(owner.as_str()) { continue; }
                 let interface = header.interface().map(|i| i.as_str()).unwrap_or("");
                 let member = header.member().map(|m| m.as_str()).unwrap_or("");
@@ -239,13 +259,27 @@ impl Dnf5DaemonBackend {
                         }
                     }
                     (IFACE_BASE, "repo_key_import_request") => {
-                        if let Ok((p, key, _users, fingerprint, url, _time)) = message.body().deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, u64)>() {
-                            if p.as_str() == session {
+                        let body = message.body();
+                        // dnf5 5.4.9 documents i64. Accept u64 so a wider timestamp still gets confirm_key(false).
+                        let parsed = body.deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, i64)>().ok().or_else(|| {
+                            body.deserialize::<(OwnedObjectPath, String, Vec<String>, String, String, u64)>().ok().map(|(p, key, users, fingerprint, url, time)| {
+                                (p, key, users, fingerprint, url, i64::try_from(time).unwrap_or(i64::MAX))
+                            })
+                        });
+                        match parsed {
+                            Some((p, key, _users, fingerprint, url, _time)) if p.as_str() == session => {
                                 let refused = if fingerprint.is_empty() { key.clone() } else { fingerprint };
-                                let _ = sender.send(DaemonEvent::Refused(refused));
                                 let _ = sender.send(DaemonEvent::Progress(clean(&format!("Refused to import repository key {key} ({url}); install it from its package or as admin."), true), None));
-                                if let Ok(repo) = Proxy::new(&conn, SERVICE, session.as_str(), IFACE_REPO) { let _ = repo.call_noreply("confirm_key", &(key, false)); }
+                                // confirm_key(false) records the rejection. A failed call is still a refusal:
+                                // the key was not imported.
+                                let confirm = Proxy::new(&conn, SERVICE, session.as_str(), IFACE_REPO)
+                                    .and_then(|repo| repo.call::<_, _, ()>("confirm_key", &(key, false)));
+                                match confirm {
+                                    Ok(()) | Err(_) => { let _ = sender.send(DaemonEvent::Refused(refused)); }
+                                }
                             }
+                            Some(_) => {}
+                            None => { let _ = sender.send(DaemonEvent::Refused("unreadable repository key".into())); }
                         }
                     }
                     _ => (),
@@ -266,7 +300,18 @@ impl Dnf5DaemonBackend {
             }
             let _ = listener.thread.join();
         }
-        while self.events_rx.try_recv().is_ok() {}
+        while let Ok(event) = self.events_rx.try_recv() {
+            if let DaemonEvent::Refused(key) = event { self.refused_keys.push(key); }
+        }
+    }
+    fn finish_query<T>(&mut self, result: Result<T>) -> Result<T> {
+        // The wake signal follows the method reply on the bus; join the listener
+        // before inspecting its queue so earlier refusal signals are observed.
+        self.disconnect_signals();
+        if let Some(key) = self.refused_keys.last() {
+            return Err(BackendError::Error(format!("repository key not trusted/imported: {}", clean(key, false))));
+        }
+        result
     }
     fn list(&self, path: &str, args: &[(&str, OptionValue)]) -> Result<Vec<Row>> {
         self.proxy(path, IFACE_RPM)?.call("list", &(options(args)?,)).map_err(|e| map_error(&e.to_string()))
@@ -291,7 +336,10 @@ impl Dnf5DaemonBackend {
     }
     fn preview(&mut self, specs: &[String], full: bool) -> Result<TransactionPreview> {
         self.cancel_preview();
+        self.refused_keys.clear();
         let path = self.open()?;
+        if self.listener.is_none() { self.connect_signals(&path)?; }
+        let result = (|| {
         let interactive = options(&[("interactive", OptionValue::Bool(true))])?;
         self.proxy(path.as_str(), IFACE_RPM)?.call::<_, _, ()>("upgrade", &(specs, &interactive)).map_err(|e| map_error(&e.to_string()))?;
         let reply = self.proxy(path.as_str(), IFACE_GOAL)?.call_method("resolve", &(interactive,)).map_err(|e| map_error(&e.to_string()))?;
@@ -309,10 +357,18 @@ impl Dnf5DaemonBackend {
             TransactionPreview { ok: false, items, problems: problems.iter().map(|p| clean(p, true)).collect(), ..Default::default() }
         } else {
             let (needs_confirm, beyond_selection) = backend::classify_preview(&items, specs, full);
-            self.pending_path = Some(path);
+            self.pending_path = Some(path.clone());
             TransactionPreview { ok: true, items, needs_confirm, beyond_selection, problems: vec![] }
         };
         self.pending = Some(preview.clone()); Ok(preview)
+        })();
+        // Drain a key prompt from resolve before reporting success, then keep a
+        // listener so commit can still refuse a later prompt.
+        let result = self.finish_query(result);
+        if result.is_ok() && self.listener.is_none() {
+            if let Err(error) = self.connect_signals(&path) { self.cancel_preview(); return Err(error); }
+        }
+        result
     }
 }
 
@@ -321,6 +377,7 @@ impl Backend for Dnf5DaemonBackend {
 
     fn refresh(&mut self, mut progress: Option<&mut Progress<'_>>) -> Result<()> {
         self.close();
+        self.refused_keys.clear();
         let path = self.open()?;
         if let Some(cb) = progress.as_deref_mut() { cb("Loading repositories", None); }
         let result = (|| {
@@ -331,19 +388,27 @@ impl Backend for Dnf5DaemonBackend {
             if !ok { return Err(BackendError::Error("Some repositories could not be loaded.".into())); }
             Ok(())
         })();
+        let result = self.finish_query(result);
         if result.is_err() { self.close(); }
         result
     }
     fn list_updates(&mut self) -> Result<Vec<UpdateItem>> {
         let path = self.open()?;
+        if self.listener.is_none() { self.connect_signals(&path)?; }
+        let result = (|| {
         let avail = self.list(path.as_str(), &[("package_attrs", strings(&LIST_ATTRS)), ("scope", string("upgrades")), ("latest_limit", OptionValue::Int(1))])?;
         let inst = self.list(path.as_str(), &[("package_attrs", strings(&["name", "arch", "evr"])), ("scope", string("upgradable"))])?;
         let advisories = match self.advisories(path.as_str(), &[]) { Ok(a) => { self.advisory_error.clear(); a }, Err(error) => { self.advisory_error = advisory_failure(&error); HashMap::new() } };
         merge_updates(avail, inst, &advisories)
+        })();
+        self.finish_query(result)
     }
     fn package_info(&mut self, key: &str) -> Result<PackageInfo> {
         let (name, arch) = key.rsplit_once('.').filter(|(n,_)| !n.is_empty()).ok_or_else(|| BackendError::Error(format!("Bad package key {key:?}")))?;
+        self.refused_keys.clear();
         let path = self.open()?;
+        if self.listener.is_none() { self.connect_signals(&path)?; }
+        let result = (|| {
         let common = || vec![("patterns", OptionValue::Strings(vec![name.into()])), ("with_provides", OptionValue::Bool(false)), ("with_filenames", OptionValue::Bool(false)), ("with_binaries", OptionValue::Bool(false)), ("with_src", OptionValue::Bool(false)), ("icase", OptionValue::Bool(false))];
         let mut args = common(); args.extend([("package_attrs", strings(&INFO_ATTRS)), ("scope", string("upgrades")), ("latest_limit", OptionValue::Int(1))]);
         let avail = self.list(path.as_str(), &args)?;
@@ -365,6 +430,8 @@ impl Backend for Dnf5DaemonBackend {
         let mut changelog = changes(available); let mut source = "available";
         if changelog.is_empty() { if let Some(row) = installed { changelog = changes(row); if !changelog.is_empty() { source = "installed"; } } }
         Ok(PackageInfo { name: clean(name, false), arch: clean(arch, false), installed_evr: installed.map(|p| clean(&text(p, "evr"), false)).unwrap_or_default(), available_evr: clean(&text(available, "evr"), false), repo_id: clean(&text(available, "repo_id"), false), summary: clean(&text(available, "summary"), false), description: clean(&text(available, "description"), true), url: clean(&text(available, "url"), false), license: clean(&text(available, "license"), false), download_size: number(available, "download_size"), install_size: number(available, "install_size"), changelog, advisories, changelog_source: source.into() })
+        })();
+        self.finish_query(result)
     }
     fn preview_update(&mut self, keys: &[String]) -> Result<TransactionPreview> {
         let keys = validate_keys(keys)?;
@@ -378,6 +445,10 @@ impl Backend for Dnf5DaemonBackend {
         if !preview.ok { return Err(BackendError::Error("Cannot commit a failed preview".into())); }
         let mut pkgs: Vec<String> = preview.items.iter().filter(|it| it.object_type == "Package" && (it.action == "Upgrade" || it.action == "Install")).map(|it| format!("{}-{}.{}", it.name, it.evr, it.arch)).collect();
         if pkgs.is_empty() { if let Some(path) = path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } } return Ok(TransactionResult { ok: true, message: "Nothing to update.".into(), ..Default::default() }); }
+        if let Err(message) = (self.key_gate)() {
+            if let Some(path) = &path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } }
+            return Err(BackendError::Error(message));
+        }
         let mut progress = progress;
         if let Some(cb) = progress.as_deref_mut() { cb("Waiting for administrator authorization", None); }
         let path = path.ok_or_else(|| BackendError::Error("No pending preview".into()))?;
@@ -419,6 +490,7 @@ impl Backend for Dnf5DaemonBackend {
         drop(running);
         self.close();
         if let Some(panic) = callback_panic { std::panic::resume_unwind(panic); }
+        if let Some(key) = self.refused_keys.last() { return Err(BackendError::Error(format!("repository key not trusted/imported: {}", clean(key, false)))); }
         result?;
         pkgs.sort(); Ok(TransactionResult { ok: true, message: format!("Updated {} package(s).", pkgs.len()), upgraded: pkgs, details: vec![] })
     }

@@ -3193,7 +3193,7 @@ def build_guest_updateall_remediate_script() -> str:
         "        return None\n"
         "    p = run([\n"
         "        \"/usr/bin/dnf5\", \"-y\",\n"
-        "        \"--setopt=skip_if_unavailable=0\",\n"
+        "        \"--setopt=avalonos.skip_if_unavailable=0\",\n"
         "        \"--setopt=sslverify=1\",\n"
         "        \"downgrade\", \"--\", pkg,\n"
         "    ], max_timeout=180.0)\n"

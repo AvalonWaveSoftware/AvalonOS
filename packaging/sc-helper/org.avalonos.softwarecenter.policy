@@ -61,4 +61,14 @@
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/avalonos/sc-autoupdate</annotate>
   </action>
+  <action id="org.avalonos.softwarecenter.update-list">
+    <description>Look up the list of pending RPM updates. This does not download or install anything.</description>
+    <message>Look up the list of pending RPM updates. This does not download or install anything.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/avalonos/sc-update-list</annotate>
+  </action>
 </policyconfig>

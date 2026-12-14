@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 pub mod autoupdate;
 pub mod autorun;
+pub mod repo_keys;
 pub mod rpm_parse;
 mod confusables;
 mod readonly;
@@ -154,5 +155,168 @@ mod tests {
     #[test] fn strict_empty_schema() {
         assert!(serde_json::from_str::<EmptyRequest>("{}").is_ok());
         assert!(serde_json::from_str::<EmptyRequest>("{\"extra\":1}").is_err());
+    }
+}
+
+/// Repo id that must fail closed. Longer ids such as `avalonos-testing` are not this id.
+const AVALONOS_REPO_ID: &str = "avalonos";
+
+/// Quoted repository id immediately after `marker`, compared as a whole token.
+/// dnf5 5.4.9 writes `Error loading repo "<id>"` and `for repository "<id>"`.
+fn quoted_repo_id_is_avalonos(line: &str, marker: &str) -> bool {
+    let mut rest = line;
+    while let Some(index) = rest.find(marker) {
+        let after = rest[index + marker.len()..].trim_start();
+        if let Some(quoted) = after.strip_prefix('"') {
+            if let Some((id, _)) = quoted.split_once('"') {
+                if id == AVALONOS_REPO_ID {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[index + marker.len()..];
+    }
+    false
+}
+
+/// `Skipping repositories:` is a comma- and whitespace-separated list of repo ids.
+fn skipping_repositories_lists_avalonos(line: &str) -> bool {
+    let Some((_, list)) = line.split_once("Skipping repositories:") else { return false };
+    list.split(|c: char| c == ',' || c.is_whitespace()).any(|token| token == AVALONOS_REPO_ID)
+}
+
+fn line_reports_avalonos_repo(line: &str) -> bool {
+    skipping_repositories_lists_avalonos(line)
+        || quoted_repo_id_is_avalonos(line, "Error loading repo")
+        || (line.contains("Failed to download metadata") && quoted_repo_id_is_avalonos(line, "for repository"))
+}
+
+/// Recognize DNF5 diagnostics for an unavailable AvalonOS repository.
+///
+/// libdnf5 5.4.9 logs `Error loading repo "<id>" (skipping due to "skip_if_unavailable=true"):`
+/// and `Failed to download metadata (<source>: "<url>") for repository "<id>": <reason>`.
+/// A `Skipping repositories:` line is a comma/space separated id list. Only the exact id
+/// `avalonos` is a failure.
+pub fn avalonos_repo_failed(stdout: &[u8], stderr: &[u8]) -> bool {
+    [stdout, stderr].iter().any(|bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        text.lines().any(line_reports_avalonos_repo)
+    })
+}
+
+#[cfg(test)]
+mod avalonos_diagnostics_tests {
+    #[test]
+    fn dnf_549_avalonos_metadata_and_skip_are_errors() {
+        // Captured from dnf5 5.4.9.0 (libdnf5 5.4.9.0) and the format strings in
+        // libdnf5/repo/repo_sack.cpp. The list form is comma/space separated.
+        let failures = [
+            "Error loading repo \"avalonos\" (skipping due to \"skip_if_unavailable=true\"):",
+            "2026-12-13T22:42:16+0000 [2160626] WARNING Error loading repo \"avalonos\" (skipping due to \"skip_if_unavailable=true\"):",
+            "Failed to download metadata (baseurl: \"file:///tmp/no-such-avalonos-repo\") for repository \"avalonos\": Cannot download repomd.xml",
+            "Failed to download metadata (metalink: \"https://example.invalid/metalink\") for repository \"avalonos\": Status code: 404",
+            "Failed to download metadata (librepo) for repository \"avalonos\"",
+            "Skipping repositories: avalonos",
+            "Skipping repositories: fedora, avalonos, updates",
+            "Skipping repositories: rpmfusion-free,avalonos",
+            "Skipping repositories: avalonos-testing, avalonos",
+        ];
+        for message in failures {
+            assert!(super::avalonos_repo_failed(b"", message.as_bytes()), "missed {message}");
+            assert!(super::avalonos_repo_failed(message.as_bytes(), b""), "missed stdout {message}");
+        }
+        let ok = [
+            "",
+            "Repositories loaded.",
+            "Skipping repositories: rpmfusion-free",
+            "Skipping repositories: avalonos-testing",
+            "Skipping repositories: avalonos-testing, rpmfusion-free",
+            "Skipping repositories: myavalonos",
+            "Error loading repo \"avalonos-testing\" (skipping due to \"skip_if_unavailable=true\"):",
+            "2026-12-13T22:42:16+0000 [2160626] WARNING Error loading repo \"avalonos-testing\" (skipping due to \"skip_if_unavailable=true\"):",
+            "Failed to download metadata (baseurl: \"file:///tmp/no-such-avalonos-repo\") for repository \"avalonos-testing\": Cannot download repomd.xml",
+            ">>> Curl error (37): Could not read a file:// file for file:///tmp/no-such-avalonos-repo/repodata/repomd.xml",
+        ];
+        for message in ok {
+            assert!(!super::avalonos_repo_failed(b"", message.as_bytes()), "false positive {message}");
+        }
+    }
+}
+
+/// Fixed, non-interactive metadata refresh before any affirmative CLI transaction.
+pub const METADATA_REFRESH: &[&str] = &[
+    "--assumeno", "--refresh", "--setopt=avalonos.skip_if_unavailable=0",
+    "--setopt=sslverify=1", "makecache",
+];
+/// Copy repository-affecting global options from the actual command, in order.
+/// Stop at the command or `--` so package names cannot become options.
+pub fn repository_arguments(transaction: &[String]) -> Result<Vec<String>, &'static str> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < transaction.len() {
+        let arg = &transaction[i];
+        if !arg.starts_with('-') || arg == "--" { break; }
+        if ["--repo", "--enablerepo", "--disablerepo", "--enable-repo", "--disable-repo", "--setopt"].contains(&arg.as_str()) {
+            let value = transaction.get(i + 1).ok_or("missing repository option value")?;
+            result.push(arg.clone()); result.push(value.clone()); i += 2; continue;
+        }
+        if ["--repo=", "--enablerepo=", "--disablerepo=", "--enable-repo=", "--disable-repo=", "--setopt="].iter().any(|prefix| arg.starts_with(prefix)) {
+            if !arg.starts_with("--setopt=cacheonly=") && !arg.starts_with("--setopt=metadata_expire=") { result.push(arg.clone()); }
+        } else if arg != "-y" && arg != "--assumeno" {
+            return Err("unsupported transaction option");
+        }
+        i += 1;
+    }
+    Ok(result)
+}
+
+pub fn metadata_refresh_args(repo_args: &[String]) -> Vec<String> {
+    let mut args = vec!["--assumeno".into(), "--refresh".into()];
+    args.extend_from_slice(repo_args);
+    args.push("makecache".into());
+    args
+}
+pub fn metadata_refresh_ok(out: &std::process::Output) -> bool {
+    if !out.status.success() { return false; }
+    [&out.stdout, &out.stderr].iter().all(|stream| {
+        let Ok(text) = std::str::from_utf8(stream) else { return false };
+        let lower = text.to_ascii_lowercase();
+        !lower.contains("failed to download metadata")
+            && !lower.contains("error loading repo")
+            && !lower.lines().any(|line| line.contains("key") && (line.contains("import") || line.contains("refus")))
+            && !lower.contains("skipping repositories:")
+            && !lower.contains("importing gpg key")
+            && !lower.contains("import gpg key")
+            && !lower.contains("import the key")
+            && !lower.contains("importing key")
+            && !lower.contains("key import")
+            && !lower.contains("import key")
+            && !lower.contains("is this ok")
+    })
+}
+
+#[cfg(test)]
+mod metadata_refresh_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    fn output(status: i32, stderr: &[u8]) -> std::process::Output {
+        std::process::Output { status: std::process::ExitStatus::from_raw(status << 8), stdout: vec![], stderr: stderr.to_vec() }
+    }
+    #[test]
+    fn selection_copies_repo_options_in_order_without_package_arguments() {
+        let transaction: Vec<String> = ["--setopt=sslverify=1", "--disablerepo", "*", "--enablerepo=extra", "--repo=origin", "--setopt=origin.priority=10", "--setopt=cacheonly=metadata", "-y", "install", "--", "--repo=hostile"].iter().map(|s| (*s).to_owned()).collect();
+        let selection = repository_arguments(&transaction).unwrap();
+        assert_eq!(selection, vec!["--setopt=sslverify=1", "--disablerepo", "*", "--enablerepo=extra", "--repo=origin", "--setopt=origin.priority=10"]);
+        assert_eq!(metadata_refresh_args(&selection), vec!["--assumeno", "--refresh", "--setopt=sslverify=1", "--disablerepo", "*", "--enablerepo=extra", "--repo=origin", "--setopt=origin.priority=10", "makecache"]);
+        assert!(repository_arguments(&["--repo".into()]).is_err());
+    }
+    #[test]
+    fn refresh_refuses_failures_and_key_prompts_even_on_success() {
+        assert!(metadata_refresh_ok(&output(0, b"Metadata cache created.\n")));
+        assert!(!metadata_refresh_ok(&output(1, b"")));
+        for text in ["Importing OpenPGP key 123", "Import key?", "Key import refused", "Failed to download metadata for repository fedora", "Skipping repositories: fedora", "Is this ok [y/N]:"] {
+            assert!(!metadata_refresh_ok(&output(0, text.as_bytes())), "{text}");
+        }
+        assert!(!metadata_refresh_ok(&output(0, &[0xff])));
     }
 }

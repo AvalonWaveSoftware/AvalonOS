@@ -74,7 +74,7 @@ install -Dpm 0755 rust/target/rpm/avalonos-net-menu %{buildroot}%{_libexecdir}/a
 install -Dpm 0755 rust/target/rpm/avalonos-make-user %{buildroot}%{_bindir}/avalonos-make-user
 install -Dpm 0755 rust/target/rpm/avalonos-software-center %{buildroot}%{_bindir}/avalonos-software-center
 ln -s avalonos-software-center %{buildroot}%{_bindir}/avalonos-update-center
-for bin in sc-apps sc-docs sc-update-all sc-autoupdate autoupdate-run sc-source sc-core-source dnf-config-scan \
+for bin in sc-apps sc-docs sc-update-all sc-update-list sc-autoupdate autoupdate-run sc-source sc-core-source dnf-config-scan \
     boot-baseline hardening-verify hardening-recovery avalonos-polkit-agent avalonos-polkit-prompt; do
     install -Dpm 0755 "rust/target/rpm/$bin" "%{buildroot}%{_libexecdir}/avalonos/$bin"
 done
@@ -109,7 +109,10 @@ chmod 0644 %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset
 
 %check
 cd rust
-%cargo_test
+# test-hooks is not passed to %%build. The installed binary is already copied
+# from that build. %%check uses the rpm profile, which is not the debug harness,
+# so the feature is enabled only here.
+%cargo_test -f software-center/test-hooks
 
 %files
 %license rust/LICENSE.dependencies
@@ -122,6 +125,7 @@ cd rust
 %{_libexecdir}/avalonos/sc-apps
 %{_libexecdir}/avalonos/sc-docs
 %{_libexecdir}/avalonos/sc-update-all
+%{_libexecdir}/avalonos/sc-update-list
 %{_libexecdir}/avalonos/sc-autoupdate
 %{_libexecdir}/avalonos/autoupdate-run
 %{_libexecdir}/avalonos/sc-source
