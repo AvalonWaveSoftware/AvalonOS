@@ -4186,7 +4186,7 @@ class InstallDiskProofTests(unittest.TestCase):
             proof.parse_lvm_metadata_blob(bad)
         self.assertIn("lv missing", str(newest.exception))
 
-    def _install_fixture(self, marker="ok", missing_logs=(), completion=True, symlink_log=False):
+    def _install_fixture(self, marker="ok", missing_logs=(), completion=True, symlink_log=False, empty_logs=()):
         part_start = 2048 * 512
         part_bytes = 32 * 1024 * 1024
         gpt = _gpt_blob(2048, 2048 + (part_bytes // 512) - 1)
@@ -4219,6 +4219,8 @@ class InstallDiskProofTests(unittest.TestCase):
                     return subprocess.CompletedProcess(
                         [], 0, "", "debugfs 1.47.3 (8-Jul-2025)\n/%s: File not found by ext2_lookup \n" % rel,
                     )
+                if rel in empty_logs:
+                    return subprocess.CompletedProcess([], 0, _stat_text("regular", "0600", 0, 0), "debugfs 1.47\n")
                 if symlink_log and rel == "root/avalonos-post.log":
                     return subprocess.CompletedProcess([], 0, _stat_text("symlink", "0777", 0, 12), "debugfs 1.47\n")
                 return subprocess.CompletedProcess([], 0, _stat_text("regular", "0644", 0, 40), "debugfs 1.47\n")
@@ -4251,6 +4253,15 @@ class InstallDiskProofTests(unittest.TestCase):
             "hardening marker present": True,
         })
         self.assertEqual(leftover, [])
+
+    def test_install_empty_nochroot_log_passes_but_other_empty_logs_fail(self):
+        checks, err, leftover = self._verify(empty_logs={"root/avalonos-nochroot.log"})
+        self.assertIsNone(err)
+        self.assertTrue(all(checks.values()))
+        for rel in ("root/avalonos-post.log", "root/avalonos-hw-post.log", "root/avalonos-final-post.log"):
+            checks, err, leftover = self._verify(empty_logs={rel})
+            self.assertFalse(checks["post sections completed"], rel)
+            self.assertIn("post sections", err)
 
     def test_install_checks_fail_when_marker_or_logs_are_missing(self):
         checks, err, leftover = self._verify(marker="missing")
@@ -4498,6 +4509,7 @@ class InstallDiskProofTests(unittest.TestCase):
             ("marker bad mode", {"mode": "0100644"}, "hardening marker present"),
             ("marker non-root", {"uid": "1000"}, "hardening marker present"),
             ("marker missing", {"nomarker": True}, "hardening marker present"),
+            ("empty hw log", {"empty": "avalonos-hw-post.log"}, "post sections completed"),
         )
         for label, v, failed in variants:
             with self.subTest(label), tempfile.TemporaryDirectory() as tmp:

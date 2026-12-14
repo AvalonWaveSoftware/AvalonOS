@@ -247,6 +247,7 @@ INSTALL_POST_LOGS = (
     "root/avalonos-final-post.log",
 )
 INSTALL_MARKER_PATH = "lib/avalonos/hardening.ok"
+INSTALL_EMPTY_OK_LOGS = frozenset({"root/avalonos-nochroot.log"})
 _INSTALL_TEMP_RE = re.compile(r"^install-(gpt|lvm|lv-root|lv-var)-[0-9a-f]{16}\.raw$")
 _LVM_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+-")
 _LVM_MDA_MAGIC = b" LVM2 x[5A%r0N*>"
@@ -7744,7 +7745,11 @@ def inspect_install_filesystems(root_image: str, var_image: str) -> dict[str, bo
     post_size = 0
     for rel in INSTALL_POST_LOGS:
         inode = _inode_from_debugfs(root_image, rel)
-        if inode is None or inode["type"] != "regular" or inode["size"] <= 0:
+        # The --nochroot section prints nothing, so its log is legitimately empty
+        # (run-045c). Its existence shows it ran; the later sections (which only
+        # run after it succeeded, --erroronfail) must be non-empty.
+        min_size = 0 if rel in INSTALL_EMPTY_OK_LOGS else 1
+        if inode is None or inode["type"] != "regular" or inode["size"] < min_size:
             logs_ok = False
             break
         if inode["size"] > INSTALL_LOG_MAX_BYTES:
