@@ -328,10 +328,95 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             self.assertEqual(result.returncode, 0, result.stderr)
             sections = proof.parse_sections(result.stdout)
             self.assertEqual(sections["avc"].count("A"), proof.DIAG_AUSEARCH_CAP)
-            self.assertIn("ausearch_rc=1", sections["avc"])
-            self.assertIn("head_rc=0", sections["avc"])
+            avc_lines = sections["avc"].splitlines()
+            self.assertTrue(
+                "ausearch_rc=1 head_rc=0" in avc_lines or "ausearch_rc=141 head_rc=0" in avc_lines,
+                avc_lines[-3:],
+            )
             self.assertEqual(sections["baseline_state"].count("B"), proof.DIAG_BASELINE_CAP)
+            self.assertIn("baseline_file_rc=0", sections["baseline_state"].splitlines())
             self.assertLess(len(result.stdout.encode("utf-8")), proof.MAX_EVIDENCE_BYTES)
+
+    def test_diagnostic_bounds_symlinks_and_real_rcs(self):
+        # B22: total worst-case diagnostic cap stays well under MAX_EVIDENCE_BYTES.
+        self.assertLess(
+            proof.DIAG_AUSEARCH_CAP + 2 * proof.DIAG_BASELINE_CAP + 11 * proof.DIAG_SECTION_CAP,
+            proof.MAX_EVIDENCE_BYTES,
+        )
+        mode = proof.build_diagnostic_sections(mode=True)
+        with tempfile.TemporaryDirectory() as temp:
+            secret_target = Path(temp, "outside-target.txt")
+            secret_target.write_text("DO_NOT_FOLLOW_SYMLINK_CONTENT\n", encoding="utf-8")
+            alarm_link = Path(temp, "boot-baseline.alarm")
+            alarm_link.symlink_to(secret_target)
+            unreconciled = Path(temp, "boot-baseline.unreconciled")
+            unreconciled.write_text("unreconciled-body\n", encoding="utf-8")
+            dnf_log = Path(temp, "dnf5.log")
+            dnf_log.write_bytes(b"L" * (proof.DIAG_SECTION_CAP + 8000))
+            big = "X" * (proof.DIAG_SECTION_CAP + 8000)
+            script = (
+                "ausearch() { printf '%%s' '%s'; return 1; }\n" % ("A" * (proof.DIAG_AUSEARCH_CAP + 4000))
+                + "journalctl() { printf 'avc %%s\\n' '%s'; return 0; }\n" % big
+                + "dnf5() { printf '%%s' '%s'; return 0; }\n" % big
+                + "getenforce() { printf '%%s' '%s'; return 0; }\n" % big
+                + "ls() { if [ \"$1\" = '-la' ]; then printf '%%s' '%s'; else /usr/bin/ls \"$@\"; fi; return 0; }\n" % big
+                + "head() { for a in \"$@\"; do case \"$a\" in *boot-baseline.unreconciled) echo 'head: simulated read error' >&2; return 1 ;; esac; done; /usr/bin/head \"$@\"; }\n"
+                + mode.replace("/var/lib/avalonos", temp).replace("/var/log/dnf5.log", str(dnf_log))
+            )
+            result = subprocess.run(["/bin/bash"], input=script, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertLess(len(result.stdout.encode("utf-8")), proof.MAX_EVIDENCE_BYTES)
+            sections = proof.parse_sections(result.stdout)
+            # B25: ausearch_rc is on its own line after truncated output (rc 1 or SIGPIPE 141).
+            avc_lines = sections["avc"].splitlines()
+            self.assertTrue(
+                "ausearch_rc=1 head_rc=0" in avc_lines or "ausearch_rc=141 head_rc=0" in avc_lines,
+                avc_lines[-3:],
+            )
+            # B22: every flooded diagnostic section stays bounded.
+            self.assertLessEqual(sections["boot_files"].count("X"), proof.DIAG_SECTION_CAP)
+            self.assertLessEqual(sections["getenforce"].count("X"), proof.DIAG_SECTION_CAP)
+            self.assertLessEqual(sections["dnf5_log"].count("L"), proof.DIAG_SECTION_CAP)
+            self.assertLessEqual(sections["service_journal_verbose"].count("X"), proof.DIAG_SECTION_CAP)
+            self.assertLessEqual(sections["kernel_install"].count("X"), proof.DIAG_SECTION_CAP)
+            # B22: symlink baseline file is never dereferenced.
+            self.assertIn("file=%s symlink" % alarm_link, sections["baseline_state"])
+            self.assertNotIn("DO_NOT_FOLLOW_SYMLINK_CONTENT", sections["baseline_state"])
+            # B26: nonzero head exit status is recorded, not clobbered by echo.
+            self.assertIn("baseline_file_rc=1", sections["baseline_state"].splitlines())
+
+    def test_read_proof_fast_symlink_stdout_does_not_bypass_type_check(self):
+        # B25: lookup and checksum errors come from debugfs stderr, never stat stdout.
+        banner = self._debugfs_banner()
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            request = argv[argv.index("-R") + 1]
+            if request == "stat /SYMLINK_NF.txt":
+                out = self._stat_stdout("symlink", 29) + 'Fast link dest: "File not found by ext2_lookup"\n'
+                return subprocess.CompletedProcess(argv, 0, out, banner)
+            if request == "stat /SYMLINK_CSUM.txt":
+                out = (
+                    self._stat_stdout("symlink", 43)
+                    + 'Fast link dest: "Block bitmap checksum does not match bitmap"\n'
+                )
+                return subprocess.CompletedProcess(argv, 0, out, banner)
+            raise AssertionError("unexpected debugfs request %r" % request)
+
+        with mock.patch.object(proof, "run_cmd", side_effect=fake_run):
+            with self.assertRaises(ValueError):
+                proof.read_proof("img", "SYMLINK_NF.txt")
+            with self.assertRaises(ValueError):
+                proof.read_proof("img", "SYMLINK_CSUM.txt")
+        self.assertTrue(all(not c[c.index("-R") + 1].startswith("cat ") for c in calls))
+
+    def test_gitignore_ignores_vm_pycache_and_pyc(self):
+        # P-I115: keep compiled bytecode ignored.
+        gitignore = Path(__file__).resolve().parents[2] / ".gitignore"
+        lines = [ln.strip() for ln in gitignore.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("testing/vm/__pycache__/", lines)
+        self.assertIn("*.pyc", lines)
 
     def test_live_debugfs_checksum_mismatch_retries_and_catastrophic_fallback(self):
         if not (os.path.isfile(proof.DEBUGFS) and os.access(proof.DEBUGFS, os.X_OK)
@@ -346,10 +431,22 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             subprocess.run([proof.MKE2FS, "-q", "-t", "ext4", "-L", "AOSPROOF", "-O", "metadata_csum", img], check=True)
             subprocess.run([proof.DEBUGFS, "-w", "-R", "write %s /AUTOUPDATE.done" % body, img], check=True, capture_output=True, text=True)
             subprocess.run([proof.DEBUGFS, "-w", "-R", "mkdir /NOTREG", img], check=True, capture_output=True, text=True)
+            subprocess.run(
+                [proof.DEBUGFS, "-w", "-R", 'symlink /SYMLINK_NF "File not found by ext2_lookup"', img],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                [proof.DEBUGFS, "-w", "-R", 'symlink /SYMLINK_CSUM "Block bitmap checksum does not match bitmap"', img],
+                check=True, capture_output=True, text=True,
+            )
             self.assertEqual(proof.read_proof(img, "AUTOUPDATE.done"), "rc=0\n")
             self.assertIsNone(proof.read_proof(img, "NOTYET.done"))
             with self.assertRaises(ValueError):
                 proof.read_proof(img, "NOTREG")
+            with self.assertRaises(ValueError):
+                proof.read_proof(img, "SYMLINK_NF")
+            with self.assertRaises(ValueError):
+                proof.read_proof(img, "SYMLINK_CSUM")
             with mock.patch.object(proof, "log") as clean_log:
                 self.assertEqual(proof.read_proof_final(img, "AUTOUPDATE.done"), "rc=0\n")
             self.assertFalse(any("debugfs -c" in str(call) for call in clean_log.call_args_list))
@@ -1051,6 +1148,382 @@ class UpdateAllEvidenceTests(unittest.TestCase):
         glued_pw = paint("==== AUTHENTICATING FOR %s ====" % aid) + "\nPass\x1b[31mword: "
         self.assertNotEqual(proof.check_prompt(glued_pw, aid), "ready")
         self.assertFalse(proof.validate_prompt_transcript(glued_pw, aid))
+
+    def test_bare_cr_splits_transcript_lines_and_guest_host_agree(self):
+        # B20: internal bare CR is a line separator; guest and host parsers agree.
+        aid = proof.UPDATEALL_POLKIT_ACTION
+        good = "==== AUTHENTICATING FOR %s ====" % aid
+
+        # Trailing CR on Password: prompt and CR CR LF still match.
+        self.assertEqual(proof.check_prompt(good + "\r\nPassword: \r", aid), "ready")
+        self.assertEqual(proof.check_prompt(good + "\r\r\nPassword: ", aid), "ready")
+        # Bare CR overwriting Password: with spaces is not ready.
+        self.assertEqual(proof.check_prompt(good + "\nPassword: \r   ", aid), "pending")
+
+        # Bare CR cannot hide an auth-end banner or a second action banner.
+        hidden_cancel = good + "\n==== AUTHENTICATION CANCELED ====\r \nPassword: "
+        self.assertEqual(proof.check_prompt(hidden_cancel, aid), "auth_ended")
+
+        glued_second_and_end = (
+            good + "\n==== AUTHENTICATING FOR org.evil.action ====\r==== AUTHENTICATION FAILED ====\nPassword: "
+        )
+        self.assertEqual(proof.check_prompt(glued_second_and_end, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(glued_second_and_end, aid))
+        parsed_1 = proof.parse_prompt_transcripts("--- UA_PLAN ---\n%s\n" % glued_second_and_end)
+        self.assertFalse(proof.validate_prompt_transcript(parsed_1.get("UA_PLAN", ""), aid))
+
+        prefixed_second = good + "\nnoise\r==== AUTHENTICATING FOR org.evil.action ====\nPassword: "
+        self.assertEqual(proof.check_prompt(prefixed_second, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(prefixed_second, aid))
+        parsed_2 = proof.parse_prompt_transcripts("--- UA_PLAN ---\n%s\n" % prefixed_second)
+        self.assertFalse(proof.validate_prompt_transcript(parsed_2.get("UA_PLAN", ""), aid))
+
+        # Verify embedded guest driver helpers produce the exact same classification.
+        guest_ns: dict = {}
+        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
+        for sample in (
+            good + "\r\nPassword: \r",
+            good + "\nPassword: \r   ",
+            hidden_cancel,
+            glued_second_and_end,
+            prefixed_second,
+        ):
+            self.assertEqual(guest_ns["check_prompt"](sample, aid), proof.check_prompt(sample, aid))
+
+    def test_osc_payload_cannot_bypass_banner_or_password_contiguity(self):
+        # B21: OSC payload on the same line cannot satisfy banner or Password: contiguity.
+        aid = proof.UPDATEALL_POLKIT_ACTION
+        banner = "==== AUTHENTICATING FOR %s ====" % aid
+
+        osc_then_csi_banner = (
+            "\x1b]0;%s\x07==== AUTHENTICATING FOR org.avalonos.softwarecenter\x1b[31m.update-all ====\nPassword: "
+            % banner
+        )
+        self.assertEqual(proof.check_prompt(osc_then_csi_banner, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(osc_then_csi_banner, aid))
+
+        osc_then_osc_banner = (
+            "\x1b]0;%s\x07==== AUTHENTICATING FOR %s\x1b]0;.evil-suffix\x07 ====\nPassword: "
+            % (banner, aid)
+        )
+        self.assertEqual(proof.check_prompt(osc_then_osc_banner, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(osc_then_osc_banner, aid))
+
+        trailing_osc_banner = (
+            "==== AUTHENTICATING FOR org.avalonos\x1b[31m.softwarecenter.update-all ====\x1b]0;%s\x07\nPassword: "
+            % banner
+        )
+        self.assertEqual(proof.check_prompt(trailing_osc_banner, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(trailing_osc_banner, aid))
+
+        osc_pw_bypass = banner + "\n\x1b]0;Password:\x07Pass\x1b[31mword: "
+        self.assertNotEqual(proof.check_prompt(osc_pw_bypass, aid), "ready")
+        self.assertFalse(proof.validate_prompt_transcript(osc_pw_bypass, aid))
+
+        osc_pw_colon_split = banner + "\n\x1b]0;Password:\x07Password\x1b[0m: "
+        self.assertNotEqual(proof.check_prompt(osc_pw_colon_split, aid), "ready")
+        self.assertFalse(proof.validate_prompt_transcript(osc_pw_colon_split, aid))
+
+        # Legitimate colored prompts (including space or [REDACTED] after reset) still match.
+        self.assertTrue(proof.polkit_line_is_password_prompt("\x1b[1;31mPassword:\x1b[0m "))
+        self.assertTrue(proof.polkit_line_is_password_prompt("\x1b[1;31mPassword: \x1b[0m"))
+        self.assertFalse(proof.polkit_line_is_password_prompt("\x1b[1;31mPassword: \x1b[0m[REDACTED]"))
+        self.assertTrue(
+            proof.polkit_line_is_password_prompt("\x1b[1;31mPassword: \x1b[0m[REDACTED]", allow_redacted=True)
+        )
+        self.assertFalse(
+            proof.polkit_line_is_password_prompt("Password: [RE\x1b[31mDACTED]", allow_redacted=True)
+        )
+
+        # CERT STR: adversarial 65 KiB CSI/OSC/CR inputs stay strictly linear (no backtracking).
+        for adversarial in (
+            "\x1b[" + "0" * 65500,
+            "\x1b[0" * 20000,
+            "\x1b[0m" * 16000 + "X",
+            "\x1b]" + "a" * 65500,
+            "\x1b]0;x\x07" * 9000 + "X",
+            "\r" * 65500,
+        ):
+            self.assertIsNone(proof.polkit_banner_action(adversarial))
+            self.assertFalse(proof.polkit_line_is_password_prompt(adversarial))
+            self.assertIsInstance(proof.split_transcript_lines(adversarial), list)
+
+        # Guest PTY driver refuses OSC-smuggled forged banner and never sends the password.
+        secret = "NeverSendOscBypassPw!"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            driver, pw_file, _ = self._write_driver_and_req(t, secret)
+            got_input = t / "got_input"
+            fake_pkexec = t / "fake_pkexec.py"
+            fake_pkexec.write_text(
+                "#!/usr/bin/python3\n"
+                "import select\n"
+                "with open('/dev/tty', 'r+b', buffering=0) as tty:\n"
+                "    tty.write(%r)\n"
+                "    r, _, _ = select.select([tty.fileno()], [], [], 5.0)\n"
+                "    if r:\n"
+                "        data = tty.read(64)\n"
+                "        if data and data != b'\\x03':\n"
+                "            with open(%r, 'wb') as fh:\n"
+                "                fh.write(data)\n" % (osc_then_csi_banner.encode("utf-8"), str(got_input)),
+                encoding="utf-8",
+            )
+            fake_pkexec.chmod(0o755)
+            res = subprocess.run(
+                self._driver_cmd(driver, t, fake_pkexec, prompt_timeout=5.0),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 125, res.stderr or res.stdout)
+            self.assertFalse(got_input.exists())
+            self.assertFalse(pw_file.exists())
+            self.assertEqual((t / "UA_APPLY.prompt").read_text(encoding="utf-8"), "apply_prompt_state=wrong_action\n")
+
+    def test_unicode_control_and_format_characters_taint_transcripts(self):
+        aid = proof.UPDATEALL_POLKIT_ACTION
+        good = "==== AUTHENTICATING FOR %s ====" % aid
+        guest_ns: dict = {}
+        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
+        for char in ("\u0007", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\t"):
+            for bad in (
+                "==%s== AUTHENTICATING FOR org.evil.action ====" % char,
+                "==== AUTH%sENTICATING FOR org.evil.action ====" % char,
+                "==== AUTHENTICATION CAN%sCELED ====" % char,
+                "Pass%sword: " % char,
+                "unrelated%sline" % char,
+            ):
+                transcript = "%s\n%s\nPassword: " % (good, bad)
+                with self.subTest(char=repr(char), line=repr(bad)):
+                    self.assertEqual(proof.check_prompt(transcript, aid), "wrong_action")
+                    self.assertEqual(guest_ns["check_prompt"](transcript, aid), "wrong_action")
+                    self.assertFalse(proof.validate_prompt_transcript(transcript, aid))
+        # Complete ANSI wrappers, including OSC's BEL terminator, remain allowed.
+        wrapped = "\x1b]0;title\x07%s\x1b[0m\r\nPassword: " % good
+        self.assertEqual(proof.check_prompt(wrapped, aid), "ready")
+        self.assertEqual(guest_ns["check_prompt"](wrapped, aid), "ready")
+        self.assertTrue(proof.validate_prompt_transcript(wrapped, aid))
+        # An incomplete escape is itself a control character in the core.
+        partial = good + "\x1b"
+        self.assertEqual(proof.check_prompt(partial, aid), "wrong_action")
+        self.assertEqual(guest_ns["check_prompt"](partial, aid), "wrong_action")
+
+    def test_osc_allowlist_taints_controls_and_accepts_colored_password(self):
+        # Medium-1 / Low-1 / Low-2: OSC payloads and banner cores are printable
+        # ASCII only. CAN, SUB, C1 ST, BS, and U+200B inside an OSC wrapper taint
+        # the line. U+034F and U+2028 inside banner tokens taint it. A coloured
+        # Password: prompt with a space or [REDACTED] after the reset does not.
+        aid = proof.UPDATEALL_POLKIT_ACTION
+        good = "==== AUTHENTICATING FOR %s ====" % aid
+        guest_ns: dict = {}
+        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
+
+        def assert_rejected(line: str, label: str) -> None:
+            transcript = "%s\n%s\nPassword: " % (good, line)
+            self.assertTrue(proof.transcript_line_is_tainted(line), label)
+            self.assertEqual(guest_ns["transcript_line_is_tainted"](line), True, label)
+            self.assertEqual(proof.check_prompt(transcript, aid), "wrong_action", label)
+            self.assertEqual(guest_ns["check_prompt"](transcript, aid), "wrong_action", label)
+            self.assertFalse(proof.validate_prompt_transcript(transcript, aid), label)
+            ev = self.evidence(
+                prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n" % (transcript, transcript)
+            )
+            self.assertFalse(
+                proof.evaluate_updateall_evidence(ev, True, True, True)["pkexec prompt transcript verified"],
+                label,
+            )
+
+        for ch, name in (
+            ("\x18", "CAN"),
+            ("\x1a", "SUB"),
+            ("\x9c", "C1-ST"),
+            ("\x08", "BS"),
+            ("\u200b", "ZWSP"),
+        ):
+            assert_rejected(
+                "\x1b]0;%s==== AUTHENTICATING FOR org.evil.action ====\x07" % ch,
+                "osc-banner-%s" % name,
+            )
+            assert_rejected(
+                "\x1b]0;%s==== AUTHENTICATION CANCELED ====\x07" % ch,
+                "osc-cancel-%s" % name,
+            )
+
+        # Reproduced bypasses: the abort/terminator is inside the OSC, and the
+        # visible banner tokens are split so the old stripper treated the line
+        # as empty. ST (ESC \) is the other OSC terminator.
+        assert_rejected(
+            "\x1b]0;\x18==\u200b== AUTH\u200bENTICATING FOR org.evil.action ==\u200b==\x07",
+            "osc-can-zwsp-bel",
+        )
+        assert_rejected(
+            "\x1b]0;\x1a=x\x08=== AUTHX\x08ENTICATING FOR org.evil.action =x\x08===\x1b\\",
+            "osc-sub-bs-st",
+        )
+        assert_rejected(
+            "\x1b]0;x\x9c==\u200b== AUTHENTICATION CANCELED ==\u200b==\x07",
+            "osc-c1-cancel",
+        )
+        assert_rejected(
+            "\x1b]0;\x08Password:\x07Password: ",
+            "osc-bs-on-password",
+        )
+        assert_rejected(
+            "\x1b]0;\x18" + good,
+            "osc-can-prefixed-on-banner",
+        )
+
+        for ch, name in (("\u034f", "CGJ"), ("\u2028", "LS")):
+            assert_rejected(
+                "==%s== AUTH%sENTICATING FOR org.evil.action ==%s==" % (ch, ch, ch),
+                "banner-token-%s" % name,
+            )
+
+        # Coloured Password: forms the prompt classifier accepts stay untainted.
+        space_after = "\x1b[1;31mPassword:\x1b[0m "
+        redacted = "\x1b[1;31mPassword: \x1b[0m[REDACTED]"
+        for line in (space_after, redacted, "\x1b[1;31mPassword: \x1b[0m"):
+            self.assertFalse(proof.transcript_line_is_tainted(line), repr(line))
+            self.assertFalse(guest_ns["transcript_line_is_tainted"](line), repr(line))
+        self.assertTrue(proof.polkit_line_is_password_prompt(space_after))
+        self.assertTrue(guest_ns["polkit_line_is_password_prompt"](space_after))
+        self.assertTrue(proof.polkit_line_is_password_prompt(redacted, allow_redacted=True))
+        self.assertTrue(guest_ns["polkit_line_is_password_prompt"](redacted, allow_redacted=True))
+        self.assertFalse(proof.polkit_line_is_password_prompt(redacted))
+
+        ready = good + "\nAuthenticating as: qa\n" + space_after
+        self.assertEqual(proof.check_prompt(ready, aid), "ready")
+        self.assertEqual(guest_ns["check_prompt"](ready, aid), "ready")
+        self.assertTrue(proof.validate_prompt_transcript(ready, aid))
+        redacted_tr = good + "\n" + redacted + "\n==== AUTHENTICATION COMPLETE ===="
+        self.assertEqual(proof.check_prompt(good + "\n" + redacted, aid), "pending")
+        self.assertEqual(guest_ns["check_prompt"](good + "\n" + redacted, aid), "pending")
+        self.assertTrue(proof.validate_prompt_transcript(redacted_tr, aid))
+        ev_ok = self.evidence(
+            prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n" % (redacted_tr, ready)
+        )
+        self.assertTrue(
+            proof.evaluate_updateall_evidence(ev_ok, True, True, True)["pkexec prompt transcript verified"]
+        )
+
+        # Forms the prompt classifier does not accept stay tainted.
+        for bad in (
+            "\x1b[1;31mPassword:\x1b[0m\t",
+            "\x1b[1;31mPassword:\x1b[0m extra",
+            "\x1b]0;\x18Password:\x07 ",
+            "Pass\x1b[31mword: ",
+        ):
+            self.assertTrue(proof.transcript_line_is_tainted(bad), repr(bad))
+            self.assertTrue(guest_ns["transcript_line_is_tainted"](bad), repr(bad))
+            self.assertEqual(proof.check_prompt(good + "\n" + bad, aid), "wrong_action", repr(bad))
+            self.assertEqual(guest_ns["check_prompt"](good + "\n" + bad, aid), "wrong_action", repr(bad))
+
+    def test_malformed_second_banner_taints_prompt(self):
+        # B23: any malformed AUTHENTICATING FOR banner (stray ESC anywhere, empty or invalid
+        # action id, disrupted prefix/suffix, OSC smuggling, or oversized line) taints the
+        # prompt in both the embedded guest PTY driver and the host evidence evaluator.
+        aid = proof.UPDATEALL_POLKIT_ACTION
+        good = "==== AUTHENTICATING FOR %s ====" % aid
+        guest_ns: dict = {}
+        exec(compile(proof.build_guest_pkexec_pty_driver(), "pkexec-pty-driver.py", "exec"), guest_ns)
+
+        malformed_banners = [
+            # Review-reproduced positions: after closing delimiter, between FOR and space,
+            # and immediately before closing delimiter.
+            "==== AUTHENTICATING FOR org.evil.action ====\x1b",
+            "==== AUTHENTICATING FOR org.evil.action ====\x1b[31",
+            "==== AUTHENTICATING FOR org.evil.action ====\x1b]0;title",
+            "==== AUTHENTICATING FOR\x1b org.evil.action ====",
+            "==== AUTHENTICATING FOR\x1b[31 org.evil.action ====",
+            "==== AUTHENTICATING FOR org.evil.action \x1b====",
+            "==== AUTHENTICATING FOR org.evil.action\x1b ====",
+            # Stray ESC in other positions (before/inside prefix, words, action id, suffix).
+            "\x1b==== AUTHENTICATING FOR org.evil.action ====",
+            "==\x1b== AUTHENTICATING FOR org.evil.action ====",
+            "====\x1b AUTHENTICATING FOR org.evil.action ====",
+            "==== AUTH\x1bENTICATING FOR org.evil.action ====",
+            "==== AUTH\x1b[31ENTICATING FOR org.evil.action ====",
+            "==== AUTHENTICATING\x1b FOR org.evil.action ====",
+            "==== AUTHENTICATING F\x1bOR org.evil.action ====",
+            "==== AUTHENTICATING FOR org.evil\x1b.action ====",
+            "==== AUTHENTICATING FOR org.evil.action ==\x1b==",
+            "==== AUTHENTICATING FOR org.evil.action ====\x1b[0m\x1b",
+            good + "\x1b",
+            # Empty or invalid action ids.
+            "==== AUTHENTICATING FOR \x1b[31m ====",
+            "==== AUTHENTICATING FOR ====",
+            "==== AUTHENTICATING FOR  ====",
+            "==== AUTHENTICATING FOR    ====",
+            "==== AUTHENTICATING FOR \x1b[31 ====",
+            "==== AUTHENTICATING FOR org.evil action ====",
+            "==== AUTHENTICATING FOR .. ====",
+            "==== AUTHENTICATING FOR org..evil ====",
+            "==== AUTHENTICATING FOR org.evil\x07.action ====",
+            "==== AUTHENTICATING FOR org.evil/action ====",
+            # Disrupted prefix/suffix without ESC.
+            "==== AUTHENTICATING FOR org.evil.action",
+            "==== AUTHENTICATING FOR org.evil.action ===",
+            "==== AUTHENTICATING FOR org.evil.action====",
+            "==== AUTHENTICATING FOR org.evil.action ==== ",
+            "==== AUTHENTICATING FOR org.evil.action ==== extra",
+            "=== AUTHENTICATING FOR org.evil.action ====",
+            "====AUTHENTICATING FOR org.evil.action ====",
+            "  ==== AUTHENTICATING FOR org.evil.action ====",
+            "noise ==== AUTHENTICATING FOR org.evil.action ====",
+            "AUTHENTICATING FOR org.evil.action",
+            "==== AUTHENTICATING FOR",
+            "==== AUTHENTICATING",
+            # OSC-smuggled banner on its own line or on an auth-end line.
+            "\x1b]0;==== AUTHENTICATING FOR org.evil.action ====\x07",
+            "\x1b]0;==== AUTHENTICATING FOR org.evil.action ====\x07==== AUTHENTICATION COMPLETE ====",
+        ]
+        for bad in malformed_banners:
+            transcript = "%s\n%s\nPassword: " % (good, bad)
+            self.assertEqual(proof.check_prompt(transcript, aid), "wrong_action", repr(bad))
+            self.assertEqual(guest_ns["check_prompt"](transcript, aid), "wrong_action", repr(bad))
+            self.assertFalse(proof.validate_prompt_transcript(transcript, aid), repr(bad))
+            # Malformed second banner even at EOF without trailing newline/Password: taints immediately.
+            tail_second = "%s\n%s" % (good, bad)
+            self.assertEqual(proof.check_prompt(tail_second, aid), "wrong_action", repr(bad))
+            self.assertEqual(guest_ns["check_prompt"](tail_second, aid), "wrong_action", repr(bad))
+            self.assertFalse(proof.validate_prompt_transcript(tail_second, aid), repr(bad))
+
+        # Full host evidence evaluator path rejects transcripts with malformed second banners.
+        clean_transcript = "%s\nAuthenticating as: qa\nPassword: \n==== AUTHENTICATION COMPLETE ====" % good
+        for bad in (
+            "==== AUTHENTICATING FOR org.evil.action ====\x1b",
+            "==== AUTHENTICATING FOR\x1b org.evil.action ====",
+            "==== AUTHENTICATING FOR org.evil.action \x1b====",
+            "==== AUTHENTICATING FOR org.evil.action",
+            "==== AUTHENTICATING FOR org.evil action ====",
+        ):
+            bad_transcript = "%s\n%s\nPassword: \n==== AUTHENTICATION COMPLETE ====" % (good, bad)
+            ev = self.evidence(
+                prompt_transcript="--- UA_PLAN ---\n%s\n--- UA_APPLY ---\n%s\n"
+                % (bad_transcript, clean_transcript)
+            )
+            self.assertFalse(
+                proof.evaluate_updateall_evidence(ev, True, True, True)["pkexec prompt transcript verified"],
+                repr(bad),
+            )
+
+        # OSC smuggling inside a valid banner's outer wrapper also taints.
+        smuggled_outer = "\x1b]0;==== AUTHENTICATING FOR org.evil.action ====\x07%s\nPassword: " % good
+        self.assertEqual(proof.check_prompt(smuggled_outer, aid), "wrong_action")
+        self.assertEqual(guest_ns["check_prompt"](smuggled_outer, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(smuggled_outer, aid))
+
+        # Oversized line (> 65536 chars) cannot hide a second banner in guest or host checks.
+        oversized = "%s\n%s\nPassword: " % (good, "x" * 65540)
+        self.assertEqual(proof.check_prompt(oversized, aid), "wrong_action")
+        self.assertEqual(guest_ns["check_prompt"](oversized, aid), "wrong_action")
+        self.assertFalse(proof.validate_prompt_transcript(oversized, aid))
+
+        # Partial first banner still streaming over PTY stays pending (never ready, never premature kill).
+        for partial in (
+            "\x1b[1;31m==== AUTHENTICATING FOR org.avalonos.",
+        ):
+            self.assertEqual(proof.check_prompt(partial, aid), "pending", repr(partial))
+            self.assertEqual(guest_ns["check_prompt"](partial, aid), "pending", repr(partial))
+            self.assertFalse(proof.validate_prompt_transcript(partial, aid), repr(partial))
 
     def test_pty_driver_accepts_colored_banner_and_keeps_raw_transcript(self):
         secret = "ColorBannerPw#1"

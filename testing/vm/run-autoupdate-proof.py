@@ -234,6 +234,7 @@ _MAX_DEBUGFS_META = 65536
 # c33 diagnostics: one producer must not be able to push evidence over MAX_EVIDENCE_BYTES.
 DIAG_AUSEARCH_CAP = 262144
 DIAG_BASELINE_CAP = 65536
+DIAG_SECTION_CAP = 65536
 
 # QMP US-layout keymaps covering all 95 printable ASCII characters (0x20..0x7e).
 SHIFTED_KEYS = {
@@ -1490,12 +1491,18 @@ def read_proof(path: str, name: str, catastrophic: bool = False) -> str | None:
         raise ValueError("invalid debugfs mode")
     stat = _run_debugfs("stat /%s" % name, path, catastrophic=catastrophic)
     _reject_huge_meta(stat, name)
-    if _NOT_FOUND in stat.stdout or _NOT_FOUND in stat.stderr:
-        return None
-    if _INCONSISTENT_RE.search(stat.stdout) or _INCONSISTENT_RE.search(stat.stderr):
+    # debugfs writes lookup and bitmap/checksum errors to stderr, never stdout.
+    # Scanning stdout would misclassify a fast symlink whose target contains those strings.
+    if _INCONSISTENT_RE.search(stat.stderr):
         raise ProofImageInconsistent(
             "debugfs reported an inconsistent proof image while stating %s" % name
         )
+    if stat.returncode == 0 and re.fullmatch(
+        r"(?:debugfs [^\n]{0,120}\n)?/%s: %s[ \t]*\n"
+        % (re.escape(name), re.escape(_NOT_FOUND)),
+        stat.stderr,
+    ):
+        return None
     if stat.returncode != 0:
         raise RuntimeError("debugfs failed to stat proof file %s (rc=%d)" % (name, stat.returncode))
     if not _DEBUGFS_BANNER_RE.fullmatch(stat.stderr):
@@ -1825,7 +1832,11 @@ def parse_sections(text: str) -> dict[str, str]:
         return {}
     sections: dict[str, list[str]] = {}
     current: str | None = None
-    for raw_line in text.splitlines():
+    # Split only on LF, dropping a CR that belongs to CRLF. Do not use
+    # str.splitlines(): U+2028/U+2029 and other Unicode separators would be
+    # deleted before transcript classification and could hide a forged banner.
+    for raw_line in text.split("\n"):
+        raw_line = raw_line.rstrip("\r")
         m = SECTION_RE.match(raw_line)
         if m:
             name = m.group(1)
@@ -1882,45 +1893,194 @@ TRANSCRIPT_TAG_RE = re.compile(r"^--- (UA_PLAN|UA_REPLAN|UA_APPLY) ---$")
 # embeds this source into the guest driver so check_prompt and the evidence
 # evaluators cannot drift. Normalization is for matching only; saved transcripts
 # stay raw bytes.
+#
+# Allowlist (fail closed): an OSC body and CSI parameter/intermediate/final bytes
+# may contain only printable ASCII (\x20-\x7e). A wrapper that contains any other
+# character is not stripped, and that taints the line. After stripping, banner,
+# auth-end, and prompt classification accept a core only when it is entirely
+# printable ASCII.
+
+
+def _allowlisted_ansi_re() -> re.Pattern[str]:
+    """CSI/OSC whose payload bytes are printable ASCII only.
+
+    CSI is ECMA-48: parameters 0x30-0x3f, intermediates 0x20-0x2f, final
+    0x40-0x7e. The OSC body is 0x20-0x7e and ends at BEL or ST (ESC backslash).
+    The classes do not overlap and exclude CAN, SUB, C1 ST, BS, and DEL, so
+    matching stays linear. A C0/C1 or non-ASCII payload cannot be stripped.
+    """
+    return re.compile(
+        "\x1b"
+        + r"(?:\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\][\x20-\x7e]*(?:\x07|\x1b\\))"
+    )
+
+
+def _core_is_printable_ascii(text: str) -> bool:
+    """True when every character is printable ASCII (0x20-0x7e), or text is empty."""
+    return all("\x20" <= ch <= "\x7e" for ch in text)
+
+
+def _ansi_wrapper_is_allowlisted(seq: str) -> bool:
+    """True when a matched wrapper's CSI bytes or OSC body are printable ASCII.
+
+    ESC and the OSC terminators (BEL, ST) are syntax. Any other byte outside
+    0x20-0x7e means the wrapper must not be stripped.
+    """
+    if len(seq) < 3 or seq[0] != "\x1b":
+        return False
+    kind = seq[1]
+    if kind == "[":
+        payload = seq[2:]
+    elif kind == "]":
+        if seq.endswith("\x07"):
+            payload = seq[2:-1]
+        elif seq.endswith("\x1b\\"):
+            payload = seq[2:-2]
+        else:
+            return False
+    else:
+        return False
+    return _core_is_printable_ascii(payload)
+
+
+def _match_allowlisted_ansi(raw: str, pos: int, ansi: re.Pattern[str]) -> int | None:
+    """Return the end offset of an allowlisted CSI/OSC at pos, or None."""
+    matched = ansi.match(raw, pos)
+    if matched is None or not _ansi_wrapper_is_allowlisted(matched.group()):
+        return None
+    return matched.end()
 
 
 def normalize_transcript_line(
     line: str,
-    _csi: re.Pattern[str] = re.compile("\x1b" + r"\[[0-?]*[ -/]*[@-~]"),
-    _osc: re.Pattern[str] = re.compile("\x1b" + r"\][^\x07\x1b]*(?:\x07|\x1b\\)"),
+    _ansi: re.Pattern[str] = _allowlisted_ansi_re(),
 ) -> str:
-    """Strip trailing CRs and ANSI CSI/OSC sequences.
+    """Strip trailing CRs and allowlisted ANSI CSI/OSC sequences.
 
-    CSI is ESC [ parameters/intermediates then a final byte. OSC runs until BEL
-    or ST (ESC \\). The CSI classes do not overlap and OSC stops at its
-    terminators, so both patterns are linear. Returns "" for a non-string or a
-    line above 65536 characters so a huge line cannot match a banner.
+    A wrapper whose OSC body or CSI bytes are not printable ASCII is left in
+    place. Returns "" for a non-string or a line above 65536 characters so a
+    huge line cannot match a banner. Linear in len(line).
     """
     if not isinstance(line, str) or len(line) > 65536:
         return ""
     # A PTY with ONLCR can deliver CR CR LF. Drop every trailing CR.
     line = line.rstrip("\r")
-    return _csi.sub("", _osc.sub("", line))
+
+    def _drop(match: re.Match[str]) -> str:
+        seq = match.group()
+        if _ansi_wrapper_is_allowlisted(seq):
+            return ""
+        return seq
+
+    return _ansi.sub(_drop, line)
 
 
-def polkit_banner_action(raw_line: str) -> tuple[str, bool] | None:
+def _strip_edge_ansi(
+    raw: str,
+    _ansi: re.Pattern[str] = _allowlisted_ansi_re(),
+) -> str | None:
+    """Strip only outer leading/trailing allowlisted CSI or OSC sequences.
+
+    Returns None if any ESC remains inside the core, a wrapper fails the
+    printable-ASCII allowlist, or trailing text follows a trailing escape.
+    Linear in len(raw) with no backtracking.
+    """
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        end = _match_allowlisted_ansi(raw, pos, _ansi)
+        if end is None:
+            break
+        pos = end
+    rest = raw[pos:]
+    esc_idx = rest.find("\x1b")
+    if esc_idx == -1:
+        return rest
+    tpos = esc_idx
+    rn = len(rest)
+    while tpos < rn:
+        end = _match_allowlisted_ansi(rest, tpos, _ansi)
+        if end is None:
+            return None
+        tpos = end
+    return rest[:esc_idx]
+
+
+def transcript_line_is_tainted(
+    raw_line: str,
+    _ansi: re.Pattern[str] = _allowlisted_ansi_re(),
+) -> bool:
+    """Reject a line that is not printable ASCII outside allowlisted edge wrappers.
+
+    OSC bodies and CSI bytes may contain only printable ASCII. Any other byte
+    in a wrapper taints the line. After stripping, the core is accepted only
+    when every character is printable ASCII, so Cc, Cf, Zl, Zp, Mn,
+    default-ignorable, and every other non-ASCII character taint it. A coloured
+    Password: line that polkit_line_is_password_prompt accepts (a space or one
+    [REDACTED] after the final reset) is not tainted.
+    """
+    if not isinstance(raw_line, str) or len(raw_line) > 65536:
+        return True
+    raw = raw_line.rstrip("\r")
+    core = _strip_edge_ansi(raw, _ansi)
+    if core is None:
+        if not polkit_line_is_password_prompt(raw, allow_redacted=True):
+            return True
+        visible = _ansi.sub(
+            lambda match: "" if _ansi_wrapper_is_allowlisted(match.group()) else match.group(),
+            raw,
+        )
+        return not _core_is_printable_ascii(visible)
+    return not _core_is_printable_ascii(core)
+
+
+def polkit_banner_action(
+    raw_line: str,
+    _action_id_re: re.Pattern[str] = re.compile(r"[A-Za-z0-9._-]+"),
+) -> tuple[str, bool] | None:
     """Return (action_id, contiguous) for an AUTHENTICATING FOR banner.
 
-    contiguous is False when the cleaned id is not a contiguous substring of
-    the raw line. CSI or OSC inside the id must not glue it into a different id.
+    contiguous is True only for an exact `==== AUTHENTICATING FOR <id> ====`
+    banner with a valid action id and optional outer CSI/OSC wrappers that do
+    not smuggle banner markers. Any malformed AUTHENTICATING FOR banner (stray
+    ESC anywhere, empty or invalid action id, disrupted prefix/suffix, or
+    unrecognized `====` banner line) returns (action_id, False) so callers
+    taint the prompt instead of ignoring it.
     """
     if not isinstance(raw_line, str) or len(raw_line) > 65536:
         return None
-    norm = normalize_transcript_line(raw_line)
+    raw_stripped = raw_line.rstrip("\r")
+    raw_no_esc = raw_stripped.replace("\x1b", "")
     prefix = "==== AUTHENTICATING FOR "
     suffix = " ===="
-    if not norm.startswith(prefix) or not norm.endswith(suffix):
+    core = _strip_edge_ansi(raw_stripped)
+    if (
+        core is not None
+        and core.startswith(prefix)
+        and core.endswith(suffix)
+        and len(core) > len(prefix) + len(suffix)
+    ):
+        action_id = core[len(prefix):-len(suffix)]
+        valid_id = (
+            _action_id_re.fullmatch(action_id) is not None
+            and action_id[0].isalnum()
+            and action_id[-1].isalnum()
+            and ".." not in action_id
+        )
+        clean_outer = (
+            raw_no_esc.count("====") == 2
+            and raw_no_esc.count("AUTHENTICATING") == core.count("AUTHENTICATING")
+        )
+        return (action_id, valid_id and clean_outer)
+    norm = normalize_transcript_line(raw_line)
+    no_esc = norm.replace("\x1b", "")
+    if "AUTHENTICATING" in no_esc or "AUTHENTICATING" in raw_no_esc:
+        return ("", False)
+    if polkit_line_is_auth_end(raw_line):
         return None
-    action_id = norm[len(prefix):-len(suffix)]
-    if not action_id or "\x1b" in action_id or "\r" in action_id or "\n" in action_id:
-        return None
-    raw = raw_line.rstrip("\r")
-    return (action_id, (prefix + action_id + suffix) in raw)
+    if "====" in no_esc or "====" in raw_no_esc:
+        return ("", False)
+    return None
 
 
 def polkit_line_is_auth_end(raw_line: str) -> bool:
@@ -1938,47 +2098,100 @@ def polkit_line_is_password_prompt(
     raw_line: str,
     *,
     allow_redacted: bool = False,
-    _plain: re.Pattern[str] = re.compile(r"Password:[ \t]*"),
-    _redacted: re.Pattern[str] = re.compile(r"Password:[ \t]*(?:\[REDACTED\][ \t]*)?"),
+    _ansi: re.Pattern[str] = _allowlisted_ansi_re(),
 ) -> bool:
-    """True for a trailing-ready Password: line whose text is contiguous in the raw line."""
+    """True for a Password: line whose visible text is contiguous printable ASCII.
+
+    Leading and trailing CSI/OSC are ignored only when their payloads are
+    printable ASCII. After Password:, only spaces, allowlisted escapes, and
+    (when allow_redacted) one [REDACTED] token may appear. A tab or any other
+    non-printable byte is not a prompt.
+    """
     if not isinstance(raw_line, str) or len(raw_line) > 65536:
         return False
-    norm = normalize_transcript_line(raw_line)
-    pattern = _redacted if allow_redacted else _plain
-    if pattern.fullmatch(norm) is None:
-        return False
     raw = raw_line.rstrip("\r")
-    return "Password:" in raw
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        end = _match_allowlisted_ansi(raw, pos, _ansi)
+        if end is None:
+            break
+        pos = end
+    if not raw.startswith("Password:", pos):
+        return False
+    pos += len("Password:")
+    seen_redacted = False
+    while pos < n:
+        ch = raw[pos]
+        if ch == " ":
+            pos += 1
+            continue
+        if ch == "\x1b":
+            end = _match_allowlisted_ansi(raw, pos, _ansi)
+            if end is None:
+                return False
+            pos = end
+            continue
+        if allow_redacted and not seen_redacted and raw.startswith("[REDACTED]", pos):
+            pos += len("[REDACTED]")
+            seen_redacted = True
+            continue
+        return False
+    visible = _ansi.sub(
+        lambda match: "" if _ansi_wrapper_is_allowlisted(match.group()) else match.group(),
+        raw,
+    )
+    return _core_is_printable_ascii(visible)
 
 
 def split_transcript_lines(text: str) -> list[str]:
-    """Split a transcript on LF without modifying the caller's raw text.
+    """Split a transcript on CRLF, LF, and bare CR without modifying the caller's raw text.
 
-    A trailing CR stays on the line so normalize_transcript_line can strip it.
-    That keeps a CRLF banner and a Password: prompt that ends in CR matchable.
+    Trailing CRs at the end of the transcript stay on the final line so a
+    Password: prompt or banner ending in CR remains matchable as that line.
+    Internal bare CRs are line separators so guest and host parsers agree.
     """
     if not isinstance(text, str):
         return []
-    return text.split("\n")
+    normalized = text.replace("\r\n", "\n")
+    stripped = normalized.rstrip("\r")
+    tail_cr = normalized[len(stripped):]
+    lines = stripped.replace("\r", "\n").split("\n")
+    if tail_cr:
+        lines[-1] += tail_cr
+    return lines
 
 
 def check_prompt(text: str, expected_action_id: str) -> str:
     """Classify a pre-password PTY transcript. Ready requires one clean action id.
 
-    Any other action id, a second banner, an id forged by stripping CSI/OSC, or
-    an auth-end line is not ready. The password prompt must be the trailing line.
+    Any other action id, a second or malformed banner, an id forged by
+    stripping CSI/OSC, an oversized line, or an auth-end line is not ready.
+    The password prompt must be the trailing line.
     """
+    if not isinstance(text, str) or not isinstance(expected_action_id, str) or not expected_action_id:
+        return "wrong_action"
+    if "\x00" in text or "\x1b" in expected_action_id:
+        return "wrong_action"
     lines = split_transcript_lines(text)
     actions: list[str] = []
     tainted = False
+    pending_tail = False
     action_idx = -1
+    incomplete_tail = not text.endswith("\n")
+    last_idx = len(lines) - 1
     for idx, raw in enumerate(lines):
+        if transcript_line_is_tainted(raw):
+            tainted = True
+            continue
         parsed = polkit_banner_action(raw)
         if parsed is None:
             continue
         action_id, contiguous = parsed
         if not contiguous:
+            if not actions and not tainted and incomplete_tail and idx == last_idx:
+                pending_tail = True
+                continue
             tainted = True
         actions.append(action_id)
         action_idx = idx
@@ -1986,6 +2199,8 @@ def check_prompt(text: str, expected_action_id: str) -> str:
         return "wrong_action"
     if any(polkit_line_is_auth_end(raw) for raw in lines):
         return "auth_ended"
+    if pending_tail:
+        return "pending"
     if len(actions) == 1 and action_idx >= 0:
         after = lines[action_idx + 1:]
         if after and polkit_line_is_password_prompt(after[-1]):
@@ -2004,7 +2219,7 @@ def parse_labeled_transcripts(text: str, allowed_tags: tuple[str, ...]) -> dict[
     tag_re = re.compile(r"^--- (%s) ---$" % "|".join(re.escape(t) for t in allowed_tags))
     out: dict[str, list[str]] = {}
     current: str | None = None
-    for raw_line in text.splitlines():
+    for raw_line in split_transcript_lines(text):
         m = tag_re.match(raw_line.strip())
         if m:
             tag = m.group(1)
@@ -2036,6 +2251,9 @@ def validate_prompt_transcript(transcript: str, expected_action_id: str) -> bool
     actions: list[tuple[int, str]] = []
     tainted = False
     for idx, raw in enumerate(lines):
+        if transcript_line_is_tainted(raw):
+            tainted = True
+            continue
         parsed = polkit_banner_action(raw)
         if parsed is None:
             continue
@@ -2910,51 +3128,82 @@ def build_diagnostic_sections(*, mode: bool) -> str:
     shared = r'''  echo "=== SECTION: avc ==="
   ausearch -m AVC,USER_AVC,SELINUX_ERR -ts recent -i 2>&1 | head -c __AUSEARCH_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
+  echo
   echo "ausearch_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
-  journalctl -b --no-pager -o short-iso _TRANSPORT=audit 2>&1 | grep -i -E 'avc|denied' | tail -100
+  journalctl -b --no-pager -o short-iso _TRANSPORT=audit 2>&1 | grep -i -E 'avc|denied' | tail -100 | tail -c__SECTION_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
-  echo "audit_journal_rc=${diagnostic_rc[0]} grep_rc=${diagnostic_rc[1]} tail_rc=${diagnostic_rc[2]}"
+  echo
+  echo "audit_journal_rc=${diagnostic_rc[0]} grep_rc=${diagnostic_rc[1]} tail_rc=${diagnostic_rc[2]} cap_rc=${diagnostic_rc[3]}"
   echo "=== SECTION: dnf_history ==="
-  dnf5 history list 2>&1 | head -20
+  dnf5 history list 2>&1 | head -20 | head -c __SECTION_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
-  echo "history_list_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
-  dnf5 history info last 2>&1 | tail -200
+  echo
+  echo "history_list_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]} cap_rc=${diagnostic_rc[2]}"
+  dnf5 history info last 2>&1 | tail -200 | tail -c__SECTION_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
-  echo "history_info_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
+  echo
+  echo "history_info_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]} cap_rc=${diagnostic_rc[2]}"
 '''
     if not mode:
-        return shared.replace("__AUSEARCH_CAP__", str(DIAG_AUSEARCH_CAP))
+        return (
+            shared
+            .replace("__AUSEARCH_CAP__", str(DIAG_AUSEARCH_CAP))
+            .replace("__SECTION_CAP__", str(DIAG_SECTION_CAP))
+        )
     return (r'''  echo "=== SECTION: service_journal_verbose ==="
-  journalctl -b --no-pager -o short-iso -u avalonos-autoupdate.service 2>&1 | tail -400
+  journalctl -b --no-pager -o short-iso -u avalonos-autoupdate.service 2>&1 | tail -400 | tail -c__SECTION_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
-  echo "service_journal_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
+  echo
+  echo "service_journal_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]} cap_rc=${diagnostic_rc[2]}"
 ''' + shared + r'''  echo "=== SECTION: getenforce ==="
-  getenforce 2>&1
-  echo "getenforce_rc=$?"
-  echo "=== SECTION: dnf5_log ==="
-  tail -300 /var/log/dnf5.log 2>&1
-  echo "dnf5_log_rc=$?"
-  echo "=== SECTION: boot_files ==="
-  ls -la /boot /boot/loader/entries 2>&1
-  echo "boot_files_rc=$?"
-  echo "=== SECTION: kernel_install ==="
-  journalctl -b --no-pager -o short-iso -t kernel-install -t dracut 2>&1 | tail -100
+  getenforce 2>&1 | head -c __SECTION_CAP__
   diagnostic_rc=("${PIPESTATUS[@]}")
-  echo "kernel_install_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]}"
+  echo
+  echo "getenforce_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
+  echo "=== SECTION: dnf5_log ==="
+  tail -300 /var/log/dnf5.log 2>&1 | tail -c__SECTION_CAP__
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo
+  echo "dnf5_log_rc=${diagnostic_rc[0]} cap_rc=${diagnostic_rc[1]}"
+  echo "=== SECTION: boot_files ==="
+  ls -la /boot /boot/loader/entries 2>&1 | head -c __SECTION_CAP__
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo
+  echo "boot_files_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
+  echo "=== SECTION: kernel_install ==="
+  journalctl -b --no-pager -o short-iso -t kernel-install -t dracut 2>&1 | tail -100 | tail -c__SECTION_CAP__
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo
+  echo "kernel_install_rc=${diagnostic_rc[0]} tail_rc=${diagnostic_rc[1]} cap_rc=${diagnostic_rc[2]}"
   echo "=== SECTION: baseline_state ==="
-  ls -la /var/lib/avalonos 2>&1
-  echo "baseline_ls_rc=$?"
+  ls -la /var/lib/avalonos 2>&1 | head -c __SECTION_CAP__
+  diagnostic_rc=("${PIPESTATUS[@]}")
+  echo
+  echo "baseline_ls_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
   for diagnostic_file in /var/lib/avalonos/boot-baseline.alarm /var/lib/avalonos/boot-baseline.unreconciled; do
-    if [ -e "$diagnostic_file" ] || [ -L "$diagnostic_file" ]; then
+    if [ -L "$diagnostic_file" ]; then
+      echo "file=$diagnostic_file symlink"
+      ls -ld -- "$diagnostic_file" 2>&1 | head -c __SECTION_CAP__
+      diagnostic_rc=("${PIPESTATUS[@]}")
+      echo
+      echo "baseline_file_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
+    elif [ -f "$diagnostic_file" ]; then
       echo "file=$diagnostic_file"
       head -c __BASELINE_CAP__ -- "$diagnostic_file" 2>&1
+      baseline_file_rc=$?
       echo
-      echo "baseline_file_rc=$?"
+      echo "baseline_file_rc=$baseline_file_rc"
+    elif [ -e "$diagnostic_file" ]; then
+      echo "file=$diagnostic_file nonregular"
+      ls -ld -- "$diagnostic_file" 2>&1 | head -c __SECTION_CAP__
+      diagnostic_rc=("${PIPESTATUS[@]}")
+      echo
+      echo "baseline_file_rc=${diagnostic_rc[0]} head_rc=${diagnostic_rc[1]}"
     else
       echo "file=$diagnostic_file absent"
     fi
   done
-''').replace("__AUSEARCH_CAP__", str(DIAG_AUSEARCH_CAP)).replace("__BASELINE_CAP__", str(DIAG_BASELINE_CAP))
+''').replace("__AUSEARCH_CAP__", str(DIAG_AUSEARCH_CAP)).replace("__BASELINE_CAP__", str(DIAG_BASELINE_CAP)).replace("__SECTION_CAP__", str(DIAG_SECTION_CAP))
 
 
 def build_guest_mode_script(mode: str) -> str:
@@ -3709,7 +3958,13 @@ if __name__ == "__main__":
     if src.count(marker) != 1:
         raise RuntimeError("pkexec pty driver missing shared helper marker")
     helpers = (
+        _allowlisted_ansi_re,
+        _core_is_printable_ascii,
+        _ansi_wrapper_is_allowlisted,
+        _match_allowlisted_ansi,
         normalize_transcript_line,
+        _strip_edge_ansi,
+        transcript_line_is_tainted,
         polkit_banner_action,
         polkit_line_is_auth_end,
         polkit_line_is_password_prompt,
@@ -4990,7 +5245,13 @@ if __name__ == "__main__":
     if src.count(marker) != 1:
         raise RuntimeError("sc-ui pty driver missing shared helper marker")
     helpers = (
+        _allowlisted_ansi_re,
+        _core_is_printable_ascii,
+        _ansi_wrapper_is_allowlisted,
+        _match_allowlisted_ansi,
         normalize_transcript_line,
+        _strip_edge_ansi,
+        transcript_line_is_tainted,
         polkit_banner_action,
         polkit_line_is_auth_end,
         polkit_line_is_password_prompt,
