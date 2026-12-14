@@ -163,8 +163,8 @@ EOF
         cp -a "$ROOT/overlay/usr/libexec/avalonos/cis-apply" "$dest/overlay/usr/libexec/avalonos/"
         cp -a "$ROOT/overlay/usr/libexec/avalonos/cis-firstscan" "$dest/overlay/usr/libexec/avalonos/"
         cp -a "$ROOT/packaging/rpm/avalonos.spec" "$dest/packaging/rpm/"
-        cp -a "$ROOT/packaging/rpm/avalonos.rpmlintrc" "$dest/packaging/rpm/"
-        cp -a "$ROOT/rust/sc-helper/data/systemd/avalonos-autoupdate.service" "$dest/rust/sc-helper/data/systemd/"
+        cp -a "$ROOT/packaging/rpm/avalonos.rpmlintrc" "$ROOT/packaging/rpm/79-avalonos-libdnf5.preset" "$dest/packaging/rpm/"
+        cp -a "$ROOT/rust/sc-helper/data/systemd/avalonos-autoupdate.service" "$ROOT/rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair."{path,service} "$dest/rust/sc-helper/data/systemd/"
         cp -a "$ROOT/rust/sc-helper/src/core.rs" "$dest/rust/sc-helper/src/"
         cp -a "$ROOT/rust/sc-helper/src/readonly.rs" "$dest/rust/sc-helper/src/"
         cp -a "$ROOT/rust/sc-helper/src/lib.rs" "$dest/rust/sc-helper/src/"
@@ -195,6 +195,11 @@ EOF
         exit 1
     fi
     echo "PASS: unmutated copy passed"
+
+    UNIT="$TMP/mut-unit"
+    copy_gate_tree "$UNIT"
+    sed -i.bak 's/ProtectSystem=strict/ProtectSystem=no/' "$UNIT/rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.service"
+    expect_mutation unit-hardening "$UNIT" "^FAIL: libdnf5-repair-units "
 
     GUARD="$TMP/mut-guard"
     copy_gate_tree "$GUARD"
@@ -399,7 +404,7 @@ for raw in lines:
     if in_sec and re.match(r"^%(?:prep|build|install|check|files|description|package|changelog|pre|post|preun|postun|pretrans|posttrans|trigger\w*|transfiletrigger\w*)\b", s):
         in_sec = False
         continue
-    if in_sec:
+    if in_sec and not re.match(r"^%systemd_post\s+avalonos-libdnf5-state-repair\.path\s*$", s):
         body.append(raw)
 
 script = "\n".join(body)
@@ -926,6 +931,65 @@ else
 fi
 
 # --- 3. Scope (a): Privileged helpers keep umask 077 and apply 022 ONLY to /usr/bin/dnf5 spawns ---
+# Validate unit directives and their RPM integration, including exact command and write scope.
+if python3 - "$ROOT" <<'PYUNIT'
+from pathlib import Path
+import re, sys
+root = Path(sys.argv[1])
+base = root / "rust/sc-helper/data/systemd"
+name = "avalonos-libdnf5-state-repair"
+try:
+    def read_unit(suffix):
+        entries = {}
+        section = None
+        for raw in (base / (name + suffix)).read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif "=" in line:
+                key, value = line.split("=", 1)
+                entries.setdefault((section, key), []).append(value)
+            else:
+                raise ValueError("invalid unit line")
+        return entries
+    svc, path = read_unit(".service"), read_unit(".path")
+    required = {"Type": "oneshot", "ExecStart": "/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state", "NoNewPrivileges": "yes", "PrivateTmp": "yes", "PrivateNetwork": "yes", "ProtectHome": "yes", "ProtectSystem": "strict", "ReadWritePaths": "/usr/lib/sysimage/libdnf5", "CapabilityBoundingSet": "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE", "RestrictAddressFamilies": "AF_UNIX", "LockPersonality": "yes", "MemoryDenyWriteExecute": "yes", "SystemCallArchitectures": "native", "UMask": "0022"}
+    for key, value in required.items():
+        assert svc.get(("Service", key)) == [value], key
+    assert not any(k.startswith("Exec") and k != "ExecStart" for section, k in svc if section == "Service")
+    watches = path.get(("Path", "PathChanged"), [])
+    for file in ("packages.toml", "nevras.toml"):
+        assert "/usr/lib/sysimage/libdnf5/" + file in watches, file
+    assert path.get(("Path", "Unit")) == [name + ".service"]
+    assert path.get(("Install", "WantedBy")) == ["paths.target"]
+    for unit in (svc, path):
+        assert unit.get(("Unit", "StartLimitIntervalSec")) == ["60"]
+        assert unit.get(("Unit", "StartLimitBurst")) == ["10"]
+    assert (root / "packaging/rpm/79-avalonos-libdnf5.preset").read_text().strip() == "enable " + name + ".path"
+    spec = (root / "packaging/rpm/avalonos.spec").read_text()
+    for suffix in ("path", "service"):
+        assert f"install -Dpm 0644 rust/sc-helper/data/systemd/{name}.{suffix} %{{buildroot}}%{{_unitdir}}/{name}.{suffix}" in spec
+        assert f"%attr(0644,root,root) %{{_unitdir}}/{name}.{suffix}" in spec
+    assert "%attr(0644,root,root) %{_presetdir}/79-avalonos-libdnf5.preset" in spec
+    assert "install -Dpm 0644 packaging/rpm/79-avalonos-libdnf5.preset %{buildroot}%{_presetdir}/79-avalonos-libdnf5.preset" in spec
+    post = re.search(r"(?ms)^%post software-center\n(.*?)(?=^%(?:preun|postun|post|files)\b)", spec).group(1)
+    sequence = ["repair-libdnf5-state", "%systemd_post " + name + ".path", "systemctl daemon-reload || :", "systemctl preset " + name + ".path || :", "systemctl start " + name + ".path || :"]
+    offsets = [post.index(x) for x in sequence]
+    assert offsets == sorted(offsets)
+    for action in ("preun", "postun"):
+        assert f"%{action} software-center\n%systemd_{action} {name}.path" in spec
+except (OSError, AssertionError, ValueError, AttributeError) as exc:
+    print(f"unit check: {exc}", file=sys.stderr)
+    sys.exit(1)
+PYUNIT
+then
+    pass "libdnf5-repair-units watch, hardening and RPM integration"
+else
+    nok "libdnf5-repair-units missing or incorrect watch, hardening or RPM integration"
+fi
+
 AUTOUPDATE_SVC="$ROOT/rust/sc-helper/data/systemd/avalonos-autoupdate.service"
 if [[ -f $AUTOUPDATE_SVC ]] && grep -Eq '^[[:space:]]*UMask=0*22[[:space:]]*$' "$AUTOUPDATE_SVC"; then
     pass "autoupdate-service-umask-022 avalonos-autoupdate.service sets UMask=0022"
