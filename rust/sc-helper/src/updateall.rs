@@ -426,6 +426,9 @@ mod tests {
     struct Fake { calls: RefCell<Vec<(String, Vec<String>)>>, fail_update: bool, scan_rc: i32, verify: VerifyMode, table: String, installed_qf: String, upgrades_qf: String, fail_listing: bool, hostile_dump: bool }
     impl Runner for Fake {
         fn run(&self, prog: &'static str, argv: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+            if prog == core::DNF5 {
+                assert!(argv.iter().any(|arg| arg == "--setopt=avalonos.skip_if_unavailable=0"), "missing override: {argv:?}");
+            }
             self.calls.borrow_mut().push((prog.into(), argv.to_vec()));
             if argv.iter().any(|arg| arg == sc_helper::repo_keys::DUMP_ARG) {
                 let stdout = if self.hostile_dump {
@@ -469,6 +472,22 @@ mod tests {
     fn fake(fail_update: bool) -> Fake { Fake { calls: RefCell::new(Vec::new()), fail_update, scan_rc: 0, verify: VerifyMode::Match, table: TABLE.to_owned(), installed_qf: String::new(), upgrades_qf: String::new(), fail_listing: false, hostile_dump: false } }
     fn apply(runner: &dyn Runner, reviewed: &Plan) -> Result<Option<Outcome>, CoreError> {
         Ok(apply_with_log(runner, reviewed, &CaptureLog::new())?.map(|r| r.outcome))
+    }
+    #[test] fn dnf_repo_loading_argv_always_overrides_skip() {
+        for tail in [
+            &["upgrade", "--assumeno", "--"][..],
+            &["repoquery", "--available", "--repo=fedora,updates,avalonos"],
+            &["repoquery", "--installed", INSTALLED_QF],
+            &["repoquery", "--upgrades", "--latest-limit=1", UPGRADES_QF],
+            &["repoquery", "--installed", VERIFY_QF],
+            &["upgrade", "--"],
+        ] {
+            let argv = dnf(tail);
+            assert_eq!(argv.first().map(String::as_str), Some("--setopt=avalonos.skip_if_unavailable=0"));
+            let selection = sc_helper::repository_arguments(&argv).unwrap();
+            let refresh = sc_helper::metadata_refresh_args(&selection);
+            assert!(refresh.iter().any(|arg| arg == "--setopt=avalonos.skip_if_unavailable=0"));
+        }
     }
     #[test] fn list_scans_before_fixed_dnf_queries_and_stops_on_fatal_scan() {
         let mut f = fake(false); f.scan_rc = 2;

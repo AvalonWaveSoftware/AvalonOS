@@ -83,7 +83,7 @@ pub(crate) fn dispatch<R: Runner>(runner: &R, verb: &str, input: &[u8]) -> Optio
     if !matches!(verb, "repo-list" | "remote-list" | "docs-state") { return None; }
     if serde_json::from_slice::<Empty>(input).is_err() { return Some(Err("invalid-input")); }
     Some(match verb {
-        "repo-list" => runner.output(paths::DNF, &["--dump-repo-config=*"])
+        "repo-list" => runner.output(paths::DNF, &["--assumeno", "--dump-repo-config=*"])
             .and_then(|bytes| String::from_utf8(bytes).map_err(|_| io::Error::other("invalid UTF-8")))
             .map(|output| serde_json::json!({"output": output})).map_err(|_| "command-failed"),
         "remote-list" => runner.output(paths::FLATPAK, &["remotes", "--system", "--columns=name,url,collection,filter,options"])
@@ -118,6 +118,7 @@ mod tests {
         assert!(dispatch(&f, "repo-list", b"{}").unwrap().is_ok());
         assert!(dispatch(&f, "remote-list", b"{}").unwrap().is_ok());
         assert_eq!(f.calls.borrow()[0].0, paths::DNF);
+        assert_eq!(f.calls.borrow()[0].1, ["--assumeno", "--dump-repo-config=*"]);
         assert_eq!(f.calls.borrow()[1].0, paths::FLATPAK);
     }
     #[test] fn docs_state_only_recognizes_owned_template() {

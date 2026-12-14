@@ -1351,6 +1351,9 @@ mod tests {
     struct Fake { calls: RefCell<Vec<String>>, scan: i32, update: i32, verify: i32, reboot: i32 }
     impl Runner for Fake {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+            if program == core::DNF5 && !args.iter().any(|arg| arg == "needs-restarting") {
+                assert!(args.iter().any(|arg| arg == "--setopt=avalonos.skip_if_unavailable=0"), "missing override: {args:?}");
+            }
             self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
             if args.iter().any(|a| a == "makecache") {
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] });
@@ -1561,6 +1564,9 @@ mod tests {
     }
     impl Runner for Scripted {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+            if program == core::DNF5 && !args.iter().any(|arg| arg == "needs-restarting") {
+                assert!(args.iter().any(|arg| arg == "--setopt=avalonos.skip_if_unavailable=0"), "missing override: {args:?}");
+            }
             self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
             if args.iter().any(|a| a == "makecache") {
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] });
