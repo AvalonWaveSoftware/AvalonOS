@@ -1852,8 +1852,8 @@ mod selected_tests {
         // Unknown key (not in pending list) and duplicate keys -> invalid-input.
         let unknown = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["notpending.x86_64"]}"#).unwrap());
         assert!(!unknown.ok);
-        assert_eq!(unknown.code, "plan-drift");
-        assert_eq!(unknown.exit, core::EXIT_DRIFT);
+        assert_eq!(unknown.code, "invalid-input");
+        assert_eq!(unknown.exit, core::EXIT_INVALID);
 
         let dup = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64","bash.x86_64"]}"#).unwrap());
         assert!(!dup.ok);
