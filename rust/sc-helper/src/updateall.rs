@@ -77,8 +77,7 @@ fn metadata(text: &str) -> Result<BTreeSet<String>, CoreError> {
     }
     Ok(out)
 }
-fn resolve(runner: &dyn Runner) -> Result<Plan, CoreError> {
-    let rpm = parse_rpm(&output(runner, core::DNF5, dnf(&["upgrade", "--assumeno", "--"]), true)?).map_err(CoreError::Invalid)?;
+fn check_third_party_origins(runner: &dyn Runner, rpm: &[Rpm]) -> Result<(), CoreError> {
     // Check both available built-in packages and the installed package's origin.
     for p in rpm.iter().filter(|p| p.repo.starts_with("avalonos-sc-")) {
         let available = output(runner, core::DNF5, dnf(&["repoquery", "--available", "--repo=fedora,updates,avalonos", "--queryformat=%{name}\\n", "--", &p.name]), false)?;
@@ -86,6 +85,11 @@ fn resolve(runner: &dyn Runner) -> Result<Plan, CoreError> {
         let installed = output(runner, core::DNF5, dnf(&["repoquery", "--installed", "--queryformat=%{from_repo}\\n", "--", &p.name]), false)?;
         if installed.lines().any(|s| s.trim() != p.repo) { return Err(CoreError::Invalid("source would replace a system package")); }
     }
+    Ok(())
+}
+fn resolve(runner: &dyn Runner) -> Result<Plan, CoreError> {
+    let rpm = parse_rpm(&output(runner, core::DNF5, dnf(&["upgrade", "--assumeno", "--"]), true)?).map_err(CoreError::Invalid)?;
+    check_third_party_origins(runner, &rpm)?;
     let listing = output(runner, core::FLATPAK, args(&["remote-ls", "--system", "--updates", "--columns=ref,origin,commit"]), false)?;
     let mut flatpak = Vec::new();
     for line in listing.lines().filter(|l| !l.trim().is_empty()) {
@@ -158,41 +162,55 @@ fn require_trusted(runner: &dyn Runner, selection: &[String]) -> Result<(), Core
         Ok(out.stdout)
     }, selection).map_err(|error| CoreError::Untrusted(error.message))
 }
+#[derive(Debug, PartialEq, Eq)]
+enum RpmTxStatus {
+    Verified,
+    AvalonosFailed,
+    VerifyFailed,
+    CommandFailed,
+}
+fn execute_rpm_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink) -> Result<RpmTxStatus, CoreError> {
+    // Removal and replacement transactions cannot be expressed safely as pinned upgrades.
+    if rpms.iter().any(|p| p.action != "upgrade" && p.action != "install") { return Err(CoreError::Invalid("unsupported transaction action")); }
+    let mut argv = dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"]);
+    argv.extend(rpms.iter().map(|p| p.nevra.clone()));
+    let selection = sc_helper::repository_arguments(&argv).map_err(CoreError::Invalid)?;
+    require_trusted(runner, &selection)?;
+    let refresh = sc_helper::metadata_refresh_args(&selection);
+    let out = runner.run(core::DNF5, &refresh, None, TIMEOUT)?;
+    if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
+    match runner.run(core::DNF5, &argv, None, TIMEOUT) {
+        Ok(out) if out.status.success() && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) => {
+            sink.log("sc-update-all: avalonos repository failed during transaction");
+            Ok(RpmTxStatus::AvalonosFailed)
+        }
+        Ok(out) if out.status.success() => match verify_installed(runner, rpms) {
+            Ok(()) => Ok(RpmTxStatus::Verified),
+            Err((reason, pkg)) => {
+                sink.log(&format!(
+                    "sc-update-all: post-transaction verification failed reason={reason} package={} expected_nevra={} expected_repo={}",
+                    pkg.name, pkg.nevra, pkg.repo
+                ));
+                Ok(RpmTxStatus::VerifyFailed)
+            }
+        },
+        _ => Ok(RpmTxStatus::CommandFailed),
+    }
+}
 fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> Result<Option<ApplyReport>, CoreError> {
     let scan = core::scan_gate(runner)?;
     let fresh = resolve(runner)?;
     if &fresh != reviewed { return Ok(None); }
     let mut result = Outcome { rpm: Counts { updated: 0, failed: 0 }, flatpak: Counts { updated: 0, failed: 0 }, scan };
     if !fresh.rpm.is_empty() {
-        // Removal and replacement transactions cannot be expressed safely as pinned upgrades.
-        if fresh.rpm.iter().any(|p| p.action != "upgrade" && p.action != "install") { return Err(CoreError::Invalid("unsupported transaction action")); }
-        let mut argv = dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"]);
-        argv.extend(fresh.rpm.iter().map(|p| p.nevra.clone()));
-        let selection = sc_helper::repository_arguments(&argv).map_err(CoreError::Invalid)?;
-        require_trusted(runner, &selection)?;
-        let refresh = sc_helper::metadata_refresh_args(&selection);
-        let out = runner.run(core::DNF5, &refresh, None, TIMEOUT)?;
-        if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
-        match runner.run(core::DNF5, &argv, None, TIMEOUT) {
-            Ok(out) if out.status.success() && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) => {
+        match execute_rpm_transaction(runner, &fresh.rpm, sink)? {
+            RpmTxStatus::Verified => result.rpm.updated = fresh.rpm.len(),
+            RpmTxStatus::AvalonosFailed | RpmTxStatus::VerifyFailed => {
                 result.rpm.failed = fresh.rpm.len();
                 result.flatpak.failed = fresh.flatpak.len();
-                sink.log("sc-update-all: avalonos repository failed during transaction");
                 return Ok(Some(ApplyReport { outcome: result, verified: false }));
             }
-            Ok(out) if out.status.success() => match verify_installed(runner, &fresh.rpm) {
-                Ok(()) => result.rpm.updated = fresh.rpm.len(),
-                Err((reason, pkg)) => {
-                    result.rpm.failed = fresh.rpm.len();
-                    result.flatpak.failed = fresh.flatpak.len();
-                    sink.log(&format!(
-                        "sc-update-all: post-transaction verification failed reason={reason} package={} expected_nevra={} expected_repo={}",
-                        pkg.name, pkg.nevra, pkg.repo
-                    ));
-                    return Ok(Some(ApplyReport { outcome: result, verified: false }));
-                }
-            },
-            _ => result.rpm.failed = fresh.rpm.len(),
+            RpmTxStatus::CommandFailed => result.rpm.failed = fresh.rpm.len(),
         }
     }
     for p in &fresh.flatpak {
@@ -239,7 +257,632 @@ pub fn dispatch(runner: &dyn Runner, root: &Path, uid: u32, verb: &str) -> i32 {
             core::progress("Checking the reviewed updates");
             apply_and_record(runner, root, uid, &plan, &SystemLog)
         }
+        "update-selected-plan" => {
+            let req = match core::read_request::<SelectedPlanRequest>(SELECTED_REQUEST_MAX) {
+                Ok(r) => r,
+                Err(_) => return failure("invalid-input", "Invalid request", core::EXIT_INVALID),
+            };
+            let res = run_selected_plan(runner, root, req);
+            core::result(res.ok, res.code, res.detail);
+            res.exit
+        }
+        "update-selected" => {
+            let req = match core::read_request::<SelectedApplyRequest>(SELECTED_REQUEST_MAX) {
+                Ok(r) => r,
+                Err(_) => return failure("invalid-input", "Invalid request", core::EXIT_INVALID),
+            };
+            let res = run_selected_apply(runner, root, uid, req, &SystemLog, true);
+            core::result(res.ok, res.code, res.detail);
+            res.exit
+        }
         _ => failure("invalid-input", "Unknown verb", core::EXIT_INVALID),
+    }
+}
+
+const SELECTED_REQUEST_MAX: usize = 64 * 1024;
+const SELECTED_MAX_KEYS: usize = MAX_ITEMS;
+const SELECTED_MAX_ITEMS: usize = 1000;
+const SELECTED_MAX_PROBLEMS: usize = 20;
+const SELECTED_MAX_STRING_BYTES: usize = 256;
+const SELECTED_REPLY_MAX: usize = 512 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedPlanRequest {
+    #[serde(default)]
+    pub keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub all: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedApplyRequest {
+    pub keys: Vec<String>,
+    pub plan_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedItem {
+    pub object_type: String,
+    pub action: String,
+    pub name: String,
+    pub evr: String,
+    pub arch: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedPlanResponse {
+    pub keys: Vec<String>,
+    pub items: Vec<SelectedItem>,
+    pub problems: Vec<String>,
+    pub plan_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedOutcome {
+    pub updated: usize,
+    pub failed: usize,
+    pub upgraded: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DispatchOutcome {
+    ok: bool,
+    code: &'static str,
+    detail: serde_json::Value,
+    exit: i32,
+}
+
+impl DispatchOutcome {
+    fn err(code: &'static str, message: &str, exit: i32) -> Self {
+        Self { ok: false, code, detail: serde_json::json!(sanitize_short(message)), exit }
+    }
+    fn ok_bounded<T: Serialize>(value: &T) -> Self {
+        let bytes = match serde_json::to_vec(value) {
+            Ok(b) => b,
+            Err(_) => return Self::err("resolve-failed", "Unable to encode response", core::EXIT_FAIL),
+        };
+        if bytes.len() > SELECTED_REPLY_MAX {
+            return Self::err("output-limit", "Output limit exceeded", core::EXIT_FAIL);
+        }
+        match serde_json::to_value(value) {
+            Ok(detail) => Self { ok: true, code: "ok", detail, exit: core::EXIT_OK },
+            Err(_) => Self::err("resolve-failed", "Unable to encode response", core::EXIT_FAIL),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SelectedSelection {
+    All,
+    Keys(Vec<String>),
+}
+
+#[derive(Debug)]
+enum SelectedError {
+    InvalidInput(&'static str),
+    RepoFailed(String),
+    OutputLimit,
+    Untrusted(String),
+    Core(CoreError),
+}
+
+fn is_forbidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x061c | 0x200e..=0x200f | 0x2028..=0x202e | 0x2066..=0x206f
+        )
+}
+
+fn sanitize_short(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let next = if is_forbidden_char(c) { '?' } else { c };
+        let Some(new_len) = out.len().checked_add(next.len_utf8()) else { break };
+        if new_len > SELECTED_MAX_STRING_BYTES { break; }
+        out.push(next);
+    }
+    out
+}
+
+fn valid_selected_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > SELECTED_MAX_STRING_BYTES || !key.is_ascii() {
+        return false;
+    }
+    if key.chars().any(is_forbidden_char) || key.to_ascii_lowercase().ends_with(".rpm") {
+        return false;
+    }
+    let Some((name, arch)) = key.rsplit_once('.') else { return false };
+    if name.is_empty() || name.len() > 128 || name.starts_with('-') {
+        return false;
+    }
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')) {
+        return false;
+    }
+    if name.to_ascii_lowercase().ends_with(".rpm") {
+        return false;
+    }
+    if arch.is_empty() || arch.len() > 16 {
+        return false;
+    }
+    arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn validate_key_list(raw: &[String]) -> Result<Vec<String>, &'static str> {
+    if raw.is_empty() || raw.len() > SELECTED_MAX_KEYS {
+        return Err("invalid key count");
+    }
+    let mut seen = BTreeSet::new();
+    for key in raw {
+        if !valid_selected_key(key) {
+            return Err("invalid package key");
+        }
+        if !seen.insert(key.clone()) {
+            return Err("duplicate package key");
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+fn valid_plan_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// Local FIPS 180-4 SHA-256 (matching src/source.rs and src/source_add.rs; no new crypto crates).
+fn sha256_hex(data: &[u8]) -> Result<String, CoreError> {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let bit_len = u64::try_from(data.len())
+        .ok()
+        .and_then(|n| n.checked_mul(8))
+        .ok_or(CoreError::Invalid("hash input too large"))?;
+    let mut h = [
+        0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 { padded.push(0); }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, b) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let a = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let b = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(a).wrapping_add(w[i - 7]).wrapping_add(b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut z] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let t1 = z.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g)).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            z = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, z]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    Ok(h.iter().map(|v| format!("{v:08x}")).collect())
+}
+
+fn parse_selected_plan_request(bytes: &[u8]) -> Result<SelectedPlanRequest, CoreError> {
+    if bytes.len() > SELECTED_REQUEST_MAX {
+        return Err(CoreError::Invalid("request too large"));
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn parse_selected_apply_request(bytes: &[u8]) -> Result<SelectedApplyRequest, CoreError> {
+    if bytes.len() > SELECTED_REQUEST_MAX {
+        return Err(CoreError::Invalid("request too large"));
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn validate_selected_plan_request(req: SelectedPlanRequest) -> Result<SelectedSelection, &'static str> {
+    match (req.keys, req.all) {
+        (None, Some(true)) => Ok(SelectedSelection::All),
+        (Some(keys), None) => Ok(SelectedSelection::Keys(validate_key_list(&keys)?)),
+        _ => Err("invalid selection request"),
+    }
+}
+
+fn extract_quoted_repo_id(line: &str, marker: &str) -> Option<String> {
+    let idx = line.find(marker)?;
+    let after = line[idx + marker.len()..].trim_start();
+    let quoted = after.strip_prefix('"')?;
+    let (id, _) = quoted.split_once('"')?;
+    if repo(id) { Some(id.to_owned()) } else { None }
+}
+
+fn detect_repo_failure(stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    if sc_helper::avalonos_repo_failed(stdout, stderr) {
+        return Some("Repository \"avalonos\" metadata or signature check failed".to_owned());
+    }
+    for (is_stderr, stream) in [(true, stderr), (false, stdout)] {
+        let text = String::from_utf8_lossy(stream);
+        for line in text.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("importing openpgp key")
+                || lower.contains("importing gpg key")
+                || lower.contains("import gpg key")
+                || lower.contains("import the key")
+                || lower.contains("importing key")
+                || lower.contains("key import")
+                || lower.contains("import key")
+                || (is_stderr && lower.contains("key") && (lower.contains("import") || lower.contains("refus")))
+            {
+                return Some("Repository key import refused".to_owned());
+            }
+            if lower.contains("failed to download metadata") {
+                if let Some(id) = extract_quoted_repo_id(line, "for repository") {
+                    return Some(sanitize_short(&format!("Repository \"{id}\" metadata or signature check failed")));
+                }
+                return Some("Repository metadata or signature check failed".to_owned());
+            }
+            if lower.contains("error loading repo") {
+                if let Some(id) = extract_quoted_repo_id(line, "Error loading repo") {
+                    return Some(sanitize_short(&format!("Repository \"{id}\" metadata or signature check failed")));
+                }
+                return Some("Repository metadata or signature check failed".to_owned());
+            }
+            if let Some((_, list)) = line.split_once("Skipping repositories:") {
+                if let Some(id) = list.split(|c: char| c == ',' || c.is_whitespace()).find(|t| !t.is_empty() && repo(t)) {
+                    return Some(sanitize_short(&format!("Repository \"{id}\" metadata or signature check failed")));
+                }
+                return Some("Repository metadata or signature check failed".to_owned());
+            }
+            if (lower.contains("repomd.xml") && (lower.contains("signature") || lower.contains("gpg") || lower.contains("openpgp") || lower.contains("cannot download")))
+                || lower.contains("gpg check failed")
+                || lower.contains("signature verification failed")
+            {
+                return Some("Repository metadata or signature check failed".to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn run_dnf_selected_readonly(runner: &dyn Runner, argv: Vec<String>) -> Result<String, SelectedError> {
+    let out = runner.run(core::DNF5, &argv, None, TIMEOUT).map_err(|e| match e {
+        CoreError::OutputLimit => SelectedError::OutputLimit,
+        other => SelectedError::Core(other),
+    })?;
+    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr) {
+        return Err(SelectedError::RepoFailed(reason));
+    }
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(SelectedError::Core(CoreError::Invalid("command failed")));
+    }
+    String::from_utf8(out.stdout).map_err(|_| SelectedError::Core(CoreError::Invalid("invalid command output")))
+}
+
+fn wire_action(action: &str) -> Result<&'static str, CoreError> {
+    match action {
+        "upgrade" => Ok("Upgrade"),
+        "install" => Ok("Install"),
+        "remove" => Ok("Remove"),
+        "downgrade" => Ok("Downgrade"),
+        "reinstall" => Ok("Reinstall"),
+        "replace" => Ok("Replaced"),
+        _ => Err(CoreError::Invalid("unknown transaction action")),
+    }
+}
+
+fn rpm_evr(p: &Rpm) -> Result<&str, CoreError> {
+    p.nevra
+        .strip_prefix(&p.name)
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.strip_suffix(&p.arch))
+        .and_then(|s| s.strip_suffix('.'))
+        .filter(|evr| !evr.is_empty() && evr.len() <= SELECTED_MAX_STRING_BYTES)
+        .ok_or(CoreError::Invalid("invalid nevra"))
+}
+
+fn rpm_to_selected_item(p: &Rpm) -> Result<SelectedItem, CoreError> {
+    let evr = rpm_evr(p)?;
+    if p.name.len() > SELECTED_MAX_STRING_BYTES || p.arch.len() > SELECTED_MAX_STRING_BYTES {
+        return Err(CoreError::Invalid("package field too long"));
+    }
+    if p.name.chars().any(is_forbidden_char) || p.arch.chars().any(is_forbidden_char) || evr.chars().any(is_forbidden_char) {
+        return Err(CoreError::Invalid("forbidden character in package"));
+    }
+    Ok(SelectedItem {
+        object_type: "Package".into(),
+        action: wire_action(&p.action)?.into(),
+        name: p.name.clone(),
+        evr: evr.to_owned(),
+        arch: p.arch.clone(),
+    })
+}
+
+#[derive(Serialize)]
+struct CanonicalHashItem<'a> {
+    object_type: &'a str,
+    action: &'a str,
+    name: &'a str,
+    evr: &'a str,
+    arch: &'a str,
+    repo: &'a str,
+}
+
+#[derive(Serialize)]
+struct CanonicalPlanHash<'a> {
+    version: u32,
+    keys: &'a [String],
+    items: Vec<CanonicalHashItem<'a>>,
+}
+
+fn compute_selected_plan_id(sorted_keys: &[String], resolved_rpm: &[Rpm]) -> Result<String, CoreError> {
+    let mut rows: Vec<(&str, &str, &str, &str, &str, &str)> = Vec::with_capacity(resolved_rpm.len());
+    for p in resolved_rpm {
+        let action = wire_action(&p.action)?;
+        let evr = rpm_evr(p)?;
+        rows.push(("Package", action, p.name.as_str(), evr, p.arch.as_str(), p.repo.as_str()));
+    }
+    rows.sort_unstable();
+    let items = rows
+        .into_iter()
+        .map(|(object_type, action, name, evr, arch, repo)| CanonicalHashItem {
+            object_type, action, name, evr, arch, repo,
+        })
+        .collect();
+    let canonical = CanonicalPlanHash { version: 1, keys: sorted_keys, items };
+    let bytes = serde_json::to_vec(&canonical)?;
+    sha256_hex(&bytes)
+}
+
+struct ResolvedSelection {
+    sorted_keys: Vec<String>,
+    rpm: Vec<Rpm>,
+    items: Vec<SelectedItem>,
+    problems: Vec<String>,
+    plan_id: String,
+}
+
+fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection) -> Result<ResolvedSelection, SelectedError> {
+    let pending_text = run_dnf_selected_readonly(runner, dnf(&["upgrade", "--assumeno", "--"]))?;
+    let full_rpm = parse_rpm(&pending_text).map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
+    let mut pending: BTreeMap<String, Rpm> = BTreeMap::new();
+    for p in full_rpm.iter().filter(|p| p.action == "upgrade") {
+        let key = format!("{}.{}", p.name, p.arch);
+        if !valid_selected_key(&key) {
+            return Err(SelectedError::Core(CoreError::Invalid("invalid pending key")));
+        }
+        if pending.insert(key, p.clone()).is_some() {
+            return Err(SelectedError::Core(CoreError::Invalid("duplicate pending upgrade")));
+        }
+    }
+
+    let (sorted_keys, selected_nevras): (Vec<String>, Vec<String>) = match selection {
+        SelectedSelection::All => {
+            if pending.is_empty() && !full_rpm.is_empty() {
+                return Err(SelectedError::Core(CoreError::Invalid("unexpected non-upgrade rows")));
+            }
+            pending.into_iter().map(|(k, p)| (k, p.nevra)).unzip()
+        }
+        SelectedSelection::Keys(keys) => {
+            let mut out_keys = Vec::with_capacity(keys.len());
+            let mut out_nevras = Vec::with_capacity(keys.len());
+            for key in keys {
+                let Some(pkg) = pending.get(key) else {
+                    return Err(SelectedError::InvalidInput("Unknown package key"));
+                };
+                out_keys.push(key.clone());
+                out_nevras.push(pkg.nevra.clone());
+            }
+            (out_keys, out_nevras)
+        }
+    };
+
+    if sorted_keys.len() > SELECTED_MAX_KEYS {
+        return Err(SelectedError::Core(CoreError::Invalid("too many keys")));
+    }
+
+    let resolved_rpm = if selected_nevras.is_empty() {
+        Vec::new()
+    } else {
+        let mut argv = dnf(&["upgrade", "--assumeno", "--"]);
+        argv.extend(selected_nevras);
+        let text = run_dnf_selected_readonly(runner, argv)?;
+        let rpm = parse_rpm(&text).map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
+        check_third_party_origins(runner, &rpm).map_err(|e| match e {
+            CoreError::Invalid("avalonos repository failed") => {
+                SelectedError::RepoFailed("Repository \"avalonos\" metadata or signature check failed".to_owned())
+            }
+            CoreError::OutputLimit => SelectedError::OutputLimit,
+            other => SelectedError::Core(other),
+        })?;
+        rpm
+    };
+
+    if resolved_rpm.len() > SELECTED_MAX_ITEMS {
+        return Err(SelectedError::Core(CoreError::Invalid("too many transaction items")));
+    }
+    let mut items = Vec::with_capacity(resolved_rpm.len());
+    for p in &resolved_rpm {
+        items.push(rpm_to_selected_item(p).map_err(SelectedError::Core)?);
+    }
+    items.sort();
+    let problems: Vec<String> = Vec::new();
+    if problems.len() > SELECTED_MAX_PROBLEMS {
+        return Err(SelectedError::Core(CoreError::Invalid("too many problems")));
+    }
+    let plan_id = compute_selected_plan_id(&sorted_keys, &resolved_rpm).map_err(SelectedError::Core)?;
+    Ok(ResolvedSelection { sorted_keys, rpm: resolved_rpm, items, problems, plan_id })
+}
+
+fn run_selected_plan(runner: &dyn Runner, root: &Path, req: SelectedPlanRequest) -> DispatchOutcome {
+    let selection = match validate_selected_plan_request(req) {
+        Ok(s) => s,
+        Err(_) => return DispatchOutcome::err("invalid-input", "Invalid request", core::EXIT_INVALID),
+    };
+    let _lock = match core::HelperLock::acquire(root) {
+        Ok(lock) => lock,
+        Err(_) => return DispatchOutcome::err("lock-failed", "Unable to acquire lock", core::EXIT_FAIL),
+    };
+    if core::scan_gate(runner).is_err() {
+        return DispatchOutcome::err("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL);
+    }
+    match resolve_selected(runner, &selection) {
+        Ok(resolved) => {
+            let response = SelectedPlanResponse {
+                keys: resolved.sorted_keys,
+                items: resolved.items,
+                problems: resolved.problems,
+                plan_id: resolved.plan_id,
+            };
+            DispatchOutcome::ok_bounded(&response)
+        }
+        Err(SelectedError::InvalidInput(msg)) => DispatchOutcome::err("invalid-input", msg, core::EXIT_INVALID),
+        Err(SelectedError::RepoFailed(msg)) => DispatchOutcome::err("repo-failed", &msg, core::EXIT_FAIL),
+        Err(SelectedError::OutputLimit) => DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+        Err(SelectedError::Untrusted(msg)) => DispatchOutcome::err("untrusted-key", &msg, core::EXIT_FAIL),
+        Err(SelectedError::Core(_)) => DispatchOutcome::err("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL),
+    }
+}
+
+fn run_selected_apply(
+    runner: &dyn Runner,
+    root: &Path,
+    uid: u32,
+    req: SelectedApplyRequest,
+    sink: &dyn LogSink,
+    emit_progress: bool,
+) -> DispatchOutcome {
+    let sorted_keys = match validate_key_list(&req.keys) {
+        Ok(keys) => keys,
+        Err(_) => return DispatchOutcome::err("invalid-input", "Invalid request", core::EXIT_INVALID),
+    };
+    if !valid_plan_id(&req.plan_id) {
+        return DispatchOutcome::err("invalid-input", "Invalid plan_id", core::EXIT_INVALID);
+    }
+    let _lock = match core::HelperLock::acquire(root) {
+        Ok(lock) => lock,
+        Err(_) => return DispatchOutcome::err("lock-failed", "Unable to acquire lock", core::EXIT_FAIL),
+    };
+    if emit_progress {
+        core::progress("Checking the reviewed updates");
+    }
+    let scan = match core::scan_gate(runner) {
+        Ok(verdict) => verdict,
+        Err(_) => return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
+    };
+    let resolved = match resolve_selected(runner, &SelectedSelection::Keys(sorted_keys)) {
+        Ok(r) => r,
+        Err(SelectedError::InvalidInput(msg)) => return DispatchOutcome::err("invalid-input", msg, core::EXIT_INVALID),
+        Err(SelectedError::RepoFailed(msg)) => return DispatchOutcome::err("repo-failed", &msg, core::EXIT_FAIL),
+        Err(SelectedError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+        Err(SelectedError::Untrusted(msg)) => return DispatchOutcome::err("untrusted-key", &msg, core::EXIT_FAIL),
+        Err(SelectedError::Core(_)) => return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
+    };
+    if !constant_time_eq(resolved.plan_id.as_bytes(), req.plan_id.as_bytes()) {
+        return DispatchOutcome::err("plan-drift", "Updates changed; review them again", core::EXIT_DRIFT);
+    }
+    if resolved.rpm.is_empty() || resolved.rpm.len() > MAX_ITEMS {
+        return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL);
+    }
+
+    let tx_status = match execute_rpm_transaction(runner, &resolved.rpm, sink) {
+        Ok(status) => status,
+        Err(CoreError::Untrusted(message)) => return DispatchOutcome::err("untrusted-key", &message, core::EXIT_FAIL),
+        Err(CoreError::Invalid("repository metadata refresh refused")) => {
+            return DispatchOutcome::err("repo-failed", "Repository metadata refresh refused", core::EXIT_FAIL);
+        }
+        Err(CoreError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+        Err(_) => return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
+    };
+
+    let (ok, status_label, fail_code, outcome) = match tx_status {
+        RpmTxStatus::Verified => {
+            let count = resolved.rpm.len();
+            let message = if count == 1 {
+                "Updated 1 package.".to_owned()
+            } else {
+                format!("Updated {count} packages.")
+            };
+            let upgraded: Vec<String> = resolved.rpm.iter().map(|p| p.nevra.clone()).collect();
+            (true, "ok", "ok", SelectedOutcome { updated: count, failed: 0, upgraded, message })
+        }
+        RpmTxStatus::AvalonosFailed => (
+            false,
+            "failed",
+            "repo-failed",
+            SelectedOutcome {
+                updated: 0,
+                failed: resolved.rpm.len(),
+                upgraded: Vec::new(),
+                message: "Repository \"avalonos\" failed during transaction.".to_owned(),
+            },
+        ),
+        RpmTxStatus::VerifyFailed => (
+            false,
+            "failed",
+            "failed",
+            SelectedOutcome {
+                updated: 0,
+                failed: resolved.rpm.len(),
+                upgraded: Vec::new(),
+                message: "Post-transaction verification failed.".to_owned(),
+            },
+        ),
+        RpmTxStatus::CommandFailed => (
+            false,
+            "failed",
+            "failed",
+            SelectedOutcome {
+                updated: 0,
+                failed: resolved.rpm.len(),
+                upgraded: Vec::new(),
+                message: "Package update transaction failed.".to_owned(),
+            },
+        ),
+    };
+
+    let history = serde_json::json!({
+        "verb": "update-selected",
+        "uid": uid,
+        "keys": resolved.sorted_keys,
+        "plan_id": resolved.plan_id,
+        "scan": scan,
+        "result": status_label,
+        "outcome": outcome,
+    });
+    let logged = core::history_append(root, &history).is_ok();
+    if !logged {
+        return DispatchOutcome::err("history-failed", "Unable to record update history", core::EXIT_FAIL);
+    }
+    if ok {
+        DispatchOutcome::ok_bounded(&outcome)
+    } else {
+        DispatchOutcome::err(fail_code, &outcome.message, core::EXIT_FAIL)
     }
 }
 
@@ -838,5 +1481,649 @@ Transaction Summary:"),
     #[test] fn dispatch_rejects_list_updates_verb() {
         let f = fake(false);
         assert_eq!(dispatch(&f, std::path::Path::new("/"), 0, "list-updates"), core::EXIT_INVALID);
+    }
+}
+
+#[cfg(test)]
+mod selected_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    const PENDING_TABLE: &str = "Package                 Arch       Version           Repository        Size\nUpgrading:\n bash                    x86_64     5.2.32-1.fc41    updates           2.0 MiB\n nano                    x86_64     8.1-1.fc41       fedora            800 KiB\n\nTransaction Summary:\n Upgrading: 2 packages\n";
+    const BASH_ONLY_TABLE: &str = "Package                 Arch       Version           Repository        Size\nUpgrading:\n bash                    x86_64     5.2.32-1.fc41    updates           2.0 MiB\n\nTransaction Summary:\n Upgrading: 1 package\n";
+
+    struct CaptureLog(RefCell<Vec<String>>);
+    impl CaptureLog { fn new() -> Self { Self(RefCell::new(Vec::new())) } }
+    impl LogSink for CaptureLog { fn log(&self, message: &str) { self.0.borrow_mut().push(message.to_owned()); } }
+
+    #[derive(Clone, Copy)]
+    enum VerifyMode { Match, NevraMismatch, RepoMismatch, Empty, QueryFail }
+
+    struct MockRunner {
+        calls: RefCell<Vec<(String, Vec<String>)>>,
+        pending_table: String,
+        selected_table: Option<String>,
+        pending_stderr: String,
+        pending_rc: i32,
+        selected_stderr: String,
+        selected_rc: i32,
+        scan_rc: i32,
+        hostile_dump: bool,
+        refuse_makecache: bool,
+        tx_rc: i32,
+        tx_stderr: String,
+        verify: VerifyMode,
+        third_party_available: String,
+        third_party_installed: String,
+        output_limit: bool,
+    }
+
+    impl MockRunner {
+        fn new() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                pending_table: PENDING_TABLE.to_owned(),
+                selected_table: None,
+                pending_stderr: String::new(),
+                pending_rc: 1,
+                selected_stderr: String::new(),
+                selected_rc: 1,
+                scan_rc: 0,
+                hostile_dump: false,
+                refuse_makecache: false,
+                tx_rc: 0,
+                tx_stderr: String::new(),
+                verify: VerifyMode::Match,
+                third_party_available: String::new(),
+                third_party_installed: String::new(),
+                output_limit: false,
+            }
+        }
+    }
+
+    impl Runner for MockRunner {
+        fn run(&self, prog: &'static str, argv: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+            self.calls.borrow_mut().push((prog.into(), argv.to_vec()));
+            if self.output_limit && prog == core::DNF5 {
+                return Err(CoreError::OutputLimit);
+            }
+            if prog == core::SCAN {
+                return Ok(Output { status: ExitStatus::from_raw(self.scan_rc << 8), stdout: vec![], stderr: vec![] });
+            }
+            if prog == core::DNF5 {
+                assert!(argv.iter().any(|a| a == "--setopt=avalonos.skip_if_unavailable=0"), "missing skip_if_unavailable=0: {argv:?}");
+                assert!(argv.iter().any(|a| a == "--setopt=sslverify=1"), "missing sslverify=1: {argv:?}");
+            }
+            if argv.iter().any(|a| a == sc_helper::repo_keys::DUMP_ARG) {
+                let stdout = if self.hostile_dump {
+                    b"======== \"fedora\" repository configuration: ========\nenabled = 1\ngpgkey = https://example.invalid/key\n".to_vec()
+                } else {
+                    sc_helper::repo_keys::BENIGN_DUMP.as_bytes().to_vec()
+                };
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout, stderr: vec![] });
+            }
+            if argv.iter().any(|a| a == "makecache") {
+                let stderr = if self.refuse_makecache { b"Importing OpenPGP key 1234\n".to_vec() } else { vec![] };
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr });
+            }
+            if prog == core::DNF5 && argv.iter().any(|a| a == VERIFY_QF) {
+                if matches!(self.verify, VerifyMode::QueryFail) {
+                    return Ok(Output { status: ExitStatus::from_raw(1 << 8), stdout: vec![], stderr: vec![] });
+                }
+                let target = argv.last().map(String::as_str).unwrap_or("");
+                let stdout = match self.verify {
+                    VerifyMode::Match => match target {
+                        "bash-5.2.32-1.fc41.x86_64" => "bash-0:5.2.32-1.fc41.x86_64\tbash-5.2.32-1.fc41.x86_64\tupdates\n",
+                        "nano-8.1-1.fc41.x86_64" => "nano-0:8.1-1.fc41.x86_64\tnano-8.1-1.fc41.x86_64\tfedora\n",
+                        "libdep-1.0-1.fc41.x86_64" => "libdep-0:1.0-1.fc41.x86_64\tlibdep-1.0-1.fc41.x86_64\tupdates\n",
+                        _ => "",
+                    },
+                    VerifyMode::NevraMismatch => "bash-0:5.2.99-1.fc41.x86_64\tbash-5.2.99-1.fc41.x86_64\tupdates\n",
+                    VerifyMode::RepoMismatch => "bash-0:5.2.32-1.fc41.x86_64\tbash-5.2.32-1.fc41.x86_64\tavalonos-sc-other\n",
+                    VerifyMode::Empty | VerifyMode::QueryFail => "",
+                };
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: stdout.as_bytes().to_vec(), stderr: vec![] });
+            }
+            if prog == core::DNF5 && argv.iter().any(|a| a == "--queryformat=%{name}\\n") {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.third_party_available.as_bytes().to_vec(), stderr: vec![] });
+            }
+            if prog == core::DNF5 && argv.iter().any(|a| a == "--queryformat=%{from_repo}\\n") {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.third_party_installed.as_bytes().to_vec(), stderr: vec![] });
+            }
+            if prog == core::DNF5 && argv.iter().any(|a| a == "upgrade") && argv.iter().any(|a| a == "--assumeno") {
+                let sep = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+                let targets = &argv[sep + 1..];
+                if targets.is_empty() {
+                    return Ok(Output {
+                        status: ExitStatus::from_raw(self.pending_rc << 8),
+                        stdout: self.pending_table.as_bytes().to_vec(),
+                        stderr: self.pending_stderr.as_bytes().to_vec(),
+                    });
+                }
+                let table = self.selected_table.clone().unwrap_or_else(|| {
+                    if targets == ["bash-5.2.32-1.fc41.x86_64"] {
+                        BASH_ONLY_TABLE.to_owned()
+                    } else {
+                        self.pending_table.clone()
+                    }
+                });
+                return Ok(Output {
+                    status: ExitStatus::from_raw(self.selected_rc << 8),
+                    stdout: table.as_bytes().to_vec(),
+                    stderr: self.selected_stderr.as_bytes().to_vec(),
+                });
+            }
+            if prog == core::DNF5 && argv.iter().any(|a| a == "upgrade") && argv.iter().any(|a| a == "-y") {
+                return Ok(Output {
+                    status: ExitStatus::from_raw(self.tx_rc << 8),
+                    stdout: vec![],
+                    stderr: self.tx_stderr.as_bytes().to_vec(),
+                });
+            }
+            Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] })
+        }
+    }
+
+    fn test_root() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("run")).unwrap();
+        fs::create_dir_all(d.path().join("var/lib/avalonos")).unwrap();
+        fs::set_permissions(d.path().join("var/lib/avalonos"), fs::Permissions::from_mode(0o755)).unwrap();
+        d
+    }
+
+    fn has_affirmative_dnf(calls: &[(String, Vec<String>)]) -> bool {
+        calls.iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "-y"))
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(sha256_hex(b"").unwrap(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").unwrap(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn selected_plan_positive_keys_all_and_canonical_plan_id() {
+        let root = test_root();
+        let r = MockRunner::new();
+
+        // Unsorted keys -> sorted output keys and canonical plan_id.
+        let req1 = parse_selected_plan_request(br#"{"keys":["nano.x86_64","bash.x86_64"]}"#).unwrap();
+        let res1 = run_selected_plan(&r, root.path(), req1);
+        assert!(res1.ok);
+        assert_eq!(res1.code, "ok");
+        assert_eq!(res1.exit, core::EXIT_OK);
+        let plan1: SelectedPlanResponse = serde_json::from_value(res1.detail).unwrap();
+        assert_eq!(plan1.keys, vec!["bash.x86_64", "nano.x86_64"]);
+        assert_eq!(plan1.problems, Vec::<String>::new());
+        assert!(valid_plan_id(&plan1.plan_id));
+        assert_eq!(plan1.items, vec![
+            SelectedItem { object_type: "Package".into(), action: "Upgrade".into(), name: "bash".into(), evr: "5.2.32-1.fc41".into(), arch: "x86_64".into() },
+            SelectedItem { object_type: "Package".into(), action: "Upgrade".into(), name: "nano".into(), evr: "8.1-1.fc41".into(), arch: "x86_64".into() },
+        ]);
+        assert!(!has_affirmative_dnf(&r.calls.borrow()));
+
+        // {"all": true} yields identical sorted keys, items, and plan_id.
+        let req_all = parse_selected_plan_request(br#"{"all":true}"#).unwrap();
+        let res_all = run_selected_plan(&r, root.path(), req_all);
+        assert!(res_all.ok);
+        let plan_all: SelectedPlanResponse = serde_json::from_value(res_all.detail).unwrap();
+        assert_eq!(plan_all, plan1);
+
+        // Subset selection passes ONLY bash's NEVRA to dnf5 upgrade --assumeno.
+        r.calls.borrow_mut().clear();
+        let req_sub = parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap();
+        let res_sub = run_selected_plan(&r, root.path(), req_sub);
+        assert!(res_sub.ok);
+        let plan_sub: SelectedPlanResponse = serde_json::from_value(res_sub.detail).unwrap();
+        assert_eq!(plan_sub.keys, vec!["bash.x86_64"]);
+        assert_eq!(plan_sub.items.len(), 1);
+        assert_ne!(plan_sub.plan_id, plan1.plan_id);
+        let calls = r.calls.borrow();
+        assert!(!has_affirmative_dnf(&calls));
+        assert!(calls.iter().any(|(p, a)| p == core::DNF5 && a.ends_with(&["--".into(), "bash-5.2.32-1.fc41.x86_64".into()])));
+        assert!(!calls.iter().any(|(_, a)| a.iter().any(|x| x.contains("nano"))));
+
+        // {"all": true} on Nothing to do returns empty keys/items cleanly.
+        let mut empty = MockRunner::new();
+        empty.pending_table = "Nothing to do.\n".into();
+        empty.pending_rc = 0;
+        let res_empty = run_selected_plan(&empty, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(res_empty.ok);
+        let plan_empty: SelectedPlanResponse = serde_json::from_value(res_empty.detail).unwrap();
+        assert!(plan_empty.keys.is_empty());
+        assert!(plan_empty.items.is_empty());
+        assert!(plan_empty.problems.is_empty());
+        assert!(valid_plan_id(&plan_empty.plan_id));
+    }
+
+    #[test]
+    fn selected_plan_maps_all_rpm_actions_for_classify_preview() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        r.selected_table = Some(
+            "Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 2.0 MiB\n replacing oldbash x86_64 5.1-1.fc41 @System 1.0 MiB\nInstalling dependencies:\n libdep x86_64 1.0-1.fc41 updates 100 KiB\nRemoving:\n conflict x86_64 0.1-1.fc41 updates 50 KiB\nDowngrading:\n helper x86_64 1.0-1.fc41 updates 20 KiB\nReinstalling:\n same x86_64 2.0-1.fc41 updates 10 KiB\nTransaction Summary:\n".into()
+        );
+        let req = parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap();
+        let res = run_selected_plan(&r, root.path(), req);
+        assert!(res.ok);
+        let plan: SelectedPlanResponse = serde_json::from_value(res.detail).unwrap();
+        let actions: BTreeSet<(&str, &str)> = plan.items.iter().map(|i| (i.name.as_str(), i.action.as_str())).collect();
+        assert!(actions.contains(&("bash", "Upgrade")));
+        assert!(actions.contains(&("oldbash", "Replaced")));
+        assert!(actions.contains(&("libdep", "Install")));
+        assert!(actions.contains(&("conflict", "Remove")));
+        assert!(actions.contains(&("helper", "Downgrade")));
+        assert!(actions.contains(&("same", "Reinstall")));
+        assert!(plan.items.iter().all(|i| i.object_type == "Package"));
+    }
+
+    #[test]
+    fn selected_plan_negative_and_repo_failures() {
+        let root = test_root();
+        let r = MockRunner::new();
+
+        // Schema / combination rejections.
+        for raw in [
+            br#"{}"#.as_slice(),
+            br#"{"all":false}"#,
+            br#"{"keys":["bash.x86_64"],"all":true}"#,
+            br#"{"keys":["bash.x86_64"],"all":false}"#,
+            br#"{"keys":[]}"#,
+        ] {
+            let req = parse_selected_plan_request(raw).unwrap();
+            let res = run_selected_plan(&r, root.path(), req);
+            assert!(!res.ok, "accepted {}", String::from_utf8_lossy(raw));
+            assert_eq!(res.code, "invalid-input");
+            assert_eq!(res.exit, core::EXIT_INVALID);
+            assert!(res.detail.is_string());
+        }
+        // Unknown fields rejected by serde(deny_unknown_fields).
+        assert!(parse_selected_plan_request(br#"{"keys":["bash.x86_64"],"extra":1}"#).is_err());
+        assert!(parse_selected_plan_request(br#"{"all":true,"extra":1}"#).is_err());
+
+        // Unknown key (not in pending list) and duplicate keys -> invalid-input.
+        let unknown = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["notpending.x86_64"]}"#).unwrap());
+        assert!(!unknown.ok);
+        assert_eq!(unknown.code, "invalid-input");
+        assert_eq!(unknown.exit, core::EXIT_INVALID);
+
+        let dup = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64","bash.x86_64"]}"#).unwrap());
+        assert!(!dup.ok);
+        assert_eq!(dup.code, "invalid-input");
+        assert_eq!(dup.exit, core::EXIT_INVALID);
+
+        // avalonos repo failure -> repo-failed (never an empty/zero plan).
+        let mut repo_fail = MockRunner::new();
+        repo_fail.pending_table = "Nothing to do.\n".into();
+        repo_fail.pending_stderr = "Error loading repo \"avalonos\" (skipping due to \"skip_if_unavailable=true\"):\n".into();
+        let res = run_selected_plan(&repo_fail, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(!res.ok);
+        assert_eq!(res.code, "repo-failed");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        assert!(res.detail.as_str().unwrap().contains("avalonos"));
+
+        // Metadata GPG signature failure -> repo-failed.
+        let mut sig_fail = MockRunner::new();
+        sig_fail.pending_table.clear();
+        sig_fail.pending_stderr = "Failed to download metadata (baseurl: \"https://example.invalid\") for repository \"updates\": repomd.xml GPG signature verification error\n".into();
+        let res = run_selected_plan(&sig_fail, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(!res.ok);
+        assert_eq!(res.code, "repo-failed");
+        assert!(res.detail.as_str().unwrap().contains("updates"));
+
+        // Key import prompt during plan -> repo-failed.
+        let mut key_prompt = MockRunner::new();
+        key_prompt.pending_table.clear();
+        key_prompt.pending_stderr = "Importing OpenPGP key 0x12345678\n".into();
+        let res = run_selected_plan(&key_prompt, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(!res.ok);
+        assert_eq!(res.code, "repo-failed");
+
+        // Fatal scan stops before dnf5.
+        let mut bad_scan = MockRunner::new();
+        bad_scan.scan_rc = 2;
+        let res = run_selected_plan(&bad_scan, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(!res.ok);
+        assert_eq!(res.code, "resolve-failed");
+        assert!(bad_scan.calls.borrow().iter().all(|(p, _)| p != core::DNF5));
+
+        // Output limit surfaces cleanly.
+        let mut oom = MockRunner::new();
+        oom.output_limit = true;
+        let res = run_selected_plan(&oom, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(!res.ok);
+        assert_eq!(res.code, "output-limit");
+
+        // Third-party repo attempting to replace a system package fails closed.
+        let mut third = MockRunner::new();
+        third.pending_table = "Upgrading:\n curl x86_64 1-1 avalonos-sc-extra 1 KiB\nTransaction Summary:\n".into();
+        third.selected_table = Some(third.pending_table.clone());
+        third.third_party_available = "curl\n".into();
+        let res = run_selected_plan(&third, root.path(), parse_selected_plan_request(br#"{"keys":["curl.x86_64"]}"#).unwrap());
+        assert!(!res.ok);
+        assert_eq!(res.code, "resolve-failed");
+    }
+
+    #[test]
+    fn key_validation_and_request_bounds() {
+        for good in ["bash.x86_64", "python3.14-libs.x86_64", "libstdc++.x86_64", "tzdata.noarch", "pkg_1.aarch64"] {
+            assert!(valid_selected_key(good), "rejected valid key {good:?}");
+        }
+        let long_name = format!("{}.x86_64", "a".repeat(129));
+        let long_arch = format!("bash.{}", "a".repeat(17));
+        let long_key = format!("{}.{}", "a".repeat(250), "x86_64");
+        for bad in [
+            "", "bash", ".x86_64", "bash.", "-bash.x86_64", "bash*.x86_64", "bash?.x86_64",
+            "../bash.x86_64", "/tmp/bash.x86_64", "bash x.x86_64", "bash.rpm", "bash.RPM",
+            "evil.rpm.x86_64", "bash\0.x86_64", "bash\n.x86_64", "bash\x1b.x86_64",
+            "bash\u{202e}.x86_64", "bash\u{2066}.x86_64", "bash\u{061c}.x86_64",
+            "bash\u{200e}.x86_64", "bash.x86-64", "café.x86_64",
+            &long_name, &long_arch, &long_key,
+        ] {
+            assert!(!valid_selected_key(bad), "accepted invalid key {bad:?}");
+        }
+
+        // >200 keys rejected.
+        let too_many: Vec<String> = (0..201).map(|i| format!("pkg{i}.x86_64")).collect();
+        assert!(validate_key_list(&too_many).is_err());
+        assert!(validate_key_list(&too_many[..200]).is_ok());
+
+        // Request > 64 KiB rejected; <= 64 KiB accepted.
+        let oversized = vec![b' '; SELECTED_REQUEST_MAX + 1];
+        assert!(parse_selected_plan_request(&oversized).is_err());
+        assert!(parse_selected_apply_request(&oversized).is_err());
+        let mut padded = br#"{"all":true}"#.to_vec();
+        padded.resize(SELECTED_REQUEST_MAX, b' ');
+        assert!(parse_selected_plan_request(&padded).is_ok());
+
+        // Apply request schema and plan_id validation.
+        assert!(parse_selected_apply_request(br#"{"keys":["bash.x86_64"],"plan_id":"a","extra":1}"#).is_err());
+        let root = test_root();
+        let r = MockRunner::new();
+        for bad_id in ["", &"a".repeat(63), &"a".repeat(65), &"A".repeat(64), &"g".repeat(64), &format!("{}\n", "a".repeat(63))] {
+            let req = SelectedApplyRequest { keys: vec!["bash.x86_64".into()], plan_id: bad_id.into() };
+            let res = run_selected_apply(&r, root.path(), 1000, req, &CaptureLog::new(), false);
+            assert!(!res.ok);
+            assert_eq!(res.code, "invalid-input");
+            assert_eq!(res.exit, core::EXIT_INVALID);
+        }
+        assert!(r.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn selected_apply_uses_same_argv_gates_no_y_before_gate_and_records_history() {
+        let root = test_root();
+        let r = MockRunner::new();
+        let plan_res = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap());
+        assert!(plan_res.ok);
+        let plan: SelectedPlanResponse = serde_json::from_value(plan_res.detail).unwrap();
+
+        r.calls.borrow_mut().clear();
+        let log = CaptureLog::new();
+        let apply_req = SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() };
+        let apply_res = run_selected_apply(&r, root.path(), 1000, apply_req, &log, false);
+        assert!(apply_res.ok);
+        assert_eq!(apply_res.code, "ok");
+        assert_eq!(apply_res.exit, core::EXIT_OK);
+        assert!(log.0.borrow().is_empty());
+
+        let outcome: SelectedOutcome = serde_json::from_value(apply_res.detail).unwrap();
+        assert_eq!(outcome, SelectedOutcome {
+            updated: 1,
+            failed: 0,
+            upgraded: vec!["bash-5.2.32-1.fc41.x86_64".into()],
+            message: "Updated 1 package.".into(),
+        });
+
+        let calls = r.calls.borrow();
+        assert_eq!(calls[0].0, core::SCAN);
+        let dump_idx = calls.iter().position(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == sc_helper::repo_keys::DUMP_ARG)).unwrap();
+        let refresh_idx = calls.iter().position(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "makecache")).unwrap();
+        let tx_idx = calls.iter().position(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "-y")).unwrap();
+        let verify_idx = calls.iter().position(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == VERIFY_QF)).unwrap();
+
+        // Gates strictly precede -y; no -y appears anywhere before the transaction.
+        assert!(dump_idx < refresh_idx && refresh_idx < tx_idx && tx_idx < verify_idx);
+        assert!(!has_affirmative_dnf(&calls[..tx_idx]));
+        assert_eq!(calls[refresh_idx].1, args(sc_helper::METADATA_REFRESH));
+        assert_eq!(calls[tx_idx].1, vec![
+            "--setopt=avalonos.skip_if_unavailable=0",
+            "--setopt=sslverify=1",
+            "--setopt=metadata_expire=never",
+            "-y",
+            "--setopt=cacheonly=metadata",
+            "upgrade",
+            "--",
+            "bash-5.2.32-1.fc41.x86_64",
+        ]);
+        assert!(!calls[tx_idx].1.iter().any(|x| x.contains("nano")));
+        assert_eq!(calls[verify_idx].1.last().map(String::as_str), Some("bash-5.2.32-1.fc41.x86_64"));
+
+        // History entry recorded accurately.
+        let history_text = fs::read_to_string(root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(history_text.trim()).unwrap();
+        assert_eq!(entry["verb"], "update-selected");
+        assert_eq!(entry["uid"], 1000);
+        assert_eq!(entry["keys"], serde_json::json!(["bash.x86_64"]));
+        assert_eq!(entry["plan_id"], plan.plan_id);
+        assert_eq!(entry["result"], "ok");
+        assert_eq!(entry["outcome"]["updated"], 1);
+        assert_eq!(entry["outcome"]["failed"], 0);
+        assert_eq!(entry["outcome"]["upgraded"], serde_json::json!(["bash-5.2.32-1.fc41.x86_64"]));
+    }
+
+    #[test]
+    fn selected_apply_drift_stops_before_gates_and_applies_nothing() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        let plan_res = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap());
+        let plan: SelectedPlanResponse = serde_json::from_value(plan_res.detail).unwrap();
+
+        // Drift 1: resolved version changes between plan and apply.
+        r.selected_table = Some("Upgrading:\n bash x86_64 5.2.33-1.fc41 updates 2.0 MiB\nTransaction Summary:\n".into());
+        r.calls.borrow_mut().clear();
+        let drift_evr = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert!(!drift_evr.ok);
+        assert_eq!(drift_evr.code, "plan-drift");
+        assert_eq!(drift_evr.exit, core::EXIT_DRIFT);
+        assert!(!has_affirmative_dnf(&r.calls.borrow()));
+        assert!(!r.calls.borrow().iter().any(|(_, a)| a.iter().any(|x| x == "makecache" || x == sc_helper::repo_keys::DUMP_ARG)));
+
+        // Drift 2: repository changes for the same NEVRA.
+        r.selected_table = Some("Upgrading:\n bash x86_64 5.2.32-1.fc41 fedora 2.0 MiB\nTransaction Summary:\n".into());
+        r.calls.borrow_mut().clear();
+        let drift_repo = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(drift_repo.code, "plan-drift");
+        assert_eq!(drift_repo.exit, core::EXIT_DRIFT);
+        assert!(!has_affirmative_dnf(&r.calls.borrow()));
+
+        // Drift 3: extra dependency appears in resolved transaction.
+        r.selected_table = Some("Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 2.0 MiB\nInstalling dependencies:\n libdep x86_64 1.0-1.fc41 updates 100 KiB\nTransaction Summary:\n".into());
+        r.calls.borrow_mut().clear();
+        let drift_dep = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(drift_dep.code, "plan-drift");
+        assert_eq!(drift_dep.exit, core::EXIT_DRIFT);
+        assert!(!has_affirmative_dnf(&r.calls.borrow()));
+
+        // No history file written on drift.
+        assert!(!root.path().join("var/lib/avalonos/software-center/history.jsonl").exists());
+    }
+
+    #[test]
+    fn selected_apply_failures_leave_nothing_applied_and_fail_closed() {
+        let root = test_root();
+        let r = MockRunner::new();
+        let plan_res = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap());
+        let plan: SelectedPlanResponse = serde_json::from_value(plan_res.detail).unwrap();
+
+        // 1. Unknown key at apply time -> invalid-input, no -y.
+        let unknown = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: vec!["bogus.x86_64".into()], plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(unknown.code, "invalid-input");
+        assert_eq!(unknown.exit, core::EXIT_INVALID);
+        assert!(!has_affirmative_dnf(&r.calls.borrow()));
+
+        // 2. Fatal scan stops before dnf5.
+        let mut bad_scan = MockRunner::new();
+        bad_scan.scan_rc = 2;
+        let res = run_selected_apply(&bad_scan, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(res.code, "update-failed");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        assert!(bad_scan.calls.borrow().iter().all(|(p, _)| p != core::DNF5));
+
+        // 3. Untrusted key stops before makecache and -y.
+        let mut untrusted = MockRunner::new();
+        untrusted.hostile_dump = true;
+        let res = run_selected_apply(&untrusted, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(res.code, "untrusted-key");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        assert!(!has_affirmative_dnf(&untrusted.calls.borrow()));
+        assert!(!untrusted.calls.borrow().iter().any(|(p, _)| p == sc_helper::repo_keys::GPG));
+
+        // 4. Metadata refresh key-import refusal stops before -y.
+        let mut refused = MockRunner::new();
+        refused.refuse_makecache = true;
+        let res = run_selected_apply(&refused, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(res.code, "repo-failed");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        assert!(!has_affirmative_dnf(&refused.calls.borrow()));
+
+        // 5. Unsupported transaction action (Remove) stops before key gate and -y.
+        let mut removal = MockRunner::new();
+        removal.selected_table = Some("Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 2.0 MiB\nRemoving:\n conflict x86_64 0.1-1.fc41 updates 50 KiB\nTransaction Summary:\n".into());
+        let rm_plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&removal, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap()).detail).unwrap();
+        removal.calls.borrow_mut().clear();
+        let res = run_selected_apply(&removal, root.path(), 1000, SelectedApplyRequest { keys: rm_plan.keys, plan_id: rm_plan.plan_id }, &CaptureLog::new(), false);
+        assert_eq!(res.code, "update-failed");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        assert!(!has_affirmative_dnf(&removal.calls.borrow()));
+
+        // 6. Lock failure (unsafe lock directory) stops before scan and dnf5.
+        let bad_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(bad_root.path().join("run/avalonos")).unwrap();
+        fs::set_permissions(bad_root.path().join("run/avalonos"), fs::Permissions::from_mode(0o777)).unwrap();
+        let lock_runner = MockRunner::new();
+        let res = run_selected_apply(&lock_runner, bad_root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+        assert_eq!(res.code, "lock-failed");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        assert!(lock_runner.calls.borrow().is_empty());
+
+        // 7. avalonos repo failure during transaction -> repo-failed, logged, recorded in history.
+        let r_av_root = test_root();
+        let mut r_av = MockRunner::new();
+        r_av.tx_stderr = "Error loading repo \"avalonos\" (skipping due to \"skip_if_unavailable=true\"):\n".into();
+        let log = CaptureLog::new();
+        let res = run_selected_apply(&r_av, r_av_root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &log, false);
+        assert!(!res.ok);
+        assert_eq!(res.code, "repo-failed");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        assert!(res.detail.is_string());
+        assert_eq!(log.0.borrow().len(), 1);
+        let hist: serde_json::Value = serde_json::from_str(fs::read_to_string(r_av_root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap().trim()).unwrap();
+        assert_eq!(hist["result"], "failed");
+        assert_eq!(hist["outcome"]["failed"], 1);
+        assert_eq!(hist["outcome"]["updated"], 0);
+
+        // 8. Post-transaction verification mismatches fail closed, log, and record history.
+        for (mode, expected_reason) in [
+            (VerifyMode::NevraMismatch, "nevra-mismatch"),
+            (VerifyMode::RepoMismatch, "repo-mismatch"),
+            (VerifyMode::Empty, "unexpected-row-count"),
+            (VerifyMode::QueryFail, "query-failed"),
+        ] {
+            let v_root = test_root();
+            let mut vr = MockRunner::new();
+            vr.verify = mode;
+            let vlog = CaptureLog::new();
+            let res = run_selected_apply(&vr, v_root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &vlog, false);
+            assert!(!res.ok);
+            assert_eq!(res.code, "failed");
+            assert_eq!(res.exit, core::EXIT_FAIL);
+            assert!(res.detail.is_string());
+            assert!(vlog.0.borrow()[0].contains(expected_reason));
+            let hist: serde_json::Value = serde_json::from_str(fs::read_to_string(v_root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap().trim()).unwrap();
+            assert_eq!(hist["result"], "failed");
+            assert_eq!(hist["outcome"]["failed"], 1);
+        }
+
+        // 9. Non-zero dnf5 transaction failure -> failed, recorded in history.
+        let f_root = test_root();
+        let mut fr = MockRunner::new();
+        fr.tx_rc = 1;
+        let res = run_selected_apply(&fr, f_root.path(), 1000, SelectedApplyRequest { keys: plan.keys, plan_id: plan.plan_id }, &CaptureLog::new(), false);
+        assert!(!res.ok);
+        assert_eq!(res.code, "failed");
+        assert_eq!(res.exit, core::EXIT_FAIL);
+        let hist: serde_json::Value = serde_json::from_str(fs::read_to_string(f_root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap().trim()).unwrap();
+        assert_eq!(hist["result"], "failed");
+    }
+
+    #[test]
+    fn update_all_behavior_remains_unchanged() {
+        let root = test_root();
+        let r = MockRunner::new();
+        // Existing update-all resolve + apply_and_record still works identically.
+        let plan = resolve(&r).unwrap();
+        assert_eq!(plan.rpm.len(), 2);
+        assert!(plan.flatpak.is_empty());
+        let log = CaptureLog::new();
+        let exit = apply_and_record(&r, root.path(), 1000, &plan, &log);
+        assert_eq!(exit, core::EXIT_OK);
+        assert!(log.0.borrow().is_empty());
+        let hist: serde_json::Value = serde_json::from_str(fs::read_to_string(root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap().trim()).unwrap();
+        assert_eq!(hist["verb"], "update-all");
+        assert_eq!(hist["result"], "ok");
+        assert_eq!(hist["outcome"]["rpm"]["updated"], 2);
+        assert_eq!(hist["outcome"]["rpm"]["failed"], 0);
+
+        // Drift still returns EXIT_DRIFT on update-all.
+        let mut drifted = plan.clone();
+        drifted.rpm[0].nevra.push('x');
+        assert_eq!(apply_and_record(&r, root.path(), 1000, &drifted, &CaptureLog::new()), core::EXIT_DRIFT);
+
+        // Unknown verbs still return EXIT_INVALID.
+        assert_eq!(dispatch(&r, root.path(), 1000, "unknown-verb"), core::EXIT_INVALID);
+        assert_eq!(dispatch(&r, root.path(), 1000, "list-updates"), core::EXIT_INVALID);
+    }
+
+    #[test]
+    fn selected_scan_warn_multi_pkg_sanitize_and_reply_cap() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        r.scan_rc = 1;
+        let plan_res = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(plan_res.ok);
+        let plan: SelectedPlanResponse = serde_json::from_value(plan_res.detail).unwrap();
+        assert_eq!(plan.keys, vec!["bash.x86_64", "nano.x86_64"]);
+
+        let apply_res = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys, plan_id: plan.plan_id }, &CaptureLog::new(), false);
+        assert!(apply_res.ok);
+        let outcome: SelectedOutcome = serde_json::from_value(apply_res.detail).unwrap();
+        assert_eq!(outcome.updated, 2);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.message, "Updated 2 packages.");
+        assert_eq!(outcome.upgraded, vec!["bash-5.2.32-1.fc41.x86_64", "nano-8.1-1.fc41.x86_64"]);
+
+        // Sanitization strips control and bidi chars and respects byte limit on UTF-8 boundary.
+        let dirty = format!("ok\x00\n\x1b\u{202e}\u{2066}\u{061c}{}", "é".repeat(200));
+        let clean = sanitize_short(&dirty);
+        assert!(clean.len() <= SELECTED_MAX_STRING_BYTES);
+        assert!(!clean.chars().any(is_forbidden_char));
+        assert!(clean.starts_with("ok??????"));
+
+        // Reply exceeding 512 KiB fails closed with output-limit.
+        let huge = vec!["x".repeat(1024); 600];
+        let capped = DispatchOutcome::ok_bounded(&huge);
+        assert!(!capped.ok);
+        assert_eq!(capped.code, "output-limit");
+        assert_eq!(capped.exit, core::EXIT_FAIL);
     }
 }
