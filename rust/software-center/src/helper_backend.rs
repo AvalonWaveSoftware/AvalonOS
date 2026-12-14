@@ -84,7 +84,14 @@ fn valid_name(s: &str) -> bool {
         && !s.to_ascii_lowercase().ends_with(".rpm")
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
-fn valid_arch(s: &str) -> bool { !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }
+fn valid_arch(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 16
+        && !s.eq_ignore_ascii_case("rpm")
+        && !s.eq_ignore_ascii_case("src")
+        && !s.eq_ignore_ascii_case("nosrc")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
 fn split_key(key: &str) -> Option<(&str, &str)> {
     if key.to_ascii_lowercase().ends_with(".rpm") {
         return None;
@@ -448,6 +455,10 @@ mod tests {
             json!({"object_type": "Package", "action": "Upgrade", "name": "pkg/evil", "evr": "2", "arch": "x86_64"}),
             json!({"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": ""}),
             json!({"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "x86-64"}),
+            json!({"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "rpm"}),
+            json!({"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "RPM"}),
+            json!({"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "src"}),
+            json!({"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "nosrc"}),
             json!({"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "", "arch": "x86_64"}),
         ];
         for bad_item in bad_items {
@@ -478,11 +489,23 @@ mod tests {
             let (mut b, _) = fake(vec![response(bad_list)]);
             assert!(b.list_updates().is_err());
         }
-        for bad_key in ["-pkg.x86_64", "pkg.rpm", "pkg.RPM", "pkg.rpm.x86_64"] {
+        for bad_key in [
+            "-pkg.x86_64",
+            "pkg.rpm",
+            "pkg.RPM",
+            "pkg.rpm.x86_64",
+            "pkg.src",
+            "pkg.SRC",
+            "pkg.nosrc",
+            "pkg.NOSRC",
+        ] {
             assert!(split_key(bad_key).is_none(), "split_key accepted {bad_key}");
             let (mut b, _) = fake(vec![]);
             assert!(b.package_info(bad_key).is_err());
             assert!(b.preview_update(&[bad_key.into()]).is_err());
+        }
+        for bad_arch in ["rpm", "RPM", "Rpm", "src", "SRC", "nosrc", "NOSRC"] {
+            assert!(!valid_arch(bad_arch), "valid_arch accepted {bad_arch}");
         }
 
         let mut bad_count = list();

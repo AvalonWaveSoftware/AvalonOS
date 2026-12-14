@@ -1,5 +1,7 @@
+use std::io;
+use std::path::Path;
 use sc_helper::autoupdate::core;
-use sc_helper::updatelist::{self, VerbOutcome};
+use sc_helper::updatelist;
 
 fn main() {
     let _caller = match core::privileged_entry() {
@@ -23,49 +25,16 @@ fn main() {
         std::process::exit(core::EXIT_INVALID);
     }
 
-    let outcome = match args[1].as_str() {
-        "list-updates" => {
-            if core::read_request::<updatelist::ListRequest>(updatelist::REQUEST_MAX_BYTES).is_err()
-            {
-                VerbOutcome::err("invalid-input", "Invalid request", core::EXIT_INVALID)
-            } else {
-                match core::HelperLock::acquire(std::path::Path::new("/")) {
-                    Ok(_lock) => match updatelist::list_pending(&core::SystemRunner) {
-                        Ok(list) => VerbOutcome::ok_bounded(&list),
-                        Err(err) => updatelist::error_to_outcome(err),
-                    },
-                    Err(_) => {
-                        VerbOutcome::err("lock-failed", "Unable to acquire lock", core::EXIT_FAIL)
-                    }
-                }
+    let verb = args[1].as_str();
+    let outcome = if !updatelist::is_known_verb(verb) {
+        updatelist::execute_verb_locked(&core::SystemRunner, Path::new("/"), verb, &[])
+    } else {
+        match updatelist::read_request_bytes(io::stdin().lock(), updatelist::REQUEST_MAX_BYTES) {
+            Ok(bytes) => {
+                updatelist::execute_verb_locked(&core::SystemRunner, Path::new("/"), verb, &bytes)
             }
+            Err(err) => updatelist::error_to_outcome(err),
         }
-        "package-info" => {
-            match core::read_request::<updatelist::PackageInfoRequest>(
-                updatelist::REQUEST_MAX_BYTES,
-            ) {
-                Ok(req) => match updatelist::validate_package_info_request(&req) {
-                    Ok(()) => match core::HelperLock::acquire(std::path::Path::new("/")) {
-                        Ok(_lock) => match updatelist::package_info(&core::SystemRunner, &req) {
-                            Ok(info) => VerbOutcome::ok_bounded(&info),
-                            Err(err) => updatelist::error_to_outcome(err),
-                        },
-                        Err(_) => VerbOutcome::err(
-                            "lock-failed",
-                            "Unable to acquire lock",
-                            core::EXIT_FAIL,
-                        ),
-                    },
-                    Err(err) => updatelist::error_to_outcome(err),
-                },
-                Err(_) => VerbOutcome::err("invalid-input", "Invalid request", core::EXIT_INVALID),
-            }
-        }
-        _ => VerbOutcome::err(
-            "invalid-input",
-            "Unknown verb or arguments",
-            core::EXIT_INVALID,
-        ),
     };
 
     core::result(outcome.ok, outcome.code, outcome.detail);

@@ -457,19 +457,7 @@ fn valid_selected_key(key: &str) -> bool {
         return false;
     }
     let Some((name, arch)) = key.rsplit_once('.') else { return false };
-    if name.is_empty() || name.len() > 128 || name.starts_with('-') {
-        return false;
-    }
-    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')) {
-        return false;
-    }
-    if name.to_ascii_lowercase().ends_with(".rpm") {
-        return false;
-    }
-    if arch.is_empty() || arch.len() > 16 {
-        return false;
-    }
-    arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    sc_helper::updatelist::valid_pkg_name(name) && sc_helper::updatelist::valid_arch(arch)
 }
 
 fn validate_key_list(raw: &[String]) -> Result<Vec<String>, &'static str> {
@@ -576,15 +564,26 @@ fn detect_repo_failure(stdout: &[u8], stderr: &[u8]) -> Option<String> {
     sc_helper::updatelist::detect_repo_failure(stdout, stderr, true, false, false)
 }
 
-fn run_dnf_selected_readonly(runner: &dyn Runner, argv: Vec<String>) -> Result<String, SelectedError> {
+fn run_dnf_selected_readonly(
+    runner: &dyn Runner,
+    argv: Vec<String>,
+    allow_exit_1: bool,
+) -> Result<String, SelectedError> {
     let out = runner.run(core::DNF5, &argv, None, TIMEOUT).map_err(|e| match e {
         CoreError::OutputLimit => SelectedError::OutputLimit,
         other => SelectedError::Core(other),
     })?;
-    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr) {
+    let succeeded = out.status.success();
+    if let Some(reason) = sc_helper::updatelist::detect_repo_failure(
+        &out.stdout,
+        &out.stderr,
+        allow_exit_1,
+        false,
+        succeeded,
+    ) {
         return Err(SelectedError::RepoFailed(reason));
     }
-    if !out.status.success() && out.status.code() != Some(1) {
+    if !succeeded && !(allow_exit_1 && out.status.code() == Some(1)) {
         return Err(SelectedError::Core(CoreError::Invalid("command failed")));
     }
     String::from_utf8(out.stdout).map_err(|_| SelectedError::Core(CoreError::Invalid("invalid command output")))
@@ -680,10 +679,42 @@ struct ResolvedSelection {
 fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_only: bool) -> Result<ResolvedSelection, SelectedError> {
     let mut pending_args = dnf(&["upgrade", "--assumeno", "--"]);
     if cache_only { pending_args.insert(2, "--setopt=cacheonly=metadata".into()); pending_args.insert(3, "--setopt=metadata_expire=never".into()); }
-    let pending_text = run_dnf_selected_readonly(runner, pending_args)?;
+    let pending_text = run_dnf_selected_readonly(runner, pending_args, true)?;
     let full_rpm = parse_rpm(&pending_text).map_err(|e| if e == "too many packages" { SelectedError::TooLarge } else { SelectedError::Core(CoreError::Invalid(e)) })?;
+    let (installed_map, upgrades_map) = if full_rpm.iter().any(|p| p.action == "install") {
+        let mut inst_args = dnf(&["repoquery", "--installed", sc_helper::updatelist::INSTALLED_QF]);
+        inst_args.insert(2, "--setopt=cacheonly=metadata".into());
+        inst_args.insert(3, "--setopt=metadata_expire=never".into());
+        let inst_text = run_dnf_selected_readonly(runner, inst_args, false)?;
+        let installed = sc_helper::updatelist::parse_installed(&inst_text)
+            .map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
+
+        let mut upg_args = dnf(&[
+            "repoquery",
+            "--upgrades",
+            "--latest-limit=1",
+            sc_helper::updatelist::UPGRADES_ENRICHED_QF,
+        ]);
+        upg_args.insert(2, "--setopt=cacheonly=metadata".into());
+        upg_args.insert(3, "--setopt=metadata_expire=never".into());
+        let upg_text = run_dnf_selected_readonly(runner, upg_args, false)?;
+        let upgrades = sc_helper::updatelist::parse_upgrades_enriched(&upg_text)
+            .map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
+        (installed, upgrades)
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
     let mut pending: BTreeMap<String, Rpm> = BTreeMap::new();
-    for p in full_rpm.iter().filter(|p| p.action == "upgrade") {
+    for p in &full_rpm {
+        let include = if p.action == "upgrade" {
+            true
+        } else {
+            sc_helper::updatelist::classify_installonly_upgrade(p, &installed_map, &upgrades_map)
+                .map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?
+        };
+        if !include {
+            continue;
+        }
         let key = format!("{}.{}", p.name, p.arch);
         if !valid_selected_key(&key) {
             return Err(SelectedError::Core(CoreError::Invalid("invalid pending key")));
@@ -693,13 +724,12 @@ fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_on
         }
     }
 
+    if pending.is_empty() && !full_rpm.is_empty() {
+        return Err(SelectedError::Core(CoreError::Invalid("unexpected non-upgrade rows")));
+    }
+
     let (sorted_keys, selected_nevras): (Vec<String>, Vec<String>) = match selection {
-        SelectedSelection::All => {
-            if pending.is_empty() && !full_rpm.is_empty() {
-                return Err(SelectedError::Core(CoreError::Invalid("unexpected non-upgrade rows")));
-            }
-            pending.into_iter().map(|(k, p)| (k, p.nevra)).unzip()
-        }
+        SelectedSelection::All => pending.into_iter().map(|(k, p)| (k, p.nevra)).unzip(),
         SelectedSelection::Keys(keys) => {
             let mut out_keys = Vec::with_capacity(keys.len());
             let mut out_nevras = Vec::with_capacity(keys.len());
@@ -724,7 +754,7 @@ fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_on
         let mut argv = dnf(&["upgrade", "--assumeno", "--"]);
         if cache_only { argv.insert(2, "--setopt=cacheonly=metadata".into()); argv.insert(3, "--setopt=metadata_expire=never".into()); }
         argv.extend(selected_nevras.iter().cloned());
-        let text = run_dnf_selected_readonly(runner, argv)?;
+        let text = run_dnf_selected_readonly(runner, argv, true)?;
         let rpm = parse_rpm(&text).map_err(|e| if e == "too many packages" { SelectedError::TooLarge } else { SelectedError::Core(CoreError::Invalid(e)) })?;
         check_third_party_origins(runner, &rpm, cache_only).map_err(|e| match e {
             CoreError::Invalid("repository query failed") => {
@@ -1559,6 +1589,8 @@ mod selected_tests {
         origin_available_stderr: String,
         origin_installed_stderr: String,
         tx_table: Option<String>,
+        installed_qf: String,
+        upgrades_qf: String,
         output_limit: bool,
         tx_output_limit: bool,
     }
@@ -1586,6 +1618,8 @@ mod selected_tests {
                 origin_available_stderr: String::new(),
                 origin_installed_stderr: String::new(),
                 tx_table: None,
+                installed_qf: String::new(),
+                upgrades_qf: String::new(),
                 output_limit: false,
                 tx_output_limit: false,
             }
@@ -1635,6 +1669,12 @@ mod selected_tests {
                     VerifyMode::Empty | VerifyMode::QueryFail => "",
                 };
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: stdout.as_bytes().to_vec(), stderr: vec![] });
+            }
+            if prog == core::DNF5 && argv.iter().any(|a| a == sc_helper::updatelist::INSTALLED_QF) {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.installed_qf.as_bytes().to_vec(), stderr: vec![] });
+            }
+            if prog == core::DNF5 && argv.iter().any(|a| a == sc_helper::updatelist::UPGRADES_ENRICHED_QF) {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.upgrades_qf.as_bytes().to_vec(), stderr: vec![] });
             }
             if prog == core::DNF5 && argv.iter().any(|a| a == "--queryformat=%{name}\\n") {
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.third_party_available.as_bytes().to_vec(), stderr: self.origin_available_stderr.as_bytes().to_vec() });
@@ -1918,6 +1958,7 @@ mod selected_tests {
         for bad in [
             "", "bash", ".x86_64", "bash.", "-bash.x86_64", "bash*.x86_64", "bash?.x86_64",
             "../bash.x86_64", "/tmp/bash.x86_64", "bash x.x86_64", "bash.rpm", "bash.RPM",
+            "bash.src", "bash.SRC", "bash.nosrc", "bash.NOSRC",
             "evil.rpm.x86_64", "bash\0.x86_64", "bash\n.x86_64", "bash\x1b.x86_64",
             "bash\u{202e}.x86_64", "bash\u{2066}.x86_64", "bash\u{061c}.x86_64",
             "bash\u{200e}.x86_64", "bash.x86-64", "café.x86_64",
@@ -2279,5 +2320,48 @@ mod selected_tests {
         assert!(!capped.ok);
         assert_eq!(capped.code, "output-limit");
         assert_eq!(capped.exit, core::EXIT_FAIL);
+    }
+
+    #[test]
+    fn selected_plan_supports_installonly_kernel_and_preserves_install_action() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        let kernel_table = "\
+Package      Arch   Version          Repository Size
+Installing:
+ kernel-core x86_64 0:7.3.9-200.fc44 updates    136.2 MiB
+Installing dependencies:
+ newdep      x86_64 0:1.0-1.fc44     updates     10.0 KiB
+
+Transaction Summary:
+ Installing: 2 packages
+";
+        r.pending_table = kernel_table.to_owned();
+        r.selected_table = Some(
+            "Package Arch Version Repository Size\nInstalling:\n kernel-core x86_64 0:7.3.9-200.fc44 updates 136.2 MiB\nTransaction Summary:\n".to_owned(),
+        );
+        r.installed_qf = "kernel-core\tx86_64\t7.3.8-200.fc44\n".to_owned();
+        r.upgrades_qf =
+            "kernel-core\tx86_64\t7.3.9-200.fc44\tupdates\t18432000\tThe Linux kernel\n".to_owned();
+
+        // Explicit key for installonly kernel-core succeeds and keeps wire action "Install".
+        let req = parse_selected_plan_request(br#"{"keys":["kernel-core.x86_64"]}"#).unwrap();
+        let res = run_selected_plan(&r, root.path(), req);
+        assert!(res.ok, "installonly kernel plan failed: {res:?}");
+        let plan: SelectedPlanResponse = serde_json::from_value(res.detail).unwrap();
+        assert_eq!(plan.keys, vec!["kernel-core.x86_64"]);
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].name, "kernel-core");
+        assert_eq!(plan.items[0].action, "Install");
+
+        // {"all": true} also includes kernel-core.x86_64 and excludes brand-new dependency newdep.
+        let res_all = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"all":true}"#).unwrap());
+        assert!(res_all.ok);
+        let plan_all: SelectedPlanResponse = serde_json::from_value(res_all.detail).unwrap();
+        assert_eq!(plan_all.keys, vec!["kernel-core.x86_64"]);
+
+        // Brand-new dependency is NOT accepted as a pending update key.
+        let res_dep = run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["newdep.x86_64"]}"#).unwrap());
+        assert!(!res_dep.ok && res_dep.code == "invalid-input");
     }
 }
