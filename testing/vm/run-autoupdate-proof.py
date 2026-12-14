@@ -213,6 +213,8 @@ _BOUNDED_READER_PY = (
 )
 ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 PROOF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+MARKER_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,63}\Z")
+MARKER_DONE_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,63}\.done\Z")
 LIST_BOOTS_RE = re.compile(r"^\s*(-?\d+)\s+([0-9a-f]{32})\s+")
 LIST_BOOTS_HEADER_RE = re.compile(r"^\s*IDX\s+BOOT\s+ID\b")
 SC_UPDATES_SUMMARY_RE = re.compile(
@@ -1645,7 +1647,7 @@ def screen(vm: VM) -> None:
 
 
 def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]:
-    if not re.fullmatch(r"[A-Z_]+\.done", marker):
+    if not isinstance(marker, str) or not MARKER_DONE_RE.fullmatch(marker):
         raise ValueError("invalid marker")
     started = marker[:-5] + ".started"
     start_deadline = time.monotonic() + 300
@@ -1683,6 +1685,8 @@ def wait_done(vm: VM, proof: str, marker: str, timeout: int) -> tuple[bool, str]
 def run_guest(vm: VM, proof: str, script: str, marker: str, timeout: int) -> tuple[bool, str]:
     if not re.fullmatch(r"[a-z0-9-]+\.sh", script):
         raise ValueError("invalid guest script name")
+    if not isinstance(marker, str) or not MARKER_DONE_RE.fullmatch(marker):
+        raise ValueError("invalid marker")
     vm.line("sudo mkdir -p /mnt/aosproof")
     vm.line("sudo mount -o sync -L AOSPROOF /mnt/aosproof 2>/dev/null || sudo mount -o sync /dev/disk/by-label/AOSPROOF /mnt/aosproof")
     vm.line("sudo bash /mnt/aosproof/%s" % script)
@@ -1696,7 +1700,7 @@ def run_guest_pkexec(vm: VM, proof: str, script: str, marker: str,
     """Run a non-root guest script using the PTY pkexec driver on VT2; screenshot at .waiting and ack without typing pw."""
     if not re.fullmatch(r"[a-z0-9-]+\.sh", script):
         raise ValueError("invalid guest script name")
-    if not re.fullmatch(r"[A-Z_]+\.done", marker):
+    if not isinstance(marker, str) or not MARKER_DONE_RE.fullmatch(marker):
         raise ValueError("invalid marker")
     base = marker[:-5]
     started = base + ".started"
@@ -1765,7 +1769,7 @@ def run_guest_sc_ui(
     """Run the non-root Software Center PTY UI driver on VT2, capturing staged screendumps."""
     if not re.fullmatch(r"[a-z0-9-]+\.sh", script):
         raise ValueError("invalid guest script name")
-    if not re.fullmatch(r"[A-Z_]+\.done", marker):
+    if not isinstance(marker, str) or not MARKER_DONE_RE.fullmatch(marker):
         raise ValueError("invalid marker")
     base = marker[:-5]
     started = base + ".started"
@@ -4106,7 +4110,7 @@ def _build_pkexec_pty_invocation(
     indent: str = "",
 ) -> str:
     """Generate the non-root shell invocation of pkexec-pty-driver.py for a single update_all call."""
-    if not re.fullmatch(r"[A-Z_]+", marker):
+    if not isinstance(marker, str) or not MARKER_NAME_RE.fullmatch(marker):
         raise ValueError("invalid marker name")
     if not re.fullmatch(r"[a-z_]+", prompt_key) or not re.fullmatch(r"[a-z_]+", rc_var):
         raise ValueError("invalid shell identifier")
@@ -5648,7 +5652,7 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
 
 def build_guest_autoupdate_set_script(marker: str, mode: str, prompt_key: str) -> str:
     """Non-root guest script invoking pkexec sc-autoupdate autoupdate-set via PTY driver."""
-    if not re.fullmatch(r"[A-Z_]+", marker):
+    if not isinstance(marker, str) or not MARKER_NAME_RE.fullmatch(marker):
         raise ValueError("invalid marker name")
     if mode not in ("off", "security", "all"):
         raise ValueError("invalid autoupdate mode")
@@ -6325,7 +6329,7 @@ def wrap_guest_script(body: str, marker: str) -> str:
         "AR_RUN_UNREACH": "AR_RUN_UNREACH",
         "AR_COLLECT": "AVALONOS_REPO",
     }
-    if marker not in evidence_map:
+    if not isinstance(marker, str) or not MARKER_NAME_RE.fullmatch(marker) or marker not in evidence_map:
         raise ValueError("invalid script marker")
     lines = body.strip().splitlines()
     lines = [line for line in lines if not (line.startswith("export PATH=") or

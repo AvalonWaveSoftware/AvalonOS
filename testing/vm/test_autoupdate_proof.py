@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests for VM proof delivery and lifecycle handling."""
+import ast
 import concurrent.futures
 import http.client
 import inspect
@@ -5278,6 +5279,219 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             self.assertEqual(seen[0][0][1], 0)
             self.assertEqual(seen[1][0][0], "AFTER")
             self.assertEqual(seen[1][0][1], 0)
+
+
+class MarkerValidationTests(unittest.TestCase):
+    @staticmethod
+    def _extract_marker_arg(call, pos_index):
+        for kw in call.keywords:
+            if kw.arg == "marker":
+                return kw.value
+        if len(call.args) > pos_index:
+            return call.args[pos_index]
+        return None
+
+    def test_every_marker_literal_in_proof_runner_passes_validation(self):
+        src_path = Path(__file__).with_name("run-autoupdate-proof.py")
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+
+        done_helpers = {
+            "wait_done": 2,
+            "run_guest": 3,
+            "run_guest_pkexec": 3,
+            "run_guest_sc_ui": 3,
+        }
+        base_helpers = {
+            "wrap_guest_script": 1,
+            "_build_pkexec_pty_invocation": 0,
+            "build_guest_autoupdate_set_script": 0,
+            "build_guest_updateall_plan_script": 0,
+            "build_guest_updateall_apply_script": 0,
+        }
+
+        done_markers = set()
+        base_markers = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                func_name = node.func.attr
+            else:
+                continue
+            if func_name in done_helpers:
+                arg = self._extract_marker_arg(node, done_helpers[func_name])
+                self.assertIsNotNone(arg, "missing marker arg at L%d" % node.lineno)
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    done_markers.add(arg.value)
+                else:
+                    self.assertTrue(
+                        isinstance(arg, ast.Name) and arg.id == "marker",
+                        "unexpected non-literal marker expression at L%d" % node.lineno,
+                    )
+            elif func_name in base_helpers:
+                arg = self._extract_marker_arg(node, base_helpers[func_name])
+                self.assertIsNotNone(arg, "missing marker arg at L%d" % node.lineno)
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    base_markers.add(arg.value)
+                else:
+                    self.assertTrue(
+                        isinstance(arg, ast.Name) and arg.id == "marker",
+                        "unexpected non-literal marker expression at L%d" % node.lineno,
+                    )
+
+        self.assertIn("SU_RUN_ALLDNF5.done", done_markers)
+        self.assertIn("SU_RUN_ALLDNF5", base_markers)
+        self.assertGreaterEqual(len(done_markers), 30)
+        self.assertEqual({m[:-5] for m in done_markers}, base_markers)
+
+        fake_vm = mock.MagicMock()
+        fake_vm.alive.return_value = True
+
+        for marker in sorted(done_markers):
+            self.assertIsNotNone(proof.MARKER_DONE_RE.fullmatch(marker), marker)
+            started = marker[:-5] + ".started"
+            noprompt = marker[:-5] + ".noprompt"
+
+            def fake_poll(_proof, name, _started=started, _marker=marker, _noprompt=noprompt):
+                if name == _started:
+                    return "STARTED\n"
+                if name == _noprompt:
+                    return "NO_PROMPT\n"
+                if name == _marker:
+                    return "rc=0\n"
+                return None
+
+            with mock.patch.object(proof, "poll_proof", side_effect=fake_poll), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "log"), \
+                 mock.patch.object(proof.time, "sleep"):
+                self.assertEqual(proof.wait_done(fake_vm, "disk", marker, 10), (True, ""), marker)
+                self.assertEqual(proof.run_guest(fake_vm, "disk", "step.sh", marker, 10), (True, ""), marker)
+                pk_res = proof.run_guest_pkexec(fake_vm, "disk", "step.sh", marker, 10)
+                self.assertEqual(pk_res[:2], (True, ""), marker)
+                sc_res = proof.run_guest_sc_ui(fake_vm, "disk", "step.sh", marker, 10, {})
+                self.assertEqual(sc_res[:2], (True, ""), marker)
+
+        for base in sorted(base_markers):
+            self.assertIsNotNone(proof.MARKER_NAME_RE.fullmatch(base), base)
+            wrapped = proof.wrap_guest_script("echo ok\n", base)
+            self.assertIn("$P/%s.started" % base, wrapped)
+            self.assertIn("$P/%s.done" % base, wrapped)
+            pty_cmd = proof._build_pkexec_pty_invocation(
+                base, "prompt_key", "rc_var", "REQ.json", "OUT.txt", "ERR.txt", "update-all-plan", 60
+            )
+            self.assertIn("$P/%s.waiting" % base, pty_cmd)
+            set_script = proof.build_guest_autoupdate_set_script(base, "all", "prompt_key")
+            self.assertIn("$P/%s.waiting" % base, set_script)
+
+    def test_marker_validators_boundary_and_negative_cases(self):
+        valid_bases = [
+            "A",
+            "A0",
+            "SU_RUN_ALLDNF5",
+            "A_0_9",
+            "A" + "9" * 63,
+        ]
+        fake_vm = mock.MagicMock()
+        fake_vm.alive.return_value = True
+
+        for base in valid_bases:
+            done_marker = base + ".done"
+            self.assertIsNotNone(proof.MARKER_NAME_RE.fullmatch(base), base)
+            self.assertIsNotNone(proof.MARKER_DONE_RE.fullmatch(done_marker), done_marker)
+            started = base + ".started"
+
+            def fake_poll(_proof, name, _started=started, _marker=done_marker):
+                if name == _started:
+                    return "STARTED\n"
+                if name == _marker:
+                    return "rc=0\n"
+                return None
+
+            with mock.patch.object(proof, "poll_proof", side_effect=fake_poll), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof.time, "sleep"):
+                self.assertEqual(proof.wait_done(fake_vm, "disk", done_marker, 10), (True, ""), done_marker)
+            self.assertIn("$P/%s.waiting" % base, proof.build_guest_autoupdate_set_script(base, "off", "prompt_key"))
+            self.assertIn(
+                "$P/%s.waiting" % base,
+                proof._build_pkexec_pty_invocation(
+                    base, "prompt_key", "rc_var", "REQ.json", "OUT.txt", "ERR.txt", "update-all", 60
+                ),
+            )
+
+        invalid_done_markers = [
+            "",
+            ".done",
+            "a.done",
+            "su_run.done",
+            "SU_run.done",
+            "SU_RUN.DONE",
+            "5SU.done",
+            "0.done",
+            "_SU.done",
+            "A/B.done",
+            "/A.done",
+            "A\\B.done",
+            "..done",
+            "../A.done",
+            "A..done",
+            "A.B.done",
+            "A.done\n",
+            " A.done",
+            "A .done",
+            "SU_RUN_ALLDNF5",
+            "SU_RUN_ALLDNF5.started",
+            "SU_RUN_ALLDNF5.done.extra",
+            "A" * 65 + ".done",
+            "A;id.done",
+            "A-B.done",
+            None,
+            123,
+        ]
+        for bad in invalid_done_markers:
+            fake_vm.reset_mock()
+            with self.assertRaises(ValueError, msg="wait_done accepted %r" % (bad,)):
+                proof.wait_done(fake_vm, "disk", bad, 10)
+            with self.assertRaises(ValueError, msg="run_guest accepted %r" % (bad,)):
+                proof.run_guest(fake_vm, "disk", "step.sh", bad, 10)
+            fake_vm.line.assert_not_called()
+            with self.assertRaises(ValueError, msg="run_guest_pkexec accepted %r" % (bad,)):
+                proof.run_guest_pkexec(fake_vm, "disk", "step.sh", bad, 10)
+            with self.assertRaises(ValueError, msg="run_guest_sc_ui accepted %r" % (bad,)):
+                proof.run_guest_sc_ui(fake_vm, "disk", "step.sh", bad, 10, {})
+
+        invalid_base_markers = [
+            "",
+            "a",
+            "su_run",
+            "SU_run",
+            "5SU",
+            "_SU",
+            "A/B",
+            "/A",
+            "..",
+            "../A",
+            "A.B",
+            "A.done",
+            "A\n",
+            "A" * 65,
+            "A;id",
+            "A-B",
+            None,
+            123,
+        ]
+        for bad in invalid_base_markers:
+            with self.assertRaises(ValueError, msg="_build_pkexec_pty_invocation accepted %r" % (bad,)):
+                proof._build_pkexec_pty_invocation(
+                    bad, "prompt_key", "rc_var", "REQ.json", "OUT.txt", "ERR.txt", "update-all", 60
+                )
+            with self.assertRaises(ValueError, msg="build_guest_autoupdate_set_script accepted %r" % (bad,)):
+                proof.build_guest_autoupdate_set_script(bad, "off", "prompt_key")
+            with self.assertRaises(ValueError, msg="wrap_guest_script accepted %r" % (bad,)):
+                proof.wrap_guest_script("echo ok\n", bad)
 
 
 if __name__ == '__main__':
