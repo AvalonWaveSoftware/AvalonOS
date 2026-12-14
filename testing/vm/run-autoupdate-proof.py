@@ -5999,7 +5999,7 @@ section namei
 while IFS= read -r path; do /usr/bin/namei -l "$path"; done < "$P/UPG_DIAG_PATHS.out" | /usr/bin/head -c 16384
 section cache_tree
 /usr/bin/find /var/cache/libdnf5 -maxdepth 5 -printf '%M %u:%g %s %p\n' 2>&1 | /usr/bin/head -n 400 | /usr/bin/head -c 16384
-count=$(count_unreadable) || exit 1
+count=$(count_unreadable) || count=error
 printf 'not_world_readable=%s\n' "$count"
 printf 'directories_without_o_x=%s\n' "$(/usr/bin/find /var/cache/libdnf5 -type d ! -perm -o+x -print 2>/dev/null | /usr/bin/wc -l)"
 printf 'total_entries=%s\n' "$(/usr/bin/find /var/cache/libdnf5 -print 2>/dev/null | /usr/bin/wc -l)"
@@ -6055,7 +6055,7 @@ section action
 if [ "$count" -gt 0 ] || [ "$needs" -eq 1 ]; then
   printf 'experiment: chmod -R go+rX /var/cache/libdnf5\n'
   /usr/bin/chmod -R go+rX /var/cache/libdnf5 || exit 1
-  count=$(count_unreadable) || exit 1
+  count=$(count_unreadable) || count=error
   printf 'not_world_readable=%s\n' "$count"
 else printf 'experiment: no-op (cache already world-readable)\n'; fi
 section qa_readable_after; qa_readable
@@ -9481,11 +9481,15 @@ def step_upgraded_040(
                         lock_credentials(vm_sc)
                         err_msg = "upgraded-040 diag%d failed: %s; diag skipped: credentials locked" % (number, err_diag)
                         break
-            got_sc, err_sc, shots = run_guest_sc_ui(
-                vm_sc, proof_040, "u040-sc.sh", "UPG_SC.done", U040_SC_HOST_TIMEOUT, stage_pngs,
-            )
-            if not got_sc:
-                err_msg = (err_msg + "; " if err_msg else "") + "Software Center UI run failed: " + err_sc
+            if u040_diag and credentials_locked(vm_sc):
+                # rkd1 High: VT2 state is unverified after a failed diagnostic; never drive the SC UI.
+                err_msg = (err_msg + "; " if err_msg else "") + "Software Center UI skipped: credentials locked"
+            else:
+                got_sc, err_sc, shots = run_guest_sc_ui(
+                    vm_sc, proof_040, "u040-sc.sh", "UPG_SC.done", U040_SC_HOST_TIMEOUT, stage_pngs,
+                )
+                if not got_sc:
+                    err_msg = (err_msg + "; " if err_msg else "") + "Software Center UI run failed: " + err_sc
         if vm_sc.alive():
             err_msg, post_started = begin_post_check(
                 vm_sc, pw, "sudo bash /mnt/aosproof/u040-post.sh", err_msg,
@@ -9539,8 +9543,11 @@ def step_upgraded_040(
         diag_text = "\n".join(diag_parts)
         if len(diag_text.encode("utf-8")) > MAX_EVIDENCE_BYTES:
             diag_text = diag_text.encode("utf-8")[:MAX_EVIDENCE_BYTES].decode("utf-8", errors="ignore")
-        with open(os.path.join(out, "evidence-upgraded-040-diag.txt"), "w", encoding="utf-8") as fh:
-            fh.write(diag_text)
+        try:
+            with open(os.path.join(out, "evidence-upgraded-040-diag.txt"), "w", encoding="utf-8") as fh:
+                fh.write(diag_text)
+        except OSError as exc:
+            err_msg = (err_msg + "; " if err_msg else "") + "failed to write diagnostic evidence: %s" % type(exc).__name__
 
     ev_post = ""
     if proof_ready:
