@@ -1886,14 +1886,22 @@ def sudo_auth_vt(vm: VM, pw: str) -> None:
 
 # QEMU's P6 screendump is bounded before allocation and parsing.
 VT2_PPM_MAX_BYTES = 32 * 1024 * 1024
-VT2_DARK_CHANNEL_MAX = 40
-VT2_DARK_PERCENT = 90
+# AvalonOS VT palette (measured from run-045e VT2 screendumps): background
+# (10,22,40), text (143,191,143). A console counts only when the background
+# dominates AND getty/shell text is drawn, so a blank VT, a lock screen or a
+# dark wallpaper never receives credentials.
+VT2_BG_RGB = (10, 22, 40)
+VT2_FG_RGB = (143, 191, 143)
+VT2_BG_TOLERANCE = 8
+VT2_FG_TOLERANCE = 40
+VT2_BG_PERCENT = 85
+VT2_FG_PERMILLE = 2
 VT2_SWITCH_ATTEMPTS = 6
 VT2_RETRY_WAIT = 5
 
 
 def is_text_console_ppm(data: bytes) -> bool:
-    """Classify a bounded, complete 8-bit P6 image by its near-black pixels."""
+    """Classify a bounded, complete 8-bit P6 image as the AvalonOS VT with text drawn."""
     if not isinstance(data, bytes) or len(data) > VT2_PPM_MAX_BYTES:
         return False
     # QEMU emits a P6 header; bound the header and dimensions before using them.
@@ -1905,11 +1913,17 @@ def is_text_console_ppm(data: bytes) -> bool:
     if not pixels or pixels > VT2_PPM_MAX_BYTES // 3 or len(data) - header.end() != pixels * 3:
         return False
     raster = memoryview(data)[header.end():]
-    dark = sum(1 for i in range(0, len(raster), 3)
-               if raster[i] <= VT2_DARK_CHANNEL_MAX
-               and raster[i + 1] <= VT2_DARK_CHANNEL_MAX
-               and raster[i + 2] <= VT2_DARK_CHANNEL_MAX)
-    return dark * 100 >= pixels * VT2_DARK_PERCENT
+    br, bg, bb = VT2_BG_RGB
+    fr, fg, fb = VT2_FG_RGB
+    bt, ft = VT2_BG_TOLERANCE, VT2_FG_TOLERANCE
+    back = text = 0
+    for i in range(0, len(raster), 3):
+        r, g, b = raster[i], raster[i + 1], raster[i + 2]
+        if abs(r - br) <= bt and abs(g - bg) <= bt and abs(b - bb) <= bt:
+            back += 1
+        elif abs(r - fr) <= ft and abs(g - fg) <= ft and abs(b - fb) <= ft:
+            text += 1
+    return back * 100 >= pixels * VT2_BG_PERCENT and text * 1000 >= pixels * VT2_FG_PERMILLE
 
 
 def vt2_console_visible(vm: VM) -> bool:

@@ -109,15 +109,24 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             self.assertEqual(proof.wait_done(vm, 'disk', 'PREP_A.done', 1800), (False, 'invalid script markers'))
 
     def test_console_ppm_classifier(self):
-        image = b"P6\n10 10\n255\n" + b"\0\0\0" * 95 + b"\xff\xff\xff" * 5
-        self.assertTrue(proof.is_text_console_ppm(image))
-        self.assertFalse(proof.is_text_console_ppm(b"P6\n10 10\n255\n" + b"\xff\x50\x90" * 100))
-        for bad in (image[:-1], image + b"x", b"P6\n0 1\n255\n", b"P3\n1 1\n255\nabc",
+        bg, fg = bytes(proof.VT2_BG_RGB), bytes(proof.VT2_FG_RGB)
+        hdr = b"P6\n100 10\n255\n"
+        console = hdr + bg * 950 + fg * 50
+        self.assertTrue(proof.is_text_console_ppm(console))
+        # Blank VT (no getty text drawn yet) must not receive credentials.
+        self.assertFalse(proof.is_text_console_ppm(hdr + bg * 1000))
+        # Dark wallpaper / lock screen: near-black but not the VT palette.
+        self.assertFalse(proof.is_text_console_ppm(hdr + b"\0\0\x0c" * 950 + b"\xff\xff\xff" * 50))
+        self.assertFalse(proof.is_text_console_ppm(hdr + b"\0\0\0" * 1000))
+        # Colourful desktop.
+        self.assertFalse(proof.is_text_console_ppm(hdr + b"\xff\x50\x90" * 1000))
+        # Background share boundary (85%) and text boundary (2 permille).
+        self.assertTrue(proof.is_text_console_ppm(hdr + bg * 850 + fg * 2 + b"\xff\x00\x00" * 148))
+        self.assertFalse(proof.is_text_console_ppm(hdr + bg * 849 + fg * 2 + b"\xff\x00\x00" * 149))
+        self.assertFalse(proof.is_text_console_ppm(hdr + bg * 999 + fg * 1))
+        for bad in (console[:-1], console + b"x", b"P6\n0 1\n255\n", b"P3\n1 1\n255\nabc",
                     b"P6\n99999 99999\n255\n", b"x" * (proof.VT2_PPM_MAX_BYTES + 1)):
             self.assertFalse(proof.is_text_console_ppm(bad))
-        boundary = b"P6\n10 1\n255\n" + b"\x28\x28\x28" * 9 + b"\xff\xff\xff"
-        self.assertTrue(proof.is_text_console_ppm(boundary))
-        self.assertFalse(proof.is_text_console_ppm(boundary[:-6] + b"\x29\x00\x00" + b"\xff\xff\xff"))
 
     def test_switch_retries_before_credentials_and_fails_closed(self):
         vm = mock.Mock(tag="example")
@@ -145,7 +154,7 @@ tail() { if [ "$#" -gt 1 ]; then return 2; else /usr/bin/tail "$@"; fi; }
             def capture(command, args):
                 self.assertEqual(command, "screendump")
                 self.assertEqual(args["format"], "ppm")
-                Path(args["filename"]).write_bytes(b"P6\n1 1\n255\n\0\0\0")
+                Path(args["filename"]).write_bytes(b"P6\n100 10\n255\n" + bytes(proof.VT2_BG_RGB) * 950 + bytes(proof.VT2_FG_RGB) * 50)
                 return {"return": {}}
             vm.ex.side_effect = capture
             self.assertTrue(proof.vt2_console_visible(vm))
