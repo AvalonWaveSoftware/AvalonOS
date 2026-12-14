@@ -5995,20 +5995,38 @@ class CredentialLockTests(unittest.TestCase):
         refuse_before(proof.vt2_login, "vm.combo", "vm.line_secret", "sudo_auth_vt")
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class U040FullStderrScanTests(unittest.TestCase):
-    """rkh4 M1: the non-root packages.toml check must use the full-stderr hit count."""
+    """rkh4 M1 / rm1: the non-root packages.toml check uses the full-stderr hit count."""
 
-    def test_pre_script_counts_full_stderr(self):
+    def test_pre_script_counts_full_stderr_fail_closed(self):
         script = proof.build_guest_u040_pre_script()
-        self.assertIn("grep -ciE 'packages[.]toml|error opening file'", script)
+        self.assertIn("user_toml_hits=-1", script)
+        self.assertIn("grep -caiE -- 'packages[.]toml|error opening file'", script)
+        self.assertIn('if [ "$toml_rc" -le 1 ]; then', script)
         self.assertIn("user_toml_hits=%s", script)
 
-    def test_hits_nonzero_or_missing_fail(self):
-        import inspect
-        src = inspect.getsource(proof.evaluate_upgraded_040_evidence)
-        self.assertIn('user_toml_hits == 0', src)
+    def test_pre_script_shell_snippet_behaviour(self):
+        import subprocess, tempfile, os, re
+        script = proof.build_guest_u040_pre_script()
+        start = script.index("  user_toml_hits=-1")
+        end = script.index("  printf 'root_rc=", start)
+        snippet = script[start:end] + "  printf '%s' \"$user_toml_hits\"\n"
+        with tempfile.TemporaryDirectory() as d:
+            def run(content):
+                path = os.path.join(d, "UPG_USER_CU.err")
+                if content is None:
+                    if os.path.exists(path):
+                        os.unlink(path)
+                else:
+                    with open(path, "w") as fh:
+                        fh.write(content)
+                out = subprocess.run(["/bin/bash", "-c", snippet], env={"P": d, "PATH": "/usr/bin:/bin"},
+                                     capture_output=True, text=True, check=False).stdout
+                return out
+            self.assertEqual(run("all fine\n"), "0")
+            self.assertEqual(run("x\nError opening file packages.toml\n" + "y\n" * 100), "1")
+            self.assertEqual(run(None), "-1")
 
+
+if __name__ == '__main__':
+    unittest.main()
