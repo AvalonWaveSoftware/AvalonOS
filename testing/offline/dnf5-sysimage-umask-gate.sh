@@ -7,7 +7,10 @@
 #     transaction succeeds. The helper (sysimage_repair.rs) repairs only the
 #     fixed "/" root with O_NOFOLLOW and fchmod/fchown; no env or argv can
 #     retarget it. Mode, symlink, and swap behavior is covered by the Rust
-#     unit tests in that file.
+#     unit tests in that file. When cargo is on PATH and this tree contains
+#     the rust workspace, the gate runs
+#     `cargo test -p sc-helper sysimage_repair --offline`. Otherwise it
+#     prints SKIP and does not treat the missing toolchain as a pass.
 #  3. Scope (a): Verifies sc-helper (core.rs + readonly.rs + lib.rs) keeps
 #     helper umask 077 and applies umask 022 ONLY around /usr/bin/dnf5 spawns
 #     via safe nix::sys::stat::umask save/restore under a mutex (no unsafe),
@@ -15,8 +18,9 @@
 #     and avalonos-autoupdate.service keeps UMask=0022.
 #  4. --negative-control also mutates copies (umask guard removed, extra
 #     spawn, unguarded scriptlet command, logger fallback replaced, helper
-#     failure handler removed, repair root taken from the environment,
-#     O_NOFOLLOW removed) so a token-only pass fails.
+#     failure handler removed, repair root taken from the environment, and
+#     O_NOFOLLOW removed separately from the root open, the directory-component
+#     open, and the file open) so a token-only or comment-only pass fails.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -49,6 +53,27 @@ done
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/dnf5-sysimage-umask-gate.XXXXXXXX")
 trap 'rm -rf -- "$TMP"' EXIT
+
+# 0: tests passed. 1: tests failed. 77: cargo or the workspace is absent (SKIP already printed).
+run_sysimage_repair_tests() {
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "SKIP: sysimage-repair-tests cargo is not available; cargo test -p sc-helper sysimage_repair --offline not run"
+        return 77
+    fi
+    if [[ ! -f $ROOT/rust/Cargo.toml || ! -f $ROOT/scripts/rust-offline-env.sh ]]; then
+        echo "SKIP: sysimage-repair-tests cargo workspace is not in this tree; cargo test -p sc-helper sysimage_repair --offline not run"
+        return 77
+    fi
+    # shellcheck disable=SC1090
+    . "$ROOT/scripts/rust-offline-env.sh"
+    local out="$TMP/sysimage-repair-tests.out" rc=0
+    (cd "$ROOT/rust" && cargo test -p sc-helper sysimage_repair --offline) >"$out" 2>&1 || rc=$?
+    if (( rc == 0 )); then
+        return 0
+    fi
+    cat "$out" >&2
+    return 1
+}
 
 if (( NEGATIVE )); then
     NC="$TMP/nc-repo"
@@ -238,17 +263,49 @@ path.write_text(text.replace(old, new, 1), encoding="utf-8")
 PY
     expect_mutation env-root "$ENVROOT" "spec-check: repair\\(\\) must call repair_at with fixed /"
 
-    NOFOLLOW="$TMP/mut-nofollow"
-    copy_gate_tree "$NOFOLLOW"
-    python3 - "$NOFOLLOW/rust/sc-helper/src/sysimage_repair.rs" <<'PY'
+    drop_nofollow() {
+        local dest=$1 kind=$2
+        python3 - "$dest/rust/sc-helper/src/sysimage_repair.rs" "$kind" <<'PY'
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
+kind = sys.argv[2]
 text = path.read_text(encoding="utf-8")
-if "O_NOFOLLOW" not in text:
-    raise SystemExit("O_NOFOLLOW missing")
-path.write_text(text.replace("O_NOFOLLOW", "O_CLOEXEC"), encoding="utf-8")
+needles = {
+    "root": ".custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)",
+    "directory": "OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC",
+    "file": "OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK",
+}
+old = needles[kind]
+if text.count(old) != 1:
+    raise SystemExit(f"{kind} open flags missing or not unique")
+new = old.replace(" | libc::O_NOFOLLOW", "").replace(" | OFlag::O_NOFOLLOW", "")
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
 PY
-    expect_mutation nofollow-removed "$NOFOLLOW" "spec-check: missing O_NOFOLLOW"
+    }
+
+    ROOTOPEN="$TMP/mut-nofollow-root"
+    copy_gate_tree "$ROOTOPEN"
+    drop_nofollow "$ROOTOPEN" root
+    expect_mutation nofollow-root-open "$ROOTOPEN" "spec-check: root open missing O_NOFOLLOW"
+
+    DIROPEN="$TMP/mut-nofollow-dir"
+    copy_gate_tree "$DIROPEN"
+    drop_nofollow "$DIROPEN" directory
+    expect_mutation nofollow-directory-open "$DIROPEN" "spec-check: directory open missing O_NOFOLLOW"
+
+    FILEOPEN="$TMP/mut-nofollow-file"
+    copy_gate_tree "$FILEOPEN"
+    drop_nofollow "$FILEOPEN" file
+    expect_mutation nofollow-file-open "$FILEOPEN" "spec-check: file open missing O_NOFOLLOW"
+
+    sys_rc=0
+    run_sysimage_repair_tests || sys_rc=$?
+    if (( sys_rc == 0 )); then
+        echo "PASS: sysimage-repair-tests cargo test -p sc-helper sysimage_repair --offline"
+    elif (( sys_rc != 77 )); then
+        echo "FAIL: sysimage-repair-tests cargo test -p sc-helper sysimage_repair --offline failed" >&2
+        exit 1
+    fi
     exit 0
 fi
 
@@ -437,6 +494,94 @@ def production_rust(text):
     match = re.search(r"(?m)^#\[cfg\(test\)\]", text)
     return text[:match.start()] if match else text
 
+def strip_rust_comments(src):
+    # Comments and string bodies are not flag tokens. O_NOFOLLOW in a comment must not count.
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and src[i:i + 2] != "*/":
+                i += 1
+            i = min(n, i + 2)
+            continue
+        if c == '"':
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append('""')
+            continue
+        if c == "'":
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            out.append("''")
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+def balanced_args(text, open_paren):
+    depth = 0
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1:i]
+        i += 1
+    return None
+
+def invocations(text, name):
+    found = []
+    i = 0
+    while True:
+        j = text.find(name, i)
+        if j < 0:
+            break
+        before = text[j - 1] if j else ""
+        if before.isalnum() or before == "_":
+            i = j + 1
+            continue
+        k = j + len(name)
+        while k < len(text) and text[k].isspace():
+            k += 1
+        if k < len(text) and text[k] == "(":
+            args = balanced_args(text, k)
+            if args is None:
+                return None
+            found.append(args)
+            i = k + 1
+        else:
+            i = j + 1
+    return found
+
+def has_token(expr, token):
+    return re.search(rf"\b{re.escape(token)}\b", expr) is not None
+
 def load_text(path, label):
     try:
         return open(path, encoding="utf-8").read()
@@ -452,15 +597,38 @@ if repair_text:
         errs.append("spec-check: repair() must call repair_at with fixed /")
     if re.search(r"\bstd::env\b|\benv::var\b|\bstd::env::args\b", prod):
         errs.append("spec-check: repair path must not come from the environment")
-    if prod.count("O_NOFOLLOW") < 3:
-        errs.append("spec-check: missing O_NOFOLLOW")
-    if "AT_SYMLINK_NOFOLLOW" not in prod:
+    checked = strip_rust_comments(prod)
+    root_open = re.search(r"\.open\(\s*root\s*\)", checked)
+    root_flags = None
+    if root_open:
+        prior = checked[:root_open.start()]
+        start = prior.rfind(".custom_flags")
+        if start >= 0:
+            k = start + len(".custom_flags")
+            while k < len(checked) and checked[k].isspace():
+                k += 1
+            if k < len(checked) and checked[k] == "(":
+                root_flags = balanced_args(checked, k)
+    if root_flags is None or not has_token(root_flags, "O_NOFOLLOW"):
+        errs.append("spec-check: root open missing O_NOFOLLOW")
+    openats = invocations(checked, "openat")
+    if openats is None:
+        errs.append("spec-check: directory open missing O_NOFOLLOW")
+        errs.append("spec-check: file open missing O_NOFOLLOW")
+    else:
+        dir_opens = [args for args in openats if has_token(args, "O_DIRECTORY")]
+        file_opens = [args for args in openats if not has_token(args, "O_DIRECTORY")]
+        if len(dir_opens) != 1 or not has_token(dir_opens[0], "O_NOFOLLOW"):
+            errs.append("spec-check: directory open missing O_NOFOLLOW")
+        if len(file_opens) != 1 or not has_token(file_opens[0], "O_NOFOLLOW"):
+            errs.append("spec-check: file open missing O_NOFOLLOW")
+    if "AT_SYMLINK_NOFOLLOW" not in checked:
         errs.append("spec-check: missing AT_SYMLINK_NOFOLLOW")
-    if "fchmod" not in prod or "fchown" not in prod:
+    if "fchmod" not in checked or "fchown" not in checked:
         errs.append("spec-check: repair must use fchmod/fchown")
-    if re.search(r"(?<![A-Za-z0-9_])chmod\(", prod):
+    if re.search(r"(?<![A-Za-z0-9_])chmod\(", checked):
         errs.append("spec-check: path chmod is not descriptor repair")
-    if re.search(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)", prod):
+    if re.search(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)", checked):
         errs.append("spec-check: unsafe")
 if bin_text:
     if 'args.len() == 2 && args[1] == "repair-libdnf5-state"' not in bin_text:
@@ -609,7 +777,9 @@ if [[ -s $SCRIPTLET_FILE ]]; then
         nok "spec-post-repair-sim unexpected result rc=$sim_rc/$sim_rc2 calls=$helper_calls dir=$post_dir_mode/$pre_dir_mode pkg=$post_pkg_mode/$pre_file_mode sys=$post_sys_mode/$pre_sys_mode nested=$nested_mode other=$other_mode outside=$outside_mode"
     fi
 
-    # Symlink directory test: if /usr/lib/sysimage/libdnf5 is a symlink, must be skipped.
+    # Scriptlet delegation: the stub records the helper call. This does not
+    # prove the helper refused the symlink; cargo test covers that. The
+    # scriptlet itself must not chmod or chown the symlink target.
     SYM_ROOT="$TMP/symroot"
     mkdir -p "$SYM_ROOT/usr/lib/sysimage" "$SYM_ROOT/real"
     chmod 0700 "$SYM_ROOT/real"
@@ -618,15 +788,18 @@ if [[ -s $SCRIPTLET_FILE ]]; then
     ln -s "$SYM_ROOT/real" "$SYM_ROOT/usr/lib/sysimage/libdnf5"
     SYM_SCRIPT="$TMP/post-sym.sh"
     map_script "$SCRIPTLET_FILE" "$SYM_SCRIPT" "$STUB_BIN/sc-autoupdate"
+    : > "$HELPER_LOG"
+    : > "$CHOWN_LOG"
     PATH="$STUB_BIN:$PATH" bash "$SYM_SCRIPT" >/dev/null 2>&1 || true
     sym_dir_mode=$(mode_of "$SYM_ROOT/real")
     sym_file_mode=$(mode_of "$SYM_ROOT/real/packages.toml")
+    sym_calls=$(grep -cx 'repair-libdnf5-state' "$HELPER_LOG" || true)
     if [[ -z $sym_dir_mode || -z $sym_file_mode ]]; then
-        nok "spec-post-repair-symlink-dir stat mode unavailable"
-    elif [[ $sym_dir_mode == "700" && $sym_file_mode == "600" ]]; then
-        pass "spec-post-repair-symlink-dir symlink /usr/lib/sysimage/libdnf5 is left untouched"
+        nok "spec-post-repair-scriptlet-delegation stat mode unavailable"
+    elif [[ $sym_dir_mode == "700" && $sym_file_mode == "600" && $sym_calls == "1" && ! -s $CHOWN_LOG ]]; then
+        pass "spec-post-repair-scriptlet-delegation %post delegates a symlinked libdnf5 directory to the helper and does not itself chmod or chown"
     else
-        nok "spec-post-repair-symlink-dir symlink /usr/lib/sysimage/libdnf5 was followed"
+        nok "spec-post-repair-scriptlet-delegation symlink target changed or the helper was not called (calls=$sym_calls dir=$sym_dir_mode file=$sym_file_mode)"
     fi
 
     # A failing helper must be reported and must not fail the transaction.
@@ -752,6 +925,14 @@ then
     pass "sc-helper-lib-umask-077 rust/sc-helper/src/lib.rs keeps helper umask 077"
 else
     nok "sc-helper-lib-umask-077 rust/sc-helper/src/lib.rs missing helper umask 077"
+fi
+
+sys_rc=0
+run_sysimage_repair_tests || sys_rc=$?
+if (( sys_rc == 0 )); then
+    pass "sysimage-repair-tests cargo test -p sc-helper sysimage_repair --offline"
+elif (( sys_rc != 77 )); then
+    nok "sysimage-repair-tests cargo test -p sc-helper sysimage_repair --offline failed"
 fi
 
 printf 'dnf5-sysimage-umask-gate: %d ok, %d failed\n' "$ok" "$fail"

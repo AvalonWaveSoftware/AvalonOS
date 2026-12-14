@@ -29,6 +29,7 @@ const DOCS_TEMPLATE: &[u8] = b"# Written by the AvalonOS Software Center. Delete
 #[cfg(test)]
 thread_local! {
     static FAIL_DOCS_HISTORY: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static FAIL_DOCS_PARENT_SYNC: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +393,18 @@ fn docs_matches(root: &Path, snapshot: &Option<(Vec<u8>, u32)>) -> bool {
         _ => false,
     }
 }
+fn sync_docs_parent(parent: &Path) -> io::Result<()> {
+    // FIO45-C: a parent swapped for a symlink must not be followed. ERR33-C: sync failure fails the rollback.
+    let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(parent)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::other("docs parent is not a directory"));
+    }
+    #[cfg(test)]
+    if FAIL_DOCS_PARENT_SYNC.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other("injected docs parent sync failure"));
+    }
+    dir.sync_all()
+}
 fn restore_docs(root: &Path, snapshot: &Option<(Vec<u8>, u32)>) -> bool {
     let path = Path::new(DOCS_CONFIG);
     let target = root.join(DOCS_CONFIG.trim_start_matches('/'));
@@ -405,7 +418,7 @@ fn restore_docs(root: &Path, snapshot: &Option<(Vec<u8>, u32)>) -> bool {
             if docs_matches(root, snapshot) { return true; }
             if fs::remove_file(&target).is_err() { return false; }
             let Some(parent) = target.parent() else { return false; };
-            if File::open(parent).and_then(|dir| dir.sync_all()).is_err() { return false; }
+            if sync_docs_parent(parent).is_err() { return false; }
             docs_matches(root, snapshot)
         }
     }
@@ -413,20 +426,24 @@ fn restore_docs(root: &Path, snapshot: &Option<(Vec<u8>, u32)>) -> bool {
 fn observed_mode(root: &Path) -> Option<Mode> {
     directory(root).ok().and_then(|dir| mode(&dir).ok())
 }
-fn batch_outcome(message: &'static str, mode_name: &'static str, timer_enabled: bool, docs: serde_json::Value, mode_result: &'static str, docs_result: &'static str) -> serde_json::Value {
+fn timer_status(runner: &dyn Runner) -> Option<bool> {
+    // ERR33-C: a failed is-enabled query is unknown, not disabled.
+    enabled(runner, TIMER).ok()
+}
+fn batch_outcome(message: &'static str, mode_name: &'static str, timer_enabled: Option<bool>, docs: serde_json::Value, mode_result: &'static str, docs_result: &'static str) -> serde_json::Value {
     serde_json::json!({"message": message, "mode": mode_name, "timer_enabled": timer_enabled, "docs": docs, "mode_result": mode_result, "docs_result": docs_result})
 }
 fn reject_unsafe_docs(root: &Path, runner: &dyn Runner, ctx: &mut FailureContext) -> AutoUpdateError {
     ctx.step = "docs-default";
     ctx.rollback = Rollback::None;
     let actual = observed_mode(root);
-    ctx.outcome = Some(batch_outcome("unsafe docs config", actual.map(Mode::name).unwrap_or("unknown"), enabled(runner, TIMER).unwrap_or(false), serde_json::json!({"error": "invalid-config"}), if actual.is_some() { "unchanged" } else { "failed" }, "failed"));
+    ctx.outcome = Some(batch_outcome("unsafe docs config", actual.map(Mode::name).unwrap_or("unknown"), timer_status(runner), serde_json::json!({"error": "invalid-config"}), if actual.is_some() { "unchanged" } else { "failed" }, "failed"));
     AutoUpdateError::Other(CoreError::Invalid("unsafe docs config"))
 }
 fn observe_mode_error(root: &Path, runner: &dyn Runner, previous: Option<Mode>, error: AutoUpdateError, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
     let actual = observed_mode(root);
     let mode_result = if previous.is_some() && actual == previous { "unchanged" } else { "failed" };
-    ctx.outcome = Some(batch_outcome(user_message(&error), actual.map(Mode::name).unwrap_or("unknown"), enabled(runner, TIMER).unwrap_or(false), docs_state(root), mode_result, "unchanged"));
+    ctx.outcome = Some(batch_outcome(user_message(&error), actual.map(Mode::name).unwrap_or("unknown"), timer_status(runner), docs_state(root), mode_result, "unchanged"));
     Err(error)
 }
 fn rollback_docs_failure(root: &Path, runner: &dyn Runner, previous: Option<Mode>, old_timer: bool, snapshot: &Option<(Vec<u8>, u32)>, history: bool, verb: &'static str, to: &'static str, uid: u32, ctx: &mut FailureContext) -> Result<serde_json::Value, AutoUpdateError> {
@@ -447,7 +464,7 @@ fn rollback_docs_failure(root: &Path, runner: &dyn Runner, previous: Option<Mode
     ctx.step = if history { "history" } else { "docs-default" };
     ctx.rollback = if mode_ok && docs_ok { Rollback::Restored } else { Rollback::Failed };
     let history_failed = core::history_append(root, &serde_json::json!({"verb": verb, "uid": uid, "from": ctx.from, "to": to, "result": "failed", "rollback": ctx.rollback.as_str()})).is_err();
-    ctx.outcome = Some(batch_outcome(message, actual.map(Mode::name).unwrap_or("unknown"), enabled(runner, TIMER).unwrap_or(false), docs_state(root), if mode_ok { "restored" } else { "rollback-failed" }, if docs_ok { "restored" } else { "failed" }));
+    ctx.outcome = Some(batch_outcome(message, actual.map(Mode::name).unwrap_or("unknown"), timer_status(runner), docs_state(root), if mode_ok { "restored" } else { "rollback-failed" }, if docs_ok { "restored" } else { "failed" }));
     if history || history_failed {
         if let Some(outcome) = ctx.outcome.as_mut() { outcome["history_failed"] = serde_json::json!(true); }
         Err(AutoUpdateError::HistoryFailed { rollback: Some(ctx.rollback) })
@@ -481,7 +498,7 @@ fn finish_reset_error(root: &Path, runner: &dyn Runner, previous: Option<Mode>, 
     ctx.to = "off";
     if history { ctx.step = "history"; }
     ctx.rollback = if restored { Rollback::Restored } else { Rollback::Failed };
-    ctx.outcome = Some(batch_outcome(message, actual.map(Mode::name).unwrap_or("unknown"), enabled(runner, TIMER).unwrap_or(false), docs_state(root), mode_result, docs_result));
+    ctx.outcome = Some(batch_outcome(message, actual.map(Mode::name).unwrap_or("unknown"), timer_status(runner), docs_state(root), mode_result, docs_result));
     Err(error)
 }
 fn annotate_batch(detail: &mut serde_json::Value, timer_enabled: bool, docs_enabled: bool) {
@@ -1162,5 +1179,64 @@ mod tests {
         assert_eq!(detail["docs_result"], "unchanged");
         assert!(!root.path().join(DIR).join(LINK).exists());
         assert_eq!(mode(&directory(root.path()).unwrap()).unwrap(), Mode::Off);
+    }
+
+    #[test]
+    fn post_rollback_timer_query_error_is_null() {
+        struct LateTimerQuery { inner: Fake, queries: Cell<u32> }
+        impl Runner for LateTimerQuery {
+            fn run(&self, program: &'static str, args: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
+                if program == core::SCAN {
+                    return Ok(Output { status: ExitStatus::from_raw(2 << 8), stdout: b"finding\n".to_vec(), stderr: b"secret-scan\n".to_vec() });
+                }
+                if program == core::SYSTEMCTL && args.first().is_some_and(|arg| arg == "is-enabled") && args.get(1).is_some_and(|arg| arg == TIMER) {
+                    let n = self.queries.get() + 1;
+                    self.queries.set(n);
+                    // batch_snapshot, change verify, restore verify, then the outcome read.
+                    if n == 4 {
+                        return Err(CoreError::Invalid("timer query failed"));
+                    }
+                }
+                self.inner.run(program, args, input, timeout)
+            }
+        }
+        let root = root();
+        docs_dir(root.path());
+        let fake = LateTimerQuery { inner: Fake::new(), queries: Cell::new(0) };
+        fake.inner.on.set(true);
+        symlink(SECURITY, root.path().join(DIR).join(LINK)).unwrap();
+        let (code, detail) = dispatch(root.path(), &fake, "autoupdate-set", serde_json::json!({"mode": "all", "docs_always": true}), 1000);
+        assert_eq!(fake.queries.get(), 4, "post-rollback timer read was not the fourth is-enabled");
+        assert_eq!(code, core::EXIT_FAIL);
+        assert!(detail.get("timer_enabled").is_some_and(serde_json::Value::is_null));
+        assert_ne!(detail["timer_enabled"], false);
+        assert_eq!(detail["mode"], "security");
+        assert_eq!(detail["mode_result"], "restored");
+        assert!(fake.inner.on.get(), "rollback kept the snapshotted timer");
+        assert_eq!(mode(&directory(root.path()).unwrap()).unwrap(), Mode::Security);
+    }
+
+    #[test]
+    fn docs_parent_sync_failure_fails_rollback() {
+        struct ResetParentSync;
+        impl Drop for ResetParentSync {
+            fn drop(&mut self) { FAIL_DOCS_PARENT_SYNC.with(|flag| flag.set(false)); }
+        }
+        let _guard = ResetParentSync;
+        let root = root();
+        docs_dir(root.path());
+        fs::write(docs_file(root.path()), b"leftover\n").unwrap();
+        let fake = ScanCtl { inner: Fake::new(), fail: Cell::new(false) };
+        FAIL_DOCS_PARENT_SYNC.with(|flag| flag.set(true));
+        let mut ctx = FailureContext::new();
+        let err = rollback_docs_failure(root.path(), &fake, Some(Mode::Off), false, &None, false, "autoupdate-set", "all", 1000, &mut ctx);
+        assert!(err.is_err());
+        assert_eq!(ctx.rollback, Rollback::Failed);
+        let detail = ctx.outcome.expect("rollback outcome");
+        assert_eq!(detail["message"], "docs failed; rollback failed");
+        assert_eq!(detail["docs_result"], "failed");
+        assert_eq!(detail["mode_result"], "restored");
+        assert!(!docs_file(root.path()).exists());
+        assert!(!FAIL_DOCS_PARENT_SYNC.with(|flag| flag.get()));
     }
 }
