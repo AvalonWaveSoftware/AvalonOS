@@ -7,8 +7,12 @@ that automatic updates NEVER trigger an automatic reboot.
 
 Flow (single UEFI VM, disk under --out):
   1. fresh_install + fresh_boot:
-     Install from <kit>/iso/f and run boot_and_check(first_boot=True), saving
-     evidence-fresh.txt and greeter-fresh.png.
+     Install from <kit>/iso/f. QEMU rc 0 is not enough: the host then reads the
+     disk read-only (no root, sudo, libguestfs, or nbd) and requires every
+     %post log plus the hardening marker. A miss fails the step and later
+     boots of that disk do not run. The same check gates the 0.4.0 install
+     inside upgraded_040. On success, run boot_and_check(first_boot=True),
+     saving evidence-fresh.txt and greeter-fresh.png.
   2. update_all (throwaway copy of the fresh-booted disk):
      Copy the fresh-booted disk to <out>/update-all-fresh.qcow2 (deleted in
      finally), boot headless with the same guestfwd/TLS, verify dnf-config-scan
@@ -68,6 +72,7 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import tempfile
 import subprocess
 import sys
@@ -225,6 +230,29 @@ DEBUGFS_WRITE_TIMEOUT = 60
 OPENSSL_TIMEOUT = 60
 MKE2FS_TIMEOUT = 60
 QEMU_IMG_CREATE_TIMEOUT = 120
+# Read-only install-disk proof. Probe caps are the GPT header and the first
+# 1 MiB of the LVM physical volume. LV extracts stay inside the 40G disk.
+INSTALL_DISK_PROBE_BYTES = 1024 * 1024
+INSTALL_LOG_MAX_BYTES = 16 * 1024 * 1024
+INSTALL_EXTRACT_TIMEOUT = 120
+INSTALL_LV_EXTRACT_TIMEOUT = 900
+INSTALL_DISK_BYTES_CAP = 40 * 1024 * 1024 * 1024
+LVM_SECTOR_BYTES = 512
+LVM_PART_TYPE = "E6D6D379-F507-44C2-A23C-238F2A3DF928"
+INSTALL_POST_LINE = "AvalonOS packages installed"
+INSTALL_POST_LOGS = (
+    "root/avalonos-nochroot.log",
+    "root/avalonos-post.log",
+    "root/avalonos-hw-post.log",
+    "root/avalonos-final-post.log",
+)
+INSTALL_MARKER_PATH = "lib/avalonos/hardening.ok"
+_INSTALL_TEMP_RE = re.compile(r"^install-(gpt|lvm|lv-root|lv-var)-[0-9a-f]{16}\.raw$")
+_LVM_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+-")
+_LVM_MDA_MAGIC = b" LVM2 x[5A%r0N*>"
+_DEBUGFS_INSTALL_REQ_RE = re.compile(
+    r"^(stat|cat) /(?:lib/avalonos/hardening\.ok|root/avalonos-(?:nochroot|post|hw-post|final-post)\.log)$"
+)
 REPO_SERVER_STOP_TIMEOUT = 10
 # Per-run AVTESTSEED path. Set by main before any VM starts. Never the kit seed.
 _ACTIVE_SEED_IMAGE: str | None = None
@@ -296,13 +324,17 @@ def log(msg: str, secret: str = "") -> None:
 
 
 def run_cmd(args: list[str], *, check: bool = False, capture_output: bool = False,
-            text: bool = False, timeout: int | float = DEFAULT_HOST_TIMEOUT) -> subprocess.CompletedProcess:
+            text: bool = False, timeout: int | float = DEFAULT_HOST_TIMEOUT,
+            pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
     """Execute a fixed-path host command with a finite timeout (ENV03-C, ERR33-C)."""
     if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
             or not (timeout > 0) or timeout != timeout or timeout == float("inf")):
         raise ValueError("host command requires a finite positive timeout")
     if not args or not args[0].startswith("/"):
         raise ValueError("host command must use a fixed absolute path")
+    if (not isinstance(pass_fds, tuple)
+            or any(isinstance(fd, bool) or not isinstance(fd, int) or fd < 3 for fd in pass_fds)):
+        raise ValueError("invalid pass_fds")
     proc = subprocess.run(
         args,
         env=CLEAN_ENV,
@@ -310,6 +342,7 @@ def run_cmd(args: list[str], *, check: bool = False, capture_output: bool = Fals
         capture_output=capture_output,
         text=text,
         timeout=timeout,
+        pass_fds=pass_fds,
     )
     if check and proc.returncode != 0:
         raise RuntimeError("command %s exited with rc=%d" % (args[0], proc.returncode))
@@ -7128,6 +7161,682 @@ def write_step_verdict(out: str, step_name: str, res: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Read-only install disk proof (fresh_install and the 0.4.0 install)
+# ---------------------------------------------------------------------------
+
+class InstallDiskError(Exception):
+    """Short failure of the read-only installed-disk proof. Never carries file bytes."""
+
+
+def _check_extract_range(offset: int, length: int) -> None:
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise InstallDiskError("installed disk: bad range")
+    if isinstance(length, bool) or not isinstance(length, int):
+        raise InstallDiskError("installed disk: bad range")
+    if offset < 0 or length <= 0:
+        raise InstallDiskError("installed disk: bad range")
+    if offset % LVM_SECTOR_BYTES or length % LVM_SECTOR_BYTES:
+        raise InstallDiskError("installed disk: bad range")
+    if length > INSTALL_DISK_BYTES_CAP or offset > INSTALL_DISK_BYTES_CAP - length:
+        raise InstallDiskError("installed disk: bad range")
+
+
+def _guid_str(raw: bytes) -> str | None:
+    if len(raw) != 16 or raw == b"\x00" * 16:
+        return None
+    d1, d2, d3 = struct.unpack_from("<IHH", raw, 0)
+    return "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X" % (
+        d1, d2, d3, raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    )
+
+
+def parse_gpt_lvm_partition(blob: bytes) -> dict:
+    """Return the single Linux LVM partition {start, size} in bytes, or raise."""
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) > INSTALL_DISK_PROBE_BYTES or len(blob) < 1024:
+        raise InstallDiskError("installed disk: gpt unparsable")
+    if bytes(blob[512:520]) != b"EFI PART":
+        raise InstallDiskError("installed disk: gpt unparsable")
+    header_size = struct.unpack_from("<I", blob, 512 + 12)[0]
+    if header_size < 92 or header_size > 512:
+        raise InstallDiskError("installed disk: gpt unparsable")
+    part_lba = struct.unpack_from("<Q", blob, 512 + 72)[0]
+    count = struct.unpack_from("<I", blob, 512 + 80)[0]
+    entry_size = struct.unpack_from("<I", blob, 512 + 84)[0]
+    if part_lba < 2 or part_lba > 64 or count < 1 or count > 128:
+        raise InstallDiskError("installed disk: gpt unparsable")
+    if entry_size < 128 or entry_size > 256:
+        raise InstallDiskError("installed disk: gpt unparsable")
+    table_off = part_lba * LVM_SECTOR_BYTES
+    if table_off > len(blob) or count > (len(blob) - table_off) // entry_size:
+        raise InstallDiskError("installed disk: gpt unparsable")
+    found = []
+    for index in range(count):
+        ent = table_off + index * entry_size
+        type_guid = _guid_str(bytes(blob[ent:ent + 16]))
+        if type_guid is None or type_guid.lower() != LVM_PART_TYPE.lower():
+            continue
+        first, last = struct.unpack_from("<QQ", blob, ent + 32)
+        if last < first or first > INSTALL_DISK_BYTES_CAP // LVM_SECTOR_BYTES:
+            raise InstallDiskError("installed disk: gpt unparsable")
+        sectors = last - first + 1
+        if sectors > INSTALL_DISK_BYTES_CAP // LVM_SECTOR_BYTES:
+            raise InstallDiskError("installed disk: gpt unparsable")
+        start = first * LVM_SECTOR_BYTES
+        size = sectors * LVM_SECTOR_BYTES
+        if size < INSTALL_DISK_PROBE_BYTES or start + size > INSTALL_DISK_BYTES_CAP:
+            raise InstallDiskError("installed disk: gpt unparsable")
+        found.append({"start": start, "size": size})
+    if len(found) != 1:
+        raise InstallDiskError("installed disk: expected one lvm partition")
+    return found[0]
+
+
+class _LvmParser:
+    """Single-pass LVM2 text metadata parser. Depth and token size are capped."""
+
+    def __init__(self, text: str):
+        if len(text) > INSTALL_DISK_PROBE_BYTES:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        self.s = text
+        self.n = len(text)
+        self.i = 0
+        self.depth = 0
+
+    def parse_top(self) -> dict:
+        nodes = self._body()
+        self._skip()
+        if self.i != self.n:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        return nodes
+
+    def _body(self) -> dict:
+        self.depth += 1
+        if self.depth > 8:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        nodes: dict = {}
+        while True:
+            self._skip()
+            if self.i >= self.n or self.s[self.i] == "}":
+                break
+            key = self._key()
+            if key in nodes:
+                raise InstallDiskError("installed disk: lvm metadata unparsable")
+            self._skip()
+            if self.i >= self.n:
+                raise InstallDiskError("installed disk: lvm metadata unparsable")
+            if self.s[self.i] == "=":
+                self.i += 1
+                self._skip()
+                nodes[key] = self._value()
+            elif self.s[self.i] == "{":
+                self.i += 1
+                nodes[key] = self._body()
+                self._skip()
+                if self.i >= self.n or self.s[self.i] != "}":
+                    raise InstallDiskError("installed disk: lvm metadata unparsable")
+                self.i += 1
+            else:
+                raise InstallDiskError("installed disk: lvm metadata unparsable")
+        self.depth -= 1
+        return nodes
+
+    def _skip(self) -> None:
+        while self.i < self.n:
+            ch = self.s[self.i]
+            if ch in " \t\r\n":
+                self.i += 1
+                continue
+            if ch == "#":
+                while self.i < self.n and self.s[self.i] != "\n":
+                    self.i += 1
+                continue
+            return
+
+    def _key(self) -> str:
+        start = self.i
+        while self.i < self.n and self.s[self.i] in _LVM_KEY_CHARS:
+            self.i += 1
+        if self.i == start or self.i - start > 128:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        return self.s[start:self.i]
+
+    def _value(self):
+        if self.i >= self.n:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        ch = self.s[self.i]
+        if ch == '"':
+            return self._string()
+        if ch == "[":
+            return self._list()
+        if ch.isdigit():
+            return self._number()
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+
+    def _string(self) -> str:
+        self.i += 1
+        chars: list[str] = []
+        while self.i < self.n:
+            ch = self.s[self.i]
+            self.i += 1
+            if ch == '"':
+                if len(chars) > 4096:
+                    raise InstallDiskError("installed disk: lvm metadata unparsable")
+                return "".join(chars)
+            if ch == "\\":
+                if self.i >= self.n or self.s[self.i] not in '\\"':
+                    raise InstallDiskError("installed disk: lvm metadata unparsable")
+                chars.append(self.s[self.i])
+                self.i += 1
+                continue
+            if ord(ch) < 32:
+                raise InstallDiskError("installed disk: lvm metadata unparsable")
+            chars.append(ch)
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+
+    def _number(self) -> int:
+        start = self.i
+        while self.i < self.n and self.s[self.i].isdigit():
+            self.i += 1
+        if self.i == start or self.i - start > 18:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        return int(self.s[start:self.i], 10)
+
+    def _list(self) -> list:
+        self.i += 1
+        items: list = []
+        while True:
+            self._skip()
+            if self.i < self.n and self.s[self.i] == "]":
+                self.i += 1
+                if len(items) > 64:
+                    raise InstallDiskError("installed disk: lvm metadata unparsable")
+                return items
+            if len(items) > 64:
+                raise InstallDiskError("installed disk: lvm metadata unparsable")
+            items.append(self._value())
+            self._skip()
+            if self.i < self.n and self.s[self.i] == ",":
+                self.i += 1
+                continue
+            if self.i < self.n and self.s[self.i] == "]":
+                continue
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+
+
+def _req_int(node: dict, key: str, lo: int, hi: int) -> int:
+    if not isinstance(node, dict) or key not in node:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    value = node[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < lo or value > hi:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    return value
+
+
+def _linear_lv(lv: dict, extent_size: int, pe_start: int) -> dict:
+    if _req_int(lv, "segment_count", 0, 1024) != 1:
+        raise InstallDiskError("installed disk: lvm multi-segment")
+    seg_keys = [
+        key for key in lv
+        if isinstance(key, str) and key.startswith("segment") and key[7:].isdigit()
+    ]
+    if seg_keys != ["segment1"] or not isinstance(lv.get("segment1"), dict):
+        raise InstallDiskError("installed disk: lvm multi-segment")
+    seg = lv["segment1"]
+    if _req_int(seg, "start_extent", 0, 1 << 30) != 0:
+        raise InstallDiskError("installed disk: lvm multi-segment")
+    if seg.get("type") not in ("striped", "linear"):
+        raise InstallDiskError("installed disk: lvm not linear")
+    if _req_int(seg, "stripe_count", 0, 1024) != 1:
+        raise InstallDiskError("installed disk: lvm not linear")
+    stripes = seg.get("stripes")
+    if not isinstance(stripes, list) or len(stripes) != 2 or stripes[0] != "pv0":
+        raise InstallDiskError("installed disk: lvm not linear")
+    pe = stripes[1]
+    if isinstance(pe, bool) or not isinstance(pe, int) or pe < 0 or pe > 1 << 30:
+        raise InstallDiskError("installed disk: lvm not linear")
+    count = _req_int(seg, "extent_count", 1, 1 << 30)
+    if extent_size > (1 << 40) // max(count, 1):
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    sectors_len = count * extent_size
+    sectors_off = pe_start + pe * extent_size
+    if sectors_len > INSTALL_DISK_BYTES_CAP // LVM_SECTOR_BYTES:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    if sectors_off > (INSTALL_DISK_BYTES_CAP // LVM_SECTOR_BYTES) - sectors_len:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    return {
+        "offset": sectors_off * LVM_SECTOR_BYTES,
+        "length": sectors_len * LVM_SECTOR_BYTES,
+    }
+
+
+def lvm_layout_from_text(text: str) -> dict:
+    """Parse one LVM2 text metadata copy. root and var must each be one linear pv0 segment."""
+    if not isinstance(text, str):
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    tree = _LvmParser(text).parse_top()
+    if len(tree) != 1:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    vg = next(iter(tree.values()))
+    if not isinstance(vg, dict):
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    seqno = _req_int(vg, "seqno", 0, 1 << 31)
+    extent_size = _req_int(vg, "extent_size", 1, 1 << 20)
+    pvs = vg.get("physical_volumes")
+    if not isinstance(pvs, dict) or not isinstance(pvs.get("pv0"), dict):
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    pe_start = _req_int(pvs["pv0"], "pe_start", 0, 1 << 22)
+    lvs_in = vg.get("logical_volumes")
+    if not isinstance(lvs_in, dict):
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    lvs = {}
+    for name in ("root", "var"):
+        if name not in lvs_in:
+            raise InstallDiskError("installed disk: lvm lv missing")
+        if not isinstance(lvs_in[name], dict):
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        lvs[name] = _linear_lv(lvs_in[name], extent_size, pe_start)
+    return {"seqno": seqno, "extent_size": extent_size, "pe_start": pe_start, "lvs": lvs}
+
+
+def _layout_identity(layout: dict) -> tuple:
+    return (
+        layout["seqno"], layout["extent_size"], layout["pe_start"],
+        layout["lvs"]["root"]["offset"], layout["lvs"]["root"]["length"],
+        layout["lvs"]["var"]["offset"], layout["lvs"]["var"]["length"],
+    )
+
+
+def _read_disk_locns(sector: bytes, pos: int) -> tuple[list[tuple[int, int]], int]:
+    found: list[tuple[int, int]] = []
+    for _ in range(8):
+        if pos + 16 > len(sector):
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        off, size = struct.unpack_from("<QQ", sector, pos)
+        pos += 16
+        if off == 0 and size == 0:
+            return found, pos
+        if off > INSTALL_DISK_BYTES_CAP or size > INSTALL_DISK_BYTES_CAP:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        found.append((off, size))
+    raise InstallDiskError("installed disk: lvm metadata unparsable")
+
+
+def _lvm_copy_text(chunk: bytes) -> str:
+    if b"\x00" not in chunk:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    raw = chunk.split(b"\x00", 1)[0]
+    if not raw:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    try:
+        return raw.decode("ascii")
+    except UnicodeError:
+        raise InstallDiskError("installed disk: lvm metadata unparsable") from None
+
+
+def parse_lvm_metadata_blob(blob: bytes) -> dict:
+    """Parse the first 1 MiB of an LVM PV and keep the highest-seqno metadata copy."""
+    if not isinstance(blob, (bytes, bytearray)) or not blob or len(blob) > INSTALL_DISK_PROBE_BYTES:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    label_off = None
+    for off in (0, 512, 1024, 1536):
+        if off + 512 <= len(blob) and bytes(blob[off:off + 8]) == b"LABELONE":
+            label_off = off
+            break
+    if label_off is None:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    sector = bytes(blob[label_off:label_off + 512])
+    if struct.unpack_from("<I", sector, 20)[0] != 32 or sector[24:32] != b"LVM2 001":
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    if struct.unpack_from("<Q", sector, 8)[0] != label_off // LVM_SECTOR_BYTES:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    device_size = struct.unpack_from("<Q", sector, 64)[0]
+    if device_size <= 0 or device_size > INSTALL_DISK_BYTES_CAP:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    _data_areas, pos = _read_disk_locns(sector, 72)
+    meta_areas, _pos = _read_disk_locns(sector, pos)
+    if len(meta_areas) != 1:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    mda_off, mda_size = meta_areas[0]
+    if mda_size < 512 or mda_off > len(blob) - 512 or mda_off + mda_size > INSTALL_DISK_BYTES_CAP:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    header = bytes(blob[mda_off:mda_off + 512])
+    if header[4:20] != _LVM_MDA_MAGIC:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    if struct.unpack_from("<I", header, 20)[0] != 1:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    start, size = struct.unpack_from("<QQ", header, 24)
+    if start != mda_off or size != mda_size:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    copies: list[bytes] = []
+    terminated = False
+    pos = 40
+    for _ in range(16):
+        if pos + 24 > 512:
+            break
+        rel, sz, _checksum, _flags = struct.unpack_from("<QQII", header, pos)
+        pos += 24
+        if rel == 0 and sz == 0:
+            terminated = True
+            break
+        if sz <= 1 or sz > INSTALL_DISK_PROBE_BYTES or rel < 512:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        abs_off = mda_off + rel
+        if abs_off + sz > len(blob) or rel + sz > mda_size:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        copies.append(bytes(blob[abs_off:abs_off + sz]))
+    if not terminated or not copies or len(copies) > 4:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    # A lower seqno may be stale or invalid. Only the highest seqno is authoritative.
+    # An unreadable copy fails closed: its seqno is unknown, so it might be newer.
+    scored: list[tuple[int, dict | None, str | None]] = []
+    for chunk in copies:
+        text = _lvm_copy_text(chunk)
+        seq = _seqno_from_text(text)
+        try:
+            layout = lvm_layout_from_text(text)
+        except InstallDiskError as exc:
+            scored.append((seq, None, str(exc)[:200]))
+            continue
+        if layout["seqno"] != seq:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+        scored.append((seq, layout, None))
+    best = max(item[0] for item in scored)
+    winners = [item for item in scored if item[0] == best]
+    if any(item[1] is None for item in winners):
+        raise InstallDiskError(winners[0][2] or "installed disk: lvm metadata unparsable")
+    if any(_layout_identity(item[1]) != _layout_identity(winners[0][1]) for item in winners):
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    return winners[0][1]
+
+
+def _seqno_from_text(text: str) -> int:
+    tree = _LvmParser(text).parse_top()
+    if len(tree) != 1 or not isinstance(next(iter(tree.values())), dict):
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    return _req_int(next(iter(tree.values())), "seqno", 0, 1 << 31)
+
+
+def _read_capped(path: str, cap: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            raise InstallDiskError("installed disk: metadata exceeds cap")
+        blob = os.read(fd, cap + 1)
+        if len(blob) > cap:
+            raise InstallDiskError("installed disk: metadata exceeds cap")
+        return blob
+    finally:
+        os.close(fd)
+
+
+def qemu_img_extract_range(src: str, dest: str, offset: int, length: int, timeout: int | float) -> None:
+    """Copy one byte range of a qcow2 into a new regular file.
+
+    qemu-img dd skip= on qcow2 returns rc 0 and an empty file ("cannot skip to
+    specified offset"), so the range is taken with qemu-img convert's raw
+    offset driver. Source and destination are opened with O_NOFOLLOW and passed
+    as /proc/self/fd so a swapped symlink is not followed.
+    """
+    _check_extract_range(offset, length)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (timeout > 0):
+        raise InstallDiskError("installed disk: bad timeout")
+    if not src or not dest or "\x00" in src or "\x00" in dest:
+        raise InstallDiskError("installed disk: extract failed")
+    src_fd = None
+    dest_fd = None
+    try:
+        src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if src_fd < 3 or not stat.S_ISREG(os.fstat(src_fd).st_mode):
+            raise InstallDiskError("installed disk: extract failed")
+        dest_fd = os.open(dest, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        if dest_fd < 3:
+            raise InstallDiskError("installed disk: extract failed")
+        os.fchmod(dest_fd, 0o600)
+        spec = {
+            "driver": "raw",
+            "offset": offset,
+            "size": length,
+            "file": {"driver": "qcow2", "file": {"filename": "/proc/self/fd/%d" % src_fd}},
+        }
+        src_arg = "json:" + json.dumps(spec, separators=(",", ":"))
+        proc = run_cmd(
+            [QEMU_IMG, "convert", "-O", "raw", src_arg, "/proc/self/fd/%d" % dest_fd],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            pass_fds=(src_fd, dest_fd),
+        )
+        if proc.returncode != 0:
+            raise InstallDiskError("installed disk: extract failed")
+        out_st = os.fstat(dest_fd)
+        if not stat.S_ISREG(out_st.st_mode) or out_st.st_size != length:
+            raise InstallDiskError("installed disk: extract failed")
+    except InstallDiskError:
+        raise
+    except subprocess.TimeoutExpired:
+        raise InstallDiskError("installed disk: command timed out") from None
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise InstallDiskError("installed disk: extract failed") from None
+    finally:
+        if dest_fd is not None:
+            os.close(dest_fd)
+        if src_fd is not None:
+            os.close(src_fd)
+
+
+def debugfs_read_only(image: str, request: str) -> subprocess.CompletedProcess:
+    """Run one read-only debugfs -R request. -w is never passed. Symlinks are not opened."""
+    if not isinstance(request, str) or not _DEBUGFS_INSTALL_REQ_RE.fullmatch(request):
+        raise InstallDiskError("installed disk: invalid debugfs request")
+    if not image or "\x00" in image:
+        raise InstallDiskError("installed disk: debugfs stat failed")
+    fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if fd < 3 or not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise InstallDiskError("installed disk: debugfs stat failed")
+        proc_path = "/proc/self/fd/%d" % fd
+        try:
+            return run_cmd(
+                [DEBUGFS, "-R", request, proc_path],
+                capture_output=True,
+                text=True,
+                timeout=DEBUGFS_READ_TIMEOUT,
+                pass_fds=(fd,),
+            )
+        except subprocess.TimeoutExpired:
+            raise InstallDiskError("installed disk: command timed out") from None
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            raise InstallDiskError("installed disk: debugfs stat failed") from None
+    finally:
+        os.close(fd)
+
+
+def _inode_from_debugfs(image: str, relpath: str) -> dict | None:
+    proc = debugfs_read_only(image, "stat /%s" % relpath)
+    if len(proc.stdout) > _MAX_DEBUGFS_META or len(proc.stderr) > _MAX_DEBUGFS_META:
+        raise InstallDiskError("installed disk: debugfs metadata too large")
+    if _INCONSISTENT_RE.search(proc.stderr):
+        raise InstallDiskError("installed disk: debugfs stat failed")
+    missing = re.search(r"File not found by ext2_lookup", proc.stderr) is not None
+    has_inode = "Inode:" in proc.stdout
+    if missing and not has_inode:
+        return None
+    if proc.returncode != 0 or not has_inode or missing:
+        raise InstallDiskError("installed disk: debugfs stat failed")
+    type_match = _STAT_TYPE_RE.search(proc.stdout)
+    mode_match = re.search(r"\bMode:\s+([0-7]{3,7})\b", proc.stdout)
+    uid_match = re.search(r"^User:\s+([0-9]{1,10})\s+Group:", proc.stdout, re.MULTILINE)
+    size_match = _STAT_SIZE_RE.search(proc.stdout)
+    if type_match is None or mode_match is None or uid_match is None or size_match is None:
+        raise InstallDiskError("installed disk: debugfs stat failed")
+    return {
+        "type": type_match.group(1),
+        "mode": int(mode_match.group(1), 8) & 0o777,
+        "uid": int(uid_match.group(1), 10),
+        "size": int(size_match.group(1), 10),
+    }
+
+
+def _cat_capped(image: str, relpath: str, size: int) -> str:
+    if size <= 0 or size > INSTALL_LOG_MAX_BYTES:
+        raise InstallDiskError("installed disk: post log exceeds cap")
+    proc = debugfs_read_only(image, "cat /%s" % relpath)
+    if len(proc.stderr) > _MAX_DEBUGFS_META or _INCONSISTENT_RE.search(proc.stderr):
+        raise InstallDiskError("installed disk: debugfs read failed")
+    if proc.returncode != 0:
+        raise InstallDiskError("installed disk: debugfs read failed")
+    text = proc.stdout
+    if len(text.encode("utf-8")) > INSTALL_LOG_MAX_BYTES:
+        raise InstallDiskError("installed disk: post log exceeds cap")
+    return text
+
+
+def inspect_install_filesystems(root_image: str, var_image: str) -> dict[str, bool]:
+    """Check post logs on the root LV and the hardening marker on the var LV.
+
+    A symlink is not a hit and is not read. Log text is size-capped and is not logged.
+    """
+    marker = _inode_from_debugfs(var_image, INSTALL_MARKER_PATH)
+    marker_ok = bool(
+        marker is not None
+        and marker["type"] == "regular"
+        and marker["mode"] == 0o600
+        and marker["uid"] == 0
+        and 0 < marker["size"] <= INSTALL_LOG_MAX_BYTES
+    )
+    logs_ok = True
+    post_size = 0
+    for rel in INSTALL_POST_LOGS:
+        inode = _inode_from_debugfs(root_image, rel)
+        if inode is None or inode["type"] != "regular" or inode["size"] <= 0:
+            logs_ok = False
+            break
+        if inode["size"] > INSTALL_LOG_MAX_BYTES:
+            raise InstallDiskError("installed disk: post log exceeds cap")
+        if rel == "root/avalonos-post.log":
+            post_size = inode["size"]
+    if logs_ok:
+        # Exact line. The bytes are discarded with this stack frame and are not logged.
+        if INSTALL_POST_LINE not in _cat_capped(root_image, "root/avalonos-post.log", post_size).splitlines():
+            logs_ok = False
+    return {
+        "post sections completed": logs_ok,
+        "hardening marker present": marker_ok,
+    }
+
+
+def _install_disk_error(checks: dict[str, bool]) -> str:
+    posts = checks.get("post sections completed", False)
+    marker = checks.get("hardening marker present", False)
+    if not posts and not marker:
+        return "installed disk: post sections and hardening marker failed"
+    if not posts:
+        return "installed disk: post sections incomplete"
+    return "installed disk: hardening marker missing"
+
+
+def _unlink_install_temps(run_dir: str, paths: list[str]) -> bool:
+    try:
+        run_real = os.path.realpath(run_dir)
+    except OSError:
+        return False
+    ok = True
+    for path in paths:
+        base = os.path.basename(path)
+        if not _INSTALL_TEMP_RE.fullmatch(base):
+            ok = False
+            continue
+        try:
+            if os.path.realpath(os.path.dirname(path)) != run_real:
+                ok = False
+                continue
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            ok = False
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            ok = False
+            continue
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+            ok = False
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            ok = False
+        if stat.S_ISLNK(st.st_mode):
+            ok = False
+    return ok
+
+
+def verify_installed_disk(disk: str, run_dir: str) -> tuple[dict[str, bool], str | None]:
+    """Prove every %post finished. Temp raw extracts are removed in finally.
+
+    Returns (checks, error). error is None only when every check passed and
+    every temp file was removed. Exceptions become a short error and do not
+    leak log or metadata bytes.
+    """
+    checks = {
+        "post sections completed": False,
+        "hardening marker present": False,
+    }
+    temps: list[str] = []
+    error: str | None = None
+    try:
+        if not isinstance(run_dir, str) or not run_dir or "\x00" in run_dir:
+            raise InstallDiskError("installed disk: bad run dir")
+        try:
+            dir_st = os.lstat(run_dir)
+        except OSError:
+            raise InstallDiskError("installed disk: bad run dir") from None
+        if not stat.S_ISDIR(dir_st.st_mode):
+            raise InstallDiskError("installed disk: bad run dir")
+        if not isinstance(disk, str) or not disk or "\x00" in disk:
+            raise InstallDiskError("installed disk: bad disk path")
+        token = secrets.token_hex(8)
+        if not re.fullmatch(r"[0-9a-f]{16}", token):
+            raise InstallDiskError("installed disk: verification failed")
+        gpt_path = os.path.join(run_dir, "install-gpt-%s.raw" % token)
+        temps.append(gpt_path)
+        qemu_img_extract_range(disk, gpt_path, 0, INSTALL_DISK_PROBE_BYTES, INSTALL_EXTRACT_TIMEOUT)
+        part = parse_gpt_lvm_partition(_read_capped(gpt_path, INSTALL_DISK_PROBE_BYTES))
+        meta_path = os.path.join(run_dir, "install-lvm-%s.raw" % token)
+        temps.append(meta_path)
+        qemu_img_extract_range(
+            disk, meta_path, part["start"], INSTALL_DISK_PROBE_BYTES, INSTALL_EXTRACT_TIMEOUT,
+        )
+        layout = parse_lvm_metadata_blob(_read_capped(meta_path, INSTALL_DISK_PROBE_BYTES))
+        images: dict[str, str] = {}
+        for name in ("root", "var"):
+            lv = layout["lvs"][name]
+            if lv["offset"] > part["size"] - lv["length"]:
+                raise InstallDiskError("installed disk: lv outside partition")
+            path = os.path.join(run_dir, "install-lv-%s-%s.raw" % (name, token))
+            temps.append(path)
+            timeout = INSTALL_LV_EXTRACT_TIMEOUT if lv["length"] > INSTALL_DISK_PROBE_BYTES else INSTALL_EXTRACT_TIMEOUT
+            qemu_img_extract_range(disk, path, part["start"] + lv["offset"], lv["length"], timeout)
+            images[name] = path
+        checks = inspect_install_filesystems(images["root"], images["var"])
+        if not all(checks.values()):
+            error = _install_disk_error(checks)
+    except InstallDiskError as exc:
+        error = str(exc)[:200]
+    except subprocess.TimeoutExpired:
+        error = "installed disk: command timed out"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        error = "installed disk: verification failed"
+    finally:
+        if not _unlink_install_temps(run_dir, temps):
+            error = "installed disk: temp cleanup failed"
+    return checks, error
+
+
+# ---------------------------------------------------------------------------
 # VM lifecycle steps
 # ---------------------------------------------------------------------------
 
@@ -7226,10 +7935,27 @@ def step_install(name: str, fw_pair: tuple[str, str], kit: str, out: str,
                 "checks": {"install completed rc 0": False},
             })
         else:
-            pair = (disk, {
-                "status": "PASS",
-                "checks": {"install completed rc 0": True},
-            })
+            try:
+                inst_checks, inst_err = verify_installed_disk(disk, out)
+            except Exception:
+                inst_checks = {
+                    "post sections completed": False,
+                    "hardening marker present": False,
+                }
+                inst_err = "installed disk: verification failed"
+            merged = {"install completed rc 0": True}
+            merged.update(inst_checks)
+            if inst_err or not all(merged.values()):
+                pair = (None, {
+                    "status": "FAIL",
+                    "error": inst_err or "installed disk: verification failed",
+                    "checks": merged,
+                })
+            else:
+                pair = (disk, {
+                    "status": "PASS",
+                    "checks": merged,
+                })
     finally:
         vm.stop()
     shred_note = retire_proof_image(proof)
