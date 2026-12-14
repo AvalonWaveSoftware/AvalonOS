@@ -12,7 +12,15 @@ root = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'overlay/usr/share/avalonos-update-center'))
 from avalonos_update_center import palette, restart, sanitize  # noqa: E402
 
-binary = pathlib.Path(os.environ.get('AVALONOS_RS_BIN_DIR', root / 'rust/target/release')) / 'uc-parity'
+def resolve_binary():
+    name = 'uc-parity'
+    bin_dir = os.environ.get('AVALONOS_RS_BIN_DIR')
+    if bin_dir:
+        return pathlib.Path(bin_dir) / name
+    return root / 'rust/target/release' / name
+
+
+binary = resolve_binary()
 cases = json.loads((root / 'testing/offline/fixtures/rust-parity/update-center/cases.json').read_text())
 negative = sys.argv[1:] == ['--negative-control']
 passed = failed = 0
@@ -38,10 +46,10 @@ for i, case in enumerate(cases):
         expected = '__deliberately_incorrect__'
     try:
         cp = subprocess.run([str(binary)], input=json.dumps(case), text=True,
-                            capture_output=True, check=True)
+                            capture_output=True, check=True, timeout=30)
         actual = json.loads(cp.stdout)
         ok = actual == expected
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f'ERROR {i}: {exc}')
         ok = False
     print(f'{"PASS" if ok else "FAIL"} {i}: {op}')
