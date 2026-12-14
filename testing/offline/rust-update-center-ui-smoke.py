@@ -25,7 +25,8 @@ def run(binary, stop):
     output = bytearray()
     try:
         deadline = time.monotonic() + 8
-        while time.monotonic() < deadline and b"kernel-core" not in output:
+        ready_tokens = (b"AvalonOS Software Center", b"kernel-core", b"openssl-libs", b"5 updates", b"loaded.")
+        while time.monotonic() < deadline and not all(text in output for text in ready_tokens):
             ready, _, _ = select.select([master], [], [], 0.1)
             if ready:
                 try:
@@ -34,7 +35,7 @@ def run(binary, stop):
                     break
             if proc.poll() is not None:
                 break
-        if not all(text in output for text in (b"AvalonOS Software Center", b"kernel-core")):
+        if not all(text in output for text in ready_tokens):
             raise AssertionError("demo did not display the expected update list")
         # The backend emits rows just before the load-finished notification.
         time.sleep(0.5)
@@ -42,15 +43,29 @@ def run(binary, stop):
         time.sleep(0.2)
         if stop == "active":
             os.write(master, b"u")
-            # Demo preview resolution takes 0.2s, as in the Python reference.
-            time.sleep(0.6)
+            preview_deadline = time.monotonic() + 5
+            while time.monotonic() < preview_deadline and b"Continue" not in output:
+                if select.select([master], [], [], 0.1)[0]:
+                    try:
+                        output.extend(os.read(master, 65536))
+                    except OSError:
+                        break
+                if proc.poll() is not None:
+                    break
+            if b"Continue" not in output:
+                raise AssertionError("transaction preview did not open")
             os.write(master, b"\t\r")
             deadline = time.monotonic() + 8
             # Ratatui may retain the initial "Up" from "Updates loaded." and
             # emit only the changed suffix of "Upgrading" to the terminal.
             while time.monotonic() < deadline and b"grading" not in output:
                 if select.select([master], [], [], 0.1)[0]:
-                    output.extend(os.read(master, 65536))
+                    try:
+                        output.extend(os.read(master, 65536))
+                    except OSError:
+                        break
+                if proc.poll() is not None:
+                    break
             if b"grading" not in output:
                 raise AssertionError("transaction did not start")
             os.kill(proc.pid, signal.SIGTERM)
@@ -73,7 +88,7 @@ def run(binary, stop):
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait()
+            proc.wait(timeout=5)
         os.close(master)
         os.close(slave)
 

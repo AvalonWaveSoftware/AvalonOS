@@ -51,7 +51,7 @@ run_gate sign-rpms-path-test.sh bash "$root/testing/offline/sign-rpms-path-test.
 run_gate alias-helper-entry-test.sh bash "$root/testing/offline/alias-helper-entry-test.sh"
 run_gate rpmlint-all-test.sh "$root/testing/offline/rpmlint-all-test.sh" "$repo"
 run_gate check-packaged-dirs "$root/scripts/check-packaged-dirs.sh" --tree
-run_gate update-list-policy-test.sh bash "$root/testing/offline/update-list-policy-test.sh" "$repo"
+run_gate update-list-policy-test.sh bash "$root/testing/offline/update-list-policy-test.sh" "$root"
 run_gate protected-packaging-test.py python3 "$root/testing/offline/protected-packaging-test.py"
 run_gate release-repo-url-gate.sh "$root/testing/offline/release-repo-url-gate.sh" "$repo"
 run_gate release-repo-url-gate-reverse.sh "$root/testing/offline/release-repo-url-gate-reverse.sh"
@@ -172,33 +172,10 @@ done
 shopt -s nullglob
 parity_gates=("$root"/testing/offline/rust-parity-*.sh)
 shopt -u nullglob
-# The Update Center shell wrapper currently exits nonzero unconditionally in
-# negative-control mode. Check its UI and backend controls individually until
-# the component job fixes the wrapper; require the specific fixture failure.
-update_center_negative_control() {
-    local output rc=0
-    python3 "$root/testing/offline/rust-parity-update-center.py" --negative-control || return 1
-    output="$(mktemp)" || return 1
-    python3 "$root/testing/offline/rust-parity-update-center-backend.py" --negative-control >"$output" 2>&1 || rc=$?
-    cat "$output"
-    if (( rc != 0 )) && grep -q '^FAIL 0:' "$output" && \
-        grep -Eq '^[0-9]+ pass / 1 fail$' "$output" && ! grep -q '^ERROR ' "$output"; then
-        rm -f "$output"
-        echo 'PASS: Update Center backend negative control detected the perturbation'
-        return 0
-    fi
-    rm -f "$output"
-    echo 'FAIL: Update Center backend negative control was not isolated' >&2
-    return 1
-}
 for gate in ${parity_gates[@]+"${parity_gates[@]}"}; do
     name="$(basename "$gate")"
     run_gate "$name" "$gate"
-    if [[ $name == rust-parity-update-center.sh ]]; then
-        run_gate "$name --negative-control" update_center_negative_control
-    else
-        run_gate "$name --negative-control" "$gate" --negative-control
-    fi
+    run_gate "$name --negative-control" "$gate" --negative-control
 done
 run_gate pwquality-check-test.py python3 "$root/testing/offline/pwquality-check-test.py"
 # This Python test deliberately exits nonzero after corrupting the policy.

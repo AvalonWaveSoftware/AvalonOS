@@ -6,14 +6,10 @@ export PATH=/usr/sbin:/usr/bin
 export LC_ALL=C
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 sign=$root/scripts/sign-rpms.sh
-tmp=$(mktemp -d)
-inside=
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sign-rpms-path.XXXXXX")
 cleanup() {
     local status=$?
     rm -rf -- "$tmp" || status=1
-    if [[ -n $inside ]]; then
-        rm -rf -- "$inside" || status=1
-    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -61,10 +57,12 @@ run 2 'whitespace or %' "${base[@]}" AVALONOS_GNUPGHOME="$tmp/bad%home" "${commo
 mkdir -m 0755 -- "$tmp/loose"
 run 2 'mode 0700' "${base[@]}" AVALONOS_GNUPGHOME="$tmp/loose" "${common[@]}" "$sign" --rpms "$tmp/rpms"
 
-inside=$(mktemp -d "$root/sign-rpms-path.XXXXXX")
-run 2 'outside the repo' "${base[@]}" AVALONOS_GNUPGHOME="$inside" "${common[@]}" "$sign" --rpms "$tmp/rpms"
+mkdir -p -- "$tmp/repo/scripts"
+cp -- "$root/scripts/sign-rpms.sh" "$root/scripts/avalonos-keys.sh" "$tmp/repo/scripts/"
+chmod 0755 -- "$tmp/repo/scripts/sign-rpms.sh"
+inside=$(mktemp -d "$tmp/repo/sign-rpms-path.XXXXXX")
+run 2 'outside the repo' "${base[@]}" AVALONOS_GNUPGHOME="$inside" "${common[@]}" "$tmp/repo/scripts/sign-rpms.sh" --rpms "$tmp/rpms"
 rm -rf -- "$inside"
-inside=
 
 mkdir -m 0700 -- "$tmp/with space"
 mkdir -m 0700 -- "$tmp/with space/gnupg"

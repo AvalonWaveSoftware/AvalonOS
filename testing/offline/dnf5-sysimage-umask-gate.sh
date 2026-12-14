@@ -54,7 +54,7 @@ done
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/dnf5-sysimage-umask-gate.XXXXXXXX")
 trap 'rm -rf -- "$TMP"' EXIT
 
-# 0: tests passed. 1: tests failed. 77: cargo or the workspace is absent (SKIP already printed).
+# 0: tests passed. 1: tests failed. 77: cargo, workspace, or offline registry is absent (SKIP already printed).
 run_sysimage_repair_tests() {
     if ! command -v cargo >/dev/null 2>&1; then
         echo "SKIP: sysimage-repair-tests cargo is not available; cargo test -p sc-helper sysimage_repair --offline not run"
@@ -64,10 +64,23 @@ run_sysimage_repair_tests() {
         echo "SKIP: sysimage-repair-tests cargo workspace is not in this tree; cargo test -p sc-helper sysimage_repair --offline not run"
         return 77
     fi
-    # shellcheck disable=SC1090
-    . "$ROOT/scripts/rust-offline-env.sh"
+    if [[ ! -d /usr/share/cargo/registry ]]; then
+        echo "SKIP: sysimage-repair-tests offline cargo registry (/usr/share/cargo/registry) is not available; cargo test -p sc-helper sysimage_repair --offline not run"
+        return 77
+    fi
     local out="$TMP/sysimage-repair-tests.out" rc=0
-    (cd "$ROOT/rust" && cargo test -p sc-helper sysimage_repair --offline) >"$out" 2>&1 || rc=$?
+    (
+        export CARGO_HOME="$TMP/cargo-home"
+        export CARGO_TARGET_DIR="$TMP/cargo-target"
+        # shellcheck disable=SC1090
+        . "$ROOT/scripts/rust-offline-env.sh"
+        cd "$ROOT/rust"
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 600 cargo test -p sc-helper sysimage_repair --offline
+        else
+            cargo test -p sc-helper sysimage_repair --offline
+        fi
+    ) >"$out" 2>&1 || rc=$?
     if (( rc == 0 )); then
         return 0
     fi
@@ -93,7 +106,7 @@ EOF
 %post software-center
 systemctl --global preset avalonos-polkit-agent.service >/dev/null 2>&1 || :
 EOF
-    printf '# empty\n' > "$NC/packaging/rpm/avalonos.rpmlintrc"
+    printf 'addFilter(r"avalonos-software-center\\.noarch: W: dangerous-command-in-%%post (chown|chmod)")\n' > "$NC/packaging/rpm/avalonos.rpmlintrc"
     cat > "$NC/rust/sc-helper/data/systemd/avalonos-autoupdate.service" <<'EOF'
 [Service]
 UMask=0027
@@ -106,10 +119,10 @@ EOF
     rc=0
     bash "$0" --root "$NC" >"$out" 2>&1 || rc=$?
     cat "$out"
-    if ! (( rc != 0 )) \
+    if ! (( rc == 1 )) \
         || ! grep -q '^FAIL: spec-post-repair-static ' "$out" \
         || ! grep -q '^FAIL: spec-post-repair-sim ' "$out" \
-        || ! grep -q '^FAIL: rpmlintrc-post-filter ' "$out" \
+        || ! grep -q '^FAIL: rpmlintrc-no-post-filter ' "$out" \
         || ! grep -q '^FAIL: sc-helper-core-umask-022 ' "$out" \
         || ! grep -q '^FAIL: sc-helper-readonly-umask-022 ' "$out" \
         || ! grep -q '^FAIL: sc-helper-lib-umask-077 ' "$out" \
@@ -132,7 +145,7 @@ EOF
     out2="$TMP/nc2.out"
     rc2=0
     bash "$0" --root "$NC2" >"$out2" 2>&1 || rc2=$?
-    if ! (( rc2 != 0 )) || ! grep -q '^FAIL: spec-post-repair-static ' "$out2"; then
+    if ! (( rc2 == 1 )) || ! grep -q '^FAIL: spec-post-repair-static ' "$out2"; then
         cat "$out2"
         echo "FAIL: negative control 2 did not reject recursive chown -R (rc=$rc2)" >&2
         exit 1
@@ -162,7 +175,7 @@ EOF
         local name=$1 dest=$2 pattern=$3
         local out="$TMP/${name}.out" rc=0
         bash "$0" --root "$dest" >"$out" 2>&1 || rc=$?
-        if (( rc != 0 )) && grep -qE -- "$pattern" "$out"; then
+        if (( rc == 1 )) && grep -qE -- "$pattern" "$out"; then
             echo "PASS: mutation ${name}"
             return 0
         fi
@@ -176,7 +189,7 @@ EOF
     base_out="$TMP/mut-base.out"
     base_rc=0
     bash "$0" --root "$BASE" >"$base_out" 2>&1 || base_rc=$?
-    if (( base_rc != 0 )); then
+    if ! (( base_rc == 0 || base_rc == 77 )) || ! grep -qE '^dnf5-sysimage-umask-gate: [0-9]+ ok, 0 failed$' "$base_out"; then
         cat "$base_out"
         echo "FAIL: unmutated copy did not pass (rc=$base_rc)" >&2
         exit 1
@@ -298,15 +311,41 @@ PY
     drop_nofollow "$FILEOPEN" file
     expect_mutation nofollow-file-open "$FILEOPEN" "spec-check: file open missing O_NOFOLLOW"
 
+    STALE_RC="$TMP/mut-stale-rpmlintrc"
+    copy_gate_tree "$STALE_RC"
+    printf 'addFilter(r"avalonos-software-center\\.noarch: W: dangerous-command-in-%%post (chown|chmod)")\n' >> "$STALE_RC/packaging/rpm/avalonos.rpmlintrc"
+    expect_mutation stale-rpmlintrc-filter "$STALE_RC" "^FAIL: rpmlintrc-no-post-filter "
+
+    BROAD_RC="$TMP/mut-broad-rpmlintrc"
+    copy_gate_tree "$BROAD_RC"
+    printf 'addFilter(r"dangerous-command-in-%%post")\n' >> "$BROAD_RC/packaging/rpm/avalonos.rpmlintrc"
+    expect_mutation broad-rpmlintrc-filter "$BROAD_RC" "^FAIL: rpmlintrc-no-post-filter "
+
+    CHMOD_POST="$TMP/mut-chmod-post"
+    copy_gate_tree "$CHMOD_POST"
+    python3 - "$CHMOD_POST/packaging/rpm/avalonos.spec" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+needle = "/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state"
+insert = "chmod 0755 /usr/lib/sysimage/libdnf5 || :\n"
+if needle not in text:
+    raise SystemExit("helper invocation missing")
+path.write_text(text.replace(needle, insert + needle, 1), encoding="utf-8")
+PY
+    expect_mutation chmod-in-post "$CHMOD_POST" "spec-check: shell chmod/chown/find is not the descriptor repair"
+
     sys_rc=0
     run_sysimage_repair_tests || sys_rc=$?
     if (( sys_rc == 0 )); then
         echo "PASS: sysimage-repair-tests cargo test -p sc-helper sysimage_repair --offline"
-    elif (( sys_rc != 77 )); then
+        exit 0
+    elif (( sys_rc == 77 )); then
+        exit 77
+    else
         echo "FAIL: sysimage-repair-tests cargo test -p sc-helper sysimage_repair --offline failed" >&2
         exit 1
     fi
-    exit 0
 fi
 
 ok=0
@@ -839,10 +878,51 @@ else
 fi
 
 RPMLINTRC="$ROOT/packaging/rpm/avalonos.rpmlintrc"
-if [[ -f $RPMLINTRC ]] && grep -Eq 'avalonos-software-center.*dangerous-command-in-%post' "$RPMLINTRC"; then
-    pass "rpmlintrc-post-filter avalonos.rpmlintrc filters expected %post chown/chmod warning"
+if [[ ! -f $RPMLINTRC ]]; then
+    nok "rpmlintrc-no-post-filter missing $RPMLINTRC"
+elif python3 - "$RPMLINTRC" <<'PY'
+import ast, pathlib, re, sys
+
+ALLOWED = r"avalonos-firstboot\.noarch: W: dangerous-command-in-%post rm"
+SAMPLES = (
+    "avalonos-software-center.noarch: W: dangerous-command-in-%post chmod",
+    "avalonos-software-center.noarch: W: dangerous-command-in-%post chown",
+    "avalonos-software-center.noarch: W: dangerous-command-in-%post find",
+    "avalonos-software-center.x86_64: W: dangerous-command-in-%post chmod",
+    "avalonos-software-center.x86_64: W: dangerous-command-in-%post chown",
+    "avalonos-software-center.x86_64: W: dangerous-command-in-%post find",
+)
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+tree = ast.parse(text, filename=sys.argv[1])
+bad = []
+for node in ast.walk(tree):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "addFilter":
+        if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+            seg = ast.get_source_segment(text, node) or ""
+            if "dangerous-command-in-%post" in seg:
+                bad.append(f"line {node.lineno}: dynamic addFilter mentions dangerous-command-in-%post")
+            continue
+        pat = node.args[0].value
+        if "dangerous-command-in-%post" in pat and pat != ALLOWED:
+            bad.append(f"line {node.lineno}: disallowed dangerous-command-in-%post filter: {pat!r}")
+            continue
+        try:
+            rx = re.compile(pat)
+        except re.error as exc:
+            bad.append(f"line {node.lineno}: invalid filter regex {pat!r}: {exc}")
+            continue
+        if any(rx.search(sample) for sample in SAMPLES):
+            bad.append(f"line {node.lineno}: filter suppresses software-center %post warning: {pat!r}")
+if bad:
+    for item in bad:
+        print(item, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    pass "rpmlintrc-no-post-filter avalonos.rpmlintrc does not carry disallowed %post filter"
 else
-    nok "rpmlintrc-post-filter avalonos.rpmlintrc missing %post chown/chmod filter for avalonos-software-center"
+    nok "rpmlintrc-no-post-filter avalonos.rpmlintrc carries disallowed dangerous-command-in-%post filter"
 fi
 
 # --- 3. Scope (a): Privileged helpers keep umask 077 and apply 022 ONLY to /usr/bin/dnf5 spawns ---
@@ -936,4 +1016,10 @@ elif (( sys_rc != 77 )); then
 fi
 
 printf 'dnf5-sysimage-umask-gate: %d ok, %d failed\n' "$ok" "$fail"
-exit $(( fail == 0 ? 0 : 1 ))
+if (( fail != 0 )); then
+    exit 1
+fi
+if (( sys_rc == 77 )); then
+    exit 77
+fi
+exit 0
