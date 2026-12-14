@@ -7430,12 +7430,16 @@ def _vg_section(tree: dict) -> dict:
         raise InstallDiskError("installed disk: lvm metadata unparsable")
     for key, value in tree.items():
         if isinstance(value, dict):
+            # A footer name used as a section is not a VG (rrg3b M).
+            if key in _LVM_FOOTER_KEYS:
+                raise InstallDiskError("installed disk: lvm metadata unparsable")
             continue
-        if key not in _LVM_FOOTER_KEYS or not isinstance(value, (str, int)):
+        if key not in _LVM_FOOTER_KEYS:
             raise InstallDiskError("installed disk: lvm metadata unparsable")
-    if "contents" in tree and tree["contents"] != "Text Format Volume Group":
-        raise InstallDiskError("installed disk: lvm metadata unparsable")
-    if "version" in tree and tree["version"] != 1:
+        want = int if key in ("version", "creation_time") else str
+        if type(value) is not want:
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+    if tree.get("contents") != "Text Format Volume Group" or tree.get("version") != 1:
         raise InstallDiskError("installed disk: lvm metadata unparsable")
     return sections[0]
 

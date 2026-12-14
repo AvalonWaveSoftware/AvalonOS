@@ -4410,12 +4410,19 @@ class InstallDiskProofTests(unittest.TestCase):
             base + 'unknown_key = "x"\n',
             base.replace('contents = "Text Format Volume Group"', 'contents = "Other"'),
             base.replace("version = 1", "version = 2"),
+            base.replace("vg0 {", "creation_host {").replace('creation_host = "localhost.localdomain"', ""),
+            base.replace('contents = "Text Format Volume Group"', ""),
+            base.replace("version = 1", ""),
+            base.replace("version = 1", 'version = "1"'),
+            base.replace('description = ""', "description = 5"),
             base + _lvm_text(4, 0).split("# Generated")[0].replace("vg0 {", "vg1 {"),
             "contents = \"Text Format Volume Group\"\nversion = 1\n",
         )
         for doc in bad_docs:
             with self.assertRaises(proof.InstallDiskError):
                 proof.lvm_layout_from_text(doc)
+            with self.assertRaises(proof.InstallDiskError):
+                proof._seqno_from_text(doc)
 
     def test_lvm_negative_number_parses(self):
         doc = _lvm_text(3, 0).replace("max_lv = 0", "max_lv = -1")
