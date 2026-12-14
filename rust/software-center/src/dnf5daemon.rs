@@ -16,7 +16,14 @@ pub const SHORT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 pub const LIST_ATTRS: [&str; 6] = ["name", "arch", "evr", "repo_id", "summary", "download_size"];
 pub const INFO_ATTRS: [&str; 11] = ["name", "arch", "evr", "repo_id", "summary", "download_size", "description", "url", "license", "install_size", "changelogs"];
 pub const ADVISORY_ATTRS: [&str; 5] = ["name", "type", "severity", "title", "collections"];
-pub const ALLOWED_OPTION_KEYS: [&str; 19] = ["load_system_repo", "load_available_repos", "locale", "package_attrs", "scope", "patterns", "latest-limit", "with_nevra", "with_provides", "with_filenames", "with_binaries", "with_src", "icase", "advisory_attrs", "availability", "contains_pkgs", "interactive", "allow_erasing", "comment"];
+pub const REQUIRED_REPO_ID: &str = "avalonos";
+const REQUIRED_REPO_DOWNLOAD_ID: &str = "repo:avalonos";
+pub const REPO_ATTRS: [&str; 4] = ["id", "enabled", "cache_updated", "pkgs"];
+const MAX_REPO_ROWS: usize = 64;
+const MAX_DBUS_FIELD_LEN: usize = 512;
+const DOWNLOAD_STATUS_SUCCESSFUL: u32 = 0;
+const DOWNLOAD_STATUS_ALREADYEXISTS: u32 = 1;
+pub const ALLOWED_OPTION_KEYS: [&str; 21] = ["load_system_repo", "load_available_repos", "locale", "package_attrs", "scope", "patterns", "latest-limit", "with_nevra", "with_provides", "with_filenames", "with_binaries", "with_src", "icase", "advisory_attrs", "availability", "contains_pkgs", "enable_disable", "repo_attrs", "interactive", "allow_erasing", "comment"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OptionValue { Bool(bool), Int(i32), String(String), Strings(Vec<String>) }
 pub fn opts(values: impl IntoIterator<Item = (String, OptionValue)>) -> Result<HashMap<String, OwnedValue>> {
@@ -50,7 +57,7 @@ type Row = HashMap<String, OwnedValue>;
 type Options = HashMap<String, OwnedValue>;
 type RawTransaction = (String, String, String, Row, Row);
 
-enum DaemonEvent { Progress(String, Option<f64>), Refused(String) }
+enum DaemonEvent { Progress(String, Option<f64>), Refused(String), RepoFailed(String) }
 struct Listener {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: std::thread::JoinHandle<()>,
@@ -73,6 +80,77 @@ fn number(row: &Row, key: &str) -> u64 {
 fn clean(value: &str, multiline: bool) -> String {
     let s = strip_controls(value);
     if multiline { s } else { s.replace(['\n', '\t'], " ") }
+}
+fn bound_clean(value: &str, max_chars: usize) -> String {
+    let bounded: String = value.chars().take(max_chars).collect();
+    clean(&bounded, false).trim().to_owned()
+}
+fn signed_i64(row: &Row, key: &str) -> Option<i64> {
+    let v = row.get(key)?;
+    i64::try_from(v).ok().or_else(|| i32::try_from(v).ok().map(i64::from))
+}
+fn unsigned_u64(row: &Row, key: &str) -> Option<u64> {
+    let v = row.get(key)?;
+    u64::try_from(v).ok().or_else(|| u32::try_from(v).ok().map(u64::from))
+}
+// dnf5daemon 5.4.x ignores per-repo keys in open_session's config map and
+// ConfigRepo::skip_if_unavailable overrides main config when set in the repo
+// file. Verify after repo load that an enabled [avalonos] repo actually loaded
+// into the sack instead of being silently skipped.
+fn check_required_repo_rows(rows: &[Row]) -> Result<()> {
+    if rows.len() > MAX_REPO_ROWS {
+        return Err(BackendError::Error(format!(
+            "repository {REQUIRED_REPO_ID:?} metadata check returned too many entries"
+        )));
+    }
+    let mut matched: Option<&Row> = None;
+    for row in rows {
+        let Some(raw_id) = row.get("id").and_then(|v| <&str>::try_from(v).ok()) else {
+            return Err(BackendError::Error(
+                "malformed repository metadata reply: missing or non-string id".into(),
+            ));
+        };
+        if raw_id.len() > MAX_DBUS_FIELD_LEN {
+            return Err(BackendError::Error(
+                "malformed repository metadata reply: repository id too long".into(),
+            ));
+        }
+        if raw_id == REQUIRED_REPO_ID {
+            if matched.is_some() {
+                return Err(BackendError::Error(format!(
+                    "ambiguous repository metadata reply: duplicate {REQUIRED_REPO_ID:?} entry"
+                )));
+            }
+            matched = Some(row);
+        }
+    }
+    let Some(row) = matched else {
+        return Ok(());
+    };
+    let Some(enabled) = row.get("enabled").and_then(|v| bool::try_from(v).ok()) else {
+        return Err(BackendError::Error(format!(
+            "malformed repository metadata reply for {REQUIRED_REPO_ID:?}: missing or non-boolean enabled"
+        )));
+    };
+    if !enabled {
+        return Ok(());
+    }
+    let Some(cache_updated) = signed_i64(row, "cache_updated") else {
+        return Err(BackendError::Error(format!(
+            "malformed repository metadata reply for {REQUIRED_REPO_ID:?}: missing or invalid cache_updated"
+        )));
+    };
+    let Some(pkgs) = unsigned_u64(row, "pkgs") else {
+        return Err(BackendError::Error(format!(
+            "malformed repository metadata reply for {REQUIRED_REPO_ID:?}: missing or invalid pkgs"
+        )));
+    };
+    if cache_updated <= 0 || pkgs == 0 {
+        return Err(BackendError::Error(format!(
+            "required repository {REQUIRED_REPO_ID:?} is enabled but could not be loaded (cache_updated={cache_updated}, pkgs={pkgs})"
+        )));
+    }
+    Ok(())
 }
 
 // Fedora 44 dnf5daemon 5.4.8 diagnostic for the absent daemon cache.
@@ -178,6 +256,8 @@ pub struct Dnf5DaemonBackend {
     events_tx: std::sync::mpsc::Sender<DaemonEvent>,
     events_rx: std::sync::mpsc::Receiver<DaemonEvent>,
     listener: Option<Listener>,
+    repo_verified: bool,
+    repo_load_error: Option<String>,
     /// Runs immediately before `do_transaction`. Production checks repository keys.
     key_gate: fn() -> std::result::Result<(), String>,
 }
@@ -208,7 +288,7 @@ impl Dnf5DaemonBackend {
     }
     fn assemble(conn: Connection, locale: Option<String>, key_gate: fn() -> std::result::Result<(), String>) -> Self {
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        Self { conn, session: None, locale, pending: None, pending_path: None, advisory_error: String::new(), refused_keys: Vec::new(), events_tx, events_rx, listener: None, key_gate }
+        Self { conn, session: None, locale, pending: None, pending_path: None, advisory_error: String::new(), refused_keys: Vec::new(), events_tx, events_rx, listener: None, repo_verified: false, repo_load_error: None, key_gate }
     }
     fn proxy<'a>(&'a self, path: &'a str, iface: &'a str) -> Result<Proxy<'a>> {
         Proxy::new(&self.conn, SERVICE, path, iface).map_err(|e| map_error(&e.to_string()))
@@ -251,6 +331,23 @@ impl Dnf5DaemonBackend {
                     (IFACE_BASE, "download_add_new") => {
                         if let Ok((p, _id, description, _total)) = message.body().deserialize::<(OwnedObjectPath, u64, String, u64)>() {
                             if p.as_str() == session { let _ = sender.send(DaemonEvent::Progress(clean(&format!("Downloading {description}"), true), None)); }
+                        }
+                    }
+                    (IFACE_BASE, "download_end") => {
+                        if let Ok((p, download_id, status, msg)) = message.body().deserialize::<(OwnedObjectPath, String, u32, String)>() {
+                            if p.as_str() == session
+                                && download_id == REQUIRED_REPO_DOWNLOAD_ID
+                                && status != DOWNLOAD_STATUS_SUCCESSFUL
+                                && status != DOWNLOAD_STATUS_ALREADYEXISTS
+                            {
+                                let detail = bound_clean(&msg, MAX_DBUS_FIELD_LEN);
+                                let reason = if detail.is_empty() {
+                                    format!("required repository {REQUIRED_REPO_ID:?} failed to download metadata (status {status})")
+                                } else {
+                                    format!("required repository {REQUIRED_REPO_ID:?} failed to download metadata: {detail}")
+                                };
+                                let _ = sender.send(DaemonEvent::RepoFailed(reason));
+                            }
                         }
                     }
                     (IFACE_RPM, "transaction_elem_progress") => {
@@ -301,15 +398,47 @@ impl Dnf5DaemonBackend {
             let _ = listener.thread.join();
         }
         while let Ok(event) = self.events_rx.try_recv() {
-            if let DaemonEvent::Refused(key) = event { self.refused_keys.push(key); }
+            match event {
+                DaemonEvent::Progress(_, _) => {}
+                DaemonEvent::Refused(key) => self.refused_keys.push(key),
+                DaemonEvent::RepoFailed(reason) => {
+                    if self.repo_load_error.is_none() {
+                        self.repo_load_error = Some(reason);
+                    }
+                }
+            }
         }
+    }
+    fn verify_required_repo(&mut self, path: &str) -> Result<()> {
+        let args = options(&[
+            ("enable_disable", string("all")),
+            ("patterns", strings(&[REQUIRED_REPO_ID])),
+            ("repo_attrs", strings(&REPO_ATTRS)),
+            ("interactive", OptionValue::Bool(true)),
+        ])?;
+        let rows: Vec<Row> = self
+            .proxy(path, IFACE_REPO)?
+            .call("list", &(args,))
+            .map_err(|e| map_error(&e.to_string()))?;
+        check_required_repo_rows(&rows)?;
+        self.repo_verified = true;
+        Ok(())
     }
     fn finish_query<T>(&mut self, result: Result<T>) -> Result<T> {
         // The wake signal follows the method reply on the bus; join the listener
-        // before inspecting its queue so earlier refusal signals are observed.
+        // before inspecting its queue so earlier refusal/repo-failure signals are observed.
         self.disconnect_signals();
         if let Some(key) = self.refused_keys.last() {
-            return Err(BackendError::Error(format!("repository key not trusted/imported: {}", clean(key, false))));
+            let message = format!("repository key not trusted/imported: {}", clean(key, false));
+            self.close();
+            return Err(BackendError::Error(message));
+        }
+        if let Some(reason) = self.repo_load_error.take() {
+            self.close();
+            return Err(BackendError::Error(reason));
+        }
+        if result.is_err() && !self.repo_verified {
+            self.close();
         }
         result
     }
@@ -340,6 +469,7 @@ impl Dnf5DaemonBackend {
         let path = self.open()?;
         if self.listener.is_none() { self.connect_signals(&path)?; }
         let result = (|| {
+        if !self.repo_verified { self.verify_required_repo(path.as_str())?; }
         let interactive = options(&[("interactive", OptionValue::Bool(true))])?;
         self.proxy(path.as_str(), IFACE_RPM)?.call::<_, _, ()>("upgrade", &(specs, &interactive)).map_err(|e| map_error(&e.to_string()))?;
         let reply = self.proxy(path.as_str(), IFACE_GOAL)?.call_method("resolve", &(interactive,)).map_err(|e| map_error(&e.to_string()))?;
@@ -385,7 +515,9 @@ impl Backend for Dnf5DaemonBackend {
             let (expired, error): (bool, String) = proxy.call("clean_with_options", &("expire-cache", options(&[("interactive", OptionValue::Bool(true))])?)).map_err(|e| map_error(&e.to_string()))?;
             check_expiration(expired, &error)?;
             let ok: bool = proxy.call("read_all_repos", &()).map_err(|e| map_error(&e.to_string()))?;
+            drop(proxy);
             if !ok { return Err(BackendError::Error("Some repositories could not be loaded.".into())); }
+            self.verify_required_repo(path.as_str())?;
             Ok(())
         })();
         let result = self.finish_query(result);
@@ -396,6 +528,7 @@ impl Backend for Dnf5DaemonBackend {
         let path = self.open()?;
         if self.listener.is_none() { self.connect_signals(&path)?; }
         let result = (|| {
+        if !self.repo_verified { self.verify_required_repo(path.as_str())?; }
         let avail = self.list(path.as_str(), &[("package_attrs", strings(&LIST_ATTRS)), ("scope", string("upgrades")), ("latest_limit", OptionValue::Int(1))])?;
         let inst = self.list(path.as_str(), &[("package_attrs", strings(&["name", "arch", "evr"])), ("scope", string("upgradable"))])?;
         let advisories = match self.advisories(path.as_str(), &[]) { Ok(a) => { self.advisory_error.clear(); a }, Err(error) => { self.advisory_error = advisory_failure(&error); HashMap::new() } };
@@ -409,6 +542,7 @@ impl Backend for Dnf5DaemonBackend {
         let path = self.open()?;
         if self.listener.is_none() { self.connect_signals(&path)?; }
         let result = (|| {
+        if !self.repo_verified { self.verify_required_repo(path.as_str())?; }
         let common = || vec![("patterns", OptionValue::Strings(vec![name.into()])), ("with_provides", OptionValue::Bool(false)), ("with_filenames", OptionValue::Bool(false)), ("with_binaries", OptionValue::Bool(false)), ("with_src", OptionValue::Bool(false)), ("icase", OptionValue::Bool(false))];
         let mut args = common(); args.extend([("package_attrs", strings(&INFO_ATTRS)), ("scope", string("upgrades")), ("latest_limit", OptionValue::Int(1))]);
         let avail = self.list(path.as_str(), &args)?;
@@ -443,6 +577,10 @@ impl Backend for Dnf5DaemonBackend {
         let preview = self.pending.take().ok_or_else(|| BackendError::Error("No pending preview".into()))?;
         let path = self.pending_path.take();
         if !preview.ok { return Err(BackendError::Error("Cannot commit a failed preview".into())); }
+        if !self.repo_verified {
+            if let Some(path) = &path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } }
+            return Err(BackendError::Error(format!("required repository {REQUIRED_REPO_ID:?} was not verified")));
+        }
         let mut pkgs: Vec<String> = preview.items.iter().filter(|it| it.object_type == "Package" && (it.action == "Upgrade" || it.action == "Install")).map(|it| format!("{}-{}.{}", it.name, it.evr, it.arch)).collect();
         if pkgs.is_empty() { if let Some(path) = path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } } return Ok(TransactionResult { ok: true, message: "Nothing to update.".into(), ..Default::default() }); }
         if let Err(message) = (self.key_gate)() {
@@ -477,6 +615,7 @@ impl Backend for Dnf5DaemonBackend {
             match self.events_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(DaemonEvent::Progress(message, fraction)) => if callback_panic.is_none() { if let Some(cb) = progress.as_deref_mut() { callback_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&message, fraction))).err(); } },
                 Ok(DaemonEvent::Refused(key)) => self.refused_keys.push(key),
+                Ok(DaemonEvent::RepoFailed(reason)) => if self.repo_load_error.is_none() { self.repo_load_error = Some(reason); },
                 Err(_) => (),
             }
         };
@@ -484,13 +623,16 @@ impl Backend for Dnf5DaemonBackend {
             match event {
                 DaemonEvent::Progress(message, fraction) => if callback_panic.is_none() { if let Some(cb) = progress.as_deref_mut() { callback_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&message, fraction))).err(); } },
                 DaemonEvent::Refused(key) => self.refused_keys.push(key),
+                DaemonEvent::RepoFailed(reason) => if self.repo_load_error.is_none() { self.repo_load_error = Some(reason); },
             }
         }
         *running = false;
         drop(running);
+        let repo_error = self.repo_load_error.take();
         self.close();
         if let Some(panic) = callback_panic { std::panic::resume_unwind(panic); }
         if let Some(key) = self.refused_keys.last() { return Err(BackendError::Error(format!("repository key not trusted/imported: {}", clean(key, false)))); }
+        if let Some(reason) = repo_error { return Err(BackendError::Error(reason)); }
         result?;
         pkgs.sort(); Ok(TransactionResult { ok: true, message: format!("Updated {} package(s).", pkgs.len()), upgraded: pkgs, details: vec![] })
     }
@@ -501,7 +643,7 @@ impl Backend for Dnf5DaemonBackend {
     fn full_system_update(&mut self, progress: Option<&mut Progress<'_>>) -> Result<TransactionResult> {
         let p = self.preview_full_update()?; if !p.ok { return Ok(TransactionResult { message: "Dependency resolution failed.".into(), details: p.problems, ..Default::default() }); } self.commit_preview(progress)
     }
-    fn close(&mut self) { self.pending = None; self.pending_path = None; self.disconnect_signals(); if let Some(path) = self.session.take() { if let Ok(proxy) = self.proxy(MANAGER_PATH, IFACE_MANAGER) { let _ = proxy.call::<_, _, bool>("close_session", &(path,)); } } }
+    fn close(&mut self) { self.pending = None; self.pending_path = None; self.repo_verified = false; self.repo_load_error = None; self.disconnect_signals(); if let Some(path) = self.session.take() { if let Ok(proxy) = self.proxy(MANAGER_PATH, IFACE_MANAGER) { let _ = proxy.call::<_, _, bool>("close_session", &(path,)); } } }
 }
 impl Drop for Dnf5DaemonBackend { fn drop(&mut self) { self.close(); } }
 
@@ -541,5 +683,47 @@ mod tests {
         assert_eq!(advisory_failure(&error), "advisory data unavailable: bad]0;title");
         let error = BackendError::Error("advisory data unavailable: remote error".into());
         assert_eq!(advisory_failure(&error), "advisory data unavailable");
+    }
+    #[test]
+    fn required_repo_validation_fails_closed_on_unloaded_or_malformed_rows() {
+        fn repo_row(id: &str, enabled: bool, cache_updated: i64, pkgs: u64) -> Row {
+            let mut row = Row::new();
+            row.insert("id".into(), OwnedValue::try_from(Value::from(id.to_owned())).unwrap());
+            row.insert("enabled".into(), OwnedValue::from(enabled));
+            row.insert("cache_updated".into(), OwnedValue::from(cache_updated));
+            row.insert("pkgs".into(), OwnedValue::from(pkgs));
+            row
+        }
+        assert!(check_required_repo_rows(&[repo_row("avalonos", true, 1_700_000_000, 12)]).is_ok());
+        assert!(check_required_repo_rows(&[repo_row("avalonos", false, -1, 0)]).is_ok());
+        assert!(check_required_repo_rows(&[]).is_ok());
+        assert!(check_required_repo_rows(&[repo_row("updates", true, -1, 0)]).is_ok());
+        assert!(check_required_repo_rows(&[repo_row("avalonos", true, -1, 0)]).unwrap_err().to_string().contains("could not be loaded"));
+        assert!(check_required_repo_rows(&[repo_row("avalonos", true, 1_700_000_000, 0)]).unwrap_err().to_string().contains("could not be loaded"));
+        assert!(check_required_repo_rows(&[repo_row("avalonos", true, 0, 5)]).unwrap_err().to_string().contains("could not be loaded"));
+        assert!(check_required_repo_rows(&[
+            repo_row("avalonos", true, 1_700_000_000, 12),
+            repo_row("avalonos", true, 1_700_000_000, 12),
+        ]).is_err());
+        let too_many: Vec<Row> = (0..=MAX_REPO_ROWS).map(|i| repo_row(&format!("r{i}"), true, 1, 1)).collect();
+        assert!(check_required_repo_rows(&too_many).is_err());
+        let long_id = "a".repeat(MAX_DBUS_FIELD_LEN + 1);
+        assert!(check_required_repo_rows(&[repo_row(&long_id, true, 1, 1)]).is_err());
+        let mut bad_id = repo_row("avalonos", true, 1, 1);
+        bad_id.insert("id".into(), OwnedValue::from(7u32));
+        assert!(check_required_repo_rows(&[bad_id]).is_err());
+        let mut bad_enabled = repo_row("avalonos", true, 1, 1);
+        bad_enabled.insert("enabled".into(), OwnedValue::try_from(Value::from("true".to_owned())).unwrap());
+        assert!(check_required_repo_rows(&[bad_enabled]).is_err());
+        let mut bad_cache = repo_row("avalonos", true, 1, 1);
+        bad_cache.insert("cache_updated".into(), OwnedValue::try_from(Value::from("123".to_owned())).unwrap());
+        assert!(check_required_repo_rows(&[bad_cache]).is_err());
+        let mut bad_pkgs = repo_row("avalonos", true, 1, 1);
+        bad_pkgs.insert("pkgs".into(), OwnedValue::from(-1i64));
+        assert!(check_required_repo_rows(&[bad_pkgs]).is_err());
+        let noisy = format!("err\x1b]0;title\x07\n{}", "x".repeat(MAX_DBUS_FIELD_LEN + 50));
+        let cleaned = bound_clean(&noisy, MAX_DBUS_FIELD_LEN);
+        assert!(cleaned.chars().count() <= MAX_DBUS_FIELD_LEN);
+        assert!(!cleaned.contains('\x1b') && !cleaned.contains('\x07') && !cleaned.contains('\n'));
     }
 }
