@@ -439,8 +439,8 @@ mod tests {
         let mut r = fake();
         r.hostile_dump = true;
         let error = execute(d.path(), &r, "install", request(&["demo"], "rpm"), 42).unwrap_err();
-        assert_eq!(error.code, "untrusted-key");
-        assert_eq!(error.detail, sc_helper::repo_keys::untrusted_message("fedora", sc_helper::repo_keys::UNSUPPORTED_LOCATION));
+        assert_eq!(error.code, "command-failed");
+        assert_eq!(error.detail, format!("{}: fedora key-file-untrusted", sc_helper::repo_keys::CHECK_FAILED));
         assert!(!r.calls.borrow().iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|v| v == "install") && !a.iter().any(|v| v == "--assumeno")));
         assert!(!r.calls.borrow().iter().any(|(p, _)| p == sc_helper::repo_keys::GPG));
         let history = d.path().join("var/lib/avalonos/software-center/history.jsonl");

@@ -2674,8 +2674,8 @@ kill -9 "$$"
         let runner = Gate { calls: RefCell::new(vec![]), dump: hostile };
         let (ok, out, err) = run_captured(&t, &runner, false);
         assert!(!ok);
-        let phrase = crate::repo_keys::untrusted_message("fedora", crate::repo_keys::UNSUPPORTED_LOCATION);
-        assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=untrusted_key rc=none\n"));
+        let phrase = format!("{}: fedora key-file-untrusted", crate::repo_keys::CHECK_FAILED);
+        assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=key-check-failed rc=none\n"));
         assert!(err.contains(&phrase));
         assert!(out.contains(&phrase));
         assert!(runner.calls.borrow().iter().any(|call| call.contains(crate::repo_keys::DUMP_ARG)));
@@ -2688,7 +2688,7 @@ kill -9 "$$"
         let (ok, _out, err) = run_captured(&t2, &runner, false);
         assert!(!ok);
         assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=key-check-failed rc=none\n"));
-        assert!(err.contains(crate::repo_keys::CHECK_FAILED));
+        assert!(err.contains(&format!("{}: - dump-unparsable", crate::repo_keys::CHECK_FAILED)));
         assert!(runner.calls.borrow().iter().all(|call| !call.contains("automatic")));
     }
 }

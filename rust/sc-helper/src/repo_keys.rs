@@ -2,8 +2,9 @@
 //! The check reads fingerprints only. It never imports a key.
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
 
 pub const DNF5: &str = "/usr/bin/dnf5";
 pub const GPG: &str = "/usr/bin/gpg";
@@ -30,9 +31,35 @@ pub fn untrusted_message(repo: &str, fingerprint: &str) -> String {
     format!("repository key not yet trusted: {repo} {fingerprint}")
 }
 
-fn failed() -> TrustError {
-    TrustError { message: CHECK_FAILED.into() }
+fn failure(repo: Option<&str>, reason: &'static str) -> TrustError {
+    let repo = repo.filter(|id| valid_repo_id(id)).unwrap_or("-");
+    TrustError { message: format!("{CHECK_FAILED}: {repo} {reason}") }
 }
+
+// Parser-local errors are remapped at the boundary with the appropriate context.
+fn failed() -> TrustError { failure(None, "dump-unparsable") }
+
+struct KeyHome(PathBuf);
+
+impl Drop for KeyHome {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn create_keyhome_in(parent: &Path) -> Result<KeyHome, ()> {
+    let mut random = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).map_err(|_| ())?;
+    let name = random.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = parent.join(format!("avalonos-keycheck-{name}"));
+    std::fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_| ())?;
+    let home = KeyHome(path);
+    let meta = std::fs::symlink_metadata(&home.0).map_err(|_| ())?;
+    if !meta.file_type().is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+        return Err(());
+    }
+    Ok(home)
+}
+
+fn create_keyhome() -> Result<KeyHome, ()> { create_keyhome_in(Path::new("/tmp")) }
 
 fn untrusted(repo: &str, fingerprint: &str) -> TrustError {
     TrustError { message: untrusted_message(repo, fingerprint) }
@@ -61,10 +88,18 @@ pub fn ensure_trusted_for(
 /// Same check with an injected path resolver. Tests pass an identity resolver
 /// so fixtures do not touch the host key directory.
 pub fn ensure_trusted_resolved(
-    mut run: impl FnMut(&'static str, &[&str]) -> Result<Vec<u8>, ()>,
+    run: impl FnMut(&'static str, &[&str]) -> Result<Vec<u8>, ()>,
     resolve: impl Fn(&str) -> Result<String, ()>,
 ) -> Result<(), TrustError> {
-    let dump = run(DNF5, &["--assumeno", DUMP_ARG]).map_err(|_| failed())?;
+    ensure_trusted_with_home(run, resolve, create_keyhome)
+}
+
+fn ensure_trusted_with_home(
+    mut run: impl FnMut(&'static str, &[&str]) -> Result<Vec<u8>, ()>,
+    resolve: impl Fn(&str) -> Result<String, ()>,
+    create_home: impl Fn() -> Result<KeyHome, ()>,
+) -> Result<(), TrustError> {
+    let dump = run(DNF5, &["--assumeno", DUMP_ARG]).map_err(|_| failure(None, "dump-failed"))?;
     let repos = parse_dump(&dump)?;
     let mut needed: Vec<(String, String)> = Vec::new();
     for repo in &repos {
@@ -72,19 +107,19 @@ pub fn ensure_trusted_resolved(
             continue;
         }
         if repo.keys.is_empty() {
-            return Err(failed());
+            return Err(failure(Some(&repo.id), "no-gpgkey"));
         }
         for url in &repo.keys {
             let Some(path) = lexical_key_path(url) else {
-                return Err(untrusted(&repo.id, UNSUPPORTED_LOCATION));
+                return Err(failure(Some(&repo.id), "key-file-untrusted"));
             };
-            let resolved = resolve(&path).map_err(|_| failed())?;
+            let resolved = resolve(&path).map_err(|_| failure(Some(&repo.id), "key-path-unresolved"))?;
             if !is_key_file(&resolved) {
-                return Err(failed());
+                return Err(failure(Some(&repo.id), "key-file-untrusted"));
             }
             needed.push((repo.id.clone(), resolved));
             if needed.len() > MAX_KEYS {
-                return Err(failed());
+                return Err(failure(Some(&repo.id), "too-many-keys"));
             }
         }
     }
@@ -93,10 +128,14 @@ pub fn ensure_trusted_resolved(
     }
     let mut required: Vec<(String, String)> = Vec::new();
     for (repo, path) in &needed {
+        let home = create_home().map_err(|_| failure(Some(repo), "keyhome-failed"))?;
+        let home_path = home.0.to_str().ok_or_else(|| failure(Some(repo), "keyhome-failed"))?;
         let shown = run(
             GPG,
             &[
                 "--batch",
+                "--homedir",
+                home_path,
                 "--no-options",
                 "--no-default-keyring",
                 "--show-keys",
@@ -105,13 +144,13 @@ pub fn ensure_trusted_resolved(
                 path,
             ],
         )
-        .map_err(|_| failed())?;
-        for fingerprint in primary_fingerprints(&shown)? {
+        .map_err(|_| failure(Some(repo), "gpg-failed"))?;
+        for fingerprint in primary_fingerprints(&shown).map_err(|_| failure(Some(repo), "gpg-output-unparsable"))? {
             required.push((repo.clone(), fingerprint));
         }
     }
-    let listed = run(RPMKEYS, &["--list"]).map_err(|_| failed())?;
-    let trusted = trusted_fingerprints(&listed)?;
+    let listed = run(RPMKEYS, &["--list"]).map_err(|_| failure(None, "rpmkeys-failed"))?;
+    let trusted = trusted_fingerprints(&listed).map_err(|_| failure(None, "rpmkeys-output-unparsable"))?;
     for (repo, fingerprint) in &required {
         if !trusted.contains(fingerprint) {
             return Err(untrusted(repo, fingerprint));
@@ -152,25 +191,25 @@ fn parse_dump(bytes: &[u8]) -> Result<Vec<Repo>, TrustError> {
             saw_header = true;
             continue;
         }
-        let Some((key, value)) = assignment(line)? else { continue };
+        let Some((key, value)) = assignment(line).map_err(|_| failure(current.as_ref().map(|r| r.id.as_str()), "dump-unparsable"))? else { continue };
         let Some(repo) = current.as_mut() else { return Err(failed()) };
         match key {
             "enabled" => {
                 if repo.saw_enabled {
-                    return Err(failed());
+                    return Err(failure(Some(&repo.id), "dump-unparsable"));
                 }
                 repo.saw_enabled = true;
                 // dnf5 prints `enabled =` when the repo file omits the key.
                 // The package manager treats that as enabled, so an empty value
                 // must be checked. A blank value is not a disabled repository.
-                repo.enabled = parse_enabled(value)?;
+                repo.enabled = parse_enabled(value).map_err(|_| failure(Some(&repo.id), "dump-unparsable"))?;
             }
             "gpgkey" => {
                 if repo.saw_gpgkey {
-                    return Err(failed());
+                    return Err(failure(Some(&repo.id), "dump-unparsable"));
                 }
                 repo.saw_gpgkey = true;
-                repo.keys = split_key_urls(value)?;
+                repo.keys = split_key_urls(value).map_err(|err| failure(Some(&repo.id), if err.message.ends_with("too-many-keys") { "too-many-keys" } else { "dump-unparsable" }))?;
             }
             _ => {}
         }
@@ -231,20 +270,16 @@ fn parse_enabled(value: &str) -> Result<bool, TrustError> {
 
 fn split_key_urls(value: &str) -> Result<Vec<String>, TrustError> {
     if value.is_empty() {
-        return Err(failed());
+        return Ok(Vec::new());
     }
     let mut urls = Vec::new();
     for part in value.split(|c: char| c.is_whitespace() || c == ',') {
         if part.is_empty() {
             continue;
         }
-        if urls.iter().any(|url: &String| url == part) || urls.len() >= MAX_KEYS {
-            return Err(failed());
-        }
+        if urls.iter().any(|url: &String| url == part) { return Err(failed()); }
+        if urls.len() >= MAX_KEYS { return Err(failure(None, "too-many-keys")); }
         urls.push(part.to_owned());
-    }
-    if urls.is_empty() {
-        return Err(failed());
     }
     Ok(urls)
 }
@@ -420,7 +455,8 @@ mod tests {
     }
 
     fn assess(script: &Script) -> Result<(), TrustError> {
-        ensure_trusted_resolved(|prog, args| script.run(prog, args), identity)
+        let parent = tempfile::tempdir().unwrap();
+        ensure_trusted_with_home(|prog, args| script.run(prog, args), identity, || create_keyhome_in(parent.path()))
     }
 
     fn programs(script: &Script) -> Vec<String> {
@@ -439,10 +475,9 @@ mod tests {
         let calls = script.calls.borrow();
         assert_eq!(calls[0].0, DNF5);
         assert_eq!(calls[0].1, vec!["--assumeno", DUMP_ARG]);
-        assert_eq!(
-            calls[1].1,
-            vec!["--batch", "--no-options", "--no-default-keyring", "--show-keys", "--with-colons", "--", KEY_PATH]
-        );
+        assert_eq!(calls[1].1[0..2], ["--batch", "--homedir"]);
+        assert!(!Path::new(&calls[1].1[2]).exists());
+        assert_eq!(calls[1].1[3..], ["--no-options", "--no-default-keyring", "--show-keys", "--with-colons", "--", KEY_PATH]);
         assert_eq!(calls[2].0, RPMKEYS);
         assert_eq!(calls[2].1, vec!["--list"]);
         assert!(calls.iter().all(|(_, args)| args.iter().all(|arg| !arg.to_ascii_lowercase().contains("import"))));
@@ -460,12 +495,12 @@ mod tests {
             valid.trim_end().to_owned(),
         ] {
             let script = Script::new(&dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), &bad, &format!("{PRIMARY}\n"));
-            assert_eq!(assess(&script).unwrap_err().message, CHECK_FAILED);
+            assert_eq!(assess(&script).unwrap_err().message, format!("{CHECK_FAILED}: fedora gpg-output-unparsable"));
             assert!(!programs(&script).contains(&RPMKEYS.to_owned()));
         }
         for bad in [format!("{PRIMARY}\nbad\n"), PRIMARY.to_owned(), format!("{PRIMARY}\n{PRIMARY}\n")] {
             let script = Script::new(&dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), &valid, &bad);
-            assert_eq!(assess(&script).unwrap_err().message, CHECK_FAILED);
+            assert_eq!(assess(&script).unwrap_err().message, format!("{CHECK_FAILED}: - rpmkeys-output-unparsable"));
         }
     }
 
@@ -508,7 +543,7 @@ mod tests {
         ] {
             let script = Script::new(&dump_repo("fedora", "1", url), "", "");
             let err = assess(&script).unwrap_err();
-            assert_eq!(err.message, untrusted_message("fedora", UNSUPPORTED_LOCATION), "{url}");
+            assert_eq!(err.message, format!("{CHECK_FAILED}: fedora key-file-untrusted"), "{url}");
             assert_eq!(programs(&script), vec![DNF5.to_owned()], "{url}");
         }
     }
@@ -523,7 +558,7 @@ mod tests {
             let enabled = if args.contains(&"--repo=origin") { "1" } else { "0" };
             Ok(dump_repo("origin", enabled, "https://example.invalid/key").into_bytes())
         }, &selection);
-        assert_eq!(result.unwrap_err().message, untrusted_message("origin", UNSUPPORTED_LOCATION));
+        assert_eq!(result.unwrap_err().message, format!("{CHECK_FAILED}: origin key-file-untrusted"));
         assert_eq!(calls[0].1, vec!["--assumeno", "--repo=origin", DUMP_ARG]);
         assert_eq!(calls.len(), 1);
     }
@@ -545,18 +580,17 @@ mod tests {
         let samples = [
             "",
             "not a dump\n",
-            "======== \"fedora\" repository configuration: ========",
             &format!("{}\n{}", dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), dump_repo("fedora", "1", &format!("file://{KEY_PATH}"))),
             &dump_repo("fedora", "maybe", &format!("file://{KEY_PATH}")),
             "======== \"bad id\" repository configuration: ========\nenabled = 1\ngpgkey = file:///etc/pki/rpm-gpg/KEY\n",
             "======== \"fedora\" repository configuration: ========\nenabled = 1\ngpgkey = file:///etc/pki/rpm-gpg/KEY\ngpgkey = file:///etc/pki/rpm-gpg/OTHER\n",
             "enabled = 1\ngpgkey = file:///etc/pki/rpm-gpg/KEY\n",
-            &dump_repo("fedora", "1", ""),
         ];
         for sample in samples {
             let script = Script::new(sample, "gpg", "rpm");
             let err = assess(&script).unwrap_err();
-            assert_eq!(err.message, CHECK_FAILED, "{sample:?}");
+            assert!(err.message.starts_with(&format!("{CHECK_FAILED}: ")), "{sample:?}");
+            assert!(err.message.ends_with("dump-unparsable"), "{sample:?}");
             assert!(!err.message.contains("dump-should-not-leak"));
             assert_eq!(programs(&script), vec![DNF5.to_owned()], "{sample:?}");
         }
@@ -566,16 +600,16 @@ mod tests {
     fn dump_or_gpg_failure_fails_closed() {
         let mut script = Script::new(&dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), &gpg_block(PRIMARY, SUBKEY), PRIMARY);
         script.fail = Some(DNF5);
-        assert_eq!(assess(&script).unwrap_err().message, CHECK_FAILED);
+        assert_eq!(assess(&script).unwrap_err().message, format!("{CHECK_FAILED}: - dump-failed"));
         script.fail = Some(GPG);
-        assert_eq!(assess(&script).unwrap_err().message, CHECK_FAILED);
+        assert_eq!(assess(&script).unwrap_err().message, format!("{CHECK_FAILED}: fedora gpg-failed"));
     }
 
     #[test]
     fn resolved_path_outside_the_key_directory_fails_closed() {
         let script = Script::new(&dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), "", "");
         let err = ensure_trusted_resolved(|prog, args| script.run(prog, args), |_| Ok("/tmp/outside".into())).unwrap_err();
-        assert_eq!(err.message, CHECK_FAILED);
+        assert_eq!(err.message, format!("{CHECK_FAILED}: fedora key-file-untrusted"));
         assert_eq!(programs(&script), vec![DNF5.to_owned()]);
     }
 
@@ -593,4 +627,73 @@ mod tests {
         assert!(canonicalize_key("/etc/pki/rpm-gpg/no-such-avalonos-key").is_err());
         assert!(canonicalize_key("/tmp").is_err());
     }
+    #[test]
+    fn private_home_exists_for_gpg_and_is_removed_on_success_and_failure() {
+        for fail_gpg in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let mut script = Script::new(&dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), &gpg_block(PRIMARY, SUBKEY), &format!("{PRIMARY}\n"));
+            if fail_gpg { script.fail = Some(GPG); }
+            let seen = RefCell::new(None::<PathBuf>);
+            let result = ensure_trusted_with_home(|prog, args| {
+                if prog == GPG {
+                    let home = PathBuf::from(args[2]);
+                    let meta = std::fs::symlink_metadata(&home).unwrap();
+                    assert!(meta.is_dir());
+                    assert_eq!(meta.mode() & 0o7777, 0o700);
+                    assert_eq!(meta.uid(), nix::unistd::geteuid().as_raw());
+                    *seen.borrow_mut() = Some(home);
+                }
+                script.run(prog, args)
+            }, identity, || create_keyhome_in(parent.path()));
+            assert_eq!(result.is_err(), fail_gpg);
+            assert!(!seen.borrow().as_ref().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn fixed_failure_reasons_are_reported_without_untrusted_text() {
+        let dump = dump_repo("fedora", "1", &format!("file://{KEY_PATH}"));
+        let valid = gpg_block(PRIMARY, SUBKEY);
+        let rpm = format!("{PRIMARY}\n");
+        let parent = tempfile::tempdir().unwrap();
+        let cases = [
+            ("dump-failed", "-"), ("dump-unparsable", "-"), ("no-gpgkey", "fedora"),
+            ("key-path-unresolved", "fedora"), ("key-file-untrusted", "fedora"),
+            ("too-many-keys", "fedora"), ("keyhome-failed", "fedora"),
+            ("gpg-failed", "fedora"), ("gpg-output-unparsable", "fedora"),
+            ("rpmkeys-failed", "-"), ("rpmkeys-output-unparsable", "-"),
+        ];
+        for (reason, repo) in cases {
+            let too_many = (0..=MAX_KEYS).map(|i| format!("file:///etc/pki/rpm-gpg/KEY{i}")).collect::<Vec<_>>().join(" ");
+            let input = match reason {
+                "dump-unparsable" => "invalid dump".to_owned(),
+                "no-gpgkey" => dump_repo("fedora", "1", ""),
+                "key-file-untrusted" => dump_repo("fedora", "1", "https://example.invalid/key"),
+                "too-many-keys" => dump_repo("fedora", "1", &too_many),
+                _ => dump.clone(),
+            };
+            let mut script = Script::new(&input, if reason == "gpg-output-unparsable" { "bad" } else { &valid }, if reason == "rpmkeys-output-unparsable" { "bad" } else { &rpm });
+            script.fail = match reason { "dump-failed" => Some(DNF5), "gpg-failed" => Some(GPG), "rpmkeys-failed" => Some(RPMKEYS), _ => None };
+            let result = ensure_trusted_with_home(|prog, args| script.run(prog, args), |path| {
+                if reason == "key-path-unresolved" { Err(()) } else { identity(path) }
+            }, || if reason == "keyhome-failed" { Err(()) } else { create_keyhome_in(parent.path()) });
+            assert_eq!(result.unwrap_err().message, format!("{CHECK_FAILED}: {repo} {reason}"));
+            if reason == "keyhome-failed" { assert!(!programs(&script).contains(&GPG.to_owned())); }
+        }
+    }
+
+    #[test]
+    fn real_gpg_reads_public_fixture_with_private_home() {
+        if !Path::new(GPG).exists() { return; }
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/RPM-GPG-KEY-fedora-44-x86_64");
+        let home = create_keyhome().unwrap();
+        let output = std::process::Command::new(GPG)
+            .env_clear()
+            .args(["--batch", "--homedir"]).arg(&home.0)
+            .args(["--no-options", "--no-default-keyring", "--show-keys", "--with-colons", "--"])
+            .arg(fixture).output().unwrap();
+        assert!(output.status.success());
+        assert!(!primary_fingerprints(&output.stdout).unwrap().is_empty());
+    }
+
 }

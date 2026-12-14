@@ -686,7 +686,7 @@ Transaction Summary:"),
         f.hostile_dump = true;
         let plan = resolve(&f).unwrap();
         let err = apply_with_log(&f, &plan, &CaptureLog::new()).unwrap_err();
-        assert!(matches!(err, CoreError::Untrusted(message) if message == sc_helper::repo_keys::untrusted_message("fedora", sc_helper::repo_keys::UNSUPPORTED_LOCATION)));
+        assert!(matches!(err, CoreError::Untrusted(message) if message == format!("{}: fedora key-file-untrusted", sc_helper::repo_keys::CHECK_FAILED)));
         assert!(!f.calls.borrow().iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "upgrade") && !a.iter().any(|x| x == "--assumeno")));
         assert!(!f.calls.borrow().iter().any(|(p, _)| p == sc_helper::repo_keys::GPG));
     }
