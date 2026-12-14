@@ -17,7 +17,10 @@
 #               sha256 manifest of /avalonos/updates.img (P-M1r)
 # - TESTSEED -> release (default, AVALONOS_TEST_BUILD=0): a comment, no seed
 #               code; QA test builds (AVALONOS_TEST_BUILD=1): install
-#               avalonos-testseed and carry avalonos.testseed=1 to the system
+#               avalonos-testseed from the ISO repo only
+#               (--disablerepo='*' --enablerepo=avalonos-local, so system repos
+#               such as [avalonos] are not loaded) and carry
+#               avalonos.testseed=1 to the system
 #               (decision 2026-11-14 11:31 CT)
 # The default output must never contain zerombr or an all-drives clearpart
 # (AOS-SEC-19); this script refuses to write it otherwise.
@@ -80,7 +83,11 @@ AV_INSTGUARD="$(printf '%s\n' '%pre --interpreter=/usr/bin/bash --erroronfail --
 if [ "$TEST_BUILD" = 1 ]; then
     AV_TESTSEED="$(cat <<'AV_TS_EOF'
 # ==== QA TEST BUILD ONLY (AVALONOS_TEST_BUILD=1). Never in a release ISO. ====
+# Scope to the ISO repo only. An unscoped dnf also loads system repos,
+# including [avalonos] on the production tree, which the TEST key cannot verify.
 dnf -y --setopt=install_weak_deps=False \
+    --disablerepo='*' \
+    --enablerepo=avalonos-local \
     --repofrompath=avalonos-local,"file://$REPO" \
     --setopt=avalonos-local.gpgcheck=1 \
     --setopt=avalonos-local.repo_gpgcheck=1 \

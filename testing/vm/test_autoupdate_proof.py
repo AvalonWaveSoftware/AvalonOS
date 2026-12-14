@@ -7,6 +7,7 @@ import json
 import re
 import ssl
 import socket
+import struct
 import importlib.util
 import os
 import sys
@@ -4025,6 +4026,372 @@ class HarnessHardeningTests(unittest.TestCase):
             self.assertEqual(restored, 0o022)
         finally:
             os.umask(before)
+
+
+def _lvm_text(seqno, root_pe, var_pe=1, segment_count=1, include_var=True, extent_count=1):
+    """One LVM2 metadata document. extent_size is 8192 sectors and pe_start is 2048."""
+    segments = ["segment1 { start_extent = 0 extent_count = %d type = \"striped\" stripe_count = 1 stripes = [\"pv0\", %d] }" % (extent_count, root_pe)]
+    if segment_count != 1:
+        segments.append("segment2 { start_extent = %d extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [\"pv0\", 9] }" % extent_count)
+    var = ""
+    if include_var:
+        var = """
+var {
+id = "var"
+status = ["READ", "WRITE", "VISIBLE"]
+flags = []
+segment_count = 1
+segment1 { start_extent = 0 extent_count = 1 type = "striped" stripe_count = 1 stripes = ["pv0", %d] }
+}
+""" % var_pe
+    return """
+vg0 {
+id = "vg"
+seqno = %d
+format = "lvm2"
+status = ["RESIZEABLE", "READ", "WRITE"]
+flags = []
+extent_size = 8192
+max_lv = 0
+max_pv = 0
+metadata_copies = 0
+physical_volumes {
+pv0 {
+id = "pv"
+device = "/dev/vda3"
+status = ["ALLOCATABLE"]
+flags = []
+dev_size = 33554432
+pe_start = 2048
+pe_count = 4096
+}
+}
+logical_volumes {
+root {
+id = "root"
+status = ["READ", "WRITE", "VISIBLE"]
+flags = []
+segment_count = %d
+%s
+}
+%s
+}
+}
+""" % (seqno, segment_count, "\n".join(segments), var)
+
+
+def _lvm_blob(copies):
+    """Pack metadata copies into a 1 MiB PV image. Text starts at metadata offset 512."""
+    blob = bytearray(proof.INSTALL_DISK_PROBE_BYTES)
+    sector = bytearray(512)
+    sector[0:8] = b"LABELONE"
+    struct.pack_into("<Q", sector, 8, 1)
+    struct.pack_into("<I", sector, 20, 32)
+    sector[24:32] = b"LVM2 001"
+    sector[32:64] = b"0123456789ABCDEF0123456789ABCDEF"
+    struct.pack_into("<Q", sector, 64, 32 * 1024 * 1024)
+    struct.pack_into("<QQ", sector, 72, 1024 * 1024, 0)
+    struct.pack_into("<QQ", sector, 88, 0, 0)
+    mda_off = 4096
+    mda_size = 1044480
+    struct.pack_into("<QQ", sector, 104, mda_off, mda_size)
+    struct.pack_into("<QQ", sector, 120, 0, 0)
+    blob[512:1024] = sector
+    header = bytearray(512)
+    header[4:20] = b" LVM2 x[5A%r0N*>"
+    struct.pack_into("<I", header, 20, 1)
+    struct.pack_into("<Q", header, 24, mda_off)
+    struct.pack_into("<Q", header, 32, mda_size)
+    cursor = 512
+    for index, text in enumerate(copies):
+        raw = text.encode("ascii") + b"\x00"
+        abs_off = mda_off + cursor
+        blob[abs_off:abs_off + len(raw)] = raw
+        struct.pack_into("<QQII", header, 40 + index * 24, cursor, len(raw), 0, 0)
+        cursor += (len(raw) + 511) & ~511
+    blob[mda_off:mda_off + 512] = header
+    return bytes(blob)
+
+
+def _gpt_blob(start_lba, last_lba, copies=1):
+    blob = bytearray(proof.INSTALL_DISK_PROBE_BYTES)
+    blob[512:520] = b"EFI PART"
+    struct.pack_into("<I", blob, 512 + 12, 92)
+    struct.pack_into("<Q", blob, 512 + 72, 2)
+    struct.pack_into("<I", blob, 512 + 80, 128)
+    struct.pack_into("<I", blob, 512 + 84, 128)
+
+    def guid_bytes(text):
+        raw = bytes.fromhex(text.replace("-", ""))
+        d1 = int.from_bytes(raw[0:4], "big")
+        d2 = int.from_bytes(raw[4:6], "big")
+        d3 = int.from_bytes(raw[6:8], "big")
+        return struct.pack("<IHH", d1, d2, d3) + raw[8:]
+
+    efi = 1024
+    blob[efi:efi + 16] = guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+    struct.pack_into("<QQ", blob, efi + 32, 2048, 4095)
+    for index in range(copies):
+        ent = 1024 + (index + 1) * 128
+        blob[ent:ent + 16] = guid_bytes(proof.LVM_PART_TYPE)
+        struct.pack_into("<QQ", blob, ent + 32, start_lba, last_lba)
+    return bytes(blob)
+
+
+def _stat_text(kind, mode, uid, size):
+    return (
+        "Inode: 12   Type: %s    Mode:  %s   Flags: 0x80000\n"
+        "Generation: 0    Version: 0x00000000:00000000\n"
+        "User:  %d   Group:     0   Project:     0   Size: %d\n"
+    ) % (kind, mode, uid, size)
+
+
+class InstallDiskProofTests(unittest.TestCase):
+    def test_lvm_keeps_highest_seqno(self):
+        blob = _lvm_blob([_lvm_text(1, 0), _lvm_text(4, 2, var_pe=3)])
+        layout = proof.parse_lvm_metadata_blob(blob)
+        self.assertEqual(layout["seqno"], 4)
+        self.assertEqual(layout["pe_start"], 2048)
+        self.assertEqual(layout["extent_size"], 8192)
+        # pe_start + 2 extents, in bytes.
+        self.assertEqual(layout["lvs"]["root"]["offset"], (2048 + 2 * 8192) * 512)
+        self.assertEqual(layout["lvs"]["var"]["offset"], (2048 + 3 * 8192) * 512)
+
+    def test_lvm_rejects_multi_segment_and_missing_lv(self):
+        with self.assertRaises(proof.InstallDiskError) as multi:
+            proof.lvm_layout_from_text(_lvm_text(3, 0, segment_count=2))
+        self.assertIn("multi-segment", str(multi.exception))
+        with self.assertRaises(proof.InstallDiskError) as missing:
+            proof.lvm_layout_from_text(_lvm_text(3, 0, include_var=False))
+        self.assertIn("lv missing", str(missing.exception))
+        # A stale multi-segment copy does not override a newer linear copy.
+        blob = _lvm_blob([
+            _lvm_text(1, 0, segment_count=2),
+            _lvm_text(5, 1),
+        ])
+        layout = proof.parse_lvm_metadata_blob(blob)
+        self.assertEqual(layout["seqno"], 5)
+        # The newest copy is authoritative even when it is the one that is invalid.
+        bad = _lvm_blob([_lvm_text(2, 0), _lvm_text(9, 0, include_var=False)])
+        with self.assertRaises(proof.InstallDiskError) as newest:
+            proof.parse_lvm_metadata_blob(bad)
+        self.assertIn("lv missing", str(newest.exception))
+
+    def _install_fixture(self, marker="ok", missing_logs=(), completion=True, symlink_log=False):
+        part_start = 2048 * 512
+        part_bytes = 32 * 1024 * 1024
+        gpt = _gpt_blob(2048, 2048 + (part_bytes // 512) - 1)
+        lvm = _lvm_blob([_lvm_text(1, 0, var_pe=1)])
+        root_off = part_start + (2048 + 0 * 8192) * 512
+        var_off = part_start + (2048 + 1 * 8192) * 512
+
+        def fake_extract(src, dest, offset, length, timeout):
+            self.assertGreater(timeout, 0)
+            payload = b"\x00"
+            if offset == 0:
+                payload = gpt
+            elif offset == part_start:
+                payload = lvm
+            elif offset not in (root_off, var_off):
+                raise AssertionError("unexpected extract offset %s" % offset)
+            with open(dest, "wb") as fh:
+                fh.write(payload)
+
+        def fake_debugfs(image, request):
+            if request.startswith("stat /"):
+                rel = request[len("stat /"):]
+                if rel == proof.INSTALL_MARKER_PATH:
+                    if marker == "missing":
+                        return subprocess.CompletedProcess(
+                            [], 1, "", "/%s: File not found by ext2_lookup\n" % rel,
+                        )
+                    return subprocess.CompletedProcess([], 0, _stat_text("regular", "0600", 0, 4), "debugfs 1.47\n")
+                if rel in missing_logs:
+                    return subprocess.CompletedProcess(
+                        [], 1, "", "/%s: File not found by ext2_lookup\n" % rel,
+                    )
+                if symlink_log and rel == "root/avalonos-post.log":
+                    return subprocess.CompletedProcess([], 0, _stat_text("symlink", "0777", 0, 12), "debugfs 1.47\n")
+                return subprocess.CompletedProcess([], 0, _stat_text("regular", "0644", 0, 40), "debugfs 1.47\n")
+            if request == "cat /root/avalonos-post.log":
+                if symlink_log:
+                    raise AssertionError("debugfs cat followed a symlink")
+                body = "noise\nAvalonOS packages installed\n" if completion else "noise\nnot finished\n"
+                return subprocess.CompletedProcess([], 0, body, "debugfs 1.47\n")
+            raise AssertionError(request)
+
+        return fake_extract, fake_debugfs
+
+    def _verify(self, **kwargs):
+        fake_extract, fake_debugfs = self._install_fixture(**kwargs)
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = os.path.join(tmp, "disk.qcow2")
+            with open(disk, "wb") as fh:
+                fh.write(b"qcow")
+            with mock.patch.object(proof, "qemu_img_extract_range", side_effect=fake_extract), \
+                 mock.patch.object(proof, "debugfs_read_only", side_effect=fake_debugfs):
+                checks, err = proof.verify_installed_disk(disk, tmp)
+            leftover = [name for name in os.listdir(tmp) if name.endswith(".raw")]
+        return checks, err, leftover
+
+    def test_install_checks_pass_when_logs_and_marker_are_present(self):
+        checks, err, leftover = self._verify()
+        self.assertIsNone(err)
+        self.assertEqual(checks, {
+            "post sections completed": True,
+            "hardening marker present": True,
+        })
+        self.assertEqual(leftover, [])
+
+    def test_install_checks_fail_when_marker_or_logs_are_missing(self):
+        checks, err, leftover = self._verify(marker="missing")
+        self.assertFalse(checks["hardening marker present"])
+        self.assertTrue(checks["post sections completed"])
+        self.assertIn("hardening marker", err)
+        self.assertEqual(leftover, [])
+
+        checks, err, leftover = self._verify(missing_logs={"root/avalonos-hw-post.log"})
+        self.assertFalse(checks["post sections completed"])
+        self.assertTrue(checks["hardening marker present"])
+        self.assertIn("post sections", err)
+        self.assertNotIn("AvalonOS packages installed", err)
+
+        checks, err, leftover = self._verify(missing_logs={"root/avalonos-final-post.log"})
+        self.assertFalse(checks["post sections completed"])
+        self.assertIsNotNone(err)
+
+        checks, err, leftover = self._verify(completion=False)
+        self.assertFalse(checks["post sections completed"])
+        self.assertTrue(checks["hardening marker present"])
+        self.assertNotIn("not finished", err)
+        self.assertEqual(leftover, [])
+
+        checks, err, leftover = self._verify(symlink_log=True)
+        self.assertFalse(checks["post sections completed"])
+        self.assertEqual(leftover, [])
+
+    def test_install_temp_files_removed_when_extract_raises(self):
+        created = []
+
+        def fake_extract(src, dest, offset, length, timeout):
+            with open(dest, "wb") as fh:
+                fh.write(b"raw-disk-bytes")
+            created.append(dest)
+            raise RuntimeError("injected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = os.path.join(tmp, "disk.qcow2")
+            with open(disk, "wb") as fh:
+                fh.write(b"qcow")
+            with mock.patch.object(proof, "qemu_img_extract_range", side_effect=fake_extract):
+                checks, err = proof.verify_installed_disk(disk, tmp)
+            self.assertTrue(created)
+            self.assertTrue(all(not os.path.exists(path) for path in created))
+            self.assertEqual([name for name in os.listdir(tmp) if name.endswith(".raw")], [])
+        self.assertFalse(checks["post sections completed"])
+        self.assertFalse(checks["hardening marker present"])
+        self.assertEqual(err, "installed disk: verification failed")
+        self.assertNotIn("raw-disk-bytes", err)
+
+    def test_extract_refuses_symlink_and_reads_a_real_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "disk.qcow2")
+            with open(src, "wb") as fh:
+                fh.write(b"not-a-qcow")
+            secret = os.path.join(tmp, "secret")
+            with open(secret, "wb") as fh:
+                fh.write(b"SECRET")
+            dest = os.path.join(tmp, "out.raw")
+            os.symlink(secret, dest)
+            with self.assertRaises(proof.InstallDiskError):
+                proof.qemu_img_extract_range(src, dest, 0, 512, 30)
+            self.assertEqual(Path(secret).read_bytes(), b"SECRET")
+
+        if not (os.path.isfile(proof.QEMU_IMG) and os.access(proof.QEMU_IMG, os.X_OK)):
+            self.skipTest("qemu-img is missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = os.path.join(tmp, "in.raw")
+            qcow = os.path.join(tmp, "in.qcow2")
+            data = bytearray(2 * 1024 * 1024)
+            data[1024 * 1024:1024 * 1024 + 4] = b"MARK"
+            with open(raw, "wb") as fh:
+                fh.write(data)
+            subprocess.run(
+                [proof.QEMU_IMG, "convert", "-f", "raw", "-O", "qcow2", raw, qcow],
+                check=True, timeout=60,
+            )
+            dest = os.path.join(tmp, "range.raw")
+            proof.qemu_img_extract_range(qcow, dest, 1024 * 1024, 4096, 60)
+            self.assertEqual(Path(dest).read_bytes()[:4], b"MARK")
+            self.assertEqual(os.path.getsize(dest), 4096)
+            os.unlink(dest)
+
+    def test_gpt_parser_matches_sfdisk(self):
+        sfdisk = "/usr/sbin/sfdisk"
+        if not (os.path.isfile(sfdisk) and os.access(sfdisk, os.X_OK)):
+            self.skipTest("sfdisk is missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            image = os.path.join(tmp, "disk.raw")
+            with open(image, "wb") as fh:
+                fh.truncate(64 * 1024 * 1024)
+            script = "label: gpt\nstart=2048, size=65536, type=%s\n" % proof.LVM_PART_TYPE
+            proc = subprocess.run(
+                [sfdisk, image], input=script, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(image, "rb") as fh:
+                blob = fh.read(proof.INSTALL_DISK_PROBE_BYTES)
+            part = proof.parse_gpt_lvm_partition(blob)
+            self.assertEqual(part["start"], 2048 * 512)
+            self.assertEqual(part["size"], 65536 * 512)
+            two = _gpt_blob(2048, 4095, copies=2)
+            with self.assertRaises(proof.InstallDiskError):
+                proof.parse_gpt_lvm_partition(two)
+
+    def test_real_debugfs_sees_post_logs_and_marker(self):
+        if not (os.path.isfile(proof.MKE2FS) and os.access(proof.MKE2FS, os.X_OK)
+                and os.path.isfile(proof.DEBUGFS) and os.access(proof.DEBUGFS, os.X_OK)):
+            self.skipTest("mke2fs or debugfs is missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tree = os.path.join(tmp, "rootfs")
+            var_tree = os.path.join(tmp, "varfs")
+            os.makedirs(os.path.join(root_tree, "root"))
+            os.makedirs(os.path.join(var_tree, "lib", "avalonos"))
+            bodies = {
+                "avalonos-nochroot.log": "nochroot\n",
+                "avalonos-post.log": "transaction\nAvalonOS packages installed\n",
+                "avalonos-hw-post.log": "hw\n",
+                "avalonos-final-post.log": "final\n",
+            }
+            for name, body in bodies.items():
+                path = os.path.join(root_tree, "root", name)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            marker = os.path.join(var_tree, "lib", "avalonos", "hardening.ok")
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("ok\n")
+            root_img = os.path.join(tmp, "root.img")
+            var_img = os.path.join(tmp, "var.img")
+            for tree, image in ((root_tree, root_img), (var_tree, var_img)):
+                proc = subprocess.run(
+                    [proof.MKE2FS, "-q", "-t", "ext4", "-b", "1024", "-d", tree, "-F", image, "8192"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            for request in (
+                "set_inode_field /lib/avalonos/hardening.ok uid 0",
+                "set_inode_field /lib/avalonos/hardening.ok mode 0100600",
+            ):
+                proc = subprocess.run(
+                    [proof.DEBUGFS, "-w", "-R", request, var_img],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            checks = proof.inspect_install_filesystems(root_img, var_img)
+            self.assertEqual(checks, {
+                "post sections completed": True,
+                "hardening marker present": True,
+            })
 
 
 if __name__ == '__main__':
