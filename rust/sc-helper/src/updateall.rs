@@ -50,7 +50,7 @@ fn reference(s: &str) -> bool {
 fn commit(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }
 fn output(runner: &dyn Runner, program: &'static str, args: Vec<String>, assumeno: bool) -> Result<String, CoreError> {
     let out = runner.run(program, &args, None, TIMEOUT)?;
-    if program == core::DNF5 && detect_repo_failure(&out.stdout, &out.stderr).is_some() { return Err(CoreError::Invalid("repository failed")); }
+    if program == core::DNF5 && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) { return Err(CoreError::Invalid("avalonos repository failed")); }
     if !out.status.success() && !(assumeno && out.status.code() == Some(1)) { return Err(CoreError::Invalid("command failed")); }
     String::from_utf8(out.stdout).map_err(|_| CoreError::Invalid("invalid command output"))
 }
@@ -194,9 +194,10 @@ fn execute_rpm_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink
     let out = runner.run(core::DNF5, &refresh, None, TIMEOUT)?;
     if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
     match runner.run(core::DNF5, &argv, None, TIMEOUT) {
-        Ok(out) if out.status.success() && detect_repo_failure(&out.stdout, &out.stderr).is_some() => {
-            sink.log("sc-update-all: repository failed during transaction");
-            Ok(RpmTxStatus::RepoFailed(detect_repo_failure(&out.stdout, &out.stderr).unwrap_or_else(|| "Repository metadata or signature check failed".to_owned()))
+        // Legacy update-all keeps its original contract: only an avalonos repo failure stops the transaction.
+        Ok(out) if out.status.success() && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) => {
+            sink.log("sc-update-all: avalonos repository failed during transaction");
+            Ok(RpmTxStatus::RepoFailed("Repository avalonos failed during transaction.".to_owned()))
         }
         Ok(out) if out.status.success() => match verify_installed(runner, rpms, false) {
             Ok(()) => Ok(RpmTxStatus::Verified),
