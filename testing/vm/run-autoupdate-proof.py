@@ -163,6 +163,7 @@ U040_CU_STDERR_CAP = 8192
 # wait can still fire, and that timeout locks credentials instead of typing a password.
 U040_PRE_HOST_TIMEOUT = 2 * U040_CU_TIMEOUT + 300
 U040_POST_HOST_TIMEOUT = 2 * U040_CU_TIMEOUT + 300
+U040_DIAG_HOST_TIMEOUT = 1500
 CREDENTIAL_LOCK_MESSAGE = "credential entry refused: VT2 state unverified"
 POST_CHECK_SKIPPED_MESSAGE = "post-check skipped: credentials locked"
 DEFAULT_U040_HELD_PKG = "avalonos-docs"
@@ -1360,6 +1361,8 @@ def make_proof(path: str, out: str, *, u040_held_pkg: str | None = None) -> None
         "updateall-collect.sh": wrap_guest_script(build_guest_updateall_script(), "UPDATE_ALL"),
         "u040-upgrade.sh": wrap_guest_script(build_guest_u040_upgrade_script(held_pkg), "UPG_UPGRADE"),
         "u040-pre.sh": wrap_guest_script(build_guest_u040_pre_script(), "UPG_PRE"),
+        "u040-diag1.sh": wrap_guest_script(build_guest_u040_diag_script(False), "UPG_DIAG1"),
+        "u040-diag2.sh": wrap_guest_script(build_guest_u040_diag_script(True), "UPG_DIAG2"),
         "u040-sc.sh": wrap_guest_script(build_guest_u040_sc_script(), "UPG_SC"),
         "u040-post.sh": wrap_guest_script(build_guest_u040_post_script(held_pkg), "UPG_POST"),
         "su-prep.sh": wrap_guest_script(build_guest_su_prep_script(), "SU_PREP"),
@@ -5931,6 +5934,140 @@ def build_guest_u040_pre_script() -> str:
     )
 
 
+def build_guest_u040_diag_script(after: bool) -> str:
+    """Build bounded diagnostics. The second script changes cache modes only when needed."""
+    if not isinstance(after, bool):
+        raise ValueError("invalid diagnostic phase")
+    common = r"""
+section() { printf '=== SECTION: %s ===\n' "$1"; }
+paths() {
+  for dir in /var/cache/libdnf5/avalonos*; do
+    [ -d "$dir" ] || continue
+    /usr/bin/find "$dir" -type f \( -name repomd.xml -o -name repomd.xml.asc -o -path '*/pubring/*' -o -name '*.gpg' -o -name '*key*' \) -print
+  done | /usr/bin/head -n 20
+}
+count_unreadable() {
+  /usr/bin/find /var/cache/libdnf5 ! -perm -o+r -print > "$P/UPG_DIAG_COUNT.out" 2>/dev/null || return 1
+  /usr/bin/wc -l < "$P/UPG_DIAG_COUNT.out"
+}
+qa_readable() {
+  for dir in /var/cache/libdnf5 /var/cache/libdnf5/avalonos*; do
+    [ -d "$dir" ] || continue
+    if /usr/sbin/runuser -u qa -- /usr/bin/test -x "$dir"; then result=x; else result=-; fi
+    printf '%s %s\n' "$result" "$dir"
+  done
+  while IFS= read -r path; do
+    if /usr/sbin/runuser -u qa -- /usr/bin/test -r "$path"; then result=r; else result=-; fi
+    printf '%s %s\n' "$result" "$path"
+  done < "$P/UPG_DIAG_PATHS.out"
+}
+cu() {
+  who=$1
+  if [ "$who" = qa ]; then
+    /usr/bin/timeout 300 /usr/sbin/runuser -u qa -- /usr/bin/dnf5 -q check-update </dev/null >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+  else
+    /usr/bin/timeout 300 /usr/bin/dnf5 -q check-update </dev/null >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+  fi
+  rc=$?; printf 'rc=%s\n' "$rc"
+  /usr/bin/head -n 20 "$P/UPG_DIAG_CMD.out" | /usr/bin/head -c 16384
+  /usr/bin/tail -n 80 "$P/UPG_DIAG_CMD.err" | /usr/bin/head -c 16384
+}
+helper() {
+  uid=$(/usr/bin/id -u qa) || return 1
+  printf '{}' | /usr/bin/env "PKEXEC_UID=$uid" /usr/bin/timeout 600 /usr/libexec/avalonos/sc-update-list list-updates >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+  rc=$?; printf 'rc=%s\n' "$rc"
+  /usr/bin/head -c 8192 "$P/UPG_DIAG_CMD.out"; printf '\n'
+  /usr/bin/tail -n 40 "$P/UPG_DIAG_CMD.err" | /usr/bin/head -c 16384
+}
+daemon() {
+  if [ -x /usr/bin/dnf5daemon-client ]; then
+    /usr/bin/timeout 300 /usr/bin/dnf5daemon-client repo list --all </dev/null >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+    rc=$?; printf 'rc=%s\n' "$rc"
+    /usr/bin/head -n 80 "$P/UPG_DIAG_CMD.out" | /usr/bin/head -c 16384
+    /usr/bin/tail -n 80 "$P/UPG_DIAG_CMD.err" | /usr/bin/head -c 16384
+  else printf 'dnf5daemon-client absent\n'; fi
+}
+paths > "$P/UPG_DIAG_PATHS.out" || exit 1
+"""
+    baseline = r"""
+section ids
+/usr/bin/id qa; umask; /usr/sbin/getenforce
+section stat_top
+/usr/bin/stat -c '%A %U:%G %C %n' /var/cache /var/cache/libdnf5 /usr/lib/sysimage/libdnf5 /etc/yum.repos.d/avalonos.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test 2>&1 | /usr/bin/head -c 16384
+section namei
+/usr/bin/namei -l /var/cache/libdnf5
+while IFS= read -r path; do /usr/bin/namei -l "$path"; done < "$P/UPG_DIAG_PATHS.out" | /usr/bin/head -c 16384
+section cache_tree
+/usr/bin/find /var/cache/libdnf5 -maxdepth 5 -printf '%M %u:%g %s %p\n' 2>&1 | /usr/bin/head -n 400 | /usr/bin/head -c 16384
+count=$(count_unreadable) || exit 1
+printf 'not_world_readable=%s\n' "$count"
+printf 'directories_without_o_x=%s\n' "$(/usr/bin/find /var/cache/libdnf5 -type d ! -perm -o+x -print 2>/dev/null | /usr/bin/wc -l)"
+printf 'total_entries=%s\n' "$(/usr/bin/find /var/cache/libdnf5 -print 2>/dev/null | /usr/bin/wc -l)"
+section qa_readable; qa_readable
+for who in root qa; do
+  section "maincfg_$who"
+  if [ "$who" = qa ]; then
+    /usr/bin/timeout 300 /usr/sbin/runuser -u qa -- /usr/bin/dnf5 --dump-main-config </dev/null >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+  else
+    /usr/bin/timeout 300 /usr/bin/dnf5 --dump-main-config </dev/null >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+  fi
+  rc=$?; printf 'main_rc=%s\n' "$rc"
+  /usr/bin/grep -E '^(cachedir|system_cachedir|persistdir|reposdir|keepcache|metadata_expire|logdir|cacheonly)' "$P/UPG_DIAG_CMD.out" | /usr/bin/head -c 16384
+  /usr/bin/tail -n 40 "$P/UPG_DIAG_CMD.err" | /usr/bin/head -c 16384
+  if [ "$who" = qa ]; then
+    /usr/bin/timeout 300 /usr/sbin/runuser -u qa -- /usr/bin/dnf5 --dump-repo-config=avalonos </dev/null >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+  else
+    /usr/bin/timeout 300 /usr/bin/dnf5 --dump-repo-config=avalonos </dev/null >"$P/UPG_DIAG_CMD.out" 2>"$P/UPG_DIAG_CMD.err"
+  fi
+  rc=$?; printf 'repo_rc=%s\n' "$rc"
+  /usr/bin/grep -E '^(gpgcheck|repo_gpgcheck|gpgkey|baseurl|skip_if_unavailable|name|cachedir)' "$P/UPG_DIAG_CMD.out" | /usr/bin/head -c 16384
+  /usr/bin/tail -n 40 "$P/UPG_DIAG_CMD.err" | /usr/bin/head -c 16384
+done
+section qa_home_cache
+/usr/sbin/runuser -u qa -- /usr/bin/env | /usr/bin/grep -E '^(HOME|USER|XDG_CACHE_HOME)=' | /usr/bin/head -c 16384
+qa_home=$(/usr/bin/getent passwd qa | /usr/bin/cut -d: -f6)
+if [ -n "$qa_home" ]; then /usr/bin/find "$qa_home/.cache/libdnf5" -maxdepth 3 -printf '%M %u:%g %s %p\n' 2>&1 | /usr/bin/head -n 100 | /usr/bin/head -c 16384; fi
+section rpm_keys
+/usr/bin/rpm -qa 'gpg-pubkey*' --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' | /usr/bin/head -c 16384
+section root_cu; cu root
+section qa_cu; cu qa
+section helper_list; helper
+section daemon_baseline; daemon
+/usr/bin/journalctl -u dnf5daemon-server --no-pager -o cat -n 120 | /usr/bin/head -c 16384
+/usr/bin/tail -n 200 /var/log/dnf5.log 2>/dev/null | /usr/bin/grep -iE 'avalonos|key|gpg|signature|pubring|cachedir|error|permission' | /usr/bin/head -n 120 | /usr/bin/head -c 16384
+section avc
+if [ -x /usr/sbin/ausearch ]; then /usr/sbin/ausearch -m avc -ts boot | /usr/bin/tail -n 40 | /usr/bin/head -c 16384; fi
+"""
+    experiment = r"""
+section before
+count=$(count_unreadable) || exit 1
+case "$count" in ''|*[!0-9[:space:]]*) exit 1;; esac
+printf 'not_world_readable=%s\n' "$count"
+needs=0
+while IFS= read -r path; do
+  if ! /usr/sbin/runuser -u qa -- /usr/bin/test -r "$path"; then needs=1; fi
+done < "$P/UPG_DIAG_PATHS.out"
+for dir in /var/cache/libdnf5/avalonos*; do
+  [ -d "$dir" ] || continue
+  if ! /usr/sbin/runuser -u qa -- /usr/bin/test -r "$dir" || ! /usr/sbin/runuser -u qa -- /usr/bin/test -x "$dir"; then needs=1; fi
+done
+section action
+if [ "$count" -gt 0 ] || [ "$needs" -eq 1 ]; then
+  printf 'experiment: chmod -R go+rX /var/cache/libdnf5\n'
+  /usr/bin/chmod -R go+rX /var/cache/libdnf5 || exit 1
+  count=$(count_unreadable) || exit 1
+  printf 'not_world_readable=%s\n' "$count"
+else printf 'experiment: no-op (cache already world-readable)\n'; fi
+section qa_readable_after; qa_readable
+section qa_cu_after; cu qa
+section root_cu_after; cu root
+section helper_list_after; helper
+section daemon_baseline_after; daemon
+"""
+    output = "UPG_DIAG2.txt" if after else "UPG_DIAG1.txt"
+    return common + "{\n" + (experiment if after else baseline) + "\n} > \"$P/" + output + "\" 2>&1\n"
+
+
 def build_guest_u040_sc_script() -> str:
     """Non-root guest script driving /usr/bin/avalonos-software-center via sc-ui-pty-driver.py."""
     return (
@@ -6726,6 +6863,8 @@ def wrap_guest_script(body: str, marker: str) -> str:
         "UPDATE_ALL": "UPDATE_ALL",
         "UPG_UPGRADE": "UPG_UPGRADE",
         "UPG_PRE": "UPG_PRE",
+        "UPG_DIAG1": "UPG_DIAG1",
+        "UPG_DIAG2": "UPG_DIAG2",
         "UPG_SC": "UPG_SC",
         "UPG_POST": "UPG_POST",
         "SU_PREP": "SU_PREP",
@@ -9201,6 +9340,7 @@ def step_upgraded_040(
     seed_image: str = "",
     held_pkg: str | None = None,
     held_old_version: str = DEFAULT_U040_HELD_OLD_VERSION,
+    u040_diag: bool = False,
 ) -> dict:
     """Separate VM proof: install 0.4.0 TEST ISO, CLI upgrade to 0.4.5-b, verify Software Center UI & libdnf5 perms."""
     held = validate_u040_held_pkg(held_pkg)
@@ -9324,11 +9464,28 @@ def step_upgraded_040(
         if not got_pre:
             err_msg = "upgraded-040 pre-check failed: " + err_pre
         else:
+            if u040_diag:
+                for number in (1, 2):
+                    if credentials_locked(vm_sc):
+                        err_msg = (err_msg + "; " if err_msg else "") + "diag skipped: credentials locked"
+                        break
+                    try:
+                        sudo_auth_vt(vm_sc, pw)
+                        vm_sc.line("sudo bash /mnt/aosproof/u040-diag%d.sh" % number)
+                        got_diag, err_diag = wait_done(vm_sc, proof_040, "UPG_DIAG%d.done" % number, U040_DIAG_HOST_TIMEOUT)
+                    except Exception as exc:
+                        lock_credentials(vm_sc)
+                        err_msg = "upgraded-040 diag%d failed: %s; diag skipped: credentials locked" % (number, type(exc).__name__)
+                        break
+                    if not got_diag:
+                        lock_credentials(vm_sc)
+                        err_msg = "upgraded-040 diag%d failed: %s; diag skipped: credentials locked" % (number, err_diag)
+                        break
             got_sc, err_sc, shots = run_guest_sc_ui(
                 vm_sc, proof_040, "u040-sc.sh", "UPG_SC.done", U040_SC_HOST_TIMEOUT, stage_pngs,
             )
             if not got_sc:
-                err_msg = "Software Center UI run failed: " + err_sc
+                err_msg = (err_msg + "; " if err_msg else "") + "Software Center UI run failed: " + err_sc
         if vm_sc.alive():
             err_msg, post_started = begin_post_check(
                 vm_sc, pw, "sudo bash /mnt/aosproof/u040-post.sh", err_msg,
@@ -9365,6 +9522,25 @@ def step_upgraded_040(
     if cleanup_failures:
         cerr = "failed to clean up upgraded-040 secret(s): " + ", ".join(cleanup_failures)
         err_msg = (err_msg + "; " + cerr) if err_msg else cerr
+
+    if u040_diag:
+        diag_parts: list[str] = []
+        if proof_ready:
+            for number in (1, 2):
+                try:
+                    raw_diag = read_proof_final(proof_040, "UPG_DIAG%d.txt" % number)
+                    if raw_diag:
+                        clean_diag, leaked_diag = scrub_guest_text(raw_diag, pw)
+                        if leaked_diag:
+                            err_msg = note_guest_leak(err_msg, True)
+                        diag_parts.append(clean_diag)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    err_msg = (err_msg + "; " if err_msg else "") + "failed to read diagnostic evidence: %s" % type(exc).__name__
+        diag_text = "\n".join(diag_parts)
+        if len(diag_text.encode("utf-8")) > MAX_EVIDENCE_BYTES:
+            diag_text = diag_text.encode("utf-8")[:MAX_EVIDENCE_BYTES].decode("utf-8", errors="ignore")
+        with open(os.path.join(out, "evidence-upgraded-040-diag.txt"), "w", encoding="utf-8") as fh:
+            fh.write(diag_text)
 
     ev_post = ""
     if proof_ready:
@@ -9873,6 +10049,7 @@ def build_arg_parser(default_kit: str) -> argparse.ArgumentParser:
         action="store_true",
         help="Run separate 0.4.0 -> 0.4.5-b VM proof (CLI upgrade, Software Center UI Updates/Update all, libdnf5 perms)",
     )
+    ap.add_argument("--u040-diag", action="store_true", help="Collect upgraded-040 cache diagnostics and run a cache permission experiment")
     ap.add_argument(
         "--stock-units",
         action="store_true",
@@ -10140,6 +10317,7 @@ def _run_autoupdate_proof(argv: list[str]) -> int:
                     mem_mb, boot_wait, seed_image=seed_path,
                     held_pkg=args.avalonos_test_pkg,
                     held_old_version=u040_held_old_version,
+                    u040_diag=args.u040_diag,
                 )
             except Exception as exc:
                 safe_err = mask_secret("exception: %r" % (exc,), pw)

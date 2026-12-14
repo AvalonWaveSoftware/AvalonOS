@@ -24,6 +24,35 @@ proof = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proof)
 
 
+class U040DiagnosticTests(unittest.TestCase):
+    def test_flag_and_scripts(self):
+        parser = proof.build_arg_parser("kit")
+        self.assertFalse(parser.parse_args([]).u040_diag)
+        self.assertTrue(parser.parse_args(["--u040-diag"]).u040_diag)
+        allowed = {"/usr/bin/find", "/usr/bin/head", "/usr/bin/wc", "/usr/sbin/runuser", "/usr/bin/test", "/usr/bin/timeout", "/usr/bin/dnf5", "/usr/bin/id", "/usr/bin/env", "/usr/libexec/avalonos/sc-update-list", "/usr/bin/tail", "/usr/bin/dnf5daemon-client", "/usr/sbin/getenforce", "/usr/bin/stat", "/usr/bin/namei", "/usr/bin/grep", "/usr/bin/getent", "/usr/bin/cut", "/usr/bin/rpm", "/usr/bin/journalctl", "/usr/sbin/ausearch", "/usr/bin/chmod"}
+        for after in (False, True):
+            body = proof.build_guest_u040_diag_script(after)
+            self.assertEqual(body, proof.build_guest_u040_diag_script(after))
+            marker = "UPG_DIAG2" if after else "UPG_DIAG1"
+            wrapped = proof.wrap_guest_script(body, marker)
+            self.assertEqual(subprocess.run(["/bin/bash", "-n"], input=wrapped, text=True, capture_output=True).returncode, 0)
+            self.assertIn(marker + ".started", wrapped)
+            self.assertIn(marker + ".done", wrapped)
+            commands = set(re.findall(r"/usr/(?:bin|sbin|libexec/avalonos)/[a-zA-Z0-9-]+", body))
+            self.assertLessEqual(commands, allowed)
+            self.assertNotIn("/mnt/aosproof", body)
+            self.assertNotRegex(body, r"(?:^|[;|]\s*)/?(?:usr/bin/)?cat\s")
+            for line in body.splitlines():
+                if "/usr/bin/dnf5 " in line or "/usr/bin/dnf5daemon-client repo" in line:
+                    self.assertIn("/usr/bin/timeout 300", line)
+                    self.assertIn("</dev/null", line)
+            self.assertIn("printf '{}' | /usr/bin/env", body)
+            self.assertIn("/usr/bin/timeout 600 /usr/libexec/avalonos/sc-update-list", body)
+        self.assertNotIn("/usr/bin/chmod", proof.build_guest_u040_diag_script(False))
+        self.assertIn("/usr/bin/chmod -R go+rX /var/cache/libdnf5", proof.build_guest_u040_diag_script(True))
+        self.assertNotIn("diag", inspect.getsource(proof.evaluate_upgraded_040_evidence))
+
+
 class ProofTests(unittest.TestCase):
     def test_scripts_have_valid_shell_and_no_automatic_reboot(self):
         scripts = [proof.guest_tls_script('-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n')]
