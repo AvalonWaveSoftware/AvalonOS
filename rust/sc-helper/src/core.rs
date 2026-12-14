@@ -88,7 +88,7 @@ pub fn privileged_entry() -> Result<Caller, CoreError> {
     if !getgrouplist(&name, user.gid)?.contains(&wheel.gid) { return Err(CoreError::Unauthorized); }
     std::env::set_current_dir("/")?;
     // Helper keeps umask 077 for sc.lock, history.jsonl, temp files and non-dnf5
-    // children; SystemRunner temporarily sets 022 only while spawning dnf5.
+    // children; SystemRunner temporarily sets 027 only while spawning dnf5.
     let _ = umask(Mode::S_IRWXG | Mode::S_IRWXO);
     Ok(Caller { uid, user })
 }
@@ -903,7 +903,8 @@ impl Drop for UmaskGuard {
 }
 
 fn child_umask(prog: &str) -> Option<Mode> {
-    (prog == DNF5).then_some(Mode::S_IWGRP | Mode::S_IWOTH)
+    // CIS umask 027: group-write plus every other-class bit.
+    (prog == DNF5).then_some(Mode::S_IWGRP | Mode::S_IRWXO)
 }
 
 fn spawn_with_umask(prog: &str, command: &mut Command) -> io::Result<Child> {
@@ -2335,7 +2336,7 @@ kill -9 "$$"
         std::thread::sleep(Duration::from_millis(1200));
         assert!(!target.exists(), "surviving delayed writer wrote after child was killed");
     }
-    #[test] fn dnf5_spawn_uses_022_umask_and_restores_helper_umask() {
+    #[test] fn dnf5_spawn_uses_027_umask_and_restores_helper_umask() {
         use std::os::unix::fs::MetadataExt;
         use std::process::{Command, Stdio};
         use nix::sys::stat::{umask, Mode};
@@ -2347,7 +2348,7 @@ kill -9 "$$"
             let _gate = lock_subprocess_gate();
             let exe = std::env::current_exe().unwrap();
             let status = Command::new(&exe)
-                .arg("dnf5_spawn_uses_022_umask_and_restores_helper_umask")
+                .arg("dnf5_spawn_uses_027_umask_and_restores_helper_umask")
                 .env(MARKER, "1")
                 .status()
                 .unwrap();
@@ -2356,9 +2357,9 @@ kill -9 "$$"
         }
         let private = Mode::S_IRWXG | Mode::S_IRWXO; // 0o077
         let _ = umask(private);
-        assert_eq!(child_umask(DNF5), Some(Mode::S_IWGRP | Mode::S_IWOTH));
+        assert_eq!(child_umask(DNF5), Some(Mode::S_IWGRP | Mode::S_IRWXO));
         for prog in [RPM, RPMKEYS, FLATPAK, CURL, SETPRIV, SCAN, SYSTEMCTL, BOOT_BASELINE] {
-            assert_eq!(child_umask(prog), None, "{prog} must not inherit 022 umask");
+            assert_eq!(child_umask(prog), None, "{prog} must not inherit the dnf5 umask");
         }
         let read_current_umask = || {
             let current = umask(private);
@@ -2369,7 +2370,7 @@ kill -9 "$$"
         dnf_probe.args(["-c", "umask"]).stdout(Stdio::piped()).stderr(Stdio::null());
         let dnf_out = spawn_with_umask(DNF5, &mut dnf_probe).unwrap().wait_with_output().unwrap();
         assert!(dnf_out.status.success());
-        assert_eq!(String::from_utf8_lossy(&dnf_out.stdout).trim(), "0022");
+        assert_eq!(String::from_utf8_lossy(&dnf_out.stdout).trim(), "0027");
         assert_eq!(read_current_umask(), private);
 
         let mut other_probe = Command::new("/bin/sh");

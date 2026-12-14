@@ -12,7 +12,7 @@
 #     `cargo test -p sc-helper sysimage_repair --offline`. Otherwise it
 #     prints SKIP and does not treat the missing toolchain as a pass.
 #  3. Scope (a): Verifies sc-helper (core.rs + readonly.rs + lib.rs) keeps
-#     helper umask 077 and applies umask 022 ONLY around /usr/bin/dnf5 spawns
+#     helper umask 077 and applies umask 027 ONLY around /usr/bin/dnf5 spawns
 #     via safe nix::sys::stat::umask save/restore under a mutex (no unsafe),
 #     that every production spawn in those two files goes through that guard,
 #     and avalonos-autoupdate.service keeps UMask=0022.
@@ -123,8 +123,8 @@ EOF
         || ! grep -q '^FAIL: spec-post-repair-static ' "$out" \
         || ! grep -q '^FAIL: spec-post-repair-sim ' "$out" \
         || ! grep -q '^FAIL: rpmlintrc-no-post-filter ' "$out" \
-        || ! grep -q '^FAIL: sc-helper-core-umask-022 ' "$out" \
-        || ! grep -q '^FAIL: sc-helper-readonly-umask-022 ' "$out" \
+        || ! grep -q '^FAIL: sc-helper-core-umask-027 ' "$out" \
+        || ! grep -q '^FAIL: sc-helper-readonly-umask-027 ' "$out" \
         || ! grep -q '^FAIL: sc-helper-lib-umask-077 ' "$out" \
         || ! grep -q '^FAIL: autoupdate-service-umask-022 ' "$out"; then
         echo "FAIL: negative control 1 did not trigger all expected failures (rc=$rc)" >&2
@@ -150,7 +150,7 @@ EOF
         echo "FAIL: negative control 2 did not reject recursive chown -R (rc=$rc2)" >&2
         exit 1
     fi
-    echo "PASS: negative control caught missing remediation, recursive flag, and non-022 helper umasks"
+    echo "PASS: negative control caught missing remediation, recursive flag, and non-027 helper umasks"
 
     copy_gate_tree() {
         local dest=$1
@@ -213,6 +213,19 @@ if old not in text:
 path.write_text(text.replace(old, "", 1), encoding="utf-8")
 PY
     expect_mutation guard-removed "$GUARD" "spec-check: umask guard not held across spawn"
+
+    DNF022="$TMP/mut-dnf-umask-022"
+    copy_gate_tree "$DNF022"
+    python3 - "$DNF022/rust/sc-helper/src/core.rs" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+old = "(prog == DNF5).then_some(Mode::S_IWGRP | Mode::S_IRWXO)"
+if old not in text:
+    raise SystemExit("027 child umask missing")
+path.write_text(text.replace(old, "(prog == DNF5).then_some(Mode::S_IWGRP | Mode::S_IWOTH)", 1), encoding="utf-8")
+PY
+    expect_mutation dnf-umask-022 "$DNF022" "^FAIL: sc-helper-core-umask-027 "
 
     SPAWN="$TMP/mut-spawn"
     copy_gate_tree "$SPAWN"
@@ -930,7 +943,7 @@ else
     nok "rpmlintrc-no-post-filter avalonos.rpmlintrc carries disallowed dangerous-command-in-%post filter"
 fi
 
-# --- 3. Scope (a): Privileged helpers keep umask 077 and apply 022 ONLY to /usr/bin/dnf5 spawns ---
+# --- 3. Scope (a): Privileged helpers keep umask 077 and apply 027 ONLY to /usr/bin/dnf5 spawns ---
 # Validate unit directives and their RPM integration, including exact command and write scope.
 if python3 - "$ROOT" <<'PYUNIT'
 from pathlib import Path
@@ -1013,7 +1026,6 @@ if marker == "DNF5":
     if not re.search(r"umask\s*\([^)]*(?:S_IRWXG\s*\|\s*(?:Mode::)?S_IRWXO|S_IRWXO\s*\|\s*(?:Mode::)?S_IRWXG|0o0?77)", prod): errs.append("missing 077")
 else:
     if not re.search(r"\bpath\s*==\s*paths::DNF\b", prod): errs.append("missing paths::DNF umask condition")
-if not re.search(r"(?:S_IWGRP\s*\|\s*(?:Mode::)?S_IWOTH|S_IWOTH\s*\|\s*(?:Mode::)?S_IWGRP|0o0?22)", prod): errs.append("missing 022")
 if "pre_exec" in prod: errs.append("pre_exec")
 if re.search(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)", prod): errs.append("unsafe")
 body_m = re.search(r"fn spawn_with_umask\b.*?^\}", prod, re.S | re.M)
@@ -1028,6 +1040,14 @@ if body:
     i4 = body.find(".spawn()", i3 if i3 >= 0 else 0)
     order_ok = i1 >= 0 and i2 > i1 and i3 > i2 and i4 > i3 and "child_umask(" in body
 child_ok = bool(child) and (("DNF5" in child.group(0)) if marker == "DNF5" else ("paths::DNF" in child.group(0)))
+if child:
+    cbody = child.group(0)
+    has_027 = re.search(r"S_IWGRP\s*\|\s*(?:Mode::)?S_IRWXO|0o0*27", cbody)
+    has_022 = re.search(r"S_IWOTH|0o0*22", cbody)
+    if not has_027 or has_022:
+        errs.append("missing 027")
+else:
+    errs.append("missing 027")
 if not order_ok or not drop or "umask(self.0)" not in drop.group(0) or not child_ok:
     errs.append("spec-check: umask guard not held across spawn")
 spawns = len(re.findall(r"\.spawn\(\)", prod))
@@ -1045,16 +1065,16 @@ PY
 
 SC_CORE="$ROOT/rust/sc-helper/src/core.rs"
 if [[ -f $SC_CORE ]] && check_spawn_guard "$SC_CORE" DNF5; then
-    pass "sc-helper-core-umask-022 rust/sc-helper/src/core.rs keeps 077 and sets 022 only for DNF5 under Mutex (no unsafe)"
+    pass "sc-helper-core-umask-027 rust/sc-helper/src/core.rs keeps 077 and sets 027 only for DNF5 under Mutex (no unsafe)"
 else
-    nok "sc-helper-core-umask-022 rust/sc-helper/src/core.rs missing scoped mutex-guarded 022 for DNF5 / 077 helper umask"
+    nok "sc-helper-core-umask-027 rust/sc-helper/src/core.rs missing scoped mutex-guarded 027 for DNF5 / 077 helper umask"
 fi
 
 SC_READONLY="$ROOT/rust/sc-helper/src/readonly.rs"
 if [[ -f $SC_READONLY ]] && check_spawn_guard "$SC_READONLY" paths::DNF; then
-    pass "sc-helper-readonly-umask-022 rust/sc-helper/src/readonly.rs sets 022 only for paths::DNF under Mutex (no unsafe)"
+    pass "sc-helper-readonly-umask-027 rust/sc-helper/src/readonly.rs sets 027 only for paths::DNF under Mutex (no unsafe)"
 else
-    nok "sc-helper-readonly-umask-022 rust/sc-helper/src/readonly.rs missing scoped mutex-guarded 022 for paths::DNF"
+    nok "sc-helper-readonly-umask-027 rust/sc-helper/src/readonly.rs missing scoped mutex-guarded 027 for paths::DNF"
 fi
 
 SC_LIB="$ROOT/rust/sc-helper/src/lib.rs"

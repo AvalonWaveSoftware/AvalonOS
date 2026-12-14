@@ -34,7 +34,8 @@ impl Drop for UmaskGuard {
 }
 
 fn child_umask(path: &str) -> Option<Mode> {
-    (path == paths::DNF).then_some(Mode::S_IWGRP | Mode::S_IWOTH)
+    // CIS umask 027: group-write plus every other-class bit.
+    (path == paths::DNF).then_some(Mode::S_IWGRP | Mode::S_IRWXO)
 }
 
 fn spawn_with_umask(path: &str, command: &mut Command) -> io::Result<Child> {
@@ -133,7 +134,7 @@ mod tests {
         let mut f = fake(); f.fail = true;
         assert!(dispatch(&f, "remote-list", b"{}").unwrap().is_err());
     }
-    #[test] fn readonly_dnf5_spawn_uses_022_and_flatpak_keeps_helper_umask() {
+    #[test] fn readonly_dnf5_spawn_uses_027_and_flatpak_keeps_helper_umask() {
         const MARKER: &str = "AVALON_TEST_READONLY_UMASK_CHILD";
         if std::env::var_os(MARKER).is_none() {
             // Same process as autoupdate::core quiescence tests: an extra child
@@ -141,7 +142,7 @@ mod tests {
             let _gate = crate::autoupdate::core::lock_subprocess_gate();
             let exe = std::env::current_exe().unwrap();
             let status = Command::new(&exe)
-                .arg("readonly_dnf5_spawn_uses_022_and_flatpak_keeps_helper_umask")
+                .arg("readonly_dnf5_spawn_uses_027_and_flatpak_keeps_helper_umask")
                 .env(MARKER, "1")
                 .status()
                 .unwrap();
@@ -150,7 +151,7 @@ mod tests {
         }
         let private = Mode::S_IRWXG | Mode::S_IRWXO; // 0o077
         let _ = umask(private);
-        assert_eq!(child_umask(paths::DNF), Some(Mode::S_IWGRP | Mode::S_IWOTH));
+        assert_eq!(child_umask(paths::DNF), Some(Mode::S_IWGRP | Mode::S_IRWXO));
         assert_eq!(child_umask(paths::FLATPAK), None);
         let read_current_umask = || {
             let current = umask(private);
@@ -161,7 +162,7 @@ mod tests {
         dnf_probe.args(["-c", "umask"]).stdout(Stdio::piped()).stderr(Stdio::null());
         let dnf_out = spawn_with_umask(paths::DNF, &mut dnf_probe).unwrap().wait_with_output().unwrap();
         assert!(dnf_out.status.success());
-        assert_eq!(String::from_utf8_lossy(&dnf_out.stdout).trim(), "0022");
+        assert_eq!(String::from_utf8_lossy(&dnf_out.stdout).trim(), "0027");
         assert_eq!(read_current_umask(), private);
 
         let mut flatpak_probe = Command::new("/bin/sh");
