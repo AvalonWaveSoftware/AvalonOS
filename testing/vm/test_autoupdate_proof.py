@@ -5503,6 +5503,9 @@ class MarkerValidationTests(unittest.TestCase):
                 self.assertIsNotNone(arg, "missing marker arg at L%d" % node.lineno)
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                     done_markers.add(arg.value)
+                elif (isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Mod)
+                      and isinstance(arg.left, ast.Constant) and arg.left.value == "UPG_DIAG%d.done"):
+                    done_markers.update("UPG_DIAG%d.done" % n for n in (1, 2))
                 else:
                     self.assertTrue(
                         isinstance(arg, ast.Name) and arg.id == "marker",
@@ -5991,11 +5994,11 @@ class CredentialLockTests(unittest.TestCase):
             "step_update_all": 3,
             "step_prep_downgrade": 2,
             "step_autoupdate_mode": 3,
-            "step_upgraded_040": 2,
+            "step_upgraded_040": 3,
             "step_stock_units": 5,
             "step_autoupdate_avalonos_repo": 3,
         })
-        self.assertEqual(sum(found.sudo.values()), 20)
+        self.assertEqual(sum(found.sudo.values()), 21)
         self.assertEqual(dict(found.secret), {
             "sudo_auth_vt": 1,
             "vt2_login": 1,
