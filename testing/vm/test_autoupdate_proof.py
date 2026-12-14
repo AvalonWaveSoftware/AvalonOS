@@ -2443,5 +2443,650 @@ class PrepRebaselineAndDiagTests(unittest.TestCase):
             self.assertIn("serial output for prep-security-remove738", ev_b_sec)
 
 
+class V045bExtensionsTests(unittest.TestCase):
+    def test_arg_parser_optional_flags_defaults_and_step_ordering(self):
+        ap = proof.build_arg_parser("/kit")
+        args_default = ap.parse_args([])
+        self.assertFalse(args_default.upgraded_040)
+        self.assertFalse(args_default.stock_units)
+        self.assertFalse(args_default.autoupdate_avalonos_repo)
+        self.assertIsNone(args_default.avalonos_bump_repo_dir)
+        self.assertIsNone(args_default.avalonos_test_pkg)
+        self.assertEqual(proof.resolve_active_step_names(args_default), proof.ALL_STEP_NAMES)
+
+        args_all = ap.parse_args([
+            "--upgraded-040",
+            "--stock-units",
+            "--autoupdate-avalonos-repo",
+            "--avalonos-bump-repo-dir", "/tmp/bump",
+            "--avalonos-test-pkg", "avalonos-docs",
+        ])
+        self.assertTrue(args_all.upgraded_040)
+        self.assertTrue(args_all.stock_units)
+        self.assertTrue(args_all.autoupdate_avalonos_repo)
+        self.assertEqual(args_all.avalonos_bump_repo_dir, "/tmp/bump")
+        self.assertEqual(args_all.avalonos_test_pkg, "avalonos-docs")
+        expected_steps = (
+            "fresh_install",
+            "fresh_boot",
+            "update_all",
+            "autoupdate_avalonos_repo",
+            "prep_security",
+            "mode_security",
+            "post_reboot_security",
+            "prep_all",
+            "mode_all",
+            "post_reboot_all",
+            "stock_units",
+            "upgraded_040",
+        )
+        self.assertEqual(proof.resolve_active_step_names(args_all), expected_steps)
+
+        # Invalid package names fail closed with exit code 2.
+        for bad_pkg in (";rm -rf /", "-bad", "pkg space", "../evil"):
+            self.assertEqual(proof.main(["--avalonos-test-pkg=" + bad_pkg]), 2)
+
+    def test_check_host_prereqs_v040_and_bump_repo_conditional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "iso/f/AvalonOS-netinst-x86_64-TEST.iso",
+                "boot/f/vmlinuz",
+                "boot/f/initrd.img",
+                "boot/f/cmdline.txt",
+                "seed/seed.img",
+                "seed/pw.txt",
+                "repo/repodata/repomd.xml",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x", encoding="ascii")
+            code = root / "OVMF_CODE.fd"
+            vars_ = root / "OVMF_VARS.fd"
+            code.write_text("c", encoding="ascii")
+            vars_.write_text("v", encoding="ascii")
+
+            with mock.patch.object(proof, "REQUIRED_TOOLS", ()), \
+                 mock.patch.object(proof, "OVMF_PATHS", ((str(code), str(vars_)),)), \
+                 mock.patch.object(proof.os, "access", return_value=True):
+                # Without upgraded_040, missing v040 files are not required.
+                self.assertEqual(
+                    proof.check_host_prereqs(str(root), str(root / "repo")),
+                    (str(code), str(vars_)),
+                )
+                # With upgraded_040, missing v040 ISO/boot files fail prereqs.
+                self.assertIsNone(
+                    proof.check_host_prereqs(str(root), str(root / "repo"), upgraded_040=True),
+                )
+                for rel in (
+                    "iso/v040/AvalonOS-netinst-x86_64-TEST.iso",
+                    "boot/v040/vmlinuz",
+                    "boot/v040/initrd.img",
+                    "boot/v040/cmdline.txt",
+                ):
+                    p = root / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("x", encoding="ascii")
+                self.assertEqual(
+                    proof.check_host_prereqs(str(root), str(root / "repo"), upgraded_040=True),
+                    (str(code), str(vars_)),
+                )
+                # Invalid bump repo dir fails closed; valid one passes.
+                self.assertIsNone(
+                    proof.check_host_prereqs(
+                        str(root), str(root / "repo"),
+                        avalonos_bump_repo_dir=str(root / "missing-bump"),
+                    ),
+                )
+                bump = root / "bump/repo/44/x86_64/repodata/repomd.xml"
+                bump.parent.mkdir(parents=True, exist_ok=True)
+                bump.write_text("<repomd/>", encoding="ascii")
+                self.assertEqual(
+                    proof.check_host_prereqs(
+                        str(root), str(root / "repo"),
+                        avalonos_bump_repo_dir=str(root / "bump"),
+                    ),
+                    (str(code), str(vars_)),
+                )
+
+    def test_new_guest_scripts_ascii_valid_bash_and_no_reboot(self):
+        pairs = (
+            (proof.build_guest_u040_upgrade_script(), "UPG_UPGRADE"),
+            (proof.build_guest_u040_pre_script(), "UPG_PRE"),
+            (proof.build_guest_u040_sc_script(), "UPG_SC"),
+            (proof.build_guest_u040_post_script(), "UPG_POST"),
+            (proof.build_guest_su_prep_script(), "SU_PREP"),
+            (proof.build_guest_autoupdate_set_script("SU_SET_OFF", "off", "set_off_prompt_state"), "SU_SET_OFF"),
+            (proof.build_guest_su_run_off_script(), "SU_RUN_OFF"),
+            (proof.build_guest_autoupdate_set_script("SU_SET_SEC", "security", "set_sec_prompt_state"), "SU_SET_SEC"),
+            (proof.build_guest_su_run_mode_script("security", "dnf5-automatic.service", "SEC"), "SU_RUN_SEC"),
+            (proof.build_guest_autoupdate_set_script("SU_SET_ALL", "all", "set_all_prompt_state"), "SU_SET_ALL"),
+            (proof.build_guest_su_run_mode_script("all", "dnf-automatic.service", "ALL"), "SU_RUN_ALL"),
+            (proof.build_guest_su_collect_script(), "SU_COLLECT"),
+            (proof.build_guest_ar_prep_script(), "AR_PREP"),
+            (proof.build_guest_autoupdate_set_script("AR_SET_ALL", "all", "ar_set_all_prompt_state"), "AR_SET_ALL"),
+            (proof.build_guest_ar_run_ok_script(), "AR_RUN_OK"),
+            (proof.build_guest_ar_run_unreach_script(), "AR_RUN_UNREACH"),
+            (proof.build_guest_ar_collect_script(), "AR_COLLECT"),
+        )
+        for body, marker in pairs:
+            script = proof.wrap_guest_script(body, marker)
+            script.encode("ascii")
+            res = subprocess.run(["/bin/bash", "-n"], input=script, text=True, capture_output=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"{marker}: {res.stderr}")
+            self.assertIn("trap finish EXIT", script)
+            self.assertIn(f"{marker}.started", script)
+            self.assertIn(f"{marker}.done", script)
+            self.assertNotIn("systemctl reboot", script)
+            self.assertNotIn("systemctl poweroff", script)
+
+        driver_src = proof.build_guest_sc_ui_pty_driver()
+        driver_src.encode("ascii")
+        compile(driver_src, "sc-ui-pty-driver.py", "exec")
+
+    def test_repo_server_reachability_toggle_and_repo_dir_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            (repo_a / "repodata").mkdir(parents=True)
+            (repo_b / "repo" / "44" / "x86_64" / "repodata").mkdir(parents=True)
+            (repo_a / "repodata" / "repomd.xml").write_bytes(b"REPO_A")
+            (repo_b / "repo" / "44" / "x86_64" / "repodata" / "repomd.xml").write_bytes(b"REPO_B")
+            out = root / "out"
+            out.mkdir()
+            with mock.patch.object(proof, "HTTPS_PORT", 0):
+                server = proof.make_tls_server(str(repo_a), str(out))
+            server.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(out / "tls" / "ca.pem"))
+                ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+
+                def fetch() -> bytes:
+                    conn = http.client.HTTPSConnection("127.0.0.1", server.port, context=ctx, timeout=5)
+                    conn.connect = lambda orig=conn.connect: None
+                    raw = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+                    conn.sock = ctx.wrap_socket(raw, server_hostname="avalonwavesoftware.github.io")
+                    try:
+                        conn.request("GET", "/AvalonOS/repo/44/x86_64/repodata/repomd.xml")
+                        resp = conn.getresponse()
+                        self.assertEqual(resp.status, 200)
+                        return resp.read()
+                    finally:
+                        conn.close()
+
+                self.assertEqual(fetch(), b"REPO_A")
+                prev = server.set_repo_dir(str(repo_b))
+                self.assertEqual(prev, os.path.realpath(str(repo_a)))
+                self.assertEqual(fetch(), b"REPO_B")
+
+                server.set_reachable(False)
+                with self.assertRaises((OSError, ssl.SSLError, http.client.HTTPException)):
+                    fetch()
+
+                server.set_reachable(True)
+                self.assertEqual(fetch(), b"REPO_B")
+            finally:
+                server.stop()
+
+    def test_evaluate_avalonos_repo_config_and_libdnf5_perms_fail_closed(self):
+        good_repo = (
+            "[avalonos]\n"
+            "name=AvalonOS $releasever - $basearch\n"
+            "baseurl=https://avalonwavesoftware.github.io/AvalonOS/repo/$releasever/$basearch/\n"
+            "enabled=1\n"
+            "gpgcheck=1\n"
+            "repo_gpgcheck=1\n"
+            "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test\n"
+            "sslverify=1\n"
+        )
+        self.assertTrue(proof.evaluate_avalonos_repo_config(good_repo, require_enabled=True))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("gpgcheck=1", "gpgcheck=0")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("repo_gpgcheck=1", "repo_gpgcheck=0")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("sslverify=1", "sslverify=0")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("RPM-GPG-KEY-avalonos-test", "RPM-GPG-KEY-other")))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo.replace("enabled=1", "enabled=0"), require_enabled=True))
+        self.assertTrue(proof.evaluate_avalonos_repo_config(good_repo.replace("enabled=1", "enabled=0"), require_enabled=False))
+        self.assertFalse(proof.evaluate_avalonos_repo_config(good_repo + "\n[avalonos]\ngpgcheck=1\n"))
+
+        good_perms = "\n".join([
+            "ROOT dir 0 0 755 /usr/lib/sysimage/libdnf5",
+            "ENTRY dir 0 0 755 comps_groups",
+            "ENTRY file 0 0 644 environments.toml",
+            "ENTRY file 0 0 644 packages.toml",
+            "ENTRY file 0 0 644 transaction_history.sqlite",
+        ])
+        self.assertTrue(proof.evaluate_libdnf5_perms(good_perms))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("644 packages.toml", "640 packages.toml")))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("0 0 644 packages.toml", "1000 1000 644 packages.toml")))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("755 /usr/lib/sysimage/libdnf5", "750 /usr/lib/sysimage/libdnf5")))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms + "\nENTRY link 0 0 777 badlink"))
+        self.assertFalse(proof.evaluate_libdnf5_perms(good_perms.replace("ENTRY file 0 0 644 packages.toml\n", "")))
+
+    def test_journal_matchers_fail_closed(self):
+        self.assertTrue(proof.journal_has_autoupdate_ok("Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_OK mode=all"))
+        self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false"))
+        self.assertFalse(proof.journal_has_autoupdate_ok("AVALONOS_AUTOUPDATE_FAIL repo=avalonos"))
+
+        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL mode=all repo=avalonos unreachable"))
+        self.assertTrue(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL failed refreshing 'avalonos'"))
+        # Must NOT match merely because 'avalonos' is a substring of AVALONOS_AUTOUPDATE_FAIL.
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_FAIL mode=all reason=timeout"))
+        self.assertFalse(proof.journal_has_autoupdate_fail_avalonos("AVALONOS_AUTOUPDATE_OK repo=avalonos"))
+
+        self.assertTrue(proof.journal_has_stock_refusal("AVALONOS_AUTOUPDATE result=refused reason=stock-unit mode=off reboot_pending=false"))
+        self.assertFalse(proof.journal_has_stock_refusal("AVALONOS_AUTOUPDATE result=refused mode=off reboot_pending=false"))
+        self.assertFalse(proof.journal_has_stock_refusal("AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false"))
+
+        self.assertTrue(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false", "security"))
+        self.assertTrue(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE_OK mode=all reboot_pending=false", "all"))
+        self.assertFalse(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false", "security"))
+        self.assertFalse(proof.journal_has_stock_runner_ok("AVALONOS_AUTOUPDATE result=failed mode=all", "all"))
+
+    def test_evaluate_upgraded_040_upgrade_and_evidence_pass_and_fail_closed(self):
+        repo_conf = (
+            "[avalonos]\n"
+            "enabled=1\n"
+            "gpgcheck=1\n"
+            "repo_gpgcheck=1\n"
+            "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test\n"
+            "sslverify=1\n"
+        )
+        upg_ev = "\n".join([
+            "=== SECTION: vm_tls ===", "curl_rc=0",
+            "=== SECTION: avalonos_before ===",
+            "avalonos-0.4.0-1.fc44.noarch",
+            "avalonos-rs-0.4.0-1.fc44.x86_64",
+            "avalonos-integrity-0.4.0-1.fc44.noarch",
+            "=== SECTION: avalonos_repo_before ===", repo_conf.replace("enabled=1", "enabled=0"),
+            "=== SECTION: cli_upgrade ===", "upgrade_rc=0",
+            "=== SECTION: avalonos_after ===",
+            "avalonos-0.4.5-2.fc44.noarch",
+            "avalonos-rs-0.4.5-2.fc44.x86_64",
+            "avalonos-integrity-0.4.5-2.fc44.noarch",
+            "=== SECTION: avalonos_repo_after ===", repo_conf,
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+        ])
+        upg_checks = proof.evaluate_upgraded_040_upgrade(upg_ev, 0)
+        self.assertTrue(all(upg_checks.values()), upg_checks)
+        self.assertFalse(proof.evaluate_upgraded_040_upgrade(upg_ev.replace("gpgcheck=1", "gpgcheck=0"), 0)["avalonos repo gpgcheck and repo_gpgcheck 1"])
+        self.assertFalse(proof.evaluate_upgraded_040_upgrade(upg_ev.replace("0.4.5-2", "0.4.0-1"), 0)["upgraded to 0.4.5 avalonos packages"])
+
+        boot_id = "11111111-2222-3333-4444-555555555555"
+        boot_hex = boot_id.replace("-", "")
+        sc_res = json.dumps({
+            "status": "ok",
+            "ui_count_before": 3,
+            "ui_count_after": 0,
+            "result_complete": True,
+            "rpm_updated": 3,
+            "rpm_failed": 0,
+            "plan_prompt_state": "prompt_seen",
+            "apply_prompt_state": "prompt_seen",
+            "app_exit_rc": 0,
+        })
+        hist_entry = json.dumps({"verb": "update-all", "result": "ok", "outcome": {"rpm": {"updated": 3, "failed": 0}}})
+        transcript = (
+            "--- UPG_PLAN ---\n"
+            "==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\n"
+            "Password: \n"
+            "--- UPG_APPLY ---\n"
+            "==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\n"
+            "Password: \n"
+        )
+        post_ev = "\n".join([
+            "=== SECTION: boot_id_before ===", boot_id,
+            "=== SECTION: list_boots_before ===", f" 0 {boot_hex} Sun 2026-12-13",
+            "=== SECTION: avalonos_rpm ===",
+            "avalonos-0.4.5-2.fc44.noarch",
+            "avalonos-rs-0.4.5-2.fc44.x86_64",
+            "avalonos-integrity-0.4.5-2.fc44.noarch",
+            "=== SECTION: avalonos_repo ===", repo_conf,
+            "=== SECTION: pre_counts ===",
+            "root_rc=100\nroot_count=3\nuser_rc=100\nuser_count=3\nuser_diff_rc=0",
+            "=== SECTION: user_cu_stderr ===", "",
+            "=== SECTION: sc_driver_rc ===", "sc_driver_rc=0",
+            "=== SECTION: sc_result_json ===", sc_res,
+            "=== SECTION: prompt_transcript ===", transcript,
+            "=== SECTION: post_check_update ===", "post_root_rc=0\npost_user_rc=0",
+            "=== SECTION: history_before ===", "history_count_before=1",
+            "=== SECTION: history_after ===", "history_count_after=2",
+            "=== SECTION: history_tail ===", hist_entry,
+            "=== SECTION: libdnf5_perms ===",
+            "ROOT dir 0 0 755 /usr/lib/sysimage/libdnf5",
+            "ENTRY file 0 0 644 packages.toml",
+            "ENTRY file 0 0 644 system.toml",
+            "=== SECTION: cis_umask ===", "umask_ok=1",
+            "=== SECTION: getenforce ===", "Enforcing",
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+            "=== SECTION: boot_id_after ===", boot_id,
+            "=== SECTION: list_boots_after ===", f" 0 {boot_hex} Sun 2026-12-13",
+        ])
+        shots = {stage: True for stage in proof.U040_SC_STAGE_PNGS}
+        checks = proof.evaluate_upgraded_040_evidence(post_ev, True, shots, cleanup_ok=True)
+        self.assertTrue(all(checks.values()), checks)
+
+        # Fail closed on count mismatch, bad libdnf5 mode, missing screenshot, or bad cleanup.
+        self.assertFalse(
+            proof.evaluate_upgraded_040_evidence(post_ev.replace('"ui_count_before": 3', '"ui_count_before": 0'), True, shots)["Software Center Updates count equals root count"]
+        )
+        self.assertFalse(
+            proof.evaluate_upgraded_040_evidence(post_ev.replace("644 system.toml", "640 system.toml"), True, shots)["libdnf5 dir 0755 and all direct files 0644 owned root"]
+        )
+        missing_shot = dict(shots, review=False)
+        self.assertFalse(proof.evaluate_upgraded_040_evidence(post_ev, True, missing_shot)["screenshot review"])
+        self.assertFalse(proof.evaluate_upgraded_040_evidence(post_ev, True, shots, cleanup_ok=False)["proof secrets cleaned up"])
+
+    def test_evaluate_stock_units_evidence_pass_and_fail_closed(self):
+        boot_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        boot_hex = boot_id.replace("-", "")
+        dropin = "# /usr/lib/systemd/system/dnf5-automatic.service.d/50-avalonos.conf\n[Service]\nExecStart=\nExecStart=/usr/libexec/avalonos/autoupdate-run --stock-unit\n"
+        banner = "==== AUTHENTICATING FOR org.avalonos.softwarecenter.autoupdate ====\nPassword: \n"
+        set_ok = lambda m: json.dumps({"type": "result", "ok": True, "code": "ok", "detail": {"mode": m}})
+        st_off = json.dumps({"verb": "autoupdate", "mode": "off", "result": "refused", "reason": "stock-unit", "reboot_pending": False, "time": 1700000001})
+        st_sec = json.dumps({"verb": "autoupdate", "mode": "security", "result": "ok", "reboot_pending": False, "time": 1700000002})
+        st_all = json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False, "time": 1700000003})
+        ev = "\n".join([
+            "=== SECTION: boot_id_before ===", boot_id,
+            "=== SECTION: list_boots_before ===", f" 0 {boot_hex} Sun 2026-12-13",
+            "=== SECTION: cat_dnf5 ===", dropin + "cat_dnf5_rc=0",
+            "=== SECTION: cat_dnf ===", dropin + "cat_dnf_rc=0",
+            "=== SECTION: pkexec_prompt ===",
+            "set_off_prompt_state=prompt_seen\nset_sec_prompt_state=prompt_seen\nset_all_prompt_state=prompt_seen",
+            "=== SECTION: prompt_transcript ===",
+            f"--- SU_SET_OFF ---\n{banner}--- SU_SET_SEC ---\n{banner}--- SU_SET_ALL ---\n{banner}",
+            "=== SECTION: set_off_rc ===", "set_rc=0",
+            "=== SECTION: set_off_json ===", set_ok("off"),
+            "=== SECTION: off_rc ===", "off_dnf5_rc=1\noff_dnf_rc=1",
+            "=== SECTION: off_tx ===", "tx_before_off=5\ntx_after_off=5",
+            "=== SECTION: off_hist_count ===", "hist_before_off=10\nhist_after_off=12",
+            "=== SECTION: off_hist_tail ===",
+            json.dumps({"verb": "autoupdate", "mode": "off", "result": "refused", "reason": "stock-unit", "reboot_pending": False}),
+            json.dumps({"verb": "autoupdate", "mode": "off", "result": "refused", "reason": "stock-unit", "reboot_pending": False}),
+            "=== SECTION: off_dnf5_journal ===", "AVALONOS_AUTOUPDATE result=refused reason=stock-unit mode=off reboot_pending=false",
+            "=== SECTION: off_dnf5_status ===", st_off,
+            "=== SECTION: off_dnf_journal ===", "AVALONOS_AUTOUPDATE result=refused reason=stock-unit mode=off reboot_pending=false",
+            "=== SECTION: off_dnf_status ===", st_off,
+            "=== SECTION: set_sec_rc ===", "set_rc=0",
+            "=== SECTION: set_sec_json ===", set_ok("security"),
+            "=== SECTION: sec_rc ===", "sec_unit_rc=0",
+            "=== SECTION: sec_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=security reboot_pending=false",
+            "=== SECTION: sec_status ===", st_sec,
+            "=== SECTION: sec_hist_count ===", "hist_before_sec=13\nhist_after_sec=14",
+            "=== SECTION: sec_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "security", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: set_all_rc ===", "set_rc=0",
+            "=== SECTION: set_all_json ===", set_ok("all"),
+            "=== SECTION: all_rc ===", "all_unit_rc=0",
+            "=== SECTION: all_journal ===", "AVALONOS_AUTOUPDATE result=ok mode=all reboot_pending=false",
+            "=== SECTION: all_status ===", st_all,
+            "=== SECTION: all_hist_count ===", "hist_before_all=15\nhist_after_all=16",
+            "=== SECTION: all_hist_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+            "=== SECTION: boot_id_after ===", boot_id,
+            "=== SECTION: list_boots_after ===", f" 0 {boot_hex} Sun 2026-12-13",
+        ])
+        shots = {"off": True, "security": True, "all": True}
+        checks = proof.evaluate_stock_units_evidence(ev, True, shots, True, cleanup_ok=True)
+        self.assertTrue(all(checks.values()), checks)
+
+        # Fail closed when off mode allows rc=0 or increments dnf tx or drops reason=stock-unit.
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("off_dnf5_rc=1", "off_dnf5_rc=0"), True, shots, True)["mode off dnf5-automatic refused in journal"])
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("tx_after_off=5", "tx_after_off=6"), True, shots, True)["mode off no dnf transaction"])
+        self.assertFalse(proof.evaluate_stock_units_evidence(ev.replace("reason=stock-unit ", ""), True, shots, True)["mode off dnf5-automatic refused in journal"])
+
+    def test_evaluate_avalonos_repo_evidence_pass_and_fail_closed(self):
+        boot_id = "12345678-1234-5678-1234-567812345678"
+        boot_hex = boot_id.replace("-", "")
+        repo_conf = (
+            "[avalonos]\n"
+            "enabled=1\n"
+            "gpgcheck=1\n"
+            "repo_gpgcheck=1\n"
+            "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-avalonos-test\n"
+            "sslverify=1\n"
+        )
+        banner = "==== AUTHENTICATING FOR org.avalonos.softwarecenter.autoupdate ====\nPassword: \n"
+        ev = "\n".join([
+            "=== SECTION: boot_id_before ===", boot_id,
+            "=== SECTION: boot_id_mid ===", boot_id,
+            "=== SECTION: list_boots_before ===", f" 0 {boot_hex} Sun 2026-12-13",
+            "=== SECTION: avalonos_repo ===", repo_conf,
+            "=== SECTION: target_pkg ===",
+            "target_pkg=avalonos-docs\ninstalled_before=1:0.4.5-1.fc44\navailable_evr=1:0.4.5-2.fc44",
+            "=== SECTION: pkexec_prompt ===", "ar_set_all_prompt_state=prompt_seen",
+            "=== SECTION: prompt_transcript ===", f"--- AR_SET_ALL ---\n{banner}",
+            "=== SECTION: set_all_rc ===", "set_rc=0",
+            "=== SECTION: set_all_json ===", json.dumps({"type": "result", "ok": True, "code": "ok", "detail": {"mode": "all"}}),
+            "=== SECTION: ok_service ===", "ok_service_rc=0",
+            "=== SECTION: installed_after ===", "installed_after=1:0.4.5-2.fc44",
+            "=== SECTION: journal_ok ===", "Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_OK mode=all reboot_pending=false",
+            "=== SECTION: status_ok ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False, "time": 1700000100}),
+            "=== SECTION: history_ok_count ===", "hist_before_ok=2\nhist_after_ok=3",
+            "=== SECTION: history_ok_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "ok", "reboot_pending": False}),
+            "=== SECTION: boot_baseline ===", "baseline_rc=0",
+            "=== SECTION: unreach_service ===", "unreach_service_rc=1",
+            "=== SECTION: journal_unreach ===", "Dec 13 avalonos-autoupdate: AVALONOS_AUTOUPDATE_FAIL mode=all repo=avalonos reason=unreachable",
+            "=== SECTION: status_unreach ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "failed", "reboot_pending": False, "time": 1700000110}),
+            "=== SECTION: history_unreach_count ===", "hist_before_unreach=3\nhist_after_unreach=4",
+            "=== SECTION: history_unreach_tail ===", json.dumps({"verb": "autoupdate", "mode": "all", "result": "failed", "reboot_pending": False}),
+            "=== SECTION: boot_id_after ===", boot_id,
+            "=== SECTION: list_boots_after ===", f" 0 {boot_hex} Sun 2026-12-13",
+        ])
+        checks = proof.evaluate_avalonos_repo_evidence(ev, True, True, True, cleanup_ok=True)
+        self.assertTrue(all(checks.values()), checks)
+
+        # Fail closed when version didn't bump, AVALONOS_AUTOUPDATE_OK missing, or FAIL doesn't name avalonos.
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("installed_after=1:0.4.5-2.fc44", "installed_after=1:0.4.5-1.fc44"), True, True, True)["bumped package upgraded to expected version"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("AVALONOS_AUTOUPDATE_OK", "AVALONOS_AUTOUPDATE result=ok"), True, True, True)["journal records AVALONOS_AUTOUPDATE_OK"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("repo=avalonos reason=unreachable", "reason=network_error"), True, True, True)["journal records AVALONOS_AUTOUPDATE_FAIL naming avalonos"]
+        )
+        self.assertFalse(
+            proof.evaluate_avalonos_repo_evidence(ev.replace("unreach_service_rc=1", "unreach_service_rc=0"), True, True, True)["unreachable run service failed nonzero"]
+        )
+
+    def test_sc_ui_pty_driver_end_to_end_with_fake_tui(self):
+        secret = "FakeUiPw!42"
+        fake_tui_src = (
+            "#!/usr/bin/env python3\n"
+            "import sys, termios, tty\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "def draw(lines):\n"
+            "    sys.stdout.write('\\x1b[?1049h\\x1b[2J')\n"
+            "    for i, ln in enumerate(lines, 1):\n"
+            "        sys.stdout.write('\\x1b[%d;1H%s' % (i, ln))\n"
+            "    sys.stdout.flush()\n"
+            "def ask_polkit(action):\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+            "    sys.stdout.write('\\x1b[?1049l==== AUTHENTICATING FOR %s ====\\r\\nPassword: ' % action)\n"
+            "    sys.stdout.flush()\n"
+            "    pw = sys.stdin.readline().rstrip('\\r\\n')\n"
+            "    tty.setraw(fd)\n"
+            "    return pw\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '2 updates, 1 security, 0 selected', 'Progress: 0%', 'Updates loaded.'])\n"
+            "    ch = sys.stdin.read(1)\n"
+            "    if ch != 'U': sys.exit(10)\n"
+            "    bad = len(sys.argv) > 1 and sys.argv[1] == '--wrong-action'\n"
+            "    pw1 = ask_polkit('org.example.wrong' if bad else 'org.avalonos.softwarecenter.update-all')\n"
+            "    if pw1 != __SECRET__: sys.exit(11)\n"
+            "    draw(['Review update all', 'Update: 2 RPM packages, 0 Flatpaks', '>[Cancel]   [Update all]'])\n"
+            "    if sys.stdin.read(1) != '\\t': sys.exit(12)\n"
+            "    draw(['Review update all', 'Update: 2 RPM packages, 0 Flatpaks', ' [Cancel]  >[Update all]'])\n"
+            "    if sys.stdin.read(1) not in ('\\r', '\\n'): sys.exit(13)\n"
+            "    pw2 = ask_polkit('org.avalonos.softwarecenter.update-all')\n"
+            "    if pw2 != __SECRET__: sys.exit(14)\n"
+            "    draw(['Result', 'Update complete', 'RPM: updated 2, failed 0', 'Flatpak: updated 0, failed 0'])\n"
+            "    if sys.stdin.read(1) not in ('\\r', '\\n'): sys.exit(15)\n"
+            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '2 updates, 1 security, 0 selected', 'Updates loaded.'])\n"
+            "    if sys.stdin.read(1) != 'r': sys.exit(16)\n"
+            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '0 updates, 0 security, 0 selected', 'Progress: 0%', 'Updates loaded.'])\n"
+            "    if sys.stdin.read(1) != 'q': sys.exit(17)\n"
+            "finally:\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+            "    sys.stdout.write('\\x1b[?1049l')\n"
+            "    sys.stdout.flush()\n"
+        ).replace("__SECRET__", repr(secret))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            driver = tdir / "sc-ui-pty-driver.py"
+            driver.write_text(proof.build_guest_sc_ui_pty_driver(), encoding="ascii")
+            fake_tui = tdir / "fake-sc.py"
+            fake_tui.write_text(fake_tui_src, encoding="ascii")
+            os.chmod(fake_tui, 0o755)
+
+            plan_pw = tdir / "UPG_PLAN.pw"
+            apply_pw = tdir / "UPG_APPLY.pw"
+            for p in (plan_pw, apply_pw):
+                p.write_text(secret + "\n", encoding="utf-8")
+                os.chmod(p, 0o600)
+
+            res_file = tdir / "res.json"
+            scr_file = tdir / "screens.txt"
+            tr_file = tdir / "transcript.txt"
+            stage_file = tdir / "stage"
+
+            proc = subprocess.run(
+                [
+                    "/usr/bin/python3", str(driver),
+                    "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                    "--plan-pw-file", str(plan_pw),
+                    "--apply-pw-file", str(apply_pw),
+                    "--stage-file", str(stage_file),
+                    "--result-file", str(res_file),
+                    "--screens-file", str(scr_file),
+                    "--transcript-file", str(tr_file),
+                    "--load-timeout", "10",
+                    "--prompt-timeout", "10",
+                    "--apply-timeout", "10",
+                    "--", "/usr/bin/python3", str(fake_tui),
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + res_file.read_text(encoding="utf-8"))
+            self.assertFalse(plan_pw.exists())
+            self.assertFalse(apply_pw.exists())
+            res_obj = json.loads(res_file.read_text(encoding="utf-8"))
+            self.assertEqual(res_obj["status"], "ok")
+            self.assertEqual(res_obj["ui_count_before"], 2)
+            self.assertEqual(res_obj["ui_count_after"], 0)
+            self.assertTrue(res_obj["result_complete"])
+            self.assertEqual(res_obj["rpm_updated"], 2)
+            self.assertEqual(res_obj["rpm_failed"], 0)
+            self.assertEqual(res_obj["app_exit_rc"], 0)
+            self.assertEqual(
+                res_obj["stages_completed"],
+                ["updates_before", "polkit_plan", "review", "confirm", "polkit_apply", "result", "updates_after"],
+            )
+            for txt in (proc.stdout, proc.stderr, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
+                self.assertNotIn(secret, txt)
+            parsed_tr = proof.parse_labeled_transcripts(tr_file.read_text(), ("UPG_PLAN", "UPG_APPLY"))
+            self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_PLAN", ""), proof.UPDATEALL_POLKIT_ACTION))
+            self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_APPLY", ""), proof.UPDATEALL_POLKIT_ACTION))
+
+            # Wrong polkit action must fail closed without writing the password.
+            for p in (plan_pw, apply_pw):
+                p.write_text(secret + "\n", encoding="utf-8")
+                os.chmod(p, 0o600)
+            proc_bad = subprocess.run(
+                [
+                    "/usr/bin/python3", str(driver),
+                    "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                    "--plan-pw-file", str(plan_pw),
+                    "--apply-pw-file", str(apply_pw),
+                    "--stage-file", str(stage_file),
+                    "--result-file", str(res_file),
+                    "--screens-file", str(scr_file),
+                    "--transcript-file", str(tr_file),
+                    "--load-timeout", "10",
+                    "--prompt-timeout", "10",
+                    "--apply-timeout", "10",
+                    "--", "/usr/bin/python3", str(fake_tui), "--wrong-action",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertFalse(plan_pw.exists())
+            self.assertFalse(apply_pw.exists())
+            bad_obj = json.loads(res_file.read_text(encoding="utf-8"))
+            self.assertEqual(bad_obj["status"], "fail")
+            self.assertEqual(bad_obj["plan_prompt_state"], "wrong_action")
+
+    def test_main_wires_all_optional_flags_and_writes_result_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            call_order: list[str] = []
+            fake_srv = mock.Mock(layout="webroot")
+
+            def fake_install(*args, **kwargs):
+                call_order.append("fresh_install")
+                return os.path.join(out, "autoupdate-uefi.qcow2"), {"status": "PASS", "checks": {"ok": True}}
+
+            def fake_boot(*args, **kwargs):
+                tag = args[5]
+                step_name = {"fresh": "fresh_boot", "post-security": "post_reboot_security", "post-all": "post_reboot_all"}[tag]
+                call_order.append(step_name)
+                return {"status": "PASS", "checks": {"ok": True}}
+
+            def fake_simple(step_name):
+                def _fn(*args, **kwargs):
+                    call_order.append(step_name)
+                    return {"status": "PASS", "checks": {"ok": True}}
+                return _fn
+
+            def fake_prep(*args, **kwargs):
+                call_order.append("prep_" + args[5])
+                return {"status": "PASS", "checks": {"ok": True}}
+
+            def fake_mode(*args, **kwargs):
+                call_order.append("mode_" + args[5])
+                return {"status": "PASS", "checks": {"ok": True}}
+
+            with mock.patch.object(proof, "check_host_prereqs", return_value=("/c", "/v")), \
+                 mock.patch.object(proof, "read_test_password", return_value="pw"), \
+                 mock.patch.object(proof, "make_tls_server", return_value=fake_srv), \
+                 mock.patch.object(proof, "step_install", side_effect=fake_install), \
+                 mock.patch.object(proof, "step_boot_and_check", side_effect=fake_boot), \
+                 mock.patch.object(proof, "step_update_all", side_effect=fake_simple("update_all")), \
+                 mock.patch.object(proof, "step_autoupdate_avalonos_repo", side_effect=fake_simple("autoupdate_avalonos_repo")), \
+                 mock.patch.object(proof, "step_prep_downgrade", side_effect=fake_prep), \
+                 mock.patch.object(proof, "step_autoupdate_mode", side_effect=fake_mode), \
+                 mock.patch.object(proof, "step_stock_units", side_effect=fake_simple("stock_units")), \
+                 mock.patch.object(proof, "step_upgraded_040", side_effect=fake_simple("upgraded_040")), \
+                 mock.patch.object(proof, "cleanup_qcow2_disks", return_value=[]), \
+                 mock.patch.object(proof, "write_sha256sums"):
+                rc = proof.main([
+                    "--kit", tmp, "--repo-dir", tmp, "--out", out,
+                    "--upgraded-040", "--stock-units", "--autoupdate-avalonos-repo",
+                ])
+
+            self.assertEqual(rc, 0)
+            expected = (
+                "fresh_install",
+                "fresh_boot",
+                "update_all",
+                "autoupdate_avalonos_repo",
+                "prep_security",
+                "mode_security",
+                "post_reboot_security",
+                "prep_all",
+                "mode_all",
+                "post_reboot_all",
+                "stock_units",
+                "upgraded_040",
+            )
+            self.assertEqual(tuple(call_order), expected)
+            result_doc = json.loads(Path(out, "RESULT.json").read_text(encoding="utf-8"))
+            self.assertEqual(result_doc["overall"], "PASS")
+            self.assertEqual(tuple(result_doc["steps"].keys()), expected)
+
+
 if __name__ == '__main__':
     unittest.main()
