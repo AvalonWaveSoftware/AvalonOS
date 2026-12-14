@@ -373,9 +373,6 @@ pub fn detect_repo_failure(
 ) -> Option<String> {
     let check_stdout = !freeform_stdout || !succeeded;
     let stdout_slice = if check_stdout { stdout } else { b"" };
-    if crate::avalonos_repo_failed(stdout_slice, stderr) {
-        return Some(repo_failed_msg(Some("avalonos")));
-    }
 
     let streams: [(bool, &[u8]); 2] = [(true, stderr), (false, stdout_slice)];
     for (is_stderr, stream) in streams {
@@ -384,7 +381,24 @@ pub fn detect_repo_failure(
         }
         let text = String::from_utf8_lossy(stream);
         for line in text.lines() {
+            if !is_stderr && line.trim() == "Transaction Summary:" { break; }
             let lower = line.to_ascii_lowercase();
+            // Structured stdout may contain arbitrary package names. Only known
+            // diagnostic prefixes are meaningful there, and never scriptlets.
+            if !is_stderr && ![
+                "error loading repo", "failed to download metadata", "skipping repositories:",
+                "importing openpgp key", "importing pgp key", "importing gpg key",
+                "import openpgp key", "import pgp key", "import gpg key",
+                "repomd.xml", "gpg check failed", "signature verification failed", "signature check failed",
+                "gpg verification failed", "bad gpg signature", "bad signature",
+                "cannot download repomd.xml", "cannot download repository metadata",
+                "cannot download metadata", "cannot prepare internal mirrorlist",
+                "cache-only enabled but no cache for repository", "no repositories were loaded",
+                "there are no enabled repositories", "no more mirrors", "all mirrors were tried",
+                "public key", "ssl certificate", "certificate verify failed", "peer certificate",
+                "openpgp check", "pgp check failed", "repository is unavailable",
+                "repository unavailable", "failed to download",
+            ].iter().any(|prefix| lower.starts_with(prefix)) { continue; }
 
             // 1. Repository key import prompt / refusal.
             if lower.contains("importing openpgp key")
@@ -466,6 +480,12 @@ pub fn detect_repo_failure(
                 || lower.contains("pgp check failed")
                 || lower.contains("signature verification failed")
                 || lower.contains("bad signature")
+                || lower.contains("gpg verification failed")
+                || lower.contains("signature check failed")
+                || lower.contains("repository is unavailable")
+                || lower.contains("repository unavailable")
+                || (is_stderr && ((lower.contains("signature") || lower.contains("gpg")) && (lower.contains("error") || lower.contains("failed") || lower.contains("invalid") || lower.contains("bad"))))
+                || (is_stderr && ((lower.contains("repo") || lower.contains("repository")) && (lower.contains("unavailable") || lower.contains("failed") || lower.contains("skipped"))))
                 || (lower.contains("public key")
                     && (lower.contains("not installed")
                         || lower.contains("not found")
@@ -1889,6 +1909,21 @@ Transaction Summary:
     }
 
     #[test]
+    fn package_names_are_not_diagnostics() {
+        for name in include_str!("../tests/fixtures/repo-diagnostic-package-names.txt").lines() {
+            for text in [format!(" {name} x86_64 1-1 updates 1 KiB\n"), format!("{name}-1-1.x86_64\tupdates\n")] {
+                assert!(detect_repo_failure(text.as_bytes(), b"", false, false, true).is_none(), "{text}");
+            }
+        }
+        for line in ["Error loading repo \"updates\"", "Skipping repositories: fedora", "GPG check FAILED", "Importing OpenPGP key", "Cannot download repomd.xml"] {
+            assert!(detect_repo_failure(line.as_bytes(), b"", false, false, true).is_some(), "{line}");
+        }
+        let line = b"2026-12-13T22:42:16+0000 WARNING Skipping repositories: fedora";
+        assert!(detect_repo_failure(b"", line, false, false, true).unwrap().contains("fedora"));
+        assert!(detect_repo_failure(b"Transaction Summary:\nGPG check FAILED\n", b"", false, false, true).is_none());
+    }
+
+    #[test]
     fn repo_failures_always_return_repo_failed_and_never_false_zero() {
         let failure_cases = [
             (
@@ -1909,7 +1944,7 @@ Transaction Summary:
             ),
             (
                 "Skipping repositories: updates, avalonos\n",
-                Some("avalonos"),
+                Some("updates"),
             ),
             ("Importing OpenPGP key 0xDEADBEEF\n", None),
             ("Import GPG key 0x12345678? [y/N]:\n", None),

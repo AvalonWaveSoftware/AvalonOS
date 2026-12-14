@@ -67,7 +67,7 @@ fn valid_value(v: &Value, field: &str) -> bool {
             a.len()
                 <= match field {
                     "packages" | "keys" | "upgraded" => 200,
-                    "items" => 1000,
+                    "items" => 200,
                     "advisories" | "changelog" | "problems" => 20,
                     _ => 0,
                 }
@@ -270,6 +270,17 @@ mod tests {
             let (mut b, _) = fake(vec![response(value)]);
             assert!(b.list_updates().is_err());
         }
+    }
+    #[test] fn plan_bounds_and_too_large_message() {
+        let mut plan = json!({"keys": ["pkg.x86_64"], "items": vec![sample_item("Install"); 200], "problems": [], "plan_id": "a".repeat(64)});
+        let (mut b, _) = fake(vec![response(plan.clone())]);
+        assert!(b.preview_update(&["pkg.x86_64".into()]).is_ok());
+        plan["items"].as_array_mut().unwrap().push(sample_item("Install"));
+        let (mut b, _) = fake(vec![response(plan)]);
+        assert!(b.preview_update(&["pkg.x86_64".into()]).is_err());
+        let failure = HelperOutcome { progress: vec![], success: false, result: json!({"type":"result", "ok":false, "code":"too-large", "detail":"Selection needs more than 200 package changes; select fewer packages"}) };
+        let (mut b, _) = fake(vec![failure]);
+        assert!(matches!(b.preview_update(&["pkg.x86_64".into()]), Err(BackendError::Error(msg)) if msg.contains("select fewer packages")));
     }
     #[test] fn info_and_plan_round_trip_and_cancel() {
         let id = "a".repeat(64);

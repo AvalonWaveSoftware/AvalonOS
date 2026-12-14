@@ -50,7 +50,7 @@ fn reference(s: &str) -> bool {
 fn commit(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }
 fn output(runner: &dyn Runner, program: &'static str, args: Vec<String>, assumeno: bool) -> Result<String, CoreError> {
     let out = runner.run(program, &args, None, TIMEOUT)?;
-    if program == core::DNF5 && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) { return Err(CoreError::Invalid("avalonos repository failed")); }
+    if program == core::DNF5 && detect_repo_failure(&out.stdout, &out.stderr).is_some() { return Err(CoreError::Invalid("repository failed")); }
     if !out.status.success() && !(assumeno && out.status.code() == Some(1)) { return Err(CoreError::Invalid("command failed")); }
     String::from_utf8(out.stdout).map_err(|_| CoreError::Invalid("invalid command output"))
 }
@@ -179,7 +179,7 @@ fn require_trusted(runner: &dyn Runner, selection: &[String]) -> Result<(), Core
 #[derive(Debug, PartialEq, Eq)]
 enum RpmTxStatus {
     Verified,
-    AvalonosFailed,
+    RepoFailed(String),
     VerifyFailed,
     CommandFailed,
 }
@@ -194,9 +194,9 @@ fn execute_rpm_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink
     let out = runner.run(core::DNF5, &refresh, None, TIMEOUT)?;
     if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
     match runner.run(core::DNF5, &argv, None, TIMEOUT) {
-        Ok(out) if out.status.success() && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) => {
-            sink.log("sc-update-all: avalonos repository failed during transaction");
-            Ok(RpmTxStatus::AvalonosFailed)
+        Ok(out) if out.status.success() && detect_repo_failure(&out.stdout, &out.stderr).is_some() => {
+            sink.log("sc-update-all: repository failed during transaction");
+            Ok(RpmTxStatus::RepoFailed(detect_repo_failure(&out.stdout, &out.stderr).unwrap_or_else(|| "Repository metadata or signature check failed".to_owned()))
         }
         Ok(out) if out.status.success() => match verify_installed(runner, rpms, false) {
             Ok(()) => Ok(RpmTxStatus::Verified),
@@ -211,24 +211,34 @@ fn execute_rpm_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink
         _ => Ok(RpmTxStatus::CommandFailed),
     }
 }
-// The transaction table is checked after execution as well as the installed
-// origins. DNF may already have applied changes when a mismatch is detected.
-fn execute_selected_transaction(runner: &dyn Runner, rpms: &[Rpm], sink: &dyn LogSink) -> Result<RpmTxStatus, CoreError> {
+/// Medium accepted residual: two dnf5 invocations re-solve across processes;
+/// concurrent writers or solver divergence can be detected only after changes.
+/// Mitigated by: lock, refresh then cache-only re-resolve + plan_id compare,
+/// pinned cacheonly -y, post-transaction action-table comparison and verify_installed.
+fn execute_selected_transaction(runner: &dyn Runner, rpms: &[Rpm], selected_nevras: &[String], sink: &dyn LogSink) -> Result<RpmTxStatus, CoreError> {
     if rpms.iter().any(|p| p.action != "upgrade" && p.action != "install") {
         return Err(CoreError::Invalid("unsupported transaction action"));
     }
     let mut argv = dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"]);
-    argv.extend(rpms.iter().map(|p| p.nevra.clone()));
+    argv.extend(selected_nevras.iter().cloned());
     let out = match runner.run(core::DNF5, &argv, None, TIMEOUT) {
         Ok(out) => out,
+        Err(CoreError::OutputLimit) => return Err(CoreError::OutputLimit),
         Err(_) => return Ok(RpmTxStatus::CommandFailed),
     };
-    if detect_repo_failure(&out.stdout, &out.stderr).is_some() {
+    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr) {
         sink.log("sc-update-all: repository failed during transaction");
-        return Ok(RpmTxStatus::AvalonosFailed);
+        return Ok(RpmTxStatus::RepoFailed(reason));
     }
     if !out.status.success() { return Ok(RpmTxStatus::CommandFailed); }
-    let actual = std::str::from_utf8(&out.stdout).ok().and_then(|s| parse_rpm(s).ok());
+    let actual = std::str::from_utf8(&out.stdout).ok().and_then(|s| {
+        let end = s.split_inclusive('\n').scan(0usize, |offset, line| {
+            *offset += line.len();
+            Some((line, *offset))
+        }).find(|(line, _)| line.trim() == "Transaction Summary:")
+          .map(|(_, end)| end).unwrap_or(s.len());
+        parse_rpm(&s[..end]).ok()
+    });
     let mut expected = rpms.to_vec();
     expected.sort();
     if actual.as_ref() != Some(&expected) {
@@ -251,7 +261,7 @@ fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> R
     if !fresh.rpm.is_empty() {
         match execute_rpm_transaction(runner, &fresh.rpm, sink)? {
             RpmTxStatus::Verified => result.rpm.updated = fresh.rpm.len(),
-            RpmTxStatus::AvalonosFailed | RpmTxStatus::VerifyFailed => {
+            RpmTxStatus::RepoFailed(_) | RpmTxStatus::VerifyFailed => {
                 result.rpm.failed = fresh.rpm.len();
                 result.flatpak.failed = fresh.flatpak.len();
                 return Ok(Some(ApplyReport { outcome: result, verified: false }));
@@ -327,7 +337,7 @@ pub fn dispatch(runner: &dyn Runner, root: &Path, uid: u32, verb: &str) -> i32 {
 
 const SELECTED_REQUEST_MAX: usize = 64 * 1024;
 const SELECTED_MAX_KEYS: usize = MAX_ITEMS;
-const SELECTED_MAX_ITEMS: usize = 1000;
+const SELECTED_MAX_ITEMS: usize = MAX_ITEMS;
 const SELECTED_MAX_PROBLEMS: usize = 20;
 const SELECTED_MAX_STRING_BYTES: usize = 256;
 const SELECTED_REPLY_MAX: usize = 512 * 1024;
@@ -414,6 +424,7 @@ enum SelectedError {
     InvalidInput(&'static str),
     RepoFailed(String),
     OutputLimit,
+    TooLarge,
     Untrusted(String),
     Core(CoreError),
 }
@@ -560,67 +571,8 @@ fn validate_selected_plan_request(req: SelectedPlanRequest) -> Result<SelectedSe
     }
 }
 
-fn extract_quoted_repo_id(line: &str, marker: &str) -> Option<String> {
-    let idx = line.find(marker)?;
-    let after = line[idx + marker.len()..].trim_start();
-    let quoted = after.strip_prefix('"')?;
-    let (id, _) = quoted.split_once('"')?;
-    if repo(id) { Some(id.to_owned()) } else { None }
-}
-
 fn detect_repo_failure(stdout: &[u8], stderr: &[u8]) -> Option<String> {
-    if sc_helper::avalonos_repo_failed(stdout, stderr) {
-        return Some("Repository \"avalonos\" metadata or signature check failed".to_owned());
-    }
-    for (is_stderr, stream) in [(true, stderr), (false, stdout)] {
-        let text = String::from_utf8_lossy(stream);
-        for line in text.lines() {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("importing openpgp key")
-                || lower.contains("importing gpg key")
-                || lower.contains("import gpg key")
-                || lower.contains("import the key")
-                || lower.contains("importing key")
-                || lower.contains("key import")
-                || lower.contains("import key")
-                || (is_stderr && lower.contains("key") && (lower.contains("import") || lower.contains("refus")))
-            {
-                return Some("Repository key import refused".to_owned());
-            }
-            if lower.contains("failed to download metadata") {
-                if let Some(id) = extract_quoted_repo_id(line, "for repository") {
-                    return Some(sanitize_short(&format!("Repository \"{id}\" metadata or signature check failed")));
-                }
-                return Some("Repository metadata or signature check failed".to_owned());
-            }
-            if lower.contains("error loading repo") {
-                if let Some(id) = extract_quoted_repo_id(line, "Error loading repo") {
-                    return Some(sanitize_short(&format!("Repository \"{id}\" metadata or signature check failed")));
-                }
-                return Some("Repository metadata or signature check failed".to_owned());
-            }
-            if lower.contains("skipping repositor") || lower.contains("repository is unavailable") || lower.contains("repository unavailable") {
-                let list = line.split_once(':').map(|(_, tail)| tail).unwrap_or("");
-                if let Some(id) = list.split(|c: char| c == ',' || c.is_whitespace()).find(|t| !t.is_empty() && repo(t)) {
-                    return Some(sanitize_short(&format!("Repository \"{id}\" metadata or signature check failed")));
-                }
-                return Some("Repository metadata or signature check failed".to_owned());
-            }
-            if (lower.contains("repomd.xml") && (lower.contains("signature") || lower.contains("gpg") || lower.contains("openpgp") || lower.contains("cannot download")))
-                || lower.contains("gpg check failed")
-                || lower.contains("signature verification failed")
-                || lower.contains("gpg verification failed")
-                || lower.contains("signature check failed")
-                || lower.contains("bad gpg signature")
-                || ((lower.contains("signature") || lower.contains("gpg")) && (lower.contains("error") || lower.contains("failed") || lower.contains("invalid") || lower.contains("bad")))
-                || ((lower.contains("repo") || lower.contains("repository")) && (lower.contains("unavailable") || lower.contains("failed") || lower.contains("skipped")))
-                || lower.contains("failed to download")
-            {
-                return Some("Repository metadata or signature check failed".to_owned());
-            }
-        }
-    }
-    None
+    sc_helper::updatelist::detect_repo_failure(stdout, stderr, true, false, false)
 }
 
 fn run_dnf_selected_readonly(runner: &dyn Runner, argv: Vec<String>) -> Result<String, SelectedError> {
@@ -717,6 +669,7 @@ fn compute_selected_plan_id(sorted_keys: &[String], resolved_rpm: &[Rpm]) -> Res
 
 struct ResolvedSelection {
     sorted_keys: Vec<String>,
+    selected_nevras: Vec<String>,
     rpm: Vec<Rpm>,
     items: Vec<SelectedItem>,
     problems: Vec<String>,
@@ -727,7 +680,7 @@ fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_on
     let mut pending_args = dnf(&["upgrade", "--assumeno", "--"]);
     if cache_only { pending_args.insert(2, "--setopt=cacheonly=metadata".into()); pending_args.insert(3, "--setopt=metadata_expire=never".into()); }
     let pending_text = run_dnf_selected_readonly(runner, pending_args)?;
-    let full_rpm = parse_rpm(&pending_text).map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
+    let full_rpm = parse_rpm(&pending_text).map_err(|e| if e == "too many packages" { SelectedError::TooLarge } else { SelectedError::Core(CoreError::Invalid(e)) })?;
     let mut pending: BTreeMap<String, Rpm> = BTreeMap::new();
     for p in full_rpm.iter().filter(|p| p.action == "upgrade") {
         let key = format!("{}.{}", p.name, p.arch);
@@ -769,9 +722,9 @@ fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_on
     } else {
         let mut argv = dnf(&["upgrade", "--assumeno", "--"]);
         if cache_only { argv.insert(2, "--setopt=cacheonly=metadata".into()); argv.insert(3, "--setopt=metadata_expire=never".into()); }
-        argv.extend(selected_nevras);
+        argv.extend(selected_nevras.iter().cloned());
         let text = run_dnf_selected_readonly(runner, argv)?;
-        let rpm = parse_rpm(&text).map_err(|e| SelectedError::Core(CoreError::Invalid(e)))?;
+        let rpm = parse_rpm(&text).map_err(|e| if e == "too many packages" { SelectedError::TooLarge } else { SelectedError::Core(CoreError::Invalid(e)) })?;
         check_third_party_origins(runner, &rpm, cache_only).map_err(|e| match e {
             CoreError::Invalid("repository query failed") => {
                 SelectedError::RepoFailed("Repository query failed".to_owned())
@@ -783,7 +736,7 @@ fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_on
     };
 
     if resolved_rpm.len() > SELECTED_MAX_ITEMS {
-        return Err(SelectedError::Core(CoreError::Invalid("too many transaction items")));
+        return Err(SelectedError::TooLarge);
     }
     let mut items = Vec::with_capacity(resolved_rpm.len());
     for p in &resolved_rpm {
@@ -795,7 +748,7 @@ fn resolve_selected(runner: &dyn Runner, selection: &SelectedSelection, cache_on
         return Err(SelectedError::Core(CoreError::Invalid("too many problems")));
     }
     let plan_id = compute_selected_plan_id(&sorted_keys, &resolved_rpm).map_err(SelectedError::Core)?;
-    Ok(ResolvedSelection { sorted_keys, rpm: resolved_rpm, items, problems, plan_id })
+    Ok(ResolvedSelection { sorted_keys, selected_nevras, rpm: resolved_rpm, items, problems, plan_id })
 }
 
 fn run_selected_plan(runner: &dyn Runner, root: &Path, req: SelectedPlanRequest) -> DispatchOutcome {
@@ -823,6 +776,7 @@ fn run_selected_plan(runner: &dyn Runner, root: &Path, req: SelectedPlanRequest)
         Err(SelectedError::InvalidInput(msg)) => DispatchOutcome::err("invalid-input", msg, core::EXIT_INVALID),
         Err(SelectedError::RepoFailed(msg)) => DispatchOutcome::err("repo-failed", &msg, core::EXIT_FAIL),
         Err(SelectedError::OutputLimit) => DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+        Err(SelectedError::TooLarge) => DispatchOutcome::err("too-large", "Selection needs more than 200 package changes; select fewer packages", core::EXIT_FAIL),
         Err(SelectedError::Untrusted(msg)) => DispatchOutcome::err("untrusted-key", &msg, core::EXIT_FAIL),
         Err(SelectedError::Core(_)) => DispatchOutcome::err("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL),
     }
@@ -877,6 +831,7 @@ fn run_selected_apply(
         Err(SelectedError::InvalidInput(_)) => return DispatchOutcome::err("plan-drift", "Updates changed; review them again", core::EXIT_DRIFT),
         Err(SelectedError::RepoFailed(msg)) => return DispatchOutcome::err("repo-failed", &msg, core::EXIT_FAIL),
         Err(SelectedError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+        Err(SelectedError::TooLarge) => return DispatchOutcome::err("too-large", "Selection needs more than 200 package changes; select fewer packages", core::EXIT_FAIL),
         Err(SelectedError::Untrusted(msg)) => return DispatchOutcome::err("untrusted-key", &msg, core::EXIT_FAIL),
         Err(SelectedError::Core(_)) => return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
     };
@@ -893,12 +848,8 @@ fn run_selected_apply(
         return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL);
     }
 
-    let tx_status = match execute_selected_transaction(runner, &resolved.rpm, sink) {
+    let tx_status = match execute_selected_transaction(runner, &resolved.rpm, &resolved.selected_nevras, sink) {
         Ok(status) => status,
-        Err(CoreError::Untrusted(message)) => return DispatchOutcome::err("untrusted-key", &message, core::EXIT_FAIL),
-        Err(CoreError::Invalid("repository metadata refresh refused")) => {
-            return DispatchOutcome::err("repo-failed", "Repository metadata refresh refused", core::EXIT_FAIL);
-        }
         Err(CoreError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
         Err(_) => return DispatchOutcome::err("update-failed", "Unable to verify updates safely", core::EXIT_FAIL),
     };
@@ -914,7 +865,7 @@ fn run_selected_apply(
             let upgraded: Vec<String> = resolved.rpm.iter().map(|p| p.nevra.clone()).collect();
             (true, "ok", "ok", SelectedOutcome { updated: count, failed: 0, upgraded, message })
         }
-        RpmTxStatus::AvalonosFailed => (
+        RpmTxStatus::RepoFailed(message) => (
             false,
             "failed",
             "repo-failed",
@@ -922,7 +873,7 @@ fn run_selected_apply(
                 updated: 0,
                 failed: resolved.rpm.len(),
                 upgraded: Vec::new(),
-                message: "Repository \"avalonos\" failed during transaction.".to_owned(),
+                message,
             },
         ),
         RpmTxStatus::VerifyFailed => (
@@ -1001,7 +952,7 @@ pub fn list_failure(err: CoreError) -> (&'static str, &'static str, i32) {
         CoreError::OutputLimit => ("output-limit", "output limit exceeded", core::EXIT_FAIL),
         CoreError::Timeout => ("resolve-failed", "timed out", core::EXIT_FAIL),
         CoreError::Unauthorized => ("unauthorized", "Caller authorization failed", core::EXIT_FAIL),
-        CoreError::Invalid("avalonos repository failed") | CoreError::Invalid("command failed") => ("resolve-failed", "Unable to query updates; check the avalonos repository", core::EXIT_FAIL),
+        CoreError::Invalid("repository failed") | CoreError::Invalid("command failed") => ("resolve-failed", "Unable to query updates; check the avalonos repository", core::EXIT_FAIL),
         CoreError::Json(_) => ("invalid-input", "Invalid request", core::EXIT_INVALID),
         CoreError::Invalid(msg) if msg == "request too large" || msg == "request limit" => ("invalid-input", "Invalid request", core::EXIT_INVALID),
         _ => ("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL),
@@ -1608,6 +1559,7 @@ mod selected_tests {
         origin_installed_stderr: String,
         tx_table: Option<String>,
         output_limit: bool,
+        tx_output_limit: bool,
     }
 
     impl MockRunner {
@@ -1634,6 +1586,7 @@ mod selected_tests {
                 origin_installed_stderr: String::new(),
                 tx_table: None,
                 output_limit: false,
+                tx_output_limit: false,
             }
         }
     }
@@ -1641,7 +1594,7 @@ mod selected_tests {
     impl Runner for MockRunner {
         fn run(&self, prog: &'static str, argv: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push((prog.into(), argv.to_vec()));
-            if self.output_limit && prog == core::DNF5 {
+            if (self.output_limit || (self.tx_output_limit && argv.iter().any(|a| a == "-y"))) && prog == core::DNF5 {
                 return Err(CoreError::OutputLimit);
             }
             if prog == core::SCAN {
@@ -1736,6 +1689,47 @@ mod selected_tests {
 
     fn has_affirmative_dnf(calls: &[(String, Vec<String>)]) -> bool {
         calls.iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "-y"))
+    }
+
+    #[test]
+    fn resolved_item_bound_includes_dependencies() {
+        let root = test_root();
+        for count in [200usize, 201] {
+            let mut runner = MockRunner::new();
+            let mut table = "Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 1 KiB\nInstalling dependencies:\n".to_owned();
+            for i in 1..count { table.push_str(&format!(" dep{i} x86_64 1-1 updates 1 KiB\n")); }
+            table.push_str("Transaction Summary:\n");
+            runner.selected_table = Some(table);
+            let out = run_selected_plan(&runner, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap());
+            if count == 200 { assert!(out.ok); assert_eq!(out.detail["items"].as_array().unwrap().len(), 200); }
+            else { assert_eq!(out.code, "too-large"); assert_eq!(out.detail, "Selection needs more than 200 package changes; select fewer packages"); }
+        }
+    }
+
+    #[test]
+    fn transaction_scriptlets_argv_output_limit_and_repo_identity() {
+        let root = test_root();
+        let mut r = MockRunner::new();
+        let table = "Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 1 KiB\nInstalling dependencies:\n libdep x86_64 1.0-1.fc41 updates 1 KiB\nTransaction Summary:\n";
+        r.selected_table = Some(table.into());
+        r.tx_table = Some(format!("{table}\x1b[31m\nNothing to do.\nGPG check FAILED\n"));
+        let plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap()).detail).unwrap();
+        let request = || SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() };
+        assert!(run_selected_apply(&r, root.path(), 1000, request(), &CaptureLog::new(), false).ok);
+        let calls = r.calls.borrow();
+        let tx = calls.iter().find(|(_, a)| a.iter().any(|a| a == "-y")).unwrap();
+        assert!(tx.1.ends_with(&["--".into(), "bash-5.2.32-1.fc41.x86_64".into()]));
+        drop(calls);
+        r.tx_output_limit = true;
+        assert_eq!(run_selected_apply(&r, root.path(), 1000, request(), &CaptureLog::new(), false).code, "output-limit");
+        r.tx_output_limit = false;
+        r.tx_stderr = "2026-12-13T22:42:16+0000 WARNING Skipping repositories: fedora\n".into();
+        let out = run_selected_apply(&r, root.path(), 1000, request(), &CaptureLog::new(), false);
+        assert_eq!(out.code, "repo-failed");
+        assert!(out.detail.as_str().unwrap().contains("fedora"));
+        let history = fs::read_to_string(root.path().join("var/lib/avalonos/software-center/history.jsonl")).unwrap();
+        assert!(history.lines().last().unwrap().contains("fedora"));
+        assert!(!history.lines().last().unwrap().contains("WARNING"));
     }
 
     #[test]
@@ -2098,7 +2092,7 @@ mod selected_tests {
         assert_eq!(res.exit, core::EXIT_FAIL);
         assert!(!has_affirmative_dnf(&refused.calls.borrow()));
 
-        // 5. Unsupported transaction action (Remove) stops before key gate and -y.
+        // 5. Unsupported transaction action (Remove) stops before -y after the key gate and refresh.
         let mut removal = MockRunner::new();
         removal.selected_table = Some("Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 2.0 MiB\nRemoving:\n conflict x86_64 0.1-1.fc41 updates 50 KiB\nTransaction Summary:\n".into());
         let rm_plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&removal, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap()).detail).unwrap();
