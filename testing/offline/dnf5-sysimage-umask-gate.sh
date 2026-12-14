@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # Offline gate for QA-045-M2 / m1l2 (re-scoped from h1-tests to assert (a) + (b)):
 #  1. Verifies CIS umask hardening (027/077) is NOT weakened.
-#  2. Scope (b): Verifies packaging/rpm/avalonos.spec %post software-center
-#     repairs ONLY /usr/lib/sysimage/libdnf5 through a descriptor-stable
-#     cd -P path (0755 on '.', 0644 on top-level regular files from one
-#     find -P -xdev -maxdepth 1 -type f pass, chown -h only for those names,
-#     no recursion, no -R, idempotent, logged, non-failing). Executes the
-#     extracted scriptlet, including a symlink-substitution race, and checks
-#     ownership with real chown only when the test itself is root.
+#  2. Scope (b): %post software-center does not chmod/chown/find. It calls the
+#     fixed helper /usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state,
+#     reports a failure on stderr and via logger, and still exits 0 so the RPM
+#     transaction succeeds. The helper (sysimage_repair.rs) repairs only the
+#     fixed "/" root with O_NOFOLLOW and fchmod/fchown; no env or argv can
+#     retarget it. Mode, symlink, and swap behavior is covered by the Rust
+#     unit tests in that file.
 #  3. Scope (a): Verifies sc-helper (core.rs + readonly.rs + lib.rs) keeps
 #     helper umask 077 and applies umask 022 ONLY around /usr/bin/dnf5 spawns
 #     via safe nix::sys::stat::umask save/restore under a mutex (no unsafe),
 #     that every production spawn in those two files goes through that guard,
 #     and avalonos-autoupdate.service keeps UMask=0022.
-#  4. --negative-control also mutates copies (guard removed, extra spawn,
-#     unguarded scriptlet command, repair commands without '|| :', symlink
-#     guard removed) so a token-only pass fails.
+#  4. --negative-control also mutates copies (umask guard removed, extra
+#     spawn, unguarded scriptlet command, logger fallback replaced, helper
+#     failure handler removed, repair root taken from the environment,
+#     O_NOFOLLOW removed) so a token-only pass fails.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -118,7 +119,7 @@ EOF
         mkdir -p "$dest/overlay/etc/profile.d" \
                  "$dest/overlay/usr/libexec/avalonos" \
                  "$dest/packaging/rpm" \
-                 "$dest/rust/sc-helper/src" \
+                 "$dest/rust/sc-helper/src/bin" \
                  "$dest/rust/sc-helper/data/systemd"
         cp -a "$ROOT/overlay/etc/profile.d/avalonos-umask.sh" "$dest/overlay/etc/profile.d/"
         cp -a "$ROOT/overlay/usr/libexec/avalonos/cis-apply" "$dest/overlay/usr/libexec/avalonos/"
@@ -129,6 +130,8 @@ EOF
         cp -a "$ROOT/rust/sc-helper/src/core.rs" "$dest/rust/sc-helper/src/"
         cp -a "$ROOT/rust/sc-helper/src/readonly.rs" "$dest/rust/sc-helper/src/"
         cp -a "$ROOT/rust/sc-helper/src/lib.rs" "$dest/rust/sc-helper/src/"
+        cp -a "$ROOT/rust/sc-helper/src/sysimage_repair.rs" "$dest/rust/sc-helper/src/"
+        cp -a "$ROOT/rust/sc-helper/src/bin/sc-autoupdate.rs" "$dest/rust/sc-helper/src/bin/"
     }
     expect_mutation() {
         local name=$1 dest=$2 pattern=$3
@@ -188,10 +191,10 @@ PY
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
 text = path.read_text(encoding="utf-8")
-needle = "if test -d /usr/lib/sysimage/libdnf5"
+needle = "/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state"
 insert = "touch /usr/lib/sysimage/libdnf5/extra || :\n"
 if needle not in text:
-    raise SystemExit("scriptlet if missing")
+    raise SystemExit("helper invocation missing")
 path.write_text(text.replace(needle, insert + needle, 1), encoding="utf-8")
 PY
     expect_mutation unguarded-command "$TOUCH" "spec-check: unguarded command: touch"
@@ -208,18 +211,44 @@ path.write_text(text.replace("|| :", "|| true"), encoding="utf-8")
 PY
     expect_mutation missing-fallback "$FALLBACK" "repair command missing '\\|\\| :'"
 
-    SYMLINK_GUARD="$TMP/mut-symlink-guard"
-    copy_gate_tree "$SYMLINK_GUARD"
-    python3 - "$SYMLINK_GUARD/packaging/rpm/avalonos.spec" <<'PY'
+    HANDLER="$TMP/mut-handler"
+    copy_gate_tree "$HANDLER"
+    python3 - "$HANDLER/packaging/rpm/avalonos.spec" <<'PY'
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
 text = path.read_text(encoding="utf-8")
-old = " && test ! -L /usr/lib/sysimage/libdnf5"
+old = "/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state || {"
 if old not in text:
-    raise SystemExit("symlink guard missing")
-path.write_text(text.replace(old, "", 1), encoding="utf-8")
+    raise SystemExit("failure handler missing")
+path.write_text(text.replace(old, "/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state {", 1), encoding="utf-8")
 PY
-    expect_mutation symlink-guard-removed "$SYMLINK_GUARD" "spec-check: missing non-symlink guard"
+    expect_mutation failure-handler-removed "$HANDLER" "spec-check: helper failure must be caught"
+
+    ENVROOT="$TMP/mut-env-root"
+    copy_gate_tree "$ENVROOT"
+    python3 - "$ENVROOT/rust/sc-helper/src/sysimage_repair.rs" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+old = 'repair_at(Path::new("/"))'
+if old not in text:
+    raise SystemExit("fixed root call missing")
+new = 'repair_at(Path::new(std::env::var("LIBDNF5_ROOT").unwrap_or_else(|_| "/".into())))'
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+    expect_mutation env-root "$ENVROOT" "spec-check: repair\\(\\) must call repair_at with fixed /"
+
+    NOFOLLOW="$TMP/mut-nofollow"
+    copy_gate_tree "$NOFOLLOW"
+    python3 - "$NOFOLLOW/rust/sc-helper/src/sysimage_repair.rs" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+if "O_NOFOLLOW" not in text:
+    raise SystemExit("O_NOFOLLOW missing")
+path.write_text(text.replace("O_NOFOLLOW", "O_CLOEXEC"), encoding="utf-8")
+PY
+    expect_mutation nofollow-removed "$NOFOLLOW" "spec-check: missing O_NOFOLLOW"
     exit 0
 fi
 
@@ -256,10 +285,12 @@ fi
 SPEC="$ROOT/packaging/rpm/avalonos.spec"
 SCRIPTLET_FILE="$TMP/post-software-center.sh"
 
-if [[ -f $SPEC ]] && python3 - "$SPEC" "$SCRIPTLET_FILE" <<'PY'
+if [[ -f $SPEC ]] && python3 - "$SPEC" "$SCRIPTLET_FILE" \
+    "$ROOT/rust/sc-helper/src/sysimage_repair.rs" \
+    "$ROOT/rust/sc-helper/src/bin/sc-autoupdate.rs" <<'PY'
 import re, sys
 
-spec_path, out_path = sys.argv[1], sys.argv[2]
+spec_path, out_path, repair_rs, bin_rs = sys.argv[1:]
 lines = open(spec_path, encoding="utf-8").read().splitlines()
 
 body = []
@@ -335,63 +366,36 @@ while i < len(code):
 masked = "".join(masked)
 
 errs = []
+HELPER = "/usr/libexec/avalonos/sc-autoupdate"
+VERB = "repair-libdnf5-state"
 if not code.strip():
     errs.append("no %post/%posttrans software-center scriptlet found")
-if "/usr/lib/sysimage/libdnf5" not in code:
-    errs.append("missing /usr/lib/sysimage/libdnf5 target")
 if re.search(r"/var/lib/dnf\b", code):
     errs.append("must not touch /var/lib/dnf")
 for m in re.finditer(r"/usr/lib/sysimage/\S+", code):
     tok = m.group(0).rstrip("'\";)")
     if tok != "/usr/lib/sysimage/libdnf5":
         errs.append(f"unexpected sysimage target: {tok}")
-guard = re.search(r"(?:test\s+!\s+-L|\[\s*!\s+-L)\s+/usr/lib/sysimage/libdnf5\b", code)
-if not guard:
-    errs.append("spec-check: missing non-symlink guard")
+if re.search(r"\b(?:chmod|chown|find)\b", code):
+    errs.append("spec-check: shell chmod/chown/find is not the descriptor repair")
 if re.search(r"\b(?:chmod|chown)\b[^\n]*(?:\s-[A-Za-z]*R\b|--recursive\b)", code):
     errs.append("forbidden recursive chmod/chown (-R)")
-if re.search(r"\bfind\b[^\n]*(?:\s-L\b|\s-H\b)", code):
-    errs.append("forbidden symlink-following find flag (-L/-H)")
-cd = re.search(r"\bcd\s+-P\s+--\s+/usr/lib/sysimage/libdnf5\b", code)
-chmod_dir = re.search(r"\bchmod\s+0?755\s+--\s+\.(?:\s|$)", code)
-if not cd:
-    errs.append("missing cd -P -- /usr/lib/sysimage/libdnf5")
-elif not chmod_dir or cd.start() > chmod_dir.start():
-    errs.append("cd -P must precede chmod of '.'")
-if not chmod_dir:
-    errs.append("missing chmod 0755 -- .")
-if not re.search(r"\bchown\s+-h\s+root:root\s+--\s+\.", code):
-    errs.append("missing chown -h root:root -- .")
-if not re.search(r"\bfind\s+-P\s+\.\s+-xdev\s+-maxdepth\s+1\s+-type\s+f\s+!\s+-perm\s+0?644\s+-exec\s+chmod\s+0?644\b", code):
-    errs.append("missing single-pass find -P . -xdev -maxdepth 1 -type f ! -perm 0644 -exec chmod 0644")
-if len(re.findall(r"\bfind\s+-P\s+\.\s+-xdev\s+-maxdepth\s+1\s+-type\s+f\b", code)) < 2:
-    errs.append("missing second find -P . -xdev -maxdepth 1 -type f for relative chown")
-if "stat -c '%u:%g'" not in code and 'stat -c "%u:%g"' not in code:
-    errs.append("missing stat -c %u:%g")
-for m in re.finditer(r"\bchmod\s+(?:-[A-Za-z]+\s+)*0?([0-7]{3,4})\b", code):
-    mode = int(m.group(1), 8)
-    if mode & 0o022:
-        errs.append(f"group/world-writable mode {m.group(1)}")
-if re.search(r"\bchmod\b[^\n]*[goa]\+w", code):
-    errs.append("symbolic group/world-writable chmod")
-if "logger" not in code or ">&2" not in code:
-    errs.append("scriptlet must log failures")
+invocations = [m.group(0).strip() for m in re.finditer(r"/usr/libexec/avalonos/sc-autoupdate\b[^\n|;&]*", code)]
+if invocations != [f"{HELPER} {VERB}"]:
+    errs.append("spec-check: %post must call the fixed helper /usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state")
+if not re.search(rf"{re.escape(HELPER)}\s+{VERB}\s+\|\|\s*\{{", code):
+    errs.append("spec-check: helper failure must be caught")
+if not re.search(r"\becho\b[^\n]*failed[^\n]*>&2", code):
+    errs.append("spec-check: failure must be reported on stderr")
+if not re.search(r"\blogger\b[^\n]*libdnf5 state repair failed", code):
+    errs.append("spec-check: failure must be logged")
+if not re.search(r"\blogger\b[^\n]*\|\|\s*:", code):
+    errs.append("repair command missing '|| :'")
+stripped_lines = [ln.strip() for ln in code.splitlines() if ln.strip()]
+if not stripped_lines or stripped_lines[-1] != ":":
+    errs.append("spec-check: scriptlet must end with ':' so the transaction succeeds")
 
-span = None
-if guard:
-    starts = [m.start() for m in re.finditer(r"\bif\b", code) if m.start() < guard.start()]
-    if starts:
-        start = starts[-1]
-        depth = 0
-        for m in re.finditer(r"\b(if|fi)\b", code[start:]):
-            depth += 1 if m.group(1) == "if" else -1
-            if depth == 0:
-                span = (start, start + m.end())
-                break
-    if span is None:
-        errs.append("spec-check: missing non-symlink guard")
-
-allowed_inside = {"test", "cd", "chown", "chmod", "find", "stat", "echo", "logger", "read", "set", "exit", "continue", ":", "[", "true", "false"}
+allowed = {"systemctl", HELPER, "echo", "logger", ":"}
 keywords = {"if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "{", "}", "!", "[[", "]]"}
 token_re = re.compile(r"&&|\|\||>>|>&|>|<|\(|\)|\{|\}|;|\n|[^\s;&|<>(){}]+")
 tokens = list(token_re.finditer(masked))
@@ -424,49 +428,49 @@ while idx < len(tokens):
         expect = False
     idx += 1
 
-def in_span(pos):
-    return span is not None and span[0] <= pos < span[1]
-
-for name, pos in commands:
-    inside = in_span(pos)
-    if name in ("chmod", "chown", "find") and not inside:
-        errs.append(f"spec-check: unguarded command: {name}")
-    elif not inside and name not in ("systemctl", ":"):
-        errs.append(f"spec-check: unguarded command: {name}")
-    elif inside and name not in allowed_inside:
+for name, _pos in commands:
+    if name not in allowed:
         errs.append(f"spec-check: unguarded command: {name}")
 
-for m in re.finditer(r"\b(chmod|chown|find)\b", masked):
-    if span is not None and not in_span(m.start()):
-        continue
-    depth = 0
-    j = m.end()
-    found = False
-    while j < len(masked):
-        if masked.startswith("|| :", j) or masked.startswith("||:", j):
-            found = True
-            break
-        ch = masked[j]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            if depth == 0:
-                break
-            depth -= 1
-        elif ch == "\n" and depth == 0:
-            break
-        j += 1
-    if not found:
-        errs.append("repair command missing '|| :'")
-        break
+def production_rust(text):
+    # Drop the cfg(test) module and the test-only hook. Security tokens above stay.
+    match = re.search(r"(?m)^#\[cfg\(test\)\]", text)
+    return text[:match.start()] if match else text
 
-# chmod/chown/find arguments must not name the absolute directory (echo text is quoted).
-for m in re.finditer(r"\b(chmod|chown|find)\b", masked):
-    window = masked[m.end():m.end() + 240]
-    window = re.split(r"\n|\|\||&&|;", window, maxsplit=1)[0]
-    if "/usr/lib/sysimage/libdnf5" in window:
-        errs.append("chmod/chown/find must use the descriptor-stable relative path")
-        break
+def load_text(path, label):
+    try:
+        return open(path, encoding="utf-8").read()
+    except OSError:
+        errs.append(f"spec-check: missing {label}")
+        return ""
+
+repair_text = load_text(repair_rs, "sysimage_repair.rs")
+bin_text = load_text(bin_rs, "sc-autoupdate.rs")
+if repair_text:
+    prod = production_rust(repair_text)
+    if not re.search(r'repair_at\(\s*Path::new\(\s*"/"\s*\)\s*\)', prod):
+        errs.append("spec-check: repair() must call repair_at with fixed /")
+    if re.search(r"\bstd::env\b|\benv::var\b|\bstd::env::args\b", prod):
+        errs.append("spec-check: repair path must not come from the environment")
+    if prod.count("O_NOFOLLOW") < 3:
+        errs.append("spec-check: missing O_NOFOLLOW")
+    if "AT_SYMLINK_NOFOLLOW" not in prod:
+        errs.append("spec-check: missing AT_SYMLINK_NOFOLLOW")
+    if "fchmod" not in prod or "fchown" not in prod:
+        errs.append("spec-check: repair must use fchmod/fchown")
+    if re.search(r"(?<![A-Za-z0-9_])chmod\(", prod):
+        errs.append("spec-check: path chmod is not descriptor repair")
+    if re.search(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)", prod):
+        errs.append("spec-check: unsafe")
+if bin_text:
+    if 'args.len() == 2 && args[1] == "repair-libdnf5-state"' not in bin_text:
+        errs.append("spec-check: helper verb must be exactly repair-libdnf5-state")
+    if "sysimage_repair::repair()" not in bin_text:
+        errs.append("spec-check: binary must call repair() on the fixed root")
+    if "repair_at(" in bin_text:
+        errs.append("spec-check: binary must not pass a repair path")
+    if "geteuid().is_root()" not in bin_text:
+        errs.append("spec-check: repair entry must require root")
 
 if errs:
     for e in errs:
@@ -474,7 +478,7 @@ if errs:
     sys.exit(1)
 PY
 then
-    pass "spec-post-repair-static %post software-center strictly repairs /usr/lib/sysimage/libdnf5 (non-recursive, no symlinks, logged)"
+    pass "spec-post-repair-static %post calls the fixed helper, reports failure, and does not fail the transaction"
 else
     nok "spec-post-repair-static %post software-center failed static scope/safety checks"
 fi
@@ -501,11 +505,15 @@ owner_of() {
     printf '%s\n' "$o"
 }
 map_script() {
+    # Rewrite only the executed copy so the absolute helper can be stubbed.
+    # Static checks still see /usr/libexec/avalonos/sc-autoupdate.
     python3 - "$1" "$2" "$3" <<'PY'
 import sys
-src, dst, root = sys.argv[1], sys.argv[2], sys.argv[3]
+src, dst, stub = sys.argv[1], sys.argv[2], sys.argv[3]
 text = open(src, encoding="utf-8").read()
-text = text.replace("/usr/lib/sysimage/libdnf5", root + "/usr/lib/sysimage/libdnf5")
+needle = "/usr/libexec/avalonos/sc-autoupdate"
+if needle in text:
+    text = text.replace(needle, stub)
 open(dst, "w", encoding="utf-8").write(text)
 PY
 }
@@ -534,7 +542,14 @@ cat > "$STUB_BIN/chown" <<EOF
 printf 'cwd=%s args=%s\n' "\$(pwd -P)" "\$*" >> "$CHOWN_LOG"
 exit 0
 EOF
-chmod 0755 "$STUB_BIN/systemctl" "$STUB_BIN/logger" "$STUB_BIN/chown"
+HELPER_LOG="$TMP/helper.log"
+: > "$HELPER_LOG"
+cat > "$STUB_BIN/sc-autoupdate" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$HELPER_LOG"
+exit 0
+EOF
+chmod 0755 "$STUB_BIN/systemctl" "$STUB_BIN/logger" "$STUB_BIN/chown" "$STUB_BIN/sc-autoupdate"
 
 sim_umask="${cis_umask:-027}"
 (
@@ -552,14 +567,10 @@ chmod 0600 "$OTHER_DIR/keep.txt"
 printf 'secret = true\n' > "$OUTSIDE_DIR/secret.txt"
 chmod 0600 "$OUTSIDE_DIR/secret.txt"
 ln -s "$OUTSIDE_DIR/secret.txt" "$STATE_DIR/link.toml"
-# Root-created files are already 0:0, so the script would skip chown. Move them
-# off root first so the stub records the relative chown the repair actually issues.
-if [[ $(id -u) -eq 0 ]]; then
-    chown 1:1 "$STATE_DIR" "$STATE_DIR/packages.toml" "$STATE_DIR/system.toml"
-fi
 
 pre_dir_mode=$(mode_of "$STATE_DIR")
 pre_file_mode=$(mode_of "$STATE_DIR/packages.toml")
+pre_sys_mode=$(mode_of "$STATE_DIR/system.toml")
 if [[ -z $pre_dir_mode || -z $pre_file_mode ]]; then
     nok "repro-under-cis-umask stat mode unavailable for $STATE_DIR"
 elif [[ $pre_dir_mode == "750" && $pre_file_mode == "640" ]]; then
@@ -570,11 +581,13 @@ fi
 
 MAPPED_SCRIPT="$TMP/post-mapped.sh"
 if [[ -s $SCRIPTLET_FILE ]]; then
-    map_script "$SCRIPTLET_FILE" "$MAPPED_SCRIPT" "$SYSROOT"
+    map_script "$SCRIPTLET_FILE" "$MAPPED_SCRIPT" "$STUB_BIN/sc-autoupdate"
+    : > "$HELPER_LOG"
+    : > "$CHOWN_LOG"
     sim_rc=0
-    PATH="$STUB_BIN:$PATH" bash "$MAPPED_SCRIPT" >/dev/null 2>&1 || sim_rc=$?
+    PATH="$STUB_BIN:$PATH" bash "$MAPPED_SCRIPT" >/dev/null 2>"$TMP/sim.err" || sim_rc=$?
     sim_rc2=0
-    PATH="$STUB_BIN:$PATH" bash "$MAPPED_SCRIPT" >/dev/null 2>&1 || sim_rc2=$?
+    PATH="$STUB_BIN:$PATH" bash "$MAPPED_SCRIPT" >/dev/null 2>>"$TMP/sim.err" || sim_rc2=$?
 
     post_dir_mode=$(mode_of "$STATE_DIR")
     post_pkg_mode=$(mode_of "$STATE_DIR/packages.toml")
@@ -582,23 +595,18 @@ if [[ -s $SCRIPTLET_FILE ]]; then
     nested_mode=$(mode_of "$STATE_DIR/subdir/nested.toml")
     other_mode=$(mode_of "$OTHER_DIR/keep.txt")
     outside_mode=$(mode_of "$OUTSIDE_DIR/secret.txt")
+    helper_calls=$(grep -cx 'repair-libdnf5-state' "$HELPER_LOG" || true)
 
     if [[ -z $post_dir_mode || -z $post_pkg_mode || -z $post_sys_mode || -z $nested_mode || -z $other_mode || -z $outside_mode ]]; then
         nok "spec-post-repair-sim stat mode unavailable"
     elif (( sim_rc == 0 && sim_rc2 == 0 )) \
-        && [[ $post_dir_mode == "755" && $post_pkg_mode == "644" && $post_sys_mode == "644" ]] \
+        && [[ $post_dir_mode == "$pre_dir_mode" && $post_pkg_mode == "$pre_file_mode" && $post_sys_mode == "$pre_sys_mode" ]] \
         && [[ $nested_mode == "600" && $other_mode == "600" && $outside_mode == "600" ]] \
-        && grep -Fq "cwd=$STATE_DIR" "$CHOWN_LOG" \
-        && grep -Eq -- 'args=-h root:root -- \.$' "$CHOWN_LOG" \
-        && grep -F './packages.toml' "$CHOWN_LOG" | grep -Fq -- '-h' \
-        && grep -F './system.toml' "$CHOWN_LOG" | grep -Fq -- '-h' \
-        && ! grep -Fq "link.toml" "$CHOWN_LOG" \
-        && ! grep -Fq "secret.txt" "$CHOWN_LOG" \
-        && ! grep -Fq "nested.toml" "$CHOWN_LOG" \
-        && ! grep -Fq "keep.txt" "$CHOWN_LOG"; then
-        pass "spec-post-repair-sim %post repair sets 0755/0644 idempotently without recursion or symlink following"
+        && [[ $helper_calls == "2" ]] \
+        && [[ ! -s $CHOWN_LOG ]]; then
+        pass "spec-post-repair-sim %post delegates to the fixed helper and does not itself chmod or chown"
     else
-        nok "spec-post-repair-sim unexpected result rc=$sim_rc/$sim_rc2 dir=$post_dir_mode pkg=$post_pkg_mode sys=$post_sys_mode nested=$nested_mode other=$other_mode outside=$outside_mode"
+        nok "spec-post-repair-sim unexpected result rc=$sim_rc/$sim_rc2 calls=$helper_calls dir=$post_dir_mode/$pre_dir_mode pkg=$post_pkg_mode/$pre_file_mode sys=$post_sys_mode/$pre_sys_mode nested=$nested_mode other=$other_mode outside=$outside_mode"
     fi
 
     # Symlink directory test: if /usr/lib/sysimage/libdnf5 is a symlink, must be skipped.
@@ -609,7 +617,7 @@ if [[ -s $SCRIPTLET_FILE ]]; then
     chmod 0600 "$SYM_ROOT/real/packages.toml"
     ln -s "$SYM_ROOT/real" "$SYM_ROOT/usr/lib/sysimage/libdnf5"
     SYM_SCRIPT="$TMP/post-sym.sh"
-    map_script "$SCRIPTLET_FILE" "$SYM_SCRIPT" "$SYM_ROOT"
+    map_script "$SCRIPTLET_FILE" "$SYM_SCRIPT" "$STUB_BIN/sc-autoupdate"
     PATH="$STUB_BIN:$PATH" bash "$SYM_SCRIPT" >/dev/null 2>&1 || true
     sym_dir_mode=$(mode_of "$SYM_ROOT/real")
     sym_file_mode=$(mode_of "$SYM_ROOT/real/packages.toml")
@@ -621,183 +629,38 @@ if [[ -s $SCRIPTLET_FILE ]]; then
         nok "spec-post-repair-symlink-dir symlink /usr/lib/sysimage/libdnf5 was followed"
     fi
 
-    # Swap the directory for a symlink on the first chmod. After cd -P, '.' stays
-    # the original inode, so the repair must not chmod the symlink target.
-    RACE_ROOT="$TMP/race-root"
-    RACE_STATE="$RACE_ROOT/usr/lib/sysimage/libdnf5"
-    RACE_OUT="$RACE_ROOT/outside"
-    RACE_BIN="$TMP/race-bin"
-    RACE_LOG="$TMP/race-chown.log"
-    RACE_FLAG="$TMP/race-swapped"
-    mkdir -p "$RACE_BIN" "$RACE_OUT" "$(dirname "$RACE_STATE")"
-    chmod 0700 "$RACE_OUT"
-    printf 'secret\n' > "$RACE_OUT/secret.txt"
-    chmod 0600 "$RACE_OUT/secret.txt"
-    REAL_CHMOD=$(command -v chmod)
-    REAL_CHOWN=$(command -v chown)
-    secret_mode_before=$(mode_of "$RACE_OUT/secret.txt")
-    secret_owner_before=$(owner_of "$RACE_OUT/secret.txt")
-    outside_mode_before=$(mode_of "$RACE_OUT")
-    (
-        umask 027
-        mkdir -p "$RACE_STATE"
-        printf 'version = "1.0"\n' > "$RACE_STATE/packages.toml"
-        printf 'version = "1.0"\n' > "$RACE_STATE/system.toml"
-    )
-    mkdir -p "$RACE_STATE/subdir"
-    printf 'nested\n' > "$RACE_STATE/subdir/nested.toml"
-    chmod 0600 "$RACE_STATE/subdir/nested.toml"
-    ln -s "$RACE_OUT/secret.txt" "$RACE_STATE/link.toml"
-    if [[ $(id -u) -eq 0 ]]; then
-        "$REAL_CHOWN" 1:1 "$RACE_STATE/packages.toml" "$RACE_STATE/system.toml"
-    fi
-    cat > "$RACE_BIN/systemctl" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-    cat > "$RACE_BIN/logger" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-    cat > "$RACE_BIN/chmod" <<EOF
-#!/usr/bin/env bash
-if [[ ! -e "$RACE_FLAG" && -d "$RACE_STATE" && ! -L "$RACE_STATE" ]]; then
-  mv -- "$RACE_STATE" "$RACE_STATE.held"
-  ln -s "$RACE_OUT" "$RACE_STATE"
-  : > "$RACE_FLAG"
-fi
-exec "$REAL_CHMOD" "\$@"
-EOF
-    cat > "$RACE_BIN/chown" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$RACE_LOG"
-has_h=0
-for arg in "\$@"; do
-  [[ \$arg == -h ]] && has_h=1
-done
-for arg in "\$@"; do
-  case \$arg in
-    -*|root:root|.) continue ;;
-    ./*)
-      if [[ -f \$arg && ! -L \$arg ]]; then
-        mv -- "\$arg" "\$arg.real"
-        ln -s "$RACE_OUT/secret.txt" "\$arg"
-      fi
-      ;;
-  esac
-done
-if (( has_h )); then
-  printf 'nofollow\n' >> "$RACE_LOG"
-  if [[ \$(id -u) -eq 0 ]]; then
-    exec "$REAL_CHOWN" "\$@"
-  fi
-  exit 0
-fi
-printf 'followed\n' >> "$RACE_LOG"
-exit 0
-EOF
-    chmod 0755 "$RACE_BIN/systemctl" "$RACE_BIN/logger" "$RACE_BIN/chmod" "$RACE_BIN/chown"
-    : > "$RACE_LOG"
-    RACE_SCRIPT="$TMP/post-race.sh"
-    map_script "$SCRIPTLET_FILE" "$RACE_SCRIPT" "$RACE_ROOT"
-    race_rc=0
-    PATH="$RACE_BIN:$PATH" bash "$RACE_SCRIPT" >/dev/null 2>"$TMP/race.err" || race_rc=$?
-    held_mode=$(mode_of "$RACE_STATE.held")
-    pkg_real=$(mode_of "$RACE_STATE.held/packages.toml.real")
-    sys_real=$(mode_of "$RACE_STATE.held/system.toml.real")
-    race_nested=$(mode_of "$RACE_STATE.held/subdir/nested.toml")
-    outside_mode_after=$(mode_of "$RACE_OUT")
-    secret_mode_after=$(mode_of "$RACE_OUT/secret.txt")
-    secret_owner_after=$(owner_of "$RACE_OUT/secret.txt")
-    if [[ -z $held_mode || -z $pkg_real || -z $sys_real || -z $secret_mode_after || -z $secret_owner_after ]]; then
-        nok "spec-post-repair-symlink-swap stat mode or owner unavailable"
-    elif (( race_rc == 0 )) \
-        && [[ -L $RACE_STATE && -d $RACE_STATE.held && ! -L $RACE_STATE.held ]] \
-        && [[ $held_mode == "755" && $pkg_real == "644" && $sys_real == "644" && $race_nested == "600" ]] \
-        && [[ $outside_mode_after == "$outside_mode_before" && $secret_mode_after == "$secret_mode_before" && $secret_owner_after == "$secret_owner_before" ]] \
-        && grep -Fq 'nofollow' "$RACE_LOG" \
-        && ! grep -Eq '(^|[^[:alnum:]_])followed([^[:alnum:]_]|$)' "$RACE_LOG" \
-        && grep -F './packages.toml' "$RACE_LOG" | grep -Fq -- '-h' \
-        && grep -F './system.toml' "$RACE_LOG" | grep -Fq -- '-h' \
-        && ! grep -Fq 'link.toml' "$RACE_LOG" \
-        && ! grep -Fq 'nested.toml' "$RACE_LOG" \
-        && ! grep -Fq 'secret.txt' "$RACE_LOG"; then
-        pass "spec-post-repair-symlink-swap cd -P repair does not follow a substituted directory or file symlink"
-    else
-        nok "spec-post-repair-symlink-swap rc=$race_rc held=$held_mode pkg=$pkg_real sys=$sys_real nested=$race_nested outside=$outside_mode_after/$outside_mode_before secret=$secret_mode_after/$secret_mode_before owner=$secret_owner_after/$secret_owner_before"
-    fi
-
-    # A failing chmod must be logged and must not fail the transaction.
-    FAIL_ROOT="$TMP/fail-root"
-    FAIL_STATE="$FAIL_ROOT/usr/lib/sysimage/libdnf5"
+    # A failing helper must be reported and must not fail the transaction.
     FAIL_BIN="$TMP/fail-bin"
-    mkdir -p "$FAIL_BIN" "$FAIL_STATE"
-    printf 'x\n' > "$FAIL_STATE/packages.toml"
+    FAIL_LOG="$TMP/fail-logger.log"
+    mkdir -p "$FAIL_BIN"
+    : > "$FAIL_LOG"
     cat > "$FAIL_BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
-    cat > "$FAIL_BIN/logger" <<'EOF'
+    cat > "$FAIL_BIN/logger" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$FAIL_LOG"
 exit 0
 EOF
-    cat > "$FAIL_BIN/chown" <<'EOF'
+    cat > "$FAIL_BIN/sc-autoupdate" <<'EOF'
 #!/usr/bin/env bash
-exit 0
-EOF
-    cat > "$FAIL_BIN/chmod" <<'EOF'
-#!/usr/bin/env bash
-echo chmod-injected-failure >&2
+echo "libdnf5 state repair failed: injected" >&2
 exit 1
 EOF
-    chmod 0755 "$FAIL_BIN/systemctl" "$FAIL_BIN/logger" "$FAIL_BIN/chown" "$FAIL_BIN/chmod"
+    chmod 0755 "$FAIL_BIN/systemctl" "$FAIL_BIN/logger" "$FAIL_BIN/sc-autoupdate"
     FAIL_SCRIPT="$TMP/post-fail.sh"
-    map_script "$SCRIPTLET_FILE" "$FAIL_SCRIPT" "$FAIL_ROOT"
+    map_script "$SCRIPTLET_FILE" "$FAIL_SCRIPT" "$FAIL_BIN/sc-autoupdate"
     fail_rc=0
     PATH="$FAIL_BIN:$PATH" bash "$FAIL_SCRIPT" >/dev/null 2>"$TMP/fail.err" || fail_rc=$?
-    if (( fail_rc == 0 )) && grep -q 'failed to chmod' "$TMP/fail.err"; then
-        pass "spec-post-repair-chmod-failure repair logs chmod failure and still exits 0"
+    if (( fail_rc == 0 )) \
+        && grep -q 'avalonos-software-center: libdnf5 state repair failed' "$TMP/fail.err" \
+        && grep -q 'libdnf5 state repair failed' "$FAIL_LOG"; then
+        pass "spec-post-repair-helper-failure helper failure is logged and the transaction still exits 0"
     else
-        nok "spec-post-repair-chmod-failure rc=$fail_rc stderr=$(tr '\n' ' ' < "$TMP/fail.err")"
+        nok "spec-post-repair-helper-failure rc=$fail_rc stderr=$(tr '\n' ' ' < "$TMP/fail.err") logger=$(tr '\n' ' ' < "$FAIL_LOG")"
     fi
 
-    if [[ $(id -u) -eq 0 ]]; then
-        OWN_ROOT="$TMP/own-root"
-        OWN_STATE="$OWN_ROOT/usr/lib/sysimage/libdnf5"
-        OWN_BIN="$TMP/own-bin"
-        mkdir -p "$OWN_BIN" "$OWN_STATE"
-        printf 'version = "1.0"\n' > "$OWN_STATE/packages.toml"
-        printf 'version = "1.0"\n' > "$OWN_STATE/system.toml"
-        "$REAL_CHOWN" 1:1 "$OWN_STATE" "$OWN_STATE/packages.toml" "$OWN_STATE/system.toml"
-        cat > "$OWN_BIN/systemctl" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-        cat > "$OWN_BIN/logger" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-        chmod 0755 "$OWN_BIN/systemctl" "$OWN_BIN/logger"
-        OWN_SCRIPT="$TMP/post-own.sh"
-        map_script "$SCRIPTLET_FILE" "$OWN_SCRIPT" "$OWN_ROOT"
-        own_rc=0
-        PATH="$OWN_BIN:$PATH" bash "$OWN_SCRIPT" >/dev/null 2>&1 || own_rc=$?
-        own_dir=$(owner_of "$OWN_STATE")
-        own_pkg=$(owner_of "$OWN_STATE/packages.toml")
-        own_sys=$(owner_of "$OWN_STATE/system.toml")
-        own_dir_mode=$(mode_of "$OWN_STATE")
-        own_pkg_mode=$(mode_of "$OWN_STATE/packages.toml")
-        if [[ -z $own_dir || -z $own_pkg || -z $own_sys ]]; then
-            nok "spec-post-repair-owner stat owner unavailable"
-        elif (( own_rc == 0 )) && [[ $own_dir == "0:0" && $own_pkg == "0:0" && $own_sys == "0:0" && $own_dir_mode == "755" && $own_pkg_mode == "644" ]]; then
-            pass "spec-post-repair-owner real chown as root restores root:root"
-        else
-            nok "spec-post-repair-owner rc=$own_rc dir=$own_dir pkg=$own_pkg sys=$own_sys modes=$own_dir_mode/$own_pkg_mode"
-        fi
-    else
-        echo "skip: real ownership checks require root (uid=$(id -u))"
-        pass "spec-post-repair-owner skipped real ownership checks (uid=$(id -u))"
-    fi
 else
     nok "spec-post-repair-sim missing extracted scriptlet"
 fi
