@@ -1914,6 +1914,11 @@ def vt2_run_first_guest(vm: VM, proof: str, user: str, pw: str, script: str,
 
     for attempt in range(2):
         vt2_login(vm, user, pw, auth_sudo=auth_sudo)
+        if attempt:
+            # If the first login did reach a shell, the re-typed credentials may
+            # have been echoed as a failed command; clear before any screendump.
+            vm.line("clear")
+            time.sleep(1)
         screen(vm)
         if not auth_sudo:
             sudo_auth_vt(vm, pw)
