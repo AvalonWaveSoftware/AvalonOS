@@ -8319,11 +8319,18 @@ def _run_autoupdate_proof(argv: list[str]) -> int:
                 steps[name] = {"status": "FAIL", "error": safe_err, "checks": {}}
                 break
     finally:
-        repo_srv.stop()
+        repo_stop_error = ""
+        try:
+            repo_srv.stop()
+        except Exception as exc:  # cleanup and the plaintext scan must still run (rvmwp High)
+            repo_stop_error = "repo server stop failed (%s)" % type(exc).__name__
+            log("FAIL: " + repo_stop_error, pw)
         for name in all_step_names:
             if name not in steps:
                 steps[name] = {"status": "SKIP", "checks": {}}
         shred_errors = shred_sensitive_outputs(out)
+        if repo_stop_error:
+            shred_errors.append(repo_stop_error)
         seed_note = _release_seed(seed_dir, seed_path)
         _ACTIVE_SEED_IMAGE = None
         if seed_note:
