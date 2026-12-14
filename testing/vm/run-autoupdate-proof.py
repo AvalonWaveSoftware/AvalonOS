@@ -154,6 +154,7 @@ U040_SC_LOAD_TIMEOUT = 300
 U040_SC_APPLY_TIMEOUT = 1800
 U040_SC_HOST_TIMEOUT = 2400
 DEFAULT_U040_HELD_PKG = "avalonos-docs"
+CORE_AVALONOS_PKGS = ("avalonos", "avalonos-rs", "avalonos-integrity")
 RPM_QUERY_OUTPUT_CAP = 4096
 SU_SET_EXEC_TIMEOUT = 120
 UPDATEALL_CONVERT_TIMEOUT = 900
@@ -190,6 +191,22 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 UNAME_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9._-]+$")
 RPM_NEVRA_RE = re.compile(r"^[A-Za-z0-9._+:-]+$")
 RPM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+RPM_VERSION_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+~^:]{0,63}\Z")
+RPM_RELEASE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+~^]{0,63}\Z")
+RPM_ARCH_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_]{0,31}\Z")
+RPM_QUERY_PREFIX_RE = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
+_RPM_META_INT_RE = re.compile(r"\A-?[0-9]{1,5}\Z")
+_BOUNDED_READER_PY = (
+    'import sys; '
+    'cap = int(sys.argv[1]); '
+    'key = sys.argv[2].encode("ascii"); '
+    'data = sys.stdin.buffer.read(cap + 1); '
+    'out = data[:cap]; '
+    'sys.stdout.buffer.write(out); '
+    '(sys.stdout.buffer.write(b"\\n") if out and not out.endswith(b"\\n") else None); '
+    'sys.stdout.buffer.write(key + (b"=1\\n" if len(data) > cap else b"=0\\n")); '
+    'sys.stdout.buffer.flush()'
+)
 ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 PROOF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 LIST_BOOTS_RE = re.compile(r"^\s*(-?\d+)\s+([0-9a-f]{32})\s+")
@@ -5374,12 +5391,40 @@ def _sh_single_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+def _build_bounded_rpm_query_shell(
+    pkgs: list[str] | tuple[str, ...],
+    prefix: str,
+    *,
+    cap: int = RPM_QUERY_OUTPUT_CAP,
+) -> str:
+    """Build a bash snippet running `rpm -q -- <pkgs>` through a bounded reader with PIPESTATUS and truncation detection."""
+    if not pkgs:
+        raise ValueError("pkgs must not be empty for bounded RPM query")
+    for name in pkgs:
+        if not isinstance(name, str) or not RPM_NAME_RE.fullmatch(name):
+            raise ValueError("invalid package name for bounded RPM query")
+    if not isinstance(prefix, str) or not RPM_QUERY_PREFIX_RE.fullmatch(prefix):
+        raise ValueError("invalid prefix for bounded RPM query")
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        raise ValueError("invalid cap for bounded RPM query")
+    q_pkgs = " ".join(_sh_single_quote(name) for name in pkgs)
+    q_reader = _sh_single_quote(_BOUNDED_READER_PY)
+    q_cap = _sh_single_quote(str(cap))
+    q_trunc_key = _sh_single_quote(prefix + "_truncated")
+    pipe_var = prefix + "_pipe"
+    return (
+        "  rpm -q -- " + q_pkgs + " 2>&1 | /usr/bin/python3 -c " + q_reader + " " + q_cap + " " + q_trunc_key + "\n"
+        "  " + pipe_var + "=(\"" + "${PIPESTATUS[@]}" + "\")\n"
+        "  echo\n"
+        "  echo \"" + prefix + "_rc=${" + pipe_var + "[0]:--1}\"\n"
+        "  echo \"" + prefix + "_reader_rc=${" + pipe_var + "[1]:--1}\"\n"
+    )
+
+
 def build_guest_u040_upgrade_script(held_pkg: str | None = None) -> str:
     """Enable the 0.4.5-b test repo (gpgcheck=1, repo_gpgcheck=1) and CLI-upgrade avalonos* packages, holding back one leaf package."""
     pkg = validate_u040_held_pkg(held_pkg)
-    q_pkg = _sh_single_quote(pkg)
     q_exclude = _sh_single_quote("--exclude=" + pkg)
-    cap = str(RPM_QUERY_OUTPUT_CAP)
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
@@ -5390,11 +5435,8 @@ def build_guest_u040_upgrade_script(held_pkg: str | None = None) -> str:
         "  echo \"=== SECTION: avalonos_before ===\"\n"
         "  rpm -q avalonos avalonos-rs avalonos-integrity 2>&1\n"
         "  echo \"=== SECTION: held_pkg_before ===\"\n"
-        "  rpm -q -- " + q_pkg + " 2>&1 | /usr/bin/head -c " + cap + "\n"
-        "  held_before_pipe=(\"${PIPESTATUS[@]}\")\n"
-        "  echo\n"
-        "  echo \"held_before_rc=${held_before_pipe[0]}\"\n"
-        "  echo \"=== SECTION: avalonos_repo_before ===\"\n"
+        + _build_bounded_rpm_query_shell((pkg,), "held_before")
+        + "  echo \"=== SECTION: avalonos_repo_before ===\"\n"
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: cli_upgrade ===\"\n"
         "  if [ -f \"$P/TLS.txt\" ] && grep -qx \"curl_rc=0\" \"$P/TLS.txt\"; then\n"
@@ -5417,11 +5459,8 @@ def build_guest_u040_upgrade_script(held_pkg: str | None = None) -> str:
         "  echo \"=== SECTION: avalonos_after ===\"\n"
         "  rpm -q avalonos avalonos-rs avalonos-integrity 2>&1\n"
         "  echo \"=== SECTION: held_pkg_after ===\"\n"
-        "  rpm -q -- " + q_pkg + " 2>&1 | /usr/bin/head -c " + cap + "\n"
-        "  held_after_pipe=(\"${PIPESTATUS[@]}\")\n"
-        "  echo\n"
-        "  echo \"held_after_rc=${held_after_pipe[0]}\"\n"
-        "  echo \"=== SECTION: avalonos_repo_after ===\"\n"
+        + _build_bounded_rpm_query_shell((pkg,), "held_after")
+        + "  echo \"=== SECTION: avalonos_repo_after ===\"\n"
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: boot_baseline ===\"\n"
         "  /usr/libexec/avalonos/boot-baseline verify 2>&1\n"
@@ -5503,11 +5542,9 @@ def build_guest_u040_sc_script() -> str:
 def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
     """Collect post-Software-Center evidence including /usr/lib/sysimage/libdnf5 permissions."""
     pkg = validate_u040_held_pkg(held_pkg)
-    post_rpms = ["avalonos", "avalonos-rs", "avalonos-integrity"]
+    post_rpms = list(CORE_AVALONOS_PKGS)
     if pkg not in post_rpms:
         post_rpms.append(pkg)
-    post_rpm_args = " ".join(_sh_single_quote(name) for name in post_rpms)
-    cap = str(RPM_QUERY_OUTPUT_CAP)
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
@@ -5519,9 +5556,8 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
         "  echo \"=== SECTION: list_boots_before ===\"\n"
         "  if [ -f \"$P/UPG_LIST_BOOTS_BEFORE.txt\" ]; then cat \"$P/UPG_LIST_BOOTS_BEFORE.txt\"; echo; fi\n"
         "  echo \"=== SECTION: avalonos_rpm ===\"\n"
-        "  rpm -q -- " + post_rpm_args + " 2>&1 | /usr/bin/head -c " + cap + "\n"
-        "  echo\n"
-        "  echo \"=== SECTION: avalonos_repo ===\"\n"
+        + _build_bounded_rpm_query_shell(post_rpms, "avalonos_rpm")
+        + "  echo \"=== SECTION: avalonos_repo ===\"\n"
         "  cat " + AVALONOS_REPO_PATH + " 2>&1\n"
         "  echo \"=== SECTION: pre_counts ===\"\n"
         "  if [ -f \"$P/UPG_PRE_COUNTS.txt\" ]; then cat \"$P/UPG_PRE_COUNTS.txt\"; echo; fi\n"
@@ -6608,26 +6644,114 @@ def _has_avalonos_version_set(rpms: list[str], version_prefix: str) -> bool:
     return True
 
 
-def _has_rpm_pkg_version(rpms: list[str], pkg: str, version: str, *, exclusive: bool = False) -> bool:
-    """Verify rpms contains pkg at exact version (with non-empty release) and no other version of pkg."""
-    matched = False
+def _parse_rpm_nevra(line: str) -> tuple[str, str, str, str] | None:
+    """Strictly parse a single `rpm -q` NEVRA/NVRA line into (name, version, release, arch)."""
+    if not isinstance(line, str) or not line or len(line) > 256 or "\x00" in line or "\n" in line or "\r" in line:
+        return None
+    parts = line.rsplit("-", 2)
+    if len(parts) != 3:
+        return None
+    name, ver, rel_arch = parts
+    if not RPM_NAME_RE.fullmatch(name) or not RPM_VERSION_RE.fullmatch(ver):
+        return None
+    rel_parts = rel_arch.rsplit(".", 1)
+    if len(rel_parts) != 2:
+        return None
+    rel, arch = rel_parts
+    if not RPM_RELEASE_RE.fullmatch(rel) or not RPM_ARCH_RE.fullmatch(arch):
+        return None
+    return name, ver, rel, arch
+
+
+def _parse_bounded_rpm_section(
+    section_text: str,
+    prefix: str,
+    allowed_pkgs: tuple[str, ...] | list[str] | set[str] | frozenset[str],
+) -> list[str] | None:
+    """Strictly validate a bounded `rpm -q` section with PIPESTATUS and truncation markers.
+
+    Requires `<prefix>_rc=0`, `<prefix>_reader_rc=0`, and `<prefix>_truncated=0`
+    each present exactly once after all RPM lines, and every non-empty output line
+    to be a valid NEVRA for one of `allowed_pkgs`. Returns None on any ambiguity.
+    """
+    if (
+        not isinstance(section_text, str)
+        or not section_text
+        or "\x00" in section_text
+        or len(section_text.encode("utf-8", errors="replace")) > RPM_QUERY_OUTPUT_CAP + 256
+    ):
+        return None
+    if not isinstance(prefix, str) or not RPM_QUERY_PREFIX_RE.fullmatch(prefix):
+        raise ValueError("invalid bounded RPM query prefix")
+    allowed = frozenset(allowed_pkgs)
+    if not allowed or any(not isinstance(p, str) or not RPM_NAME_RE.fullmatch(p) for p in allowed):
+        raise ValueError("invalid allowed_pkgs for bounded RPM query")
+
+    rc_key = prefix + "_rc"
+    reader_rc_key = prefix + "_reader_rc"
+    trunc_key = prefix + "_truncated"
+    meta_keys = {rc_key, reader_rc_key, trunc_key}
+    meta: dict[str, int] = {}
+    records: list[str] = []
+    seen_meta = False
+
+    for raw_line in section_text.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if not line:
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            if key not in meta_keys or key in meta:
+                return None
+            if key == trunc_key:
+                if val not in ("0", "1"):
+                    return None
+                meta[key] = int(val)
+            else:
+                if not _RPM_META_INT_RE.fullmatch(val):
+                    return None
+                meta[key] = int(val)
+            seen_meta = True
+            continue
+        if seen_meta:
+            return None
+        parsed = _parse_rpm_nevra(line)
+        if parsed is None or parsed[0] not in allowed:
+            return None
+        records.append(line)
+
+    if len(meta) != len(meta_keys):
+        return None
+    if meta[rc_key] != 0 or meta[reader_rc_key] != 0 or meta[trunc_key] != 0:
+        return None
+    return records
+
+
+def _has_rpm_pkg_version(
+    rpms: list[str],
+    pkg: str,
+    version: str,
+    *,
+    exclusive: bool = False,
+    allowed_pkgs: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Verify every entry in rpms is a valid NEVRA (within allowed_pkgs / pkg) and pkg appears exactly once at exact version."""
+    allowed = frozenset(allowed_pkgs) if allowed_pkgs is not None else None
+    matches = 0
     for item in rpms:
-        parts = item.rsplit("-", 2)
-        if len(parts) != 3:
-            if exclusive:
-                return False
-            continue
-        name, ver, rel = parts
-        if name != pkg:
-            if exclusive:
-                return False
-            continue
-        if not rel or not any(c.isalnum() for c in rel):
+        parsed = _parse_rpm_nevra(item)
+        if parsed is None:
             return False
-        if ver != version:
+        name, ver, _rel, _arch = parsed
+        if exclusive and name != pkg:
             return False
-        matched = True
-    return matched
+        if allowed is not None and name not in allowed:
+            return False
+        if name == pkg:
+            if ver != version:
+                return False
+            matches += 1
+    return matches == 1
 
 
 def evaluate_upgraded_040_upgrade(
@@ -6641,12 +6765,8 @@ def evaluate_upgraded_040_upgrade(
     sec = parse_sections(ev)
     rpms_before = parse_rpm_lines(sec.get("avalonos_before", ""))
     rpms_after = parse_rpm_lines(sec.get("avalonos_after", ""))
-    held_before_sec = sec.get("held_pkg_before", "")
-    held_before_rc = parse_rc(held_before_sec, "held_before_rc")
-    held_before_rpms = parse_rpm_lines(held_before_sec)
-    held_after_sec = sec.get("held_pkg_after", "")
-    held_after_rc = parse_rc(held_after_sec, "held_after_rc")
-    held_after_rpms = parse_rpm_lines(held_after_sec)
+    held_before_rpms = _parse_bounded_rpm_section(sec.get("held_pkg_before", ""), "held_before", (pkg,))
+    held_after_rpms = _parse_bounded_rpm_section(sec.get("held_pkg_after", ""), "held_after", (pkg,))
     repo_before = sec.get("avalonos_repo_before", "")
     repo_after = sec.get("avalonos_repo_after", "")
     upgrade_rc = parse_rc(sec.get("cli_upgrade", ""), "upgrade_rc")
@@ -6656,7 +6776,8 @@ def evaluate_upgraded_040_upgrade(
         "TEST-ONLY VM HTTPS probe rc 0": parse_rc(sec.get("vm_tls", ""), "curl_rc") == 0,
         "started on 0.4.0 avalonos packages": _has_avalonos_version_set(rpms_before, "0.4.0"),
         "held-back %s installed on 0.4.0" % pkg: (
-            held_before_rc == 0 and _has_rpm_pkg_version(held_before_rpms, pkg, "0.4.0", exclusive=True)
+            held_before_rpms is not None
+            and _has_rpm_pkg_version(held_before_rpms, pkg, "0.4.0", exclusive=True)
         ),
         "avalonos repo gpgcheck and repo_gpgcheck 1": (
             evaluate_avalonos_repo_config(repo_before, require_enabled=False, require_test_key=True)
@@ -6665,7 +6786,8 @@ def evaluate_upgraded_040_upgrade(
         "CLI upgrade avalonos* rc 0": upgrade_rc == 0,
         "upgraded to 0.4.5 avalonos packages": _has_avalonos_version_set(rpms_after, "0.4.5"),
         "held-back %s still 0.4.0" % pkg: (
-            held_after_rc == 0 and _has_rpm_pkg_version(held_after_rpms, pkg, "0.4.0", exclusive=True)
+            held_after_rpms is not None
+            and _has_rpm_pkg_version(held_after_rpms, pkg, "0.4.0", exclusive=True)
         ),
         "baseline verify rc 0": baseline_rc == 0,
         "manual reboot clean exit": reboot_exit_rc == 0,
@@ -6761,11 +6883,25 @@ def evaluate_upgraded_040_evidence(
         and boots_after[-1][1] == boot_before.replace("-", "")
     )
 
-    rpms_now = parse_rpm_lines(sec.get("avalonos_rpm", ""))
+    post_rpms = list(CORE_AVALONOS_PKGS)
+    if pkg not in post_rpms:
+        post_rpms.append(pkg)
+    rpms_now = _parse_bounded_rpm_section(sec.get("avalonos_rpm", ""), "avalonos_rpm", post_rpms)
+    core_active = (
+        rpms_now is not None
+        and all(
+            _has_rpm_pkg_version(rpms_now, core, "0.4.5", exclusive=False, allowed_pkgs=post_rpms)
+            for core in CORE_AVALONOS_PKGS
+        )
+    )
+    held_upgraded = (
+        rpms_now is not None
+        and _has_rpm_pkg_version(rpms_now, pkg, "0.4.5", exclusive=False, allowed_pkgs=post_rpms)
+    )
     return {
         "guest collected evidence": got,
-        "upgraded avalonos 0.4.5 active": _has_avalonos_version_set(rpms_now, "0.4.5"),
-        "held-back %s upgraded to 0.4.5" % pkg: _has_rpm_pkg_version(rpms_now, pkg, "0.4.5", exclusive=False),
+        "upgraded avalonos 0.4.5 active": core_active,
+        "held-back %s upgraded to 0.4.5" % pkg: held_upgraded,
         "avalonos repo gpgcheck and repo_gpgcheck 1": evaluate_avalonos_repo_config(
             sec.get("avalonos_repo", ""), require_enabled=True, require_test_key=True,
         ),

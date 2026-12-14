@@ -3219,7 +3219,9 @@ class V045bExtensionsTests(unittest.TestCase):
             "avalonos-integrity-0.4.0-1.fc44.noarch",
             "=== SECTION: held_pkg_before ===",
             "avalonos-docs-0.4.0-1.fc44.noarch",
+            "held_before_truncated=0",
             "held_before_rc=0",
+            "held_before_reader_rc=0",
             "=== SECTION: avalonos_repo_before ===", repo_conf.replace("enabled=1", "enabled=0"),
             "=== SECTION: cli_upgrade ===", "upgrade_rc=0",
             "=== SECTION: avalonos_after ===",
@@ -3228,7 +3230,9 @@ class V045bExtensionsTests(unittest.TestCase):
             "avalonos-integrity-0.4.5-2.fc44.noarch",
             "=== SECTION: held_pkg_after ===",
             "avalonos-docs-0.4.0-1.fc44.noarch",
+            "held_after_truncated=0",
             "held_after_rc=0",
+            "held_after_reader_rc=0",
             "=== SECTION: avalonos_repo_after ===", repo_conf,
             "=== SECTION: boot_baseline ===", "baseline_rc=0",
         ])
@@ -3238,7 +3242,10 @@ class V045bExtensionsTests(unittest.TestCase):
         self.assertFalse(proof.evaluate_upgraded_040_upgrade(upg_ev.replace("0.4.5-2", "0.4.0-1"), 0)["upgraded to 0.4.5 avalonos packages"])
         self.assertFalse(
             proof.evaluate_upgraded_040_upgrade(
-                upg_ev.replace("avalonos-docs-0.4.0-1.fc44.noarch\nheld_after_rc=0", "avalonos-docs-0.4.5-2.fc44.noarch\nheld_after_rc=0"),
+                upg_ev.replace(
+                    "avalonos-docs-0.4.0-1.fc44.noarch\nheld_after_truncated=0",
+                    "avalonos-docs-0.4.5-2.fc44.noarch\nheld_after_truncated=0",
+                ),
                 0,
             )["held-back avalonos-docs still 0.4.0"]
         )
@@ -3273,6 +3280,9 @@ class V045bExtensionsTests(unittest.TestCase):
             "avalonos-rs-0.4.5-2.fc44.x86_64",
             "avalonos-integrity-0.4.5-2.fc44.noarch",
             "avalonos-docs-0.4.5-2.fc44.noarch",
+            "avalonos_rpm_truncated=0",
+            "avalonos_rpm_rc=0",
+            "avalonos_rpm_reader_rc=0",
             "=== SECTION: avalonos_repo ===", repo_conf,
             "=== SECTION: pre_counts ===",
             "root_rc=100\nroot_count=3\nuser_rc=100\nuser_count=3\nuser_diff_rc=0",
@@ -4624,9 +4634,19 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
     ) -> str:
         repo_conf = self._repo_conf()
         if before_body is None:
-            before_body = f"{pkg}-0.4.0-1.fc44.noarch\nheld_before_rc=0"
+            before_body = (
+                f"{pkg}-0.4.0-1.fc44.noarch\n"
+                "held_before_truncated=0\n"
+                "held_before_rc=0\n"
+                "held_before_reader_rc=0"
+            )
         if after_body is None:
-            after_body = f"{pkg}-0.4.0-1.fc44.noarch\nheld_after_rc=0"
+            after_body = (
+                f"{pkg}-0.4.0-1.fc44.noarch\n"
+                "held_after_truncated=0\n"
+                "held_after_rc=0\n"
+                "held_after_reader_rc=0"
+            )
         return "\n".join([
             "=== SECTION: vm_tls ===", "curl_rc=0",
             "=== SECTION: avalonos_before ===",
@@ -4645,7 +4665,20 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             "=== SECTION: boot_baseline ===", "baseline_rc=0",
         ])
 
-    def _make_post_ev(self, *, rpm_lines: list[str], root_count: int = 1, post_root_rc: int = 0) -> str:
+    def _make_post_ev(
+        self,
+        *,
+        rpm_lines: list[str],
+        rpm_meta: list[str] | None = None,
+        root_count: int = 1,
+        post_root_rc: int = 0,
+    ) -> str:
+        if rpm_meta is None:
+            rpm_meta = [
+                "avalonos_rpm_truncated=0",
+                "avalonos_rpm_rc=0",
+                "avalonos_rpm_reader_rc=0",
+            ]
         boot_id = "11111111-2222-3333-4444-555555555555"
         boot_hex = boot_id.replace("-", "")
         sc_res = json.dumps({
@@ -4671,7 +4704,7 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
         return "\n".join([
             "=== SECTION: boot_id_before ===", boot_id,
             "=== SECTION: list_boots_before ===", f" 0 {boot_hex} Sun 2026-12-13",
-            "=== SECTION: avalonos_rpm ===", *rpm_lines,
+            "=== SECTION: avalonos_rpm ===", *rpm_lines, *rpm_meta,
             "=== SECTION: avalonos_repo ===", self._repo_conf(),
             "=== SECTION: pre_counts ===",
             f"root_rc=100\nroot_count={root_count}\nuser_rc=100\nuser_count={root_count}\nuser_diff_rc=0",
@@ -4697,7 +4730,13 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
         for arg, expected_pkg in ((None, "avalonos-docs"), ("avalonos-leaf.pkg+1", "avalonos-leaf.pkg+1")):
             upg_body = proof.build_guest_u040_upgrade_script(arg)
             self.assertIn(f"'--exclude={expected_pkg}'", upg_body)
-            self.assertIn(f"rpm -q -- '{expected_pkg}' 2>&1 | /usr/bin/head -c {proof.RPM_QUERY_OUTPUT_CAP}", upg_body)
+            self.assertIn(f"rpm -q -- '{expected_pkg}' 2>&1 | /usr/bin/python3 -c ", upg_body)
+            self.assertIn(f"'{proof.RPM_QUERY_OUTPUT_CAP}' 'held_before_truncated'", upg_body)
+            self.assertIn("held_before_rc=${held_before_pipe[0]:--1}", upg_body)
+            self.assertIn("held_before_reader_rc=${held_before_pipe[1]:--1}", upg_body)
+            self.assertIn(f"'{proof.RPM_QUERY_OUTPUT_CAP}' 'held_after_truncated'", upg_body)
+            self.assertIn("held_after_rc=${held_after_pipe[0]:--1}", upg_body)
+            self.assertIn("held_after_reader_rc=${held_after_pipe[1]:--1}", upg_body)
             self.assertIn("=== SECTION: held_pkg_before ===", upg_body)
             self.assertIn("=== SECTION: held_pkg_after ===", upg_body)
             upg_wrapped = proof.wrap_guest_script(upg_body, "UPG_UPGRADE")
@@ -4707,9 +4746,12 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
 
             post_body = proof.build_guest_u040_post_script(arg)
             self.assertIn(
-                f"rpm -q -- 'avalonos' 'avalonos-rs' 'avalonos-integrity' '{expected_pkg}' 2>&1 | /usr/bin/head -c {proof.RPM_QUERY_OUTPUT_CAP}",
+                f"rpm -q -- 'avalonos' 'avalonos-rs' 'avalonos-integrity' '{expected_pkg}' 2>&1 | /usr/bin/python3 -c ",
                 post_body,
             )
+            self.assertIn(f"'{proof.RPM_QUERY_OUTPUT_CAP}' 'avalonos_rpm_truncated'", post_body)
+            self.assertIn("avalonos_rpm_rc=${avalonos_rpm_pipe[0]:--1}", post_body)
+            self.assertIn("avalonos_rpm_reader_rc=${avalonos_rpm_pipe[1]:--1}", post_body)
             post_wrapped = proof.wrap_guest_script(post_body, "UPG_POST")
             post_wrapped.encode("ascii")
             res = subprocess.run(["/bin/bash", "-n"], input=post_wrapped, text=True, capture_output=True, timeout=10)
@@ -4762,8 +4804,8 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
 
         # Not installed on 0.4.0 fails clearly rather than silently passing.
         ev_missing_040 = self._make_upgrade_ev(
-            before_body="package avalonos-docs is not installed\nheld_before_rc=1",
-            after_body="package avalonos-docs is not installed\nheld_after_rc=1",
+            before_body="package avalonos-docs is not installed\nheld_before_truncated=0\nheld_before_rc=1\nheld_before_reader_rc=0",
+            after_body="package avalonos-docs is not installed\nheld_after_truncated=0\nheld_after_rc=1\nheld_after_reader_rc=0",
         )
         checks_missing = proof.evaluate_upgraded_040_upgrade(ev_missing_040, 0)
         self.assertFalse(checks_missing["held-back avalonos-docs installed on 0.4.0"])
@@ -4772,21 +4814,39 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
 
         # Upgraded during CLI phase fails held-back check while before check stays true.
         ev_leaked_upg = self._make_upgrade_ev(
-            after_body="avalonos-docs-0.4.5-2.fc44.noarch\nheld_after_rc=0",
+            after_body="avalonos-docs-0.4.5-2.fc44.noarch\nheld_after_truncated=0\nheld_after_rc=0\nheld_after_reader_rc=0",
         )
         checks_leaked = proof.evaluate_upgraded_040_upgrade(ev_leaked_upg, 0)
         self.assertTrue(checks_leaked["held-back avalonos-docs installed on 0.4.0"])
         self.assertFalse(checks_leaked["held-back avalonos-docs still 0.4.0"])
 
-        # Fail closed on non-zero rc, duplicate versions, prefix lookalike, or missing section.
-        for bad_after in (
-            "avalonos-docs-0.4.0-1.fc44.noarch\nheld_after_rc=1",
-            "avalonos-docs-0.4.0-1.fc44.noarch\navalonos-docs-0.4.5-2.fc44.noarch\nheld_after_rc=0",
-            "avalonos-docs-extra-0.4.0-1.fc44.noarch\nheld_after_rc=0",
-            "",
+        # Fail closed on non-zero rpm rc, non-zero reader rc, truncation, missing markers,
+        # malformed extra line, identical duplicate, different-version duplicate, prefix lookalike, or empty section
+        # for BOTH held_pkg_before and held_pkg_after.
+        for phase, prefix, check_key in (
+            ("before", "held_before", "held-back avalonos-docs installed on 0.4.0"),
+            ("after", "held_after", "held-back avalonos-docs still 0.4.0"),
         ):
-            checks_bad = proof.evaluate_upgraded_040_upgrade(self._make_upgrade_ev(after_body=bad_after), 0)
-            self.assertFalse(checks_bad["held-back avalonos-docs still 0.4.0"], bad_after)
+            ok_meta = f"{prefix}_truncated=0\n{prefix}_rc=0\n{prefix}_reader_rc=0"
+            bad_bodies = (
+                f"avalonos-docs-0.4.0-1.fc44.noarch\n{prefix}_truncated=0\n{prefix}_rc=1\n{prefix}_reader_rc=0",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\n{prefix}_truncated=0\n{prefix}_rc=0\n{prefix}_reader_rc=1",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\n{prefix}_truncated=1\n{prefix}_rc=0\n{prefix}_reader_rc=0",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\n{prefix}_rc=0",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\n{prefix}_rc=0\n{prefix}_reader_rc=0",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\nerror: rpmdbNextIterator: skipping\n{ok_meta}",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\ngarbage-token\n{ok_meta}",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\navalonos-docs-0.4.0-1.fc44.noarch\n{ok_meta}",
+                f"avalonos-docs-0.4.0-1.fc44.noarch\navalonos-docs-0.4.5-2.fc44.noarch\n{ok_meta}",
+                f"avalonos-docs-extra-0.4.0-1.fc44.noarch\n{ok_meta}",
+                f"{prefix}_rc=0\navalonos-docs-0.4.0-1.fc44.noarch\n{ok_meta}",
+                "",
+            )
+            for bad_body in bad_bodies:
+                kw = {"before_body": bad_body} if phase == "before" else {"after_body": bad_body}
+                checks_bad = proof.evaluate_upgraded_040_upgrade(self._make_upgrade_ev(**kw), 0)
+                self.assertFalse(checks_bad[check_key], f"{phase}: {bad_body!r}")
+                self.assertFalse(all(checks_bad.values()), f"{phase}: {bad_body!r}")
 
     def test_evaluate_upgraded_040_evidence_post_run_held_pkg_true_and_false(self):
         shots = {stage: True for stage in proof.U040_SC_STAGE_PNGS}
@@ -4795,11 +4855,13 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             "avalonos-rs-0.4.5-2.fc44.x86_64",
             "avalonos-integrity-0.4.5-2.fc44.noarch",
         ]
+        all_045 = core_045 + ["avalonos-docs-0.4.5-2.fc44.noarch"]
 
         # Default package upgraded to 0.4.5 passes.
-        ev_ok = self._make_post_ev(rpm_lines=core_045 + ["avalonos-docs-0.4.5-2.fc44.noarch"])
+        ev_ok = self._make_post_ev(rpm_lines=all_045)
         checks_ok = proof.evaluate_upgraded_040_evidence(ev_ok, True, shots)
         self.assertTrue(all(checks_ok.values()), checks_ok)
+        self.assertTrue(checks_ok["upgraded avalonos 0.4.5 active"])
         self.assertTrue(checks_ok["held-back avalonos-docs upgraded to 0.4.5"])
 
         # Custom package upgraded to 0.4.5 passes.
@@ -4808,33 +4870,135 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
         self.assertTrue(all(checks_custom.values()), checks_custom)
         self.assertTrue(checks_custom["held-back avalonos-custom upgraded to 0.4.5"])
 
-        # Fail closed when held-back package stays 0.4.0, is missing, is duplicated, or only a prefix-lookalike matches.
-        for bad_rpms in (
-            core_045 + ["avalonos-docs-0.4.0-1.fc44.noarch"],
-            core_045 + ["package avalonos-docs is not installed"],
-            core_045,
-            core_045 + ["avalonos-docs-0.4.0-1.fc44.noarch", "avalonos-docs-0.4.5-2.fc44.noarch"],
-            core_045 + ["avalonos-docs-extra-0.4.5-2.fc44.noarch"],
+        # Nonzero rpm rc, nonzero reader rc, truncation, or missing/duplicate metadata
+        # must fail BOTH the core-package check and the held-back check even with plausible RPM output.
+        for bad_meta in (
+            ["avalonos_rpm_truncated=0", "avalonos_rpm_rc=1", "avalonos_rpm_reader_rc=0"],
+            ["avalonos_rpm_truncated=0", "avalonos_rpm_rc=0", "avalonos_rpm_reader_rc=1"],
+            ["avalonos_rpm_truncated=1", "avalonos_rpm_rc=0", "avalonos_rpm_reader_rc=0"],
+            [],
+            ["avalonos_rpm_rc=0", "avalonos_rpm_reader_rc=0"],
+            ["avalonos_rpm_truncated=0", "avalonos_rpm_rc=0", "avalonos_rpm_rc=0", "avalonos_rpm_reader_rc=0"],
         ):
-            checks_bad = proof.evaluate_upgraded_040_evidence(self._make_post_ev(rpm_lines=bad_rpms), True, shots)
-            self.assertTrue(checks_bad["upgraded avalonos 0.4.5 active"])
-            self.assertFalse(checks_bad["held-back avalonos-docs upgraded to 0.4.5"], bad_rpms)
-            self.assertFalse(all(checks_bad.values()))
+            checks_bad = proof.evaluate_upgraded_040_evidence(
+                self._make_post_ev(rpm_lines=all_045, rpm_meta=bad_meta),
+                True,
+                shots,
+            )
+            self.assertFalse(checks_bad["upgraded avalonos 0.4.5 active"], bad_meta)
+            self.assertFalse(checks_bad["held-back avalonos-docs upgraded to 0.4.5"], bad_meta)
+            self.assertFalse(all(checks_bad.values()), bad_meta)
+
+        # Malformed/error lines or unqueried packages in avalonos_rpm must fail BOTH core and held-back checks.
+        for bad_section_lines in (
+            all_045 + ["error: rpmdbNextIterator: skipping"],
+            all_045 + ["garbage-line"],
+            core_045 + ["package avalonos-docs is not installed"],
+            core_045 + ["avalonos-docs-extra-0.4.5-2.fc44.noarch"],
+            all_045 + ["avalonos-other-0.4.5-2.fc44.noarch"],
+            all_045 + ["   "],
+        ):
+            checks_bad = proof.evaluate_upgraded_040_evidence(
+                self._make_post_ev(rpm_lines=bad_section_lines),
+                True,
+                shots,
+            )
+            self.assertFalse(checks_bad["upgraded avalonos 0.4.5 active"], bad_section_lines)
+            self.assertFalse(checks_bad["held-back avalonos-docs upgraded to 0.4.5"], bad_section_lines)
+            self.assertFalse(all(checks_bad.values()), bad_section_lines)
+
+        # Valid NEVRA lines where held-back package stays 0.4.0, is missing, has an identical duplicate,
+        # or has two different versions: held-back check fails closed (core check remains true).
+        for bad_held_rpms in (
+            core_045 + ["avalonos-docs-0.4.0-1.fc44.noarch"],
+            core_045,
+            core_045 + ["avalonos-docs-0.4.5-2.fc44.noarch", "avalonos-docs-0.4.5-2.fc44.noarch"],
+            core_045 + ["avalonos-docs-0.4.0-1.fc44.noarch", "avalonos-docs-0.4.5-2.fc44.noarch"],
+        ):
+            checks_bad = proof.evaluate_upgraded_040_evidence(
+                self._make_post_ev(rpm_lines=bad_held_rpms),
+                True,
+                shots,
+            )
+            self.assertTrue(checks_bad["upgraded avalonos 0.4.5 active"], bad_held_rpms)
+            self.assertFalse(checks_bad["held-back avalonos-docs upgraded to 0.4.5"], bad_held_rpms)
+            self.assertFalse(all(checks_bad.values()), bad_held_rpms)
+
+        # Identical duplicate of a core package also fails the core-package check.
+        checks_dup_core = proof.evaluate_upgraded_040_evidence(
+            self._make_post_ev(rpm_lines=[core_045[0]] + all_045),
+            True,
+            shots,
+        )
+        self.assertFalse(checks_dup_core["upgraded avalonos 0.4.5 active"])
+        self.assertFalse(all(checks_dup_core.values()))
 
         # Existing checks are not relaxed: root_count=0 and post_root_rc=100 still fail.
         checks_zero = proof.evaluate_upgraded_040_evidence(
-            self._make_post_ev(rpm_lines=core_045 + ["avalonos-docs-0.4.5-2.fc44.noarch"], root_count=0),
+            self._make_post_ev(rpm_lines=all_045, root_count=0),
             True,
             shots,
         )
         self.assertFalse(checks_zero["root dnf5 check-update rc 0 or 100 with updates"])
         self.assertFalse(checks_zero["Software Center Updates count equals root count"])
         checks_pending = proof.evaluate_upgraded_040_evidence(
-            self._make_post_ev(rpm_lines=core_045 + ["avalonos-docs-0.4.5-2.fc44.noarch"], post_root_rc=100),
+            self._make_post_ev(rpm_lines=all_045, post_root_rc=100),
             True,
             shots,
         )
         self.assertFalse(checks_pending["post-run root and non-root check-update 0 pending"])
+
+    def test_has_rpm_pkg_version_rejects_malformed_and_identical_duplicates(self):
+        self.assertTrue(proof._has_rpm_pkg_version(["avalonos-docs-0.4.5-2.fc44.noarch"], "avalonos-docs", "0.4.5", exclusive=True))
+        self.assertFalse(proof._has_rpm_pkg_version(["avalonos-docs-0.4.5-2.fc44.noarch", "avalonos-docs-0.4.5-2.fc44.noarch"], "avalonos-docs", "0.4.5", exclusive=True))
+        self.assertFalse(proof._has_rpm_pkg_version(["avalonos-docs-0.4.5-2.fc44.noarch", "avalonos-docs-0.4.5-2.fc44.noarch"], "avalonos-docs", "0.4.5", exclusive=False))
+        self.assertFalse(proof._has_rpm_pkg_version(["avalonos-docs-0.4.5-2.fc44.noarch", "error: corrupt rpmdb"], "avalonos-docs", "0.4.5", exclusive=True))
+        self.assertFalse(proof._has_rpm_pkg_version(["avalonos-docs-0.4.5-2.fc44.noarch", "error: corrupt rpmdb"], "avalonos-docs", "0.4.5", exclusive=False))
+        self.assertFalse(proof._has_rpm_pkg_version(["avalonos-docs-0.4.5-2"], "avalonos-docs", "0.4.5", exclusive=True))
+
+    def test_bounded_rpm_query_shell_captures_statuses_and_truncation(self):
+        snippet = proof._build_bounded_rpm_query_shell(("avalonos-docs",), "held_before", cap=64)
+
+        def run_stub(stub_body: str) -> str:
+            script = "set -u\nrpm() {\n" + stub_body + "\n}\n" + snippet
+            res = subprocess.run(["/bin/bash", "-c", script], text=True, capture_output=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout
+
+        # Valid output under cap -> parses cleanly.
+        out_ok = run_stub("printf 'avalonos-docs-0.4.0-1.fc44.noarch\\n'; return 0")
+        self.assertEqual(
+            proof._parse_bounded_rpm_section(out_ok, "held_before", ("avalonos-docs",)),
+            ["avalonos-docs-0.4.0-1.fc44.noarch"],
+        )
+
+        # Nonzero rpm exit with plausible output -> rejected.
+        out_rc1 = run_stub("printf 'avalonos-docs-0.4.0-1.fc44.noarch\\n'; return 1")
+        self.assertIn("held_before_rc=1", out_rc1)
+        self.assertIn("held_before_reader_rc=0", out_rc1)
+        self.assertIn("held_before_truncated=0", out_rc1)
+        self.assertIsNone(proof._parse_bounded_rpm_section(out_rc1, "held_before", ("avalonos-docs",)))
+
+        # Output exceeding cap (65 bytes > 64) -> marked truncated=1 and rejected.
+        out_trunc = run_stub("printf '%065d' 0; return 0")
+        self.assertIn("held_before_truncated=1", out_trunc)
+        self.assertIsNone(proof._parse_bounded_rpm_section(out_trunc, "held_before", ("avalonos-docs",)))
+
+        # Exact cap bytes (64 bytes == 64) -> not truncated.
+        exact_line = "avalonos-docs-0.4.0-1.fc44.noarch"
+        exact_snippet = proof._build_bounded_rpm_query_shell(("avalonos-docs",), "held_before", cap=len(exact_line) + 1)
+        res_exact = subprocess.run(
+            ["/bin/bash", "-c", f"set -u\nrpm() {{ printf '{exact_line}\\n'; return 0; }}\n{exact_snippet}"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(res_exact.returncode, 0, res_exact.stderr)
+        self.assertIn("held_before_truncated=0", res_exact.stdout)
+        self.assertEqual(
+            proof._parse_bounded_rpm_section(res_exact.stdout, "held_before", ("avalonos-docs",)),
+            [exact_line],
+        )
 
     def test_main_and_make_proof_wire_avalonos_test_pkg_to_upgraded_040(self):
         captured: list[str | None] = []
