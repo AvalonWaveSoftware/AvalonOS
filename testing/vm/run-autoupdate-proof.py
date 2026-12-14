@@ -5780,8 +5780,13 @@ def build_guest_u040_pre_script() -> str:
         "  user_count=$(/usr/bin/wc -l < \"$P/UPG_USER_CU.keys\")\n"
         "  /usr/bin/diff -u \"$P/UPG_ROOT_CU.keys\" \"$P/UPG_USER_CU.keys\" >/dev/null 2>&1\n"
         "  diff_rc=$?\n"
-        "  printf 'root_rc=%s\\nroot_count=%s\\nuser_rc=%s\\nuser_count=%s\\nuser_diff_rc=%s\\nrepolist_rc=%s\\n' "
-        "\"$root_rc\" \"$root_count\" \"$user_rc\" \"$user_count\" \"$diff_rc\" \"$repolist_rc\" > \"$P/UPG_PRE_COUNTS.txt\"\n"
+        # rkh4 M1: scan the FULL non-root stderr, not only the bounded tail.
+        "  if [ -f \"$P/UPG_USER_CU.err\" ]; then\n"
+        "    user_toml_hits=$(/usr/bin/grep -ciE 'packages[.]toml|error opening file' \"$P/UPG_USER_CU.err\")\n"
+        "  fi\n"
+        "  case \"${user_toml_hits-}\" in \"\"|*[!0-9]*) user_toml_hits=-1 ;; esac\n"
+        "  printf 'root_rc=%s\\nroot_count=%s\\nuser_rc=%s\\nuser_count=%s\\nuser_diff_rc=%s\\nrepolist_rc=%s\\nuser_toml_hits=%s\\n' "
+        "\"$root_rc\" \"$root_count\" \"$user_rc\" \"$user_count\" \"$diff_rc\" \"$repolist_rc\" \"$user_toml_hits\" > \"$P/UPG_PRE_COUNTS.txt\"\n"
         "  echo \"=== SECTION: repolist_enabled ===\"\n"
         "  printf 'repolist_rc=%s\\n' \"${repolist_rc-}\"\n"
         "  if [ -f \"$P/UPG_REPOLIST.out\" ]; then /usr/bin/tail -n " + str(U040_CU_STDERR_LINES)
@@ -7124,7 +7129,11 @@ def evaluate_upgraded_040_evidence(
     user_diff_rc = parse_rc(pre_counts, "user_diff_rc")
     repolist_rc = parse_rc(pre_counts, "repolist_rc")
     user_err = sec.get("user_cu_stderr", "").lower()
-    user_no_toml_err = "packages.toml" not in user_err and "error opening file" not in user_err
+    user_toml_hits = parse_rc(pre_counts, "user_toml_hits")
+    user_no_toml_err = (
+        "packages.toml" not in user_err and "error opening file" not in user_err
+        and user_toml_hits == 0
+    )
 
     sc_driver_rc = parse_rc(sec.get("sc_driver_rc", ""), "sc_driver_rc")
     sc_res = parse_json_object(sec.get("sc_result_json", ""))

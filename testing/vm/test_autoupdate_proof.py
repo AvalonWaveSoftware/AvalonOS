@@ -3385,7 +3385,7 @@ class V045bExtensionsTests(unittest.TestCase):
             "avalonos_rpm_reader_rc=0",
             "=== SECTION: avalonos_repo ===", repo_conf,
             "=== SECTION: pre_counts ===",
-            "root_rc=100\nroot_count=3\nuser_rc=100\nuser_count=3\nuser_diff_rc=0\nrepolist_rc=0",
+            "root_rc=100\nroot_count=3\nuser_rc=100\nuser_count=3\nuser_diff_rc=0\nrepolist_rc=0\nuser_toml_hits=0",
             "=== SECTION: user_cu_stderr ===", "",
             "=== SECTION: sc_driver_rc ===", "sc_driver_rc=0",
             "=== SECTION: sc_result_json ===", sc_res,
@@ -4808,7 +4808,7 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             "=== SECTION: avalonos_rpm ===", *rpm_lines, *rpm_meta,
             "=== SECTION: avalonos_repo ===", self._repo_conf(),
             "=== SECTION: pre_counts ===",
-            f"root_rc=100\nroot_count={root_count}\nuser_rc=100\nuser_count={root_count}\nuser_diff_rc=0\nrepolist_rc=0",
+            f"root_rc=100\nroot_count={root_count}\nuser_rc=100\nuser_count={root_count}\nuser_diff_rc=0\nrepolist_rc=0\nuser_toml_hits=0",
             "=== SECTION: user_cu_stderr ===", "",
             "=== SECTION: sc_driver_rc ===", "sc_driver_rc=0",
             "=== SECTION: sc_result_json ===", sc_res,
@@ -5997,3 +5997,18 @@ class CredentialLockTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class U040FullStderrScanTests(unittest.TestCase):
+    """rkh4 M1: the non-root packages.toml check must use the full-stderr hit count."""
+
+    def test_pre_script_counts_full_stderr(self):
+        script = proof.build_guest_u040_pre_script()
+        self.assertIn("grep -ciE 'packages[.]toml|error opening file'", script)
+        self.assertIn("user_toml_hits=%s", script)
+
+    def test_hits_nonzero_or_missing_fail(self):
+        import inspect
+        src = inspect.getsource(proof.evaluate_upgraded_040_evidence)
+        self.assertIn('user_toml_hits == 0', src)
+
