@@ -11,6 +11,7 @@ import time
 from gi.repository import Gio, GLib
 
 address, log_path, scenario = sys.argv[1:]
+REPO_LIST_CALLS = [0]
 SESSION = '/org/rpm/dnf/v0/s1'
 SERVICE = 'org.rpm.dnf.v0'
 XML = '''<node>
@@ -133,6 +134,15 @@ def call(connection, sender, path, interface, method, parameters, invocation):
                 connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'download_end', GLib.Variant('(osus)', (SESSION, 'repo:avalonos', 2, 'Cannot download repomd.xml\x1b]0;bad\x07')))
                 connection.flush_sync(None)
                 repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 5)}]
+            elif scenario in ('avalonos_late_unloaded', 'avalonos_late_signal'):
+                REPO_LIST_CALLS[0] += 1
+                if REPO_LIST_CALLS[0] > 1 and scenario == 'avalonos_late_unloaded':
+                    repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 0)}]
+                else:
+                    if REPO_LIST_CALLS[0] == 1 and scenario == 'avalonos_late_signal':
+                        # Loaded at preview time, failure signalled afterwards (before commit).
+                        GLib.timeout_add(1, lambda: (connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'download_end', GLib.Variant('(osus)', (SESSION, 'repo:avalonos', 2, 'late failure'))), connection.flush_sync(None), False)[-1])
+                    repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 12)}]
             else:
                 repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 12)}]
             if enable_disable == 'enabled':

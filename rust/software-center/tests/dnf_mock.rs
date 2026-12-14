@@ -388,3 +388,26 @@ fn avalonos_download_error_malformed_reply_and_disabled_repo() {
     assert!(backend.preview_full_update().unwrap().ok);
     backend.close();
 }
+
+#[test]
+fn avalonos_failure_after_preview_blocks_commit() {
+    // Second Repo.list (re-verify before the transaction) reports [avalonos] unloaded.
+    let (_lock, mut backend, process) = start("avalonos_late_unloaded");
+    let error = backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap_err().to_string();
+    assert!(error.contains("avalonos"), "{error}");
+    let recorded = calls(&process);
+    assert!(!has(&recorded, "do_transaction"));
+    assert!(recorded.iter().filter(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Repo" && c["method"] == "list").count() >= 2);
+    drop(backend); drop(process); drop(_lock);
+
+    // A download_end failure signalled after the preview's Repo.list must stop the commit.
+    let (_lock, mut backend, process) = start("avalonos_late_signal");
+    let preview = backend.preview_update(&["openssl-libs.x86_64".into()]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let outcome = match preview { Ok(_) => backend.commit_preview(None).map(|r| r.message), Err(e) => Err(e) };
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("late failure") || error.contains("avalonos"), "{error}");
+    assert!(!error.contains("Nothing to update"));
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
+}

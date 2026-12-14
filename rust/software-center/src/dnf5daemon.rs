@@ -409,6 +409,26 @@ impl Dnf5DaemonBackend {
             }
         }
     }
+    /// Collect already-queued listener events without joining the listener.
+    fn drain_events_nonblocking(&mut self) {
+        while let Ok(event) = self.events_rx.try_recv() {
+            match event {
+                DaemonEvent::Progress(_, _) => {}
+                DaemonEvent::Refused(key) => self.refused_keys.push(key),
+                DaemonEvent::RepoFailed(reason) => if self.repo_load_error.is_none() { self.repo_load_error = Some(reason); },
+            }
+        }
+    }
+    /// A refused key or a recorded [avalonos] failure taints the session; never commit on it.
+    fn session_taint(&self) -> Option<String> {
+        if let Some(key) = self.refused_keys.last() { return Some(format!("repository key not trusted/imported: {}", clean(key, false))); }
+        self.repo_load_error.clone()
+    }
+    fn abort_commit(&mut self, path: Option<&OwnedObjectPath>, message: String) -> BackendError {
+        if let Some(path) = path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } }
+        self.close();
+        BackendError::Error(message)
+    }
     fn verify_required_repo(&mut self, path: &str) -> Result<()> {
         let args = options(&[
             ("enable_disable", string("all")),
@@ -581,12 +601,23 @@ impl Backend for Dnf5DaemonBackend {
             if let Some(path) = &path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } }
             return Err(BackendError::Error(format!("required repository {REQUIRED_REPO_ID:?} was not verified")));
         }
+        // A failure signal can arrive after the preview; check before reporting
+        // "Nothing to update." or starting a transaction (rrg2 High).
+        self.drain_events_nonblocking();
+        if let Some(message) = self.session_taint() { return Err(self.abort_commit(path.as_ref(), message)); }
         let mut pkgs: Vec<String> = preview.items.iter().filter(|it| it.object_type == "Package" && (it.action == "Upgrade" || it.action == "Install")).map(|it| format!("{}-{}.{}", it.name, it.evr, it.arch)).collect();
         if pkgs.is_empty() { if let Some(path) = path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } } return Ok(TransactionResult { ok: true, message: "Nothing to update.".into(), ..Default::default() }); }
         if let Err(message) = (self.key_gate)() {
             if let Some(path) = &path { if let Ok(proxy) = self.proxy(path.as_str(), IFACE_GOAL) { let _ = proxy.call::<_, _, ()>("reset", &()); } }
             return Err(BackendError::Error(message));
         }
+        // Re-verify immediately before the transaction: the repo must still be
+        // loaded and no failure may have been recorded during the key gate.
+        if let Some(p) = path.clone() {
+            if let Err(error) = self.verify_required_repo(p.as_str()) { return Err(self.abort_commit(Some(&p), error.to_string())); }
+        }
+        self.drain_events_nonblocking();
+        if let Some(message) = self.session_taint() { return Err(self.abort_commit(path.as_ref(), message)); }
         let mut progress = progress;
         if let Some(cb) = progress.as_deref_mut() { cb("Waiting for administrator authorization", None); }
         let path = path.ok_or_else(|| BackendError::Error("No pending preview".into()))?;
@@ -628,6 +659,9 @@ impl Backend for Dnf5DaemonBackend {
         }
         *running = false;
         drop(running);
+        // Join the listener and drain it before reading the failure state, so a
+        // signal delivered just before the transaction reply is not lost (rrg2 M1).
+        self.disconnect_signals();
         let repo_error = self.repo_load_error.take();
         self.close();
         if let Some(panic) = callback_panic { std::panic::resume_unwind(panic); }
