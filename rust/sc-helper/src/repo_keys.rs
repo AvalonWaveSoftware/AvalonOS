@@ -285,37 +285,33 @@ fn primary_fingerprints(bytes: &[u8]) -> Result<Vec<String>, TrustError> {
         return Err(failed());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| failed())?;
+    if !text.ends_with('\n') { return Err(failed()); }
     let mut out = Vec::new();
-    let mut after_pub = false;
-    let mut in_sub = false;
-    let mut took = false;
+    // Every primary and subkey must have exactly one fingerprint record.
+    let mut pending: Option<bool> = None; // true for a primary key
+    let mut seen_key = false;
     for line in text.lines() {
-        if line.is_empty() {
-            continue;
-        }
+        if line.is_empty() { continue; }
         let tag = line.split(':').next().unwrap_or("");
         match tag {
-            "pub" => {
-                after_pub = true;
-                in_sub = false;
-                took = false;
+            "pub" | "sub" => {
+                if pending.is_some() || (tag == "sub" && !seen_key) || line.split(':').count() < 10 { return Err(failed()); }
+                if tag == "pub" { seen_key = true; }
+                pending = Some(tag == "pub");
             }
-            "sub" => in_sub = true,
-            // Only the primary fingerprint is stored as gpg-pubkey. The first
-            // `fpr` after `pub` and before `sub` is that fingerprint.
-            "fpr" if after_pub && !in_sub && !took => {
-                out.push(fingerprint_field(line)?);
-                took = true;
-                if out.len() > MAX_KEYS {
-                    return Err(failed());
+            "fpr" => {
+                let primary = pending.take().ok_or_else(failed)?;
+                let fingerprint = fingerprint_field(line)?;
+                if primary {
+                    if out.contains(&fingerprint) || out.len() >= MAX_KEYS { return Err(failed()); }
+                    out.push(fingerprint);
                 }
             }
+            _ if pending.is_some() => return Err(failed()),
             _ => {}
         }
     }
-    if out.is_empty() {
-        return Err(failed());
-    }
+    if pending.is_some() || out.is_empty() { return Err(failed()); }
     Ok(out)
 }
 
@@ -335,13 +331,12 @@ fn trusted_fingerprints(bytes: &[u8]) -> Result<BTreeSet<String>, TrustError> {
         return Err(failed());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| failed())?;
+    if !text.is_empty() && !text.ends_with('\n') { return Err(failed()); }
     let mut trusted = BTreeSet::new();
     for line in text.lines() {
         let Some(token) = line.split_whitespace().next() else { continue };
         let fingerprint = token.to_ascii_lowercase();
-        if is_fingerprint(&fingerprint) {
-            trusted.insert(fingerprint);
-        }
+        if !is_fingerprint(&fingerprint) || !trusted.insert(fingerprint) { return Err(failed()); }
     }
     Ok(trusted)
 }
@@ -424,7 +419,7 @@ mod tests {
         let script = Script::new(
             &dump_repo("fedora", "1", &format!("file://{KEY_PATH}")),
             &gpg,
-            &format!("{PRIMARY} gpg(Fedora)\nnot-a-fingerprint ignored\n"),
+            &format!("{PRIMARY} gpg(Fedora)\n"),
         );
         assert!(assess(&script).is_ok());
         let calls = script.calls.borrow();
@@ -438,6 +433,26 @@ mod tests {
         assert_eq!(calls[2].1, vec!["--list"]);
         assert!(calls.iter().all(|(_, args)| args.iter().all(|arg| !arg.to_ascii_lowercase().contains("import"))));
         assert!(calls.iter().all(|(prog, args)| prog.starts_with('/') && args.iter().all(|arg| arg != "-c" && arg != "sh" && arg != "/bin/sh")));
+    }
+
+    #[test]
+    fn incomplete_and_malformed_key_sets_fail_closed() {
+        let valid = gpg_block(PRIMARY, SUBKEY);
+        for bad in [
+            format!("{valid}pub:-:4096:1:ABCD:1700000000:::-:::scESC::::::23::0:\n"),
+            format!("{valid}fpr:::::::::{PRIMARY}:\n"),
+            format!("pub:-:4096:1:ABCD:1700000000:::-:::scESC::::::23::0:\nfpr:::::::::bad:\n"),
+            format!("{}fpr:::::::::{PRIMARY}:\n", gpg_block(PRIMARY, SUBKEY)),
+            valid.trim_end().to_owned(),
+        ] {
+            let script = Script::new(&dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), &bad, &format!("{PRIMARY}\n"));
+            assert_eq!(assess(&script).unwrap_err().message, CHECK_FAILED);
+            assert!(!programs(&script).contains(&RPMKEYS.to_owned()));
+        }
+        for bad in [format!("{PRIMARY}\nbad\n"), PRIMARY.to_owned(), format!("{PRIMARY}\n{PRIMARY}\n")] {
+            let script = Script::new(&dump_repo("fedora", "1", &format!("file://{KEY_PATH}")), &valid, &bad);
+            assert_eq!(assess(&script).unwrap_err().message, CHECK_FAILED);
+        }
     }
 
     #[test]

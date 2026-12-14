@@ -202,6 +202,7 @@ impl Dnf5DaemonBackend {
         Self::assemble(conn, locale, host_transaction_keys)
     }
     /// Private-bus tests. They do not consult the host repository keys.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_mocked_bus(conn: Connection, locale: Option<String>) -> Self {
         Self::assemble(conn, locale, || Ok(()))
     }

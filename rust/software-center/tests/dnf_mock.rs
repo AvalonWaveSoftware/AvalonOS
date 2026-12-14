@@ -1,4 +1,5 @@
 //! Scripted conversations against a private bus, never the host system bus.
+#![cfg(feature = "test-hooks")]
 use std::{fs, io::{BufRead, BufReader}, process::{Child, Command, Stdio}, thread, time::{Duration, Instant}};
 use software_center::{backend::{Backend, BackendError}, dnf5daemon::{Dnf5DaemonBackend, ALLOWED_OPTION_KEYS}};
 use zbus::blocking::connection::Builder;

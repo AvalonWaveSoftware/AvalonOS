@@ -1164,9 +1164,17 @@ fn run_with_logs(
                             log_both(&message, stdout, stderr);
                             false
                         }
-                        Ok(()) => match runner.run(
+                        Ok(()) => {
+                        let refresh: Vec<String> = crate::METADATA_REFRESH.iter().map(|s| (*s).to_owned()).collect();
+                        let ready = runner.run(core::DNF5, &refresh, None, LONG);
+                        if !matches!(&ready, Ok(out) if crate::metadata_refresh_ok(out)) {
+                            failed_step = Some("update");
+                            if matches!(&ready, Err(CoreError::QuiescenceFailed)) { update_quiesced = false; }
+                            log_fail_line("update", "metadata-refresh-refused", "none", stdout, stderr);
+                            false
+                        } else { match runner.run(
                         core::DNF5,
-                        &["--setopt=avalonos.skip_if_unavailable=0".into(), "automatic".into(), "--downloadupdates".into(), "--installupdates".into()],
+                        &["--setopt=avalonos.skip_if_unavailable=0".into(), "--setopt=sslverify=1".into(), "--setopt=metadata_expire=never".into(), "automatic".into(), "--downloadupdates".into(), "--installupdates".into()],
                         None,
                         LONG,
                     ) {
@@ -1189,6 +1197,7 @@ fn run_with_logs(
                             log_child_error_failure("update", &err, stdout, stderr);
                             false
                         }
+                    } }
                     },
                     };
                     // SP 800-193 Detect/Recover: after any attempted dnf transaction
@@ -1341,6 +1350,9 @@ mod tests {
     impl Runner for Fake {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+            if args.iter().any(|a| a == "makecache") {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] });
+            }
             if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
             }
@@ -1378,7 +1390,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(&history).unwrap()["reason"], "stock-unit");
         symlink(SECURITY, t.path().join("etc/dnf/automatic.conf.d").join(LINK)).unwrap();
         assert!(run(t.path(), &f, &d, true));
-        assert_eq!(f.calls.borrow().len(), 5);
+        assert_eq!(f.calls.borrow().len(), 6);
     }
     #[test] fn resolves_and_rejects_tampering() {
         let t = setup(); assert_eq!(config(t.path()).unwrap(), "security");
@@ -1548,6 +1560,9 @@ mod tests {
     impl Runner for Scripted {
         fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, timeout: Duration) -> Result<Output, CoreError> {
             self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
+            if args.iter().any(|a| a == "makecache") {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] });
+            }
             if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
             }
@@ -2047,7 +2062,8 @@ mod tests {
             vec![
                 format!("{}:", core::SCAN),
                 format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
                 format!("{}:verify", core::BOOT_BASELINE),
             ]
         );
@@ -2091,7 +2107,8 @@ mod tests {
                 vec![
                     format!("{}:", core::SCAN),
                     format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
-                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2112,7 +2129,7 @@ mod tests {
         r3.verify = StepOutcome::code(1, b"", b"verify mismatch\n");
         let (ok3, out3, err3) = run_captured(&t3, &r3, false);
         assert!(!ok3);
-        assert_eq!(r3.calls.borrow().len(), 4);
+        assert_eq!(r3.calls.borrow().len(), 5);
         assert!(err3.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=timeout rc=timeout\n"));
         assert!(err3.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=nonzero-exit rc=1 recovery_required=1\n"));
         assert!(out3.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=nonzero-exit rc=1 recovery_required=1\n"));
@@ -2136,7 +2153,8 @@ mod tests {
                 vec![
                     format!("{}:", core::SCAN),
                     format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
-                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2320,7 +2338,8 @@ mod tests {
             vec![
                 format!("{}:", core::SCAN),
                 format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
-                format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
+                format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
             ]
         );
         assert!(err.contains("AVALONOS_AUTOUPDATE_FAIL step=update reason=quiescence-failed rc=quiescence\n"));
@@ -2340,7 +2359,7 @@ mod tests {
         r2.verify = StepOutcome::QuiescenceFailed;
         let (ok2, out2, err2) = run_captured(&t2, &r2, false);
         assert!(!ok2);
-        assert_eq!(r2.calls.borrow().len(), 4);
+        assert_eq!(r2.calls.borrow().len(), 5);
         assert!(err2.contains("AVALONOS_AUTOUPDATE_FAIL step=verify reason=quiescence-failed rc=quiescence recovery_required=1\n"));
         assert!(out2.ends_with("AVALONOS_AUTOUPDATE result=failed reason=verify mode=security reboot_pending=false recovery_required=1\n"));
         assert_eq!(read_status(&t2)["failed_step"], "verify");
@@ -2361,7 +2380,10 @@ mod tests {
         impl Runner for SubprocessRunner {
             fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
                 self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
-                if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
+                if args.iter().any(|a| a == "makecache") {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] });
+            }
+            if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
                     return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
                 }
                 if program == core::SCAN {
@@ -2454,7 +2476,8 @@ kill -9 "$$"
                 vec![
                     format!("{}:", core::SCAN),
                     format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
-                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
                     format!("{}:verify", core::BOOT_BASELINE),
                 ]
             );
@@ -2477,7 +2500,10 @@ kill -9 "$$"
         impl Runner for DetachedRunner {
             fn run(&self, program: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
                 self.calls.borrow_mut().push(format!("{program}:{}", args.join(" ")));
-                if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
+                if args.iter().any(|a| a == "makecache") {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr: vec![] });
+            }
+            if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) {
                     return Ok(Output { status: ExitStatus::from_raw(0), stdout: crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec(), stderr: vec![] });
                 }
                 if program == core::SCAN {
@@ -2568,7 +2594,8 @@ kill -9 "$$"
                 vec![
                     format!("{}:", core::SCAN),
                     format!("{}:--assumeno --dump-repo-config=*", core::DNF5),
-                    format!("{}:--setopt=avalonos.skip_if_unavailable=0 automatic --downloadupdates --installupdates", core::DNF5),
+                    format!("{}:--assumeno --refresh --setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 makecache", core::DNF5),
+                format!("{}:--setopt=avalonos.skip_if_unavailable=0 --setopt=sslverify=1 --setopt=metadata_expire=never automatic --downloadupdates --installupdates", core::DNF5),
                 ],
                 "boot-baseline verify must not run after detached descendant detection"
             );
@@ -2594,6 +2621,27 @@ kill -9 "$$"
             std::thread::sleep(Duration::from_millis(1200));
             assert!(!boot_file.exists(), "detached setsid writer modified boot file after fail-closed return");
         }
+    }
+
+    #[test]
+    fn metadata_key_refusal_stops_automatic() {
+        struct Refusal { calls: RefCell<Vec<Vec<String>>> }
+        impl Runner for Refusal {
+            fn run(&self, _: &'static str, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<Output, CoreError> {
+                self.calls.borrow_mut().push(args.to_vec());
+                let stdout = if args.iter().any(|a| a == crate::repo_keys::DUMP_ARG) { crate::repo_keys::BENIGN_DUMP.as_bytes().to_vec() } else { vec![] };
+                let stderr = if args.iter().any(|a| a == "makecache") { b"Importing OpenPGP key\n".to_vec() } else { vec![] };
+                Ok(Output { status: ExitStatus::from_raw(0), stdout, stderr })
+            }
+        }
+        let t = setup();
+        let runner = Refusal { calls: RefCell::new(vec![]) };
+        let (ok, _, err) = run_captured(&t, &runner, false);
+        assert!(!ok);
+        assert!(err.contains("metadata-refresh-refused"));
+        let calls = runner.calls.borrow();
+        assert!(calls.iter().any(|a| a == &crate::METADATA_REFRESH.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()));
+        assert!(!calls.iter().any(|a| a.iter().any(|v| v == "automatic")));
     }
 
     #[test]

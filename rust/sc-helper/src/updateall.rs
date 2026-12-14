@@ -58,7 +58,7 @@ fn args(items: &[&str]) -> Vec<String> { items.iter().map(|s| (*s).to_owned()).c
 fn dnf(items: &[&str]) -> Vec<String> {
     let mut a = args(&["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"]);
     if items.contains(&"repoquery") { a.push("--assumeno".into()); }
-    else if !items.contains(&"--assumeno") { a.push("-y".into()); }
+    else if !items.contains(&"--assumeno") { a.push("--setopt=metadata_expire=never".into()); a.push("-y".into()); }
     a.extend(args(items)); a
 }
 
@@ -167,9 +167,18 @@ fn apply_with_log(runner: &dyn Runner, reviewed: &Plan, sink: &dyn LogSink) -> R
         // Removal and replacement transactions cannot be expressed safely as pinned upgrades.
         if fresh.rpm.iter().any(|p| p.action != "upgrade" && p.action != "install") { return Err(CoreError::Invalid("unsupported transaction action")); }
         require_trusted(runner)?;
+        let refresh = args(sc_helper::METADATA_REFRESH);
+        let out = runner.run(core::DNF5, &refresh, None, TIMEOUT)?;
+        if !sc_helper::metadata_refresh_ok(&out) { return Err(CoreError::Invalid("repository metadata refresh refused")); }
         let mut argv = dnf(&["--setopt=cacheonly=metadata", "upgrade", "--"]);
         argv.extend(fresh.rpm.iter().map(|p| p.nevra.clone()));
         match runner.run(core::DNF5, &argv, None, TIMEOUT) {
+            Ok(out) if out.status.success() && sc_helper::avalonos_repo_failed(&out.stdout, &out.stderr) => {
+                result.rpm.failed = fresh.rpm.len();
+                result.flatpak.failed = fresh.flatpak.len();
+                sink.log("sc-update-all: avalonos repository failed during transaction");
+                return Ok(Some(ApplyReport { outcome: result, verified: false }));
+            }
             Ok(out) if out.status.success() => match verify_installed(runner, &fresh.rpm) {
                 Ok(()) => result.rpm.updated = fresh.rpm.len(),
                 Err((reason, pkg)) => {
@@ -557,6 +566,9 @@ Transaction Summary:"),
         assert!(log.0.borrow().is_empty());
         let calls = f.calls.borrow();
         let apply_call = calls.iter().find(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == "upgrade") && !a.iter().any(|x| x == "--assumeno")).unwrap();
+        let index = calls.iter().position(|(_, a)| a == &apply_call.1).unwrap();
+        assert_eq!(calls[index - 1].1, args(sc_helper::METADATA_REFRESH));
+        assert!(apply_call.1.iter().any(|x| x == "--setopt=metadata_expire=never"));
         assert!(apply_call.1.iter().any(|x| x == "--setopt=cacheonly=metadata"));
         assert!(!apply_call.1.iter().any(|x| x == "--cacheonly"));
         assert!(calls.iter().any(|(p, a)| p == core::DNF5 && a.iter().any(|x| x == VERIFY_QF) && a.last().map(String::as_str) == Some("curl-0:8.18.0-17.fc44.x86_64")));
@@ -597,6 +609,38 @@ Transaction Summary:"),
         write_log("line1\nline2\x1b[31m", &mut buf, |s| captured = s.to_owned());
         assert_eq!(captured, "line1?line2?[31m");
         assert_eq!(String::from_utf8(buf).unwrap(), "line1?line2?[31m\n");
+    }
+    #[test] fn transaction_repository_diagnostic_stops_flatpak() {
+        struct Diagnostic { inner: Fake, message: &'static str }
+        impl Runner for Diagnostic {
+            fn run(&self, p: &'static str, a: &[String], i: Option<&[u8]>, t: Duration) -> Result<Output, CoreError> {
+                let mut out = self.inner.run(p, a, i, t)?;
+                if p == core::DNF5 && a.iter().any(|v| v == "-y") { out.stderr = self.message.as_bytes().to_vec(); }
+                Ok(out)
+            }
+        }
+        for (id, verified) in [("avalonos", false), ("avalonos-testing", true)] {
+            let message = if id == "avalonos" { "Error loading repo \"avalonos\" (skipping due to \"skip_if_unavailable=true\"):\n" } else { "Error loading repo \"avalonos-testing\" (skipping due to \"skip_if_unavailable=true\"):\n" };
+            let runner = Diagnostic { inner: fake(false), message };
+            let plan = resolve(&runner).unwrap();
+            let report = apply_with_log(&runner, &plan, &CaptureLog::new()).unwrap().unwrap();
+            assert_eq!(report.verified, verified);
+            if !verified { assert!(!runner.inner.calls.borrow().iter().any(|(p, a)| p == core::FLATPAK && a.first().map(String::as_str) == Some("update"))); }
+        }
+    }
+    #[test] fn metadata_refusal_stops_transaction() {
+        struct Refusal(Fake);
+        impl Runner for Refusal {
+            fn run(&self, p: &'static str, a: &[String], i: Option<&[u8]>, t: Duration) -> Result<Output, CoreError> {
+                let mut out = self.0.run(p, a, i, t)?;
+                if a.iter().any(|v| v == "makecache") { out.stderr = b"Importing OpenPGP key\n".to_vec(); }
+                Ok(out)
+            }
+        }
+        let runner = Refusal(fake(false));
+        let plan = resolve(&runner).unwrap();
+        assert!(apply_with_log(&runner, &plan, &CaptureLog::new()).is_err());
+        assert!(!runner.0.calls.borrow().iter().any(|(_, a)| a.iter().any(|v| v == "-y")));
     }
     #[test] fn drift_stops_all_mutations() {
         let f = fake(false); let mut plan = resolve(&f).unwrap(); plan.rpm[0].nevra.push('x');

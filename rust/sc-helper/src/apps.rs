@@ -38,6 +38,12 @@ fn require_trusted(r: &dyn Runner) -> Result<(), Error> {
 fn dnf(r: &dyn Runner, tail: &[String]) -> Result<std::process::Output, Error> {
     let mode = if tail.iter().any(|a| a == "repoquery") { Some("--assumeno") } else if tail.iter().any(|a| a == "--assumeno") { None } else { Some("-y") };
     let mut args: Vec<String> = ["--setopt=avalonos.skip_if_unavailable=0", "--setopt=sslverify=1"].iter().map(|s| s.to_string()).collect();
+    if mode == Some("-y") {
+        let refresh: Vec<String> = sc_helper::METADATA_REFRESH.iter().map(|s| (*s).to_owned()).collect();
+        let out = call(r, core::DNF5, refresh)?;
+        if !sc_helper::metadata_refresh_ok(&out) { return Err(err("command-failed", "Repository metadata refresh refused")); }
+        args.push("--setopt=metadata_expire=never".into());
+    }
     if let Some(mode) = mode { args.push(mode.into()); }
     args.extend_from_slice(tail);
     let out = call(r, core::DNF5, args)?;
@@ -189,6 +195,24 @@ pub fn execute(root: &Path, r: &dyn Runner, verb: &str, request: Request, uid: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn refresh_precedes_each_transaction_and_refusal_stops_it() {
+        struct Guard { calls: std::cell::RefCell<Vec<Vec<String>>>, refuse: bool }
+        impl Runner for Guard {
+            fn run(&self, _: &'static str, a: &[String], _: Option<&[u8]>, _: Duration) -> Result<std::process::Output, core::CoreError> {
+                use std::os::unix::process::ExitStatusExt;
+                self.calls.borrow_mut().push(a.to_vec());
+                Ok(std::process::Output { status: std::process::ExitStatus::from_raw(0), stdout: vec![], stderr: if self.refuse { b"Failed to download metadata for repository fedora".to_vec() } else { vec![] } })
+            }
+        }
+        for refuse in [false, true] {
+            let guard = Guard { calls: std::cell::RefCell::new(vec![]), refuse };
+            assert_eq!(dnf(&guard, &["reinstall".into(), "pkg".into()]).is_err(), refuse);
+            let calls = guard.calls.borrow();
+            assert_eq!(calls[0], sc_helper::METADATA_REFRESH.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>());
+            assert_eq!(calls.len(), if refuse { 1 } else { 2 });
+            if !refuse { assert!(calls[1].contains(&"--setopt=metadata_expire=never".to_owned())); assert!(calls[1].contains(&"-y".to_owned())); }
+        }
+    }
     #[test] fn read_only_dnf_arguments_refuse_prompts() {
         struct Capture(std::cell::RefCell<Vec<String>>);
         impl Runner for Capture {

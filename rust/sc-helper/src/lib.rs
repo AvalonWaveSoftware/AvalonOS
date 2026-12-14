@@ -242,3 +242,45 @@ mod avalonos_diagnostics_tests {
         }
     }
 }
+
+/// Fixed, non-interactive metadata refresh before any affirmative CLI transaction.
+pub const METADATA_REFRESH: &[&str] = &[
+    "--assumeno", "--refresh", "--setopt=avalonos.skip_if_unavailable=0",
+    "--setopt=sslverify=1", "makecache",
+];
+pub fn metadata_refresh_ok(out: &std::process::Output) -> bool {
+    if !out.status.success() { return false; }
+    [&out.stdout, &out.stderr].iter().all(|stream| {
+        let Ok(text) = std::str::from_utf8(stream) else { return false };
+        let lower = text.to_ascii_lowercase();
+        !lower.contains("failed to download metadata")
+            && !lower.contains("error loading repo")
+            && !lower.lines().any(|line| line.contains("key") && (line.contains("import") || line.contains("refus")))
+            && !lower.contains("skipping repositories:")
+            && !lower.contains("importing gpg key")
+            && !lower.contains("import gpg key")
+            && !lower.contains("import the key")
+            && !lower.contains("importing key")
+            && !lower.contains("key import")
+            && !lower.contains("import key")
+            && !lower.contains("is this ok")
+    })
+}
+
+#[cfg(test)]
+mod metadata_refresh_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    fn output(status: i32, stderr: &[u8]) -> std::process::Output {
+        std::process::Output { status: std::process::ExitStatus::from_raw(status << 8), stdout: vec![], stderr: stderr.to_vec() }
+    }
+    #[test]
+    fn refresh_refuses_failures_and_key_prompts_even_on_success() {
+        assert!(metadata_refresh_ok(&output(0, b"Metadata cache created.\n")));
+        assert!(!metadata_refresh_ok(&output(1, b"")));
+        for text in ["Importing OpenPGP key 123", "Import key?", "Key import refused", "Failed to download metadata for repository fedora", "Skipping repositories: fedora", "Is this ok [y/N]:"] {
+            assert!(!metadata_refresh_ok(&output(0, text.as_bytes())), "{text}");
+        }
+        assert!(!metadata_refresh_ok(&output(0, &[0xff])));
+    }
+}
