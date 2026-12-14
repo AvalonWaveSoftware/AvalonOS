@@ -685,15 +685,24 @@ mod tests {
     #[test]
     fn real_gpg_reads_public_fixture_with_private_home() {
         if !Path::new(GPG).exists() { return; }
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/RPM-GPG-KEY-fedora-44-x86_64");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/RPM-GPG-KEY-fedora-44-x86_64");
+        assert!(fixture.is_file(), "missing public GPG key fixture: {}", fixture.display());
         let home = create_keyhome().unwrap();
         let output = std::process::Command::new(GPG)
             .env_clear()
             .args(["--batch", "--homedir"]).arg(&home.0)
             .args(["--no-options", "--no-default-keyring", "--show-keys", "--with-colons", "--"])
-            .arg(fixture).output().unwrap();
-        assert!(output.status.success());
-        assert!(!primary_fingerprints(&output.stdout).unwrap().is_empty());
+            .arg(&fixture).output().unwrap();
+        assert!(
+            output.status.success(),
+            "gpg --show-keys failed for {} ({}): {}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let fingerprints = primary_fingerprints(&output.stdout).unwrap();
+        assert!(!fingerprints.is_empty());
     }
 
 }
