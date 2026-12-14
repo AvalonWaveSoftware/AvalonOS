@@ -7308,7 +7308,7 @@ class _LvmParser:
             return self._string()
         if ch == "[":
             return self._list()
-        if ch.isdigit():
+        if ch in "0123456789-":
             return self._number()
         raise InstallDiskError("installed disk: lvm metadata unparsable")
 
@@ -7335,9 +7335,12 @@ class _LvmParser:
 
     def _number(self) -> int:
         start = self.i
-        while self.i < self.n and self.s[self.i].isdigit():
+        if self.s[self.i] == "-":
             self.i += 1
-        if self.i == start or self.i - start > 18:
+        digits = self.i
+        while self.i < self.n and self.s[self.i] in "0123456789":
+            self.i += 1
+        if self.i == digits or self.i - digits > 18:
             raise InstallDiskError("installed disk: lvm metadata unparsable")
         return int(self.s[start:self.i], 10)
 
@@ -7409,16 +7412,39 @@ def _linear_lv(lv: dict, extent_size: int, pe_start: int) -> dict:
     }
 
 
+_LVM_FOOTER_KEYS = frozenset({
+    "contents", "version", "description", "creation_host", "creation_time",
+    "creation_host_system_id",
+})
+
+
+def _vg_section(tree: dict) -> dict:
+    """Return the single VG section of a metadata copy.
+
+    Real LVM2 metadata has one VG section plus top-level footer scalars
+    (contents, version, description, creation_host, creation_time). Anything
+    else, or more than one section, is unparsable (fail closed).
+    """
+    sections = [v for v in tree.values() if isinstance(v, dict)]
+    if len(sections) != 1:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    for key, value in tree.items():
+        if isinstance(value, dict):
+            continue
+        if key not in _LVM_FOOTER_KEYS or not isinstance(value, (str, int)):
+            raise InstallDiskError("installed disk: lvm metadata unparsable")
+    if "contents" in tree and tree["contents"] != "Text Format Volume Group":
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    if "version" in tree and tree["version"] != 1:
+        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    return sections[0]
+
+
 def lvm_layout_from_text(text: str) -> dict:
     """Parse one LVM2 text metadata copy. root and var must each be one linear pv0 segment."""
     if not isinstance(text, str):
         raise InstallDiskError("installed disk: lvm metadata unparsable")
-    tree = _LvmParser(text).parse_top()
-    if len(tree) != 1:
-        raise InstallDiskError("installed disk: lvm metadata unparsable")
-    vg = next(iter(tree.values()))
-    if not isinstance(vg, dict):
-        raise InstallDiskError("installed disk: lvm metadata unparsable")
+    vg = _vg_section(_LvmParser(text).parse_top())
     seqno = _req_int(vg, "seqno", 0, 1 << 31)
     extent_size = _req_int(vg, "extent_size", 1, 1 << 20)
     pvs = vg.get("physical_volumes")
@@ -7550,10 +7576,7 @@ def parse_lvm_metadata_blob(blob: bytes) -> dict:
 
 
 def _seqno_from_text(text: str) -> int:
-    tree = _LvmParser(text).parse_top()
-    if len(tree) != 1 or not isinstance(next(iter(tree.values())), dict):
-        raise InstallDiskError("installed disk: lvm metadata unparsable")
-    return _req_int(next(iter(tree.values())), "seqno", 0, 1 << 31)
+    return _req_int(_vg_section(_LvmParser(text).parse_top()), "seqno", 0, 1 << 31)
 
 
 def _read_capped(path: str, cap: int) -> bytes:
@@ -7652,17 +7675,25 @@ def debugfs_read_only(image: str, request: str) -> subprocess.CompletedProcess:
         os.close(fd)
 
 
+_DEBUGFS_MISSING_RE = re.compile(
+    r"(?:debugfs [^\n]{0,120}\n)?[^\n]{0,300}: File not found by ext2_lookup[ ]?\n?\Z"
+)
+
+
 def _inode_from_debugfs(image: str, relpath: str) -> dict | None:
     proc = debugfs_read_only(image, "stat /%s" % relpath)
     if len(proc.stdout) > _MAX_DEBUGFS_META or len(proc.stderr) > _MAX_DEBUGFS_META:
         raise InstallDiskError("installed disk: debugfs metadata too large")
     if _INCONSISTENT_RE.search(proc.stderr):
         raise InstallDiskError("installed disk: debugfs stat failed")
-    missing = re.search(r"File not found by ext2_lookup", proc.stderr) is not None
     has_inode = "Inode:" in proc.stdout
-    if missing and not has_inode:
+    # stderr is the version banner only, or the banner plus exactly one
+    # "<path>: File not found by ext2_lookup" line (rrg3 M4: fail closed on
+    # any other stderr text).
+    missing = _DEBUGFS_MISSING_RE.fullmatch(proc.stderr) is not None
+    if missing and not has_inode and proc.returncode == 0:
         return None
-    if proc.returncode != 0 or not has_inode or missing:
+    if proc.returncode != 0 or not has_inode or not _DEBUGFS_BANNER_RE.fullmatch(proc.stderr):
         raise InstallDiskError("installed disk: debugfs stat failed")
     type_match = _STAT_TYPE_RE.search(proc.stdout)
     mode_match = re.search(r"\bMode:\s+([0-7]{3,7})\b", proc.stdout)
@@ -7672,7 +7703,7 @@ def _inode_from_debugfs(image: str, relpath: str) -> dict | None:
         raise InstallDiskError("installed disk: debugfs stat failed")
     return {
         "type": type_match.group(1),
-        "mode": int(mode_match.group(1), 8) & 0o777,
+        "mode": int(mode_match.group(1), 8) & 0o7777,
         "uid": int(uid_match.group(1), 10),
         "size": int(size_match.group(1), 10),
     }
@@ -7684,7 +7715,7 @@ def _cat_capped(image: str, relpath: str, size: int) -> str:
     proc = debugfs_read_only(image, "cat /%s" % relpath)
     if len(proc.stderr) > _MAX_DEBUGFS_META or _INCONSISTENT_RE.search(proc.stderr):
         raise InstallDiskError("installed disk: debugfs read failed")
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not _DEBUGFS_BANNER_RE.fullmatch(proc.stderr):
         raise InstallDiskError("installed disk: debugfs read failed")
     text = proc.stdout
     if len(text.encode("utf-8")) > INSTALL_LOG_MAX_BYTES:

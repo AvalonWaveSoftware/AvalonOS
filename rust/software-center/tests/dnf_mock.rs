@@ -402,11 +402,12 @@ fn avalonos_failure_after_preview_blocks_commit() {
 
     // A download_end failure signalled after the preview's Repo.list must stop the commit.
     let (_lock, mut backend, process) = start("avalonos_late_signal");
-    let preview = backend.preview_update(&["openssl-libs.x86_64".into()]);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let outcome = match preview { Ok(_) => backend.commit_preview(None).map(|r| r.message), Err(e) => Err(e) };
-    let error = outcome.unwrap_err().to_string();
+    // Preview must succeed so the failure is caught by commit's own gate, not by preview.
+    backend.preview_update(&["openssl-libs.x86_64".into()]).expect("preview must succeed");
+    let error = backend.commit_preview(None).map(|r| r.message).unwrap_err().to_string();
     assert!(error.contains("late failure") || error.contains("avalonos"), "{error}");
+    let recorded = calls(&process);
+    assert!(recorded.iter().filter(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Repo" && c["method"] == "list").count() >= 2);
     assert!(!error.contains("Nothing to update"));
     assert!(!has(&calls(&process), "do_transaction"));
     drop(backend); drop(process); drop(_lock);

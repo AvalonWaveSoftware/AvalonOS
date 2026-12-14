@@ -139,10 +139,16 @@ def call(connection, sender, path, interface, method, parameters, invocation):
                 if REPO_LIST_CALLS[0] > 1 and scenario == 'avalonos_late_unloaded':
                     repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 0)}]
                 else:
-                    if REPO_LIST_CALLS[0] == 1 and scenario == 'avalonos_late_signal':
-                        # Loaded at preview time, failure signalled afterwards (before commit).
-                        GLib.timeout_add(1, lambda: (connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'download_end', GLib.Variant('(osus)', (SESSION, 'repo:avalonos', 2, 'late failure'))), connection.flush_sync(None), False)[-1])
                     repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 12)}]
+                    if REPO_LIST_CALLS[0] > 1 and scenario == 'avalonos_late_signal':
+                        # Preview finished cleanly. The commit-time re-verify still sees the
+                        # repo loaded, but a download_end failure arrives first; the reply is
+                        # held so the listener has queued the event before commit drains.
+                        connection.emit_signal(None, SESSION, 'org.rpm.dnf.v0.Base', 'download_end', GLib.Variant('(osus)', (SESSION, 'repo:avalonos', 2, 'late failure')))
+                        connection.flush_sync(None)
+                        reply = GLib.Variant('(aa{sv})', ([row(r) for r in repos],))
+                        GLib.timeout_add(300, lambda: (invocation.return_value(reply), False)[-1])
+                        return
             else:
                 repos = [{'id': 'avalonos', 'enabled': True, 'cache_updated': GLib.Variant('x', 1700000000), 'pkgs': GLib.Variant('t', 12)}]
             if enable_disable == 'enabled':
