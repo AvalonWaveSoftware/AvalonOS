@@ -10,6 +10,9 @@ PathChanged=/usr/lib/sysimage/libdnf5/groups.toml
 PathChanged=/usr/lib/sysimage/libdnf5/environments.toml
 PathChanged=/usr/lib/sysimage/libdnf5/modules.toml
 PathChanged=/usr/lib/sysimage/libdnf5/system.toml
+PathChanged=/usr/lib/sysimage/libdnf5/transaction_history.sqlite
+PathChanged=/usr/lib/sysimage/libdnf5/transaction_history.sqlite-wal
+PathChanged=/usr/lib/sysimage/libdnf5/transaction_history.sqlite-shm
 Unit=avalonos-libdnf5-state-repair.service
 
 [Install]

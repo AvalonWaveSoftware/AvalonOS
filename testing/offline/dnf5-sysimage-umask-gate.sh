@@ -15,7 +15,7 @@
 #     helper umask 077 and applies umask 027 ONLY around /usr/bin/dnf5 spawns
 #     via safe nix::sys::stat::umask save/restore under a mutex (no unsafe),
 #     that every production spawn in those two files goes through that guard,
-#     and avalonos-autoupdate.service keeps UMask=0022.
+#     and the runner and repair units use 077 and 027 respectively.
 #  4. --negative-control also mutates copies (umask guard removed, extra
 #     spawn, unguarded scriptlet command, logger fallback replaced, helper
 #     failure handler removed, repair root taken from the environment, and
@@ -126,7 +126,7 @@ EOF
         || ! grep -q '^FAIL: sc-helper-core-umask-027 ' "$out" \
         || ! grep -q '^FAIL: sc-helper-readonly-umask-027 ' "$out" \
         || ! grep -q '^FAIL: sc-helper-lib-umask-077 ' "$out" \
-        || ! grep -q '^FAIL: autoupdate-service-umask-022 ' "$out"; then
+        || ! grep -q '^FAIL: autoupdate-service-umask-077 ' "$out"; then
         echo "FAIL: negative control 1 did not trigger all expected failures (rc=$rc)" >&2
         exit 1
     fi
@@ -165,6 +165,8 @@ EOF
         cp -a "$ROOT/packaging/rpm/avalonos.spec" "$dest/packaging/rpm/"
         cp -a "$ROOT/packaging/rpm/avalonos.rpmlintrc" "$ROOT/packaging/rpm/79-avalonos-libdnf5.preset" "$dest/packaging/rpm/"
         cp -a "$ROOT/rust/sc-helper/data/systemd/avalonos-autoupdate.service" "$ROOT/rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair."{path,service} "$dest/rust/sc-helper/data/systemd/"
+        cp -a "$ROOT/rust/sc-helper/src/autorun.rs" "$dest/rust/sc-helper/src/"
+        cp -a "$ROOT/rust/sc-helper/data/systemd/"dnf*-automatic.service.d "$dest/rust/sc-helper/data/systemd/"
         cp -a "$ROOT/rust/sc-helper/src/core.rs" "$dest/rust/sc-helper/src/"
         cp -a "$ROOT/rust/sc-helper/src/readonly.rs" "$dest/rust/sc-helper/src/"
         cp -a "$ROOT/rust/sc-helper/src/lib.rs" "$dest/rust/sc-helper/src/"
@@ -226,6 +228,27 @@ if old not in text:
 path.write_text(text.replace(old, "(prog == DNF5).then_some(Mode::S_IWGRP | Mode::S_IWOTH)", 1), encoding="utf-8")
 PY
     expect_mutation dnf-umask-022 "$DNF022" "^FAIL: sc-helper-core-umask-027 "
+
+    for rel in avalonos-autoupdate.service avalonos-libdnf5-state-repair.service; do
+        MUT="$TMP/mut-mask-${rel//\//-}"
+        copy_gate_tree "$MUT"
+        sed -i.bak -E 's/UMask=00(77|27)/UMask=0022/' "$MUT/rust/sc-helper/data/systemd/$rel"
+        expect_mutation "mask-${rel//\//-}" "$MUT" '^FAIL: (autoupdate-service-umask-077|libdnf5-repair-units) '
+    done
+    for rel in dnf-automatic.service.d/50-avalonos.conf dnf5-automatic.service.d/50-avalonos.conf; do
+        MUT="$TMP/mut-stock-${rel//\//-}"
+        copy_gate_tree "$MUT"
+        printf '\nUMask=0022\n' >> "$MUT/rust/sc-helper/data/systemd/$rel"
+        expect_mutation "stock-${rel//\//-}" "$MUT" '^FAIL: autoupdate-service-umask-077 '
+    done
+    ENTRY="$TMP/mut-entry"
+    copy_gate_tree "$ENTRY"
+    sed -i.bak '/let _ = nix::sys::stat::umask(nix::sys::stat::Mode::S_IRWXG | nix::sys::stat::Mode::S_IRWXO);/d' "$ENTRY/rust/sc-helper/src/autorun.rs"
+    expect_mutation missing-entry-umask "$ENTRY" '^FAIL: autoupdate-service-umask-077 '
+    WATCH="$TMP/mut-watch"
+    copy_gate_tree "$WATCH"
+    sed -i.bak '/PathChanged=.*transaction_history.sqlite-wal/d' "$WATCH/rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.path"
+    expect_mutation missing-state-watch "$WATCH" '^FAIL: libdnf5-repair-units '
 
     SPAWN="$TMP/mut-spawn"
     copy_gate_tree "$SPAWN"
@@ -968,12 +991,12 @@ try:
                 raise ValueError("invalid unit line")
         return entries
     svc, path = read_unit(".service"), read_unit(".path")
-    required = {"Type": "oneshot", "ExecStart": "/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state", "NoNewPrivileges": "yes", "PrivateTmp": "yes", "PrivateNetwork": "yes", "ProtectHome": "yes", "ProtectSystem": "strict", "ReadWritePaths": "/usr/lib/sysimage/libdnf5", "CapabilityBoundingSet": "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE", "RestrictAddressFamilies": "AF_UNIX", "LockPersonality": "yes", "MemoryDenyWriteExecute": "yes", "SystemCallArchitectures": "native", "UMask": "0022"}
+    required = {"Type": "oneshot", "ExecStart": "/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state", "NoNewPrivileges": "yes", "PrivateTmp": "yes", "PrivateNetwork": "yes", "ProtectHome": "yes", "ProtectSystem": "strict", "ReadWritePaths": "/usr/lib/sysimage/libdnf5", "CapabilityBoundingSet": "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE", "RestrictAddressFamilies": "AF_UNIX", "LockPersonality": "yes", "MemoryDenyWriteExecute": "yes", "SystemCallArchitectures": "native", "UMask": "0027"}
     for key, value in required.items():
         assert svc.get(("Service", key)) == [value], key
     assert not any(k.startswith("Exec") and k != "ExecStart" for section, k in svc if section == "Service")
     watches = path.get(("Path", "PathChanged"), [])
-    for file in ("packages.toml", "nevras.toml"):
+    for file in ("packages.toml", "nevras.toml", "groups.toml", "environments.toml", "modules.toml", "system.toml", "transaction_history.sqlite", "transaction_history.sqlite-wal", "transaction_history.sqlite-shm"):
         assert "/usr/lib/sysimage/libdnf5/" + file in watches, file
     assert path.get(("Path", "Unit")) == [name + ".service"]
     assert path.get(("Install", "WantedBy")) == ["paths.target"]
@@ -1003,11 +1026,27 @@ else
     nok "libdnf5-repair-units missing or incorrect watch, hardening or RPM integration"
 fi
 
-AUTOUPDATE_SVC="$ROOT/rust/sc-helper/data/systemd/avalonos-autoupdate.service"
-if [[ -f $AUTOUPDATE_SVC ]] && grep -Eq '^[[:space:]]*UMask=0*22[[:space:]]*$' "$AUTOUPDATE_SVC"; then
-    pass "autoupdate-service-umask-022 avalonos-autoupdate.service sets UMask=0022"
+if python3 - "$ROOT" <<'PYAUTO'
+from pathlib import Path
+import re, sys
+root = Path(sys.argv[1])
+base = root / "rust/sc-helper/data/systemd"
+try:
+    for rel in ("avalonos-autoupdate.service", "dnf-automatic.service.d/50-avalonos.conf", "dnf5-automatic.service.d/50-avalonos.conf"):
+        text = (base / rel).read_text()
+        masks = re.findall(r"(?m)^\s*UMask\s*=\s*(\S+)\s*$", text)
+        assert masks == (["0077"] if rel == "avalonos-autoupdate.service" else []), rel
+    src = (root / "rust/sc-helper/src/autorun.rs").read_text()
+    entry = src.split("pub fn entry() -> i32 {", 1)[1].split("\n}", 1)[0]
+    assert re.match(r"\s*(?://[^\n]*\n\s*)*let _ = nix::sys::stat::umask\(nix::sys::stat::Mode::S_IRWXG \| nix::sys::stat::Mode::S_IRWXO\);", entry)
+except (OSError, AssertionError, IndexError) as exc:
+    print(f"runner umask check: {exc}", file=sys.stderr)
+    sys.exit(1)
+PYAUTO
+then
+    pass "autoupdate-service-umask-077 runner unit and entry establish 077; stock drop-ins do not override it"
 else
-    nok "autoupdate-service-umask-022 avalonos-autoupdate.service missing UMask=0022"
+    nok "autoupdate-service-umask-077 runner entry or unit mask missing or incorrect"
 fi
 
 check_spawn_guard() {

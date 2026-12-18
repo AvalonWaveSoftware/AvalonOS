@@ -231,6 +231,26 @@ mod tests {
     }
 
     #[test]
+    fn watched_state_files_are_repaired_on_repeated_runs() {
+        let (tmp, state) = scaffold();
+        let path_unit = include_str!("../data/systemd/avalonos-libdnf5-state-repair.path");
+        let files = ["packages.toml", "nevras.toml", "groups.toml", "environments.toml",
+            "modules.toml", "system.toml", "transaction_history.sqlite",
+            "transaction_history.sqlite-wal", "transaction_history.sqlite-shm"];
+        for name in files {
+            assert!(path_unit.lines().any(|line| line == format!("PathChanged=/usr/lib/sysimage/libdnf5/{name}")), "missing watch for {name}");
+            write_file(&state.join(name), b"state", 0o640);
+        }
+        for _ in 0..2 {
+            repair_at(tmp.path()).unwrap();
+            assert_eq!(perm(&state), 0o755);
+            for name in files {
+                assert_eq!(perm(&state.join(name)), 0o644);
+            }
+        }
+    }
+
+    #[test]
     fn symlinked_libdnf5_dir_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

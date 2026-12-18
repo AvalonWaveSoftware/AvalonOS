@@ -1320,6 +1320,8 @@ fn parse_args(args: &[std::ffi::OsString]) -> Option<(bool, bool)> {
 }
 
 pub fn entry() -> i32 {
+    // Establish the private runner mask even when started by a stock unit.
+    let _ = nix::sys::stat::umask(nix::sys::stat::Mode::S_IRWXG | nix::sys::stat::Mode::S_IRWXO);
     let args: Vec<_> = std::env::args_os().collect();
     let (manual, stock) = match parse_args(&args) {
         Some(args) => args,
