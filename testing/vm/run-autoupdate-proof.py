@@ -5233,6 +5233,39 @@ def _find_last_alt_transitions(raw: bytes) -> tuple[tuple[int, int] | None, tupl
     return last_leave, last_enter
 
 
+class BoundedTranscriptBuffer:
+    """Bounded prompt-interval transcript buffer with explicit fail-closed overflow flag."""
+
+    def __init__(self, limit: int = MAX_TRANSCRIPT_BYTES) -> None:
+        if limit <= 0:
+            raise ValueError("transcript buffer limit must be positive")
+        self.limit = limit
+        self.buf = bytearray()
+        self.overflowed = False
+
+    def append(self, chunk: bytes) -> bool:
+        """Append up to self.limit bytes; set overflowed if any byte exceeds self.limit."""
+        if not chunk:
+            return self.overflowed
+        room = self.limit - len(self.buf)
+        if len(chunk) > room:
+            if room > 0:
+                self.buf.extend(chunk[:room])
+            self.overflowed = True
+            return True
+        self.buf.extend(chunk)
+        return self.overflowed
+
+    def raw_bytes(self) -> bytes:
+        return bytes(self.buf)
+
+    def __bool__(self) -> bool:
+        return bool(self.buf) or self.overflowed
+
+    def __len__(self) -> int:
+        return len(self.buf)
+
+
 def extract_polkit_segment(raw: bytes, *, in_alt: bool = False) -> str:
     if not raw:
         return ""
@@ -5408,7 +5441,9 @@ def main(argv: list[str]) -> int:
         except OSError:
             pass
 
-    def pump_once(timeout_s: float, raw_sink: bytearray | None = None) -> tuple[bool, int | None]:
+    def pump_once(
+        timeout_s: float, raw_sink: BoundedTranscriptBuffer | None = None,
+    ) -> tuple[bool, int | None]:
         nonlocal pid
         assert master_fd is not None
         try:
@@ -5429,9 +5464,8 @@ def main(argv: list[str]) -> int:
                 got_data = True
                 scr.feed(chunk)
                 emit_stdout(chunk)
-                if raw_sink is not None and len(raw_sink) < MAX_TRANSCRIPT_BYTES:
-                    room = MAX_TRANSCRIPT_BYTES - len(raw_sink)
-                    raw_sink.extend(chunk[:room])
+                if raw_sink is not None:
+                    raw_sink.append(chunk)
         if pid is not None:
             wpid, status = os.waitpid(pid, os.WNOHANG)
             if wpid == pid:
@@ -5439,8 +5473,23 @@ def main(argv: list[str]) -> int:
                 return got_data, status_to_rc(status)
         return got_data, None
 
-    def hold_stage(stage_name: str, *, polkit_sink: bytearray | None = None) -> None:
+    def fail_transcript_overflow(
+        tag: str,
+        prompt_key: str,
+        raw_buf: BoundedTranscriptBuffer,
+        context: str,
+    ) -> None:
+        result[prompt_key] = "transcript_overflow"
+        if tag not in transcripts:
+            transcripts[tag] = redact_text(
+                extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt), secrets,
+            )
+        raise RuntimeError("polkit transcript buffer overflowed (%s) for %s" % (context, tag))
+
+    def hold_stage(stage_name: str, *, polkit_sink: BoundedTranscriptBuffer | None = None) -> None:
         captured_screens.append("=== STAGE: %s ===\n%s\n" % (stage_name, redact_text(scr.text(), secrets)))
+        if polkit_sink is not None and polkit_sink.overflowed:
+            return
         if not wait_ack:
             result["stages_completed"].append(stage_name)
             return
@@ -5464,13 +5513,18 @@ def main(argv: list[str]) -> int:
             if master_fd in r:
                 try:
                     chunk = os.read(master_fd, 4096)
-                except OSError:
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
                     chunk = b""
                 if chunk:
                     scr.feed(chunk)
                     emit_stdout(chunk)
-                    if polkit_sink is not None and len(polkit_sink) < MAX_TRANSCRIPT_BYTES:
-                        polkit_sink.extend(chunk[:MAX_TRANSCRIPT_BYTES - len(polkit_sink)])
+                    if polkit_sink is not None:
+                        polkit_sink.append(chunk)
+                        if polkit_sink.overflowed:
+                            unlink_sync(stage_file, sync_fs=True)
+                            return
             if pid is not None:
                 wpid, status = os.waitpid(pid, os.WNOHANG)
                 if wpid == pid:
@@ -5497,13 +5551,34 @@ def main(argv: list[str]) -> int:
         prompt_key: str,
         pw_path: str,
         expected_action_id: str,
-        raw_buf: bytearray,
+        raw_buf: BoundedTranscriptBuffer,
     ) -> None:
+        if raw_buf.overflowed:
+            fail_transcript_overflow(tag, prompt_key, raw_buf, "before hold")
         hold_stage(stage_name, polkit_sink=raw_buf)
-        if check_prompt(extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), expected_action_id) != "ready":
+        if raw_buf.overflowed:
+            fail_transcript_overflow(tag, prompt_key, raw_buf, "during hold")
+        # Drain any immediately-readable PTY bytes before the second check so queued
+        # transitions/banners or overflows cannot be missed right before credential write.
+        while not raw_buf.overflowed:
+            got_data, exited = pump_once(0.0, raw_buf)
+            if exited is not None:
+                result["app_exit_rc"] = exited
+                if raw_buf.overflowed:
+                    fail_transcript_overflow(tag, prompt_key, raw_buf, "before credential write")
+                result[prompt_key] = "prompt_lost"
+                transcripts[tag] = redact_text(
+                    extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt), secrets,
+                )
+                raise RuntimeError("app exited before polkit credential write for " + tag)
+            if not got_data:
+                break
+        if raw_buf.overflowed:
+            fail_transcript_overflow(tag, prompt_key, raw_buf, "before credential write")
+        if check_prompt(extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt), expected_action_id) != "ready":
             result[prompt_key] = "prompt_lost"
             transcripts[tag] = redact_text(
-                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+                extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt), secrets,
             )
             raise RuntimeError("polkit prompt lost during screendump for " + tag)
         try:
@@ -5511,7 +5586,7 @@ def main(argv: list[str]) -> int:
         except (OSError, ValueError):
             result[prompt_key] = "pw_file_error"
             transcripts[tag] = redact_text(
-                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+                extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt), secrets,
             )
             raise
         secrets.append(pw)
@@ -5519,7 +5594,7 @@ def main(argv: list[str]) -> int:
         write_all_fd(master_fd, (pw + "\n").encode("utf-8"))
         result[prompt_key] = "prompt_seen"
         transcripts[tag] = redact_text(
-            extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+            extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt), secrets,
         )
 
     def wait_polkit_and_auth(
@@ -5529,13 +5604,15 @@ def main(argv: list[str]) -> int:
         pw_path: str,
         expected_action_id: str,
     ) -> None:
-        raw_buf = bytearray()
+        raw_buf = BoundedTranscriptBuffer(MAX_TRANSCRIPT_BYTES)
         deadline = time.monotonic() + prompt_timeout
         prompt_ready = False
         while time.monotonic() < deadline:
             rem = min(0.2, max(0.0, deadline - time.monotonic()))
             _, exited = pump_once(rem, raw_buf)
-            text = extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt)
+            if raw_buf.overflowed:
+                fail_transcript_overflow(tag, prompt_key, raw_buf, "before prompt check")
+            text = extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt)
             state = check_prompt(text, expected_action_id)
             if state == "ready":
                 prompt_ready = True
@@ -5552,7 +5629,7 @@ def main(argv: list[str]) -> int:
         if not prompt_ready:
             result[prompt_key] = "prompt_timeout"
             transcripts[tag] = redact_text(
-                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+                extract_polkit_segment(raw_buf.raw_bytes(), in_alt=scr.in_alt), secrets,
             )
             raise RuntimeError("polkit prompt timed out for " + tag)
 
@@ -5706,16 +5783,20 @@ def main(argv: list[str]) -> int:
         # Stage 7: Close Result overlay (Enter), refresh Updates tab ('r'), capture Updates after.
         # Accept both cached (no prompt) and uncached/expired (update-list polkit prompt)
         # paths across both Result overlay close and post-update refresh.
-        post_raw_buf = bytearray()
-        post_after_buf = bytearray()
+        post_raw_buf = BoundedTranscriptBuffer(MAX_TRANSCRIPT_BYTES)
+        post_after_buf = BoundedTranscriptBuffer(MAX_TRANSCRIPT_BYTES)
         post_prompt_answered = False
         post_prompt_started_at: float | None = None
 
         def poll_post_polkit() -> bool:
             nonlocal post_prompt_answered, post_prompt_started_at
             if post_prompt_answered:
+                if post_after_buf.overflowed:
+                    fail_transcript_overflow(
+                        "UPG_LIST_POST", "list_post_prompt_state", post_after_buf, "post-answer monitoring",
+                    )
                 if post_after_buf:
-                    after_text = post_after_buf.decode("utf-8", errors="replace")
+                    after_text = post_after_buf.raw_bytes().decode("utf-8", errors="replace")
                     for ln in split_transcript_lines(after_text):
                         if polkit_banner_action(ln) is not None:
                             result["list_post_prompt_state"] = "unexpected_second_prompt"
@@ -5725,7 +5806,11 @@ def main(argv: list[str]) -> int:
                             result["list_post_prompt_state"] = "auth_ended"
                             raise RuntimeError("post-update polkit authentication failed")
                 return False
-            seg = extract_polkit_segment(bytes(post_raw_buf), in_alt=scr.in_alt)
+            if post_raw_buf.overflowed:
+                fail_transcript_overflow(
+                    "UPG_LIST_POST", "list_post_prompt_state", post_raw_buf, "before post-update prompt check",
+                )
+            seg = extract_polkit_segment(post_raw_buf.raw_bytes(), in_alt=scr.in_alt)
             if not seg:
                 return False
             if post_prompt_started_at is None:
@@ -5817,7 +5902,7 @@ def main(argv: list[str]) -> int:
                 raise RuntimeError("Software Center exited before post-update refresh finished (rc=%d)" % exited)
         if not loaded_after:
             if not post_prompt_answered:
-                seg = extract_polkit_segment(bytes(post_raw_buf), in_alt=scr.in_alt)
+                seg = extract_polkit_segment(post_raw_buf.raw_bytes(), in_alt=scr.in_alt)
                 if seg:
                     result["list_post_prompt_state"] = "prompt_timeout"
                     transcripts["UPG_LIST_POST"] = redact_text(seg, secrets)

@@ -6659,6 +6659,526 @@ class U040Diag045gAndOption2Tests(unittest.TestCase):
             self.assertEqual(removed_calls[0][1], proof.U040_PW_FILES)
             self.assertEqual(len(retired_imgs), 2)
 
+    def test_sc_ui_bounded_transcript_buffer_exact_and_overflow(self):
+        ns: dict[str, object] = {}
+        exec(compile(proof.build_guest_sc_ui_pty_driver(), "sc-ui-pty-driver.py", "exec"), ns)
+        buf_cls = ns["BoundedTranscriptBuffer"]
+        cap = ns["MAX_TRANSCRIPT_BYTES"]
+        self.assertEqual(cap, 65536)
+
+        with self.assertRaises(ValueError):
+            buf_cls(0)
+        with self.assertRaises(ValueError):
+            buf_cls(-1)
+
+        # Filling to exact limit across multiple chunks does not overflow.
+        b = buf_cls(cap)
+        self.assertFalse(b.overflowed)
+        self.assertFalse(bool(b))
+        self.assertFalse(b.append(b"a" * 32768))
+        self.assertFalse(b.append(b"b" * 32768))
+        self.assertEqual(len(b), cap)
+        self.assertFalse(b.overflowed)
+        self.assertTrue(bool(b))
+        # Empty append at exact limit does not flip overflowed.
+        self.assertFalse(b.append(b""))
+        self.assertFalse(b.overflowed)
+        # Crossing limit by 1 byte sets overflowed without growing past cap.
+        self.assertTrue(b.append(b"x"))
+        self.assertTrue(b.overflowed)
+        self.assertEqual(len(b), cap)
+        self.assertEqual(b.raw_bytes(), (b"a" * 32768) + (b"b" * 32768))
+        # Overflow flag remains sticky on later empty or non-empty appends.
+        self.assertTrue(b.append(b""))
+        self.assertTrue(b.overflowed)
+        self.assertTrue(b.append(b"y"))
+        self.assertTrue(b.overflowed)
+        self.assertEqual(len(b), cap)
+
+        # Crossing limit in a single chunk starting below limit copies prefix up to cap and sets overflowed.
+        b2 = buf_cls(cap)
+        self.assertFalse(b2.append(b"c" * (cap - 10)))
+        self.assertTrue(b2.append(b"d" * 25))
+        self.assertTrue(b2.overflowed)
+        self.assertEqual(len(b2), cap)
+        self.assertEqual(b2.raw_bytes()[-10:], b"d" * 10)
+
+    def test_sc_ui_pty_driver_transcript_overflow_fails_closed_all_paths(self):
+        pw_map = {
+            "UPG_LIST.pw": "FakeListPw!11",
+            "UPG_PLAN.pw": "FakePlanPw!22",
+            "UPG_APPLY.pw": "FakeApplyPw!33",
+            "UPG_LIST_POST.pw": "FakePostPw!44",
+        }
+        fake_overflow_tui_src = r'''#!/usr/bin/env python3
+import os, select, sys, termios, time, tty
+
+CAP = 65536
+mode = sys.argv[1]
+stage_path = sys.argv[2]
+rx_log_path = sys.argv[3]
+pw_list, pw_plan, pw_apply, pw_post = sys.argv[4:8]
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+rx_chunks = []
+
+def write_raw(data: bytes) -> None:
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        n = os.write(1, view[off:])
+        if n <= 0:
+            raise OSError("short write")
+        off += n
+
+def draw_bytes(lines) -> bytes:
+    out = ["\x1b[?1049h\x1b[2J"]
+    for i, ln in enumerate(lines, 1):
+        out.append("\x1b[%d;1H%s" % (i, ln))
+    return "".join(out).encode("utf-8")
+
+def draw(lines) -> int:
+    data = draw_bytes(lines)
+    write_raw(data)
+    return len(data)
+
+def read_line_raw(timeout: float = 5.0) -> bytes:
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rem = min(0.1, max(0.0, deadline - time.monotonic()))
+        r, _, _ = select.select([fd], [], [], rem)
+        if fd in r:
+            ch = os.read(fd, 4096)
+            if not ch:
+                break
+            rx_chunks.append(ch)
+            buf.extend(ch)
+            if b"\n" in buf or b"\r" in buf:
+                break
+    return bytes(buf).split(b"\n", 1)[0].rstrip(b"\r")
+
+def read_key_raw(timeout: float = 5.0) -> bytes:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rem = min(0.1, max(0.0, deadline - time.monotonic()))
+        r, _, _ = select.select([fd], [], [], rem)
+        if fd in r:
+            ch = os.read(fd, 1)
+            if ch:
+                rx_chunks.append(ch)
+                return ch
+    return b""
+
+def drain_stdin_briefly(duration: float = 0.4) -> None:
+    deadline = time.monotonic() + duration
+    while time.monotonic() < deadline:
+        rem = min(0.05, max(0.0, deadline - time.monotonic()))
+        r, _, _ = select.select([fd], [], [], rem)
+        if fd in r:
+            try:
+                ch = os.read(fd, 4096)
+            except OSError:
+                break
+            if not ch:
+                break
+            rx_chunks.append(ch)
+
+def wait_stage_marker(expected_stage: str, timeout: float = 5.0) -> bool:
+    want = "STAGE:" + expected_stage + "\n"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with open(stage_path, "r", encoding="utf-8") as fh:
+                if fh.read() == want:
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.02)
+    return False
+
+def exact_prompt_payload(target_len: int, action: str, trailing_spaces: int = 16) -> bytes:
+    head = b"\x1b[?1049h\x1b[2J\x1b[1;1H"
+    tail = (
+        b"\x1b[?1049l==== AUTHENTICATING FOR "
+        + action.encode("ascii")
+        + b" ====\r\nPassword: "
+        + (b" " * trailing_spaces)
+    )
+    pad_len = target_len - len(head) - len(tail)
+    assert pad_len >= 0, (target_len, len(head), len(tail))
+    line = b"TUI frame output " + (b"." * 45) + b"\r\n"
+    full_lines, rem = divmod(pad_len, len(line))
+    out = head + (line * full_lines) + (b"." * rem) + tail
+    assert len(out) == target_len
+    return out
+
+def ask_clean(action: str) -> bytes:
+    write_raw(
+        b"\x1b[?1049l==== AUTHENTICATING FOR "
+        + action.encode("ascii")
+        + b" ====\r\nPassword: "
+    )
+    return read_line_raw()
+
+def run_overflow_prompt(
+    action: str,
+    stage_name: str,
+    variant: str,
+    already_sent: int = 0,
+) -> bytes | None:
+    foreign = b"\r\n\x1b[?1049l==== AUTHENTICATING FOR org.evil.overflow ====\r\nPassword: "
+    dup = b"\r\n\x1b[?1049l==== AUTHENTICATING FOR " + action.encode("ascii") + b" ====\r\nPassword: "
+    if variant == "exact-ok":
+        write_raw(exact_prompt_payload(CAP - already_sent, action))
+        return read_line_raw()
+    if variant == "before-foreign":
+        write_raw(exact_prompt_payload(CAP - already_sent, action) + foreign)
+        drain_stdin_briefly(0.5)
+        return None
+    if variant == "before-duplicate":
+        write_raw(exact_prompt_payload(CAP - already_sent, action) + dup)
+        drain_stdin_briefly(0.5)
+        return None
+    if variant in ("exact-hold-foreign", "exact-hold-duplicate"):
+        write_raw(exact_prompt_payload(CAP - already_sent, action))
+        if wait_stage_marker(stage_name):
+            write_raw(foreign if variant.endswith("foreign") else dup)
+        drain_stdin_briefly(0.5)
+        return None
+    if variant == "cross-hold-foreign":
+        write_raw(exact_prompt_payload(CAP - already_sent - 16, action))
+        if wait_stage_marker(stage_name):
+            write_raw((b" " * 16) + foreign)
+        drain_stdin_briefly(0.5)
+        return None
+    raise ValueError("unknown variant: " + variant)
+
+try:
+    tty.setraw(fd)
+    list_act = "org.avalonos.softwarecenter.update-list"
+    all_act = "org.avalonos.softwarecenter.update-all"
+
+    # Stage 1: UPG_LIST
+    if mode.startswith("list-"):
+        res = run_overflow_prompt(list_act, "polkit_list", mode[len("list-"):])
+        if res is None:
+            sys.exit(0)
+        if res != pw_list.encode("utf-8"):
+            sys.exit(9)
+    else:
+        draw(["AvalonOS Software Center", "Checking..."])
+        if ask_clean(list_act) != pw_list.encode("utf-8"):
+            sys.exit(9)
+
+    draw(["AvalonOS Software Center", "[System]  Flatpak", "2 updates, 1 security, 0 selected", "Progress: 0%", "Updates loaded."])
+    if read_key_raw() != b"U":
+        sys.exit(10)
+
+    # Stage 2: UPG_PLAN
+    if mode.startswith("plan-"):
+        res = run_overflow_prompt(all_act, "polkit_plan", mode[len("plan-"):])
+        if res is None:
+            sys.exit(0)
+        if res != pw_plan.encode("utf-8"):
+            sys.exit(11)
+    else:
+        if ask_clean(all_act) != pw_plan.encode("utf-8"):
+            sys.exit(11)
+
+    draw(["Review update all", "Update: 2 RPM packages, 0 Flatpaks", ">[Cancel]   [Update all]"])
+    if read_key_raw() != b"\t":
+        sys.exit(12)
+    draw(["Review update all", "Update: 2 RPM packages, 0 Flatpaks", " [Cancel]  >[Update all]"])
+    if read_key_raw() not in (b"\r", b"\n"):
+        sys.exit(13)
+
+    # Stage 5: UPG_APPLY
+    if mode.startswith("apply-"):
+        res = run_overflow_prompt(all_act, "polkit_apply", mode[len("apply-"):])
+        if res is None:
+            sys.exit(0)
+        if res != pw_apply.encode("utf-8"):
+            sys.exit(14)
+    else:
+        if ask_clean(all_act) != pw_apply.encode("utf-8"):
+            sys.exit(14)
+
+    draw(["Result", "Update complete", "RPM: updated 2, failed 0", "Flatpak: updated 0, failed 0"])
+    if read_key_raw() not in (b"\r", b"\n"):
+        sys.exit(15)
+
+    # Stage 7: UPG_LIST_POST (via refresh 'r' or post-answer monitoring)
+    if mode.startswith("post-"):
+        pre_n = draw(["AvalonOS Software Center", "[System]  Flatpak", "2 updates, 1 security, 0 selected", "Updates loaded."])
+        if read_key_raw() != b"r":
+            sys.exit(16)
+        if mode == "post-after-overflow-second-banner":
+            if ask_clean(list_act) != pw_post.encode("utf-8"):
+                sys.exit(19)
+            write_raw(b"\r\n==== AUTHENTICATION COMPLETE ====\r\n")
+            # Fill post_after_buf past MAX_TRANSCRIPT_BYTES and emit a second polkit banner.
+            pad_line = b"Post-update TUI redraw " + (b"." * 39) + b"\r\n"
+            write_raw(pad_line * ((CAP // len(pad_line)) + 2))
+            write_raw(b"==== AUTHENTICATING FOR org.evil.second ====\r\nPassword: ")
+            drain_stdin_briefly(0.5)
+            sys.exit(0)
+        res = run_overflow_prompt(list_act, "polkit_list_post", mode[len("post-"):], already_sent=pre_n)
+        if res is None:
+            sys.exit(0)
+        if res != pw_post.encode("utf-8"):
+            sys.exit(19)
+        write_raw(b"\r\n==== AUTHENTICATION COMPLETE ====\r\n")
+        draw(["AvalonOS Software Center", "[System]  Flatpak", "0 updates, 0 security, 0 selected", "Progress: 0%", "Updates loaded."])
+    else:
+        draw(["AvalonOS Software Center", "[System]  Flatpak", "2 updates, 1 security, 0 selected", "Updates loaded."])
+        if read_key_raw() != b"r":
+            sys.exit(16)
+        draw(["AvalonOS Software Center", "[System]  Flatpak", "0 updates, 0 security, 0 selected", "Progress: 0%", "Updates loaded."])
+
+    if read_key_raw() != b"q":
+        sys.exit(17)
+finally:
+    try:
+        with open(rx_log_path, "wb") as fh:
+            fh.write(b"".join(rx_chunks))
+    except OSError:
+        pass
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except termios.error:
+        pass
+'''
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            driver = tdir / "sc-ui-pty-driver.py"
+            driver.write_text(proof.build_guest_sc_ui_pty_driver(), encoding="ascii")
+            fake_app = tdir / "fake-overflow-tui.py"
+            fake_app.write_text(fake_overflow_tui_src, encoding="ascii")
+            os.chmod(fake_app, 0o755)
+
+            all_pws = tuple(tdir / name for name in proof.U040_PW_FILES)
+            res_file = tdir / "res.json"
+            scr_file = tdir / "screens.txt"
+            tr_file = tdir / "transcript.txt"
+            stage_file = tdir / "stage"
+            rx_log = tdir / "rx.bin"
+
+            def run_case(mode: str, *, use_ack: bool, hold_stage_name: str | None = None):
+                for p in all_pws:
+                    p.write_text(pw_map[p.name] + "\n", encoding="utf-8")
+                    os.chmod(p, 0o600)
+                if rx_log.exists():
+                    rx_log.unlink()
+                if stage_file.exists():
+                    stage_file.unlink()
+                cmd = [
+                    "/usr/bin/python3", str(driver),
+                    "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                    "--list-action-id", proof.UPDATELIST_POLKIT_ACTION,
+                    "--list-pw-file", str(tdir / "UPG_LIST.pw"),
+                    "--list-post-pw-file", str(tdir / "UPG_LIST_POST.pw"),
+                    "--plan-pw-file", str(tdir / "UPG_PLAN.pw"),
+                    "--apply-pw-file", str(tdir / "UPG_APPLY.pw"),
+                    "--stage-file", str(stage_file),
+                    "--result-file", str(res_file),
+                    "--screens-file", str(scr_file),
+                    "--transcript-file", str(tr_file),
+                    "--load-timeout", "10",
+                    "--prompt-timeout", "10",
+                    "--ack-timeout", "10",
+                    "--apply-timeout", "10",
+                ]
+                if use_ack:
+                    cmd.append("--wait-ack")
+                cmd.extend([
+                    "--", "/usr/bin/python3", str(fake_app), mode, str(stage_file), str(rx_log),
+                    pw_map["UPG_LIST.pw"], pw_map["UPG_PLAN.pw"],
+                    pw_map["UPG_APPLY.pw"], pw_map["UPG_LIST_POST.pw"],
+                ])
+                if not use_ack:
+                    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+                    return cp.returncode, cp.stdout, cp.stderr
+
+                stdout_path = tdir / "driver.stdout"
+                stderr_path = tdir / "driver.stderr"
+                with open(stdout_path, "wb") as out_fh, open(stderr_path, "wb") as err_fh:
+                    proc_obj = subprocess.Popen(
+                        cmd, stdin=subprocess.PIPE, stdout=out_fh, stderr=err_fh, text=True,
+                    )
+                    acked_seen: set[str] = set()
+                    try:
+                        deadline = proof.time.monotonic() + 20.0
+                        while proof.time.monotonic() < deadline and proc_obj.poll() is None:
+                            if stage_file.exists():
+                                try:
+                                    cur = stage_file.read_text(encoding="utf-8").strip()
+                                except OSError:
+                                    cur = ""
+                                if cur.startswith("STAGE:"):
+                                    st_name = cur[len("STAGE:"):]
+                                    if st_name == hold_stage_name:
+                                        # Wait briefly for fake_app to detect stage_file and emit overflow;
+                                        # driver should fail closed and unlink stage_file on its own.
+                                        proof.time.sleep(0.03)
+                                    elif st_name not in acked_seen:
+                                        acked_seen.add(st_name)
+                                        assert proc_obj.stdin is not None
+                                        try:
+                                            proc_obj.stdin.write("\n")
+                                            proc_obj.stdin.flush()
+                                        except BrokenPipeError:
+                                            break
+                                        # Wait until stage clears or changes.
+                                        clear_end = proof.time.monotonic() + 3.0
+                                        while proof.time.monotonic() < clear_end and proc_obj.poll() is None:
+                                            try:
+                                                if not stage_file.exists() or stage_file.read_text(encoding="utf-8").strip() != cur:
+                                                    break
+                                            except OSError:
+                                                break
+                                            proof.time.sleep(0.01)
+                            proof.time.sleep(0.01)
+                        proc_obj.wait(timeout=10)
+                    finally:
+                        if proc_obj.stdin is not None:
+                            try:
+                                proc_obj.stdin.close()
+                            except OSError:
+                                pass
+                        if proc_obj.poll() is None:
+                            proc_obj.kill()
+                            proc_obj.wait(timeout=5)
+                out_txt = stdout_path.read_text(encoding="utf-8", errors="replace")
+                err_txt = stderr_path.read_text(encoding="utf-8", errors="replace")
+                return proc_obj.returncode, out_txt, err_txt
+
+            # 1. Exact-limit boundary control: 65,536 bytes with NO extra bytes during hold succeeds cleanly.
+            rc, out_txt, err_txt = run_case("list-exact-ok", use_ack=True, hold_stage_name=None)
+            self.assertEqual(rc, 0, f"list-exact-ok failed: {err_txt}\n{res_file.read_text(encoding='utf-8')}")
+            res_obj = json.loads(res_file.read_text(encoding="utf-8"))
+            self.assertEqual(res_obj["status"], "ok")
+            self.assertEqual(res_obj["list_prompt_state"], "prompt_seen")
+            for p in all_pws:
+                self.assertFalse(p.exists(), f"list-exact-ok: {p} leaked")
+            for sec in pw_map.values():
+                for txt in (out_txt, err_txt, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
+                    self.assertNotIn(sec, txt)
+
+            # 2. Fail-closed overflow matrix across initial list, plan, apply, and post-update list paths.
+            # Covers: overflow BEFORE hold (foreign/duplicate), exact-65536 BEFORE hold then overflow DURING hold
+            # (foreign/duplicate), crossing 65536 DURING hold (foreign), and post-answer monitoring overflow.
+            overflow_cases = [
+                # (mode, use_ack, hold_stage, state_key, blocked_pw_name)
+                ("list-before-foreign", False, None, "list_prompt_state", "UPG_LIST.pw"),
+                ("list-before-foreign", True, "polkit_list", "list_prompt_state", "UPG_LIST.pw"),
+                ("list-before-duplicate", False, None, "list_prompt_state", "UPG_LIST.pw"),
+                ("list-exact-hold-foreign", True, "polkit_list", "list_prompt_state", "UPG_LIST.pw"),
+                ("list-exact-hold-duplicate", True, "polkit_list", "list_prompt_state", "UPG_LIST.pw"),
+                ("list-cross-hold-foreign", True, "polkit_list", "list_prompt_state", "UPG_LIST.pw"),
+                ("plan-before-foreign", False, None, "plan_prompt_state", "UPG_PLAN.pw"),
+                ("plan-exact-hold-duplicate", True, "polkit_plan", "plan_prompt_state", "UPG_PLAN.pw"),
+                ("apply-before-duplicate", False, None, "apply_prompt_state", "UPG_APPLY.pw"),
+                ("apply-exact-hold-foreign", True, "polkit_apply", "apply_prompt_state", "UPG_APPLY.pw"),
+                ("post-before-foreign", False, None, "list_post_prompt_state", "UPG_LIST_POST.pw"),
+                ("post-exact-hold-foreign", True, "polkit_list_post", "list_post_prompt_state", "UPG_LIST_POST.pw"),
+                ("post-exact-hold-duplicate", True, "polkit_list_post", "list_post_prompt_state", "UPG_LIST_POST.pw"),
+                ("post-cross-hold-foreign", True, "polkit_list_post", "list_post_prompt_state", "UPG_LIST_POST.pw"),
+                ("post-after-overflow-second-banner", False, None, "list_post_prompt_state", None),
+            ]
+            for mode, use_ack, hold_stage_name, state_key, blocked_pw_name in overflow_cases:
+                with self.subTest(mode=mode, use_ack=use_ack):
+                    rc, out_txt, err_txt = run_case(mode, use_ack=use_ack, hold_stage_name=hold_stage_name)
+                    self.assertNotEqual(rc, 0, f"{mode}: unexpectedly exited 0")
+                    self.assertFalse(stage_file.exists(), f"{mode}: stage_file not cleaned up")
+                    for p in all_pws:
+                        self.assertFalse(p.exists(), f"{mode}: {p} leaked")
+                    res_obj = json.loads(res_file.read_text(encoding="utf-8"))
+                    self.assertEqual(res_obj["status"], "fail", f"{mode}: {res_obj}")
+                    self.assertEqual(res_obj[state_key], "transcript_overflow", f"{mode}: {res_obj}")
+                    self.assertIn("overflow", res_obj.get("error", "").lower(), f"{mode}: {res_obj}")
+                    # Verify zero credential transmission for the overflowing prompt!
+                    rx_bytes = rx_log.read_bytes() if rx_log.exists() else b""
+                    if blocked_pw_name is not None:
+                        self.assertNotIn(
+                            pw_map[blocked_pw_name].encode("utf-8"),
+                            rx_bytes,
+                            f"{mode}: credential {blocked_pw_name} was transmitted to PTY!",
+                        )
+                    # Verify no plaintext secrets leaked into stdout, stderr, or artifacts.
+                    for sec in pw_map.values():
+                        for txt in (out_txt, err_txt, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
+                            self.assertNotIn(sec, txt, f"{mode}: secret leaked")
+
+    def test_sc_ui_transcript_overflow_locks_credentials_and_fails_evidence(self):
+        # Verify run_guest_sc_ui locks credentials when a stage closes early on overflow and guest exits non-zero.
+        vm = mock.Mock(name="vm_overflow")
+        vm.alive.return_value = True
+        vm.credentials_locked = False
+        vm.shot.return_value = True
+
+        # poll_proof sequence: started -> STAGE:polkit_list_post appears -> stage disappears before ack -> rc=1.
+        stage_polls = iter(["STAGE:polkit_list_post\n", None])
+        done_polls = iter([None, None, "rc=1\n"])
+
+        def fake_poll(_proof, name):
+            if name == "UPG_SC.started":
+                return "STARTED\n"
+            if name == "UPG_SC.stage":
+                return next(stage_polls, None)
+            if name == "UPG_SC.done":
+                return next(done_polls, "rc=1\n")
+            return None
+
+        with mock.patch.object(proof, "poll_proof", side_effect=fake_poll), \
+             mock.patch.object(proof, "screen"), \
+             mock.patch.object(proof.time, "sleep"):
+            ok, err, shots = proof.run_guest_sc_ui(
+                vm, "/tmp/proof.img", "u040-sc-ui.sh", "UPG_SC.done", 30,
+                {"polkit_list_post": "/tmp/polkit_list_post.png"},
+            )
+        self.assertFalse(ok)
+        self.assertIn("rc=1", err)
+        self.assertFalse(shots["polkit_list_post"])
+        vm.keys.assert_not_called()
+        self.assertIs(proof.credentials_locked(vm), True)
+
+        # Verify evaluate_upgraded_040_evidence fails closed if any prompt state is transcript_overflow.
+        for key in ("list_prompt_state", "plan_prompt_state", "apply_prompt_state", "list_post_prompt_state"):
+            sc_res = {
+                "status": "fail",
+                "error": "RuntimeError: polkit transcript buffer overflowed",
+                "ui_count_before": 2,
+                "ui_summary_before": "2 updates, 1 security, 0 selected",
+                "ui_count_after": 0,
+                "ui_summary_after": "0 updates, 0 security, 0 selected",
+                "result_complete": True,
+                "rpm_updated": 2,
+                "rpm_failed": 0,
+                "list_prompt_state": "prompt_seen",
+                "plan_prompt_state": "prompt_seen",
+                "apply_prompt_state": "prompt_seen",
+                "list_post_prompt_state": "prompt_seen",
+                "app_exit_rc": 0,
+                "stages_completed": [],
+            }
+            sc_res[key] = "transcript_overflow"
+            ev = (
+                "=== SECTION: pre_counts ===\nroot_count=2\nroot_rc=100\nrepolist_rc=0\n"
+                "=== SECTION: sc_driver_rc ===\nsc_driver_rc=1\n"
+                "=== SECTION: sc_result_json ===\n" + json.dumps(sc_res) + "\n"
+                "=== SECTION: prompt_transcript ===\n"
+                "--- UPG_LIST ---\n==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\nPassword: [REDACTED]\n"
+                "--- UPG_PLAN ---\n==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\nPassword: [REDACTED]\n"
+                "--- UPG_APPLY ---\n==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====\nPassword: [REDACTED]\n"
+                "--- UPG_LIST_POST ---\n==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\nPassword: [REDACTED]\n"
+            )
+            checks = proof.evaluate_upgraded_040_evidence(ev, True, {})
+            self.assertFalse(checks["Software Center polkit prompts verified"], f"{key}: polkit prompts check should fail")
+            self.assertFalse(checks["Software Center UI Update all succeeded"], f"{key}: update all check should fail")
+
 
 class FirstbootTuiClassifierAndWaitTests(unittest.TestCase):
     """kh5: verify first-boot P6 page classification, bounded polling, and fail-closed errors."""
