@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for VM proof delivery and lifecycle handling."""
+from __future__ import annotations
+
 import ast
 import collections
 import concurrent.futures
@@ -3391,6 +3393,7 @@ class V045bExtensionsTests(unittest.TestCase):
             "list_prompt_state": "prompt_seen",
             "plan_prompt_state": "prompt_seen",
             "apply_prompt_state": "prompt_seen",
+            "list_post_prompt_state": "not_needed_cached",
             "app_exit_rc": 0,
         })
         hist_entry = json.dumps({"verb": "update-all", "result": "ok", "outcome": {"rpm": {"updated": 3, "failed": 0}}})
@@ -3495,6 +3498,59 @@ class V045bExtensionsTests(unittest.TestCase):
                 shots,
             )["Software Center polkit prompts verified"]
         )
+        # Uncached post-update list path: prompt_seen with valid UPG_LIST_POST transcript passes.
+        post_ev_uncached = post_ev.replace(
+            '"list_post_prompt_state": "not_needed_cached"',
+            '"list_post_prompt_state": "prompt_seen"',
+        ).replace(
+            transcript,
+            transcript
+            + "--- UPG_LIST_POST ---\n"
+            + "==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\n"
+            + "Password: \n",
+        )
+        self.assertTrue(all(proof.evaluate_upgraded_040_evidence(post_ev_uncached, True, shots, cleanup_ok=True).values()))
+        # Uncached post-update list path fails closed on missing or wrong-action UPG_LIST_POST transcript.
+        self.assertFalse(
+            proof.evaluate_upgraded_040_evidence(
+                post_ev.replace('"list_post_prompt_state": "not_needed_cached"', '"list_post_prompt_state": "prompt_seen"'),
+                True,
+                shots,
+            )["Software Center polkit prompts verified"]
+        )
+        self.assertFalse(
+            proof.evaluate_upgraded_040_evidence(
+                post_ev_uncached.replace(
+                    "--- UPG_LIST_POST ---\n==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====",
+                    "--- UPG_LIST_POST ---\n==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-all ====",
+                ),
+                True,
+                shots,
+            )["Software Center polkit prompts verified"]
+        )
+        # Cached state fails closed if an unexpected UPG_LIST_POST transcript is present, and any error state fails closed.
+        self.assertFalse(
+            proof.evaluate_upgraded_040_evidence(
+                post_ev.replace(
+                    transcript,
+                    transcript
+                    + "--- UPG_LIST_POST ---\n"
+                    + "==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\n"
+                    + "Password: \n",
+                ),
+                True,
+                shots,
+            )["Software Center polkit prompts verified"]
+        )
+        for bad_state in ("not_run", "wrong_action", "prompt_lost", "pw_file_error", "prompt_timeout", "auth_ended", "unexpected_second_prompt"):
+            self.assertFalse(
+                proof.evaluate_upgraded_040_evidence(
+                    post_ev.replace('"list_post_prompt_state": "not_needed_cached"', f'"list_post_prompt_state": "{bad_state}"'),
+                    True,
+                    shots,
+                )["Software Center polkit prompts verified"],
+                bad_state,
+            )
         shot_keys = {
             "polkit_list": "screenshot list prompt",
             "updates_before": "screenshot updates before",
@@ -3744,9 +3800,33 @@ class V045bExtensionsTests(unittest.TestCase):
             "    if pw2 != __SECRET__: sys.exit(14)\n"
             "    draw(['Result', 'Update complete', 'RPM: updated 2, failed 0', 'Flatpak: updated 0, failed 0'])\n"
             "    if sys.stdin.read(1) not in ('\\r', '\\n'): sys.exit(15)\n"
-            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '2 updates, 1 security, 0 selected', 'Updates loaded.'])\n"
-            "    if sys.stdin.read(1) != 'r': sys.exit(16)\n"
-            "    draw(['AvalonOS Software Center', '[System]  Flatpak', '0 updates, 0 security, 0 selected', 'Progress: 0%', 'Updates loaded.'])\n"
+            "    if '--post-list-on-close' in args:\n"
+            "        pw3 = ask_polkit('org.avalonos.softwarecenter.update-list', leave_alt=('--post-list-alt' not in args))\n"
+            "        if pw3 != __SECRET__: sys.exit(18)\n"
+            "        sys.stdout.write('\\r\\n==== AUTHENTICATION COMPLETE ====\\r\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        draw(['AvalonOS Software Center', '[System]  Flatpak', '0 updates, 0 security, 0 selected', 'Progress: 0%', 'Updates loaded.'])\n"
+            "    else:\n"
+            "        draw(['AvalonOS Software Center', '[System]  Flatpak', '2 updates, 1 security, 0 selected', 'Updates loaded.'])\n"
+            "        if sys.stdin.read(1) != 'r': sys.exit(16)\n"
+            "        if '--post-list-prompt' in args or '--wrong-post-list-action' in args or '--smuggled-post-list' in args:\n"
+            "            if '--smuggled-post-list' in args:\n"
+            "                termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+            "                sys.stdout.write(\n"
+            "                    '==== AUTHENTICATING FOR org.evil.post ====\\r\\n'\n"
+            "                    '\\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\\r\\n'\n"
+            "                    'Password: '\n"
+            "                )\n"
+            "                sys.stdout.flush()\n"
+            "                pw3 = sys.stdin.readline().rstrip('\\r\\n')\n"
+            "                tty.setraw(fd)\n"
+            "            else:\n"
+            "                post_act = 'org.avalonos.softwarecenter.update-all' if '--wrong-post-list-action' in args else 'org.avalonos.softwarecenter.update-list'\n"
+            "                pw3 = ask_polkit(post_act, leave_alt=('--post-list-alt' not in args))\n"
+            "            if pw3 != __SECRET__: sys.exit(19)\n"
+            "            sys.stdout.write('\\r\\n==== AUTHENTICATION COMPLETE ====\\r\\n')\n"
+            "            sys.stdout.flush()\n"
+            "        draw(['AvalonOS Software Center', '[System]  Flatpak', '0 updates, 0 security, 0 selected', 'Progress: 0%', 'Updates loaded.'])\n"
             "    if sys.stdin.read(1) != 'q': sys.exit(17)\n"
             "finally:\n"
             "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
@@ -3763,25 +3843,32 @@ class V045bExtensionsTests(unittest.TestCase):
             os.chmod(fake_tui, 0o755)
 
             list_pw = tdir / "UPG_LIST.pw"
+            list_post_pw = tdir / "UPG_LIST_POST.pw"
             plan_pw = tdir / "UPG_PLAN.pw"
             apply_pw = tdir / "UPG_APPLY.pw"
-            all_pws = (list_pw, plan_pw, apply_pw)
+            all_pws = (list_pw, list_post_pw, plan_pw, apply_pw)
 
             res_file = tdir / "res.json"
             scr_file = tdir / "screens.txt"
             tr_file = tdir / "transcript.txt"
             stage_file = tdir / "stage"
 
-            def run_driver(extra_tui_args=(), list_pw_mode=0o600):
+            def run_driver(extra_tui_args=(), list_pw_mode=0o600, list_post_pw_mode=0o600):
                 for p in all_pws:
                     p.write_text(secret + "\n", encoding="utf-8")
-                    os.chmod(p, list_pw_mode if p == list_pw else 0o600)
+                    if p == list_pw:
+                        os.chmod(p, list_pw_mode)
+                    elif p == list_post_pw:
+                        os.chmod(p, list_post_pw_mode)
+                    else:
+                        os.chmod(p, 0o600)
                 return subprocess.run(
                     [
                         "/usr/bin/python3", str(driver),
                         "--action-id", proof.UPDATEALL_POLKIT_ACTION,
                         "--list-action-id", proof.UPDATELIST_POLKIT_ACTION,
                         "--list-pw-file", str(list_pw),
+                        "--list-post-pw-file", str(list_post_pw),
                         "--plan-pw-file", str(plan_pw),
                         "--apply-pw-file", str(apply_pw),
                         "--stage-file", str(stage_file),
@@ -3796,7 +3883,7 @@ class V045bExtensionsTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=30,
                 )
 
-            # Happy path: both standard LeaveAlternateScreen prompt and in-alt-screen worker prompt.
+            # Happy path (cached post-update list): standard LeaveAlternateScreen and in-alt-screen worker prompt.
             for extra in ((), ("--alt-screen-list-prompt",)):
                 proc = run_driver(extra)
                 self.assertEqual(proc.returncode, 0, f"{extra}: {proc.stderr}\n{res_file.read_text(encoding='utf-8')}")
@@ -3807,6 +3894,7 @@ class V045bExtensionsTests(unittest.TestCase):
                 self.assertEqual(res_obj["list_prompt_state"], "prompt_seen")
                 self.assertEqual(res_obj["plan_prompt_state"], "prompt_seen")
                 self.assertEqual(res_obj["apply_prompt_state"], "prompt_seen")
+                self.assertEqual(res_obj["list_post_prompt_state"], "not_needed_cached")
                 self.assertEqual(res_obj["ui_count_before"], 2)
                 self.assertEqual(res_obj["ui_count_after"], 0)
                 self.assertTrue(res_obj["result_complete"])
@@ -3823,14 +3911,70 @@ class V045bExtensionsTests(unittest.TestCase):
                 for txt in (proc.stdout, proc.stderr, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
                     self.assertNotIn(secret, txt)
                 parsed_tr = proof.parse_labeled_transcripts(
-                    tr_file.read_text(), ("UPG_LIST", "UPG_PLAN", "UPG_APPLY"),
+                    tr_file.read_text(), ("UPG_LIST", "UPG_PLAN", "UPG_APPLY", "UPG_LIST_POST"),
                 )
                 self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_LIST", ""), proof.UPDATELIST_POLKIT_ACTION))
                 self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_PLAN", ""), proof.UPDATEALL_POLKIT_ACTION))
                 self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_APPLY", ""), proof.UPDATEALL_POLKIT_ACTION))
+                self.assertNotIn("UPG_LIST_POST", parsed_tr)
+
+            # Happy path (uncached/expired post-update list): on 'r' refresh (leave_alt and in-alt) and on Result close.
+            for extra in (
+                ("--post-list-prompt",),
+                ("--post-list-prompt", "--post-list-alt"),
+                ("--post-list-on-close",),
+                ("--post-list-on-close", "--post-list-alt"),
+            ):
+                proc = run_driver(extra)
+                self.assertEqual(proc.returncode, 0, f"{extra}: {proc.stderr}\n{res_file.read_text(encoding='utf-8')}")
+                for p in all_pws:
+                    self.assertFalse(p.exists(), f"{extra}: {p} leaked")
+                res_obj = json.loads(res_file.read_text(encoding="utf-8"))
+                self.assertEqual(res_obj["status"], "ok")
+                self.assertEqual(res_obj["list_prompt_state"], "prompt_seen")
+                self.assertEqual(res_obj["plan_prompt_state"], "prompt_seen")
+                self.assertEqual(res_obj["apply_prompt_state"], "prompt_seen")
+                self.assertEqual(res_obj["list_post_prompt_state"], "prompt_seen")
+                self.assertEqual(res_obj["ui_count_before"], 2)
+                self.assertEqual(res_obj["ui_count_after"], 0)
+                self.assertEqual(
+                    res_obj["stages_completed"],
+                    [
+                        "polkit_list", "updates_before", "polkit_plan", "review",
+                        "confirm", "polkit_apply", "result", "polkit_list_post", "updates_after",
+                    ],
+                )
+                for txt in (proc.stdout, proc.stderr, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
+                    self.assertNotIn(secret, txt)
+                parsed_tr = proof.parse_labeled_transcripts(
+                    tr_file.read_text(), ("UPG_LIST", "UPG_PLAN", "UPG_APPLY", "UPG_LIST_POST"),
+                )
+                self.assertTrue(proof.validate_prompt_transcript(parsed_tr.get("UPG_LIST_POST", ""), proof.UPDATELIST_POLKIT_ACTION))
+
+            # Wrong polkit action and smuggled foreign banner on post-update list prompt must fail closed
+            # without typing password and clean up all 4 pw files.
+            for bad_post_flag in (("--wrong-post-list-action",), ("--smuggled-post-list",)):
+                proc_bad_post = run_driver(bad_post_flag)
+                self.assertNotEqual(proc_bad_post.returncode, 0, bad_post_flag)
+                for p in all_pws:
+                    self.assertFalse(p.exists(), f"{bad_post_flag}: {p} leaked")
+                bad_post_obj = json.loads(res_file.read_text(encoding="utf-8"))
+                self.assertEqual(bad_post_obj["status"], "fail", bad_post_flag)
+                self.assertEqual(bad_post_obj["list_post_prompt_state"], "wrong_action", bad_post_flag)
+                for txt in (proc_bad_post.stdout, proc_bad_post.stderr, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
+                    self.assertNotIn(secret, txt)
+
+            # Bad mode on UPG_LIST_POST.pw on uncached path must fail closed and clean up all 4 pw files.
+            proc_bad_post_mode = run_driver(("--post-list-prompt",), list_post_pw_mode=0o644)
+            self.assertNotEqual(proc_bad_post_mode.returncode, 0)
+            for p in all_pws:
+                self.assertFalse(p.exists())
+            bad_post_mode_obj = json.loads(res_file.read_text(encoding="utf-8"))
+            self.assertEqual(bad_post_mode_obj["status"], "fail")
+            self.assertEqual(bad_post_mode_obj["list_post_prompt_state"], "pw_file_error")
 
             # Wrong polkit action on Stage 1 (update-list) must fail closed without typing any password,
-            # and must clean up all three password files.
+            # and must clean up all four password files.
             proc_bad_list = run_driver(("--wrong-list-action",))
             self.assertNotEqual(proc_bad_list.returncode, 0)
             for p in all_pws:
@@ -3840,6 +3984,7 @@ class V045bExtensionsTests(unittest.TestCase):
             self.assertEqual(bad_list_obj["list_prompt_state"], "wrong_action")
             self.assertEqual(bad_list_obj["plan_prompt_state"], "not_run")
             self.assertEqual(bad_list_obj["apply_prompt_state"], "not_run")
+            self.assertEqual(bad_list_obj["list_post_prompt_state"], "not_run")
             for txt in (proc_bad_list.stdout, proc_bad_list.stderr, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
                 self.assertNotIn(secret, txt)
 
@@ -3853,6 +3998,7 @@ class V045bExtensionsTests(unittest.TestCase):
             self.assertEqual(bad_obj["list_prompt_state"], "prompt_seen")
             self.assertEqual(bad_obj["plan_prompt_state"], "wrong_action")
             self.assertEqual(bad_obj["apply_prompt_state"], "not_run")
+            self.assertEqual(bad_obj["list_post_prompt_state"], "not_run")
 
             # Bad mode on UPG_LIST.pw must fail closed without typing password and still clean up all pw files.
             proc_bad_mode = run_driver(list_pw_mode=0o644)
@@ -3863,11 +4009,14 @@ class V045bExtensionsTests(unittest.TestCase):
             self.assertEqual(bad_mode_obj["status"], "fail")
             self.assertEqual(bad_mode_obj["list_prompt_state"], "pw_file_error")
 
-            # Missing --list-pw-file / --list-action-id fails argument validation with rc=2.
-            proc_missing = subprocess.run(
-                [
+            # Missing --list-pw-file / --list-post-pw-file / --list-action-id fails argument validation with rc=2.
+            for missing_flag in ("--list-pw-file", "--list-post-pw-file", "--list-action-id"):
+                cmd = [
                     "/usr/bin/python3", str(driver),
                     "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                    "--list-action-id", proof.UPDATELIST_POLKIT_ACTION,
+                    "--list-pw-file", str(list_pw),
+                    "--list-post-pw-file", str(list_post_pw),
                     "--plan-pw-file", str(plan_pw),
                     "--apply-pw-file", str(apply_pw),
                     "--stage-file", str(stage_file),
@@ -3875,10 +4024,11 @@ class V045bExtensionsTests(unittest.TestCase):
                     "--screens-file", str(scr_file),
                     "--transcript-file", str(tr_file),
                     "--", "/usr/bin/python3", str(fake_tui),
-                ],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(proc_missing.returncode, 2)
+                ]
+                idx = cmd.index(missing_flag)
+                del cmd[idx:idx + 2]
+                proc_missing = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc_missing.returncode, 2, missing_flag)
 
     def test_main_wires_all_optional_flags_and_writes_result_json(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4924,6 +5074,7 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             "list_prompt_state": "prompt_seen",
             "plan_prompt_state": "prompt_seen",
             "apply_prompt_state": "prompt_seen",
+            "list_post_prompt_state": "not_needed_cached",
             "app_exit_rc": 0,
         })
         hist_entry = json.dumps({"verb": "update-all", "result": "ok", "outcome": {"rpm": {"updated": max(root_count, 1), "failed": 0}}})
@@ -5010,9 +5161,10 @@ class Upgraded040HeldBackPackageTests(unittest.TestCase):
             self.assertNotIn("runuser", script)
             for pwf in proof.U040_PW_FILES:
                 self.assertIn(pwf, script)
-        self.assertEqual(proof.U040_PW_FILES, ("UPG_LIST.pw", "UPG_PLAN.pw", "UPG_APPLY.pw"))
+        self.assertEqual(proof.U040_PW_FILES, ("UPG_LIST.pw", "UPG_PLAN.pw", "UPG_APPLY.pw", "UPG_LIST_POST.pw"))
         self.assertIn('--list-action-id "' + proof.UPDATELIST_POLKIT_ACTION + '"', sc)
         self.assertIn('--list-pw-file "$P/UPG_LIST.pw"', sc)
+        self.assertIn('--list-post-pw-file "$P/UPG_LIST_POST.pw"', sc)
         self.assertIn('--plan-pw-file "$P/UPG_PLAN.pw"', sc)
         self.assertIn('--apply-pw-file "$P/UPG_APPLY.pw"', sc)
         self.assertEqual(proof.U040_CU_TIMEOUT, 600)
@@ -6157,11 +6309,11 @@ class U040Diag045gAndOption2Tests(unittest.TestCase):
             self.assertNotIn("user_diff_rc", script)
             self.assertIn("/usr/bin/dnf5 -q repolist --enabled", script)
             self.assertIn("/usr/bin/dnf5 -q check-update", script)
-        self.assertIn("for pwf in UPG_LIST.pw UPG_PLAN.pw UPG_APPLY.pw; do", pre)
-        self.assertIn('rm -f "$P/UPG_LIST.pw" "$P/UPG_PLAN.pw" "$P/UPG_APPLY.pw"', post)
+        self.assertIn("for pwf in UPG_LIST.pw UPG_PLAN.pw UPG_APPLY.pw UPG_LIST_POST.pw; do", pre)
+        self.assertIn('rm -f "$P/UPG_LIST.pw" "$P/UPG_PLAN.pw" "$P/UPG_APPLY.pw" "$P/UPG_LIST_POST.pw"', post)
 
-    def test_u040_pw_files_include_upg_list_and_secret_helpers_handle_all_three(self):
-        self.assertEqual(proof.U040_PW_FILES, ("UPG_LIST.pw", "UPG_PLAN.pw", "UPG_APPLY.pw"))
+    def test_u040_pw_files_include_upg_list_and_secret_helpers_handle_all_four(self):
+        self.assertEqual(proof.U040_PW_FILES, ("UPG_LIST.pw", "UPG_PLAN.pw", "UPG_APPLY.pw", "UPG_LIST_POST.pw"))
         calls = []
 
         def fake_run_cmd(argv, **kwargs):
@@ -6183,7 +6335,7 @@ class U040Diag045gAndOption2Tests(unittest.TestCase):
                 failures = proof.remove_proof_secret_files(img, proof.U040_PW_FILES)
         self.assertEqual(failures, [])
         written = [a[a.index("-R") + 1] for a in calls if a[a.index("-R") + 1].startswith("write ")]
-        self.assertEqual(len(written), 3)
+        self.assertEqual(len(written), 4)
         for name in proof.U040_PW_FILES:
             self.assertTrue(any(w.endswith("/" + name) for w in written), written)
 
@@ -6202,22 +6354,310 @@ class U040Diag045gAndOption2Tests(unittest.TestCase):
         exec(compile(proof.build_guest_sc_ui_pty_driver(), "sc-ui-pty-driver.py", "exec"), ns)
         extract = ns["extract_polkit_segment"]
         check = ns["check_prompt"]
+        action = proof.UPDATELIST_POLKIT_ACTION
+
+        # Smuggled foreign banner before second EnterAlternateScreen.
         smuggled = (
             b"\x1b[?1049h==== AUTHENTICATING FOR org.evil.action ====\r\n"
             b"\x1b[?1049h==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
             b"Password: "
         )
-        seg = extract(smuggled, in_alt=True)
-        self.assertEqual(check(seg, proof.UPDATELIST_POLKIT_ACTION), "wrong_action")
+        self.assertEqual(check(extract(smuggled, in_alt=True), action), "wrong_action")
+
+        # High 1: foreign banner before LeaveAlternateScreen (\x1b[?1049l) followed by clean expected banner + Password:.
+        for payload in (
+            (
+                b"\x1b[?1049h==== AUTHENTICATING FOR org.evil.action ====\r\n"
+                b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"Password: "
+            ),
+            (
+                b"==== AUTHENTICATING FOR org.evil.action ====\r\n"
+                b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"Password: "
+            ),
+            (
+                b"\x1b[?1049h\x1b[2J\x1b[1;1H\xe2\x94\x8cChecking...\xe2\x94\x90"
+                b"==== AUTHENTICATING FOR org.evil.action ====\r\n"
+                b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"Password: "
+            ),
+            # Malformed banner without ==== before LeaveAlternateScreen.
+            (
+                b"\x1b[?1049hAUTHENTICATING FOR org.evil.action\r\n"
+                b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"Password: "
+            ),
+            # Malformed ANSI-split banner before LeaveAlternateScreen.
+            (
+                b"\x1b[?1049h==\x1b[0m== AUTHENTICATING FOR org.evil.action ====\r\n"
+                b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"Password: "
+            ),
+            # Duplicate expected banner across LeaveAlternateScreen.
+            (
+                b"==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"Password: "
+            ),
+            # Screen transition between banner and Password:.
+            (
+                b"\x1b[?1049h==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+                b"\x1b[?1049lPassword: "
+            ),
+        ):
+            self.assertEqual(check(extract(payload, in_alt=False), action), "wrong_action", repr(payload))
+
+        # High 1 fragmented reads across LeaveAlternateScreen.
+        frag_buf = bytearray()
+        frag_buf.extend(b"\x1b[?1049h==== AUTH")
+        self.assertEqual(check(extract(bytes(frag_buf), in_alt=True), action), "pending")
+        frag_buf.extend(b"ENTICATING FOR org.evil.action ====\r\n")
+        self.assertEqual(check(extract(bytes(frag_buf), in_alt=True), action), "wrong_action")
+        frag_buf.extend(b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\nPassword: ")
+        self.assertEqual(check(extract(bytes(frag_buf), in_alt=False), action), "wrong_action")
+
+        # High 1 injected exit / foreign banner during screenshot hold before second check.
+        base_ready = (
+            b"\x1b[?1049h\x1b[2J\x1b[1;1H\xe2\x94\x8cChecking...\xe2\x94\x90"
+            b"\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+            b"Password: "
+        )
+        self.assertEqual(check(extract(base_ready, in_alt=False), action), "ready")
+        for injected, in_alt_after in (
+            (b"\x1b[?1049l", False),
+            (b"\x1b[?1049h", True),
+            (b"\r\n\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\nPassword: ", False),
+            (b"\r\n\x1b[?1049l==== AUTHENTICATING FOR org.evil.action ====\r\nPassword: ", False),
+            (b"\r\n==== AUTHENTICATION CANCELED ====\r\n\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\nPassword: ", False),
+        ):
+            combined = base_ready + injected
+            self.assertNotEqual(check(extract(combined, in_alt=in_alt_after), action), "ready", repr(injected))
+
+        # Legitimate prompts (in-alt-screen and post-LeaveAlternateScreen) remain ready.
         clean_alt = (
             b"\x1b[?1049h\x1b[2J\x1b[1;1H\xe2\x94\x8cChecking...\xe2\x94\x90"
             b"==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
             b"Authenticating as: qa\r\n"
             b"Password: "
         )
-        self.assertEqual(check(extract(clean_alt, in_alt=True), proof.UPDATELIST_POLKIT_ACTION), "ready")
+        self.assertEqual(check(extract(clean_alt, in_alt=True), action), "ready")
+        clean_leave = (
+            b"\x1b[?1049h\x1b[2J\x1b[1;1H\xe2\x94\x8cChecking...\xe2\x94\x90"
+            b"\x1b[?1049l\x1b[?25h==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\r\n"
+            b"Authenticating as: qa\r\n"
+            b"Password: "
+        )
+        self.assertEqual(check(extract(clean_leave, in_alt=False), action), "ready")
         tui_only = b"\x1b[?1049h\x1b[2J\x1b[1;1H\xe2\x94\x8cChecking...\xe2\x94\x90"
-        self.assertEqual(check(extract(tui_only, in_alt=True), proof.UPDATELIST_POLKIT_ACTION), "pending")
+        self.assertEqual(check(extract(tui_only, in_alt=True), action), "pending")
+
+    def test_sc_ui_pty_driver_rejects_smuggled_banner_before_leave_alt_and_during_hold(self):
+        secret = "FakeSmugglePw!77"
+        fake_smuggle_src = (
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "mode = sys.argv[1]\n"
+            "if mode == 'single':\n"
+            "    sys.stdout.write(\n"
+            "        '\\x1b[?1049h==== AUTHENTICATING FOR org.evil.action ====\\r\\n'\n"
+            "        '\\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\\r\\n'\n"
+            "        'Password: '\n"
+            "    )\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(5)\n"
+            "elif mode == 'fragmented':\n"
+            "    sys.stdout.write('\\x1b[?1049h==== AUTH')\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.05)\n"
+            "    sys.stdout.write(\n"
+            "        'ENTICATING FOR org.evil.action ====\\r\\n'\n"
+            "        '\\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\\r\\n'\n"
+            "        'Password: '\n"
+            "    )\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(5)\n"
+            "elif mode == 'hold-inject-clean':\n"
+            "    sys.stdout.write(\n"
+            "        '\\x1b[?1049h\\x1b[2J\\x1b[?1049l'\n"
+            "        '==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\\r\\n'\n"
+            "        'Password: '\n"
+            "    )\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.25)\n"
+            "    sys.stdout.write(\n"
+            "        '\\r\\n\\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\\r\\n'\n"
+            "        'Password: '\n"
+            "    )\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(5)\n"
+            "elif mode == 'hold-inject':\n"
+            "    sys.stdout.write(\n"
+            "        '\\x1b[?1049h\\x1b[2J\\x1b[?1049l'\n"
+            "        '==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\\r\\n'\n"
+            "        'Password: '\n"
+            "    )\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.25)\n"
+            "    sys.stdout.write(\n"
+            "        '\\r\\n\\x1b[?1049l==== AUTHENTICATING FOR org.evil.action ====\\r\\n'\n"
+            "        '\\x1b[?1049l==== AUTHENTICATING FOR org.avalonos.softwarecenter.update-list ====\\r\\n'\n"
+            "        'Password: '\n"
+            "    )\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(5)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            driver = tdir / "sc-ui-pty-driver.py"
+            driver.write_text(proof.build_guest_sc_ui_pty_driver(), encoding="ascii")
+            fake_app = tdir / "fake-smuggle.py"
+            fake_app.write_text(fake_smuggle_src, encoding="ascii")
+            os.chmod(fake_app, 0o755)
+            all_pws = tuple(tdir / name for name in proof.U040_PW_FILES)
+            res_file = tdir / "res.json"
+            scr_file = tdir / "screens.txt"
+            tr_file = tdir / "transcript.txt"
+            stage_file = tdir / "stage"
+
+            for mode, expect_state, use_ack in (
+                ("single", "wrong_action", False),
+                ("fragmented", "wrong_action", False),
+                ("hold-inject", "prompt_lost", True),
+                ("hold-inject-clean", "prompt_lost", True),
+            ):
+                for p in all_pws:
+                    p.write_text(secret + "\n", encoding="utf-8")
+                    os.chmod(p, 0o600)
+                cmd = [
+                    "/usr/bin/python3", str(driver),
+                    "--action-id", proof.UPDATEALL_POLKIT_ACTION,
+                    "--list-action-id", proof.UPDATELIST_POLKIT_ACTION,
+                    "--list-pw-file", str(tdir / "UPG_LIST.pw"),
+                    "--list-post-pw-file", str(tdir / "UPG_LIST_POST.pw"),
+                    "--plan-pw-file", str(tdir / "UPG_PLAN.pw"),
+                    "--apply-pw-file", str(tdir / "UPG_APPLY.pw"),
+                    "--stage-file", str(stage_file),
+                    "--result-file", str(res_file),
+                    "--screens-file", str(scr_file),
+                    "--transcript-file", str(tr_file),
+                    "--load-timeout", "5",
+                    "--prompt-timeout", "5",
+                    "--ack-timeout", "5",
+                    "--apply-timeout", "5",
+                ]
+                if use_ack:
+                    cmd.append("--wait-ack")
+                cmd.extend(["--", "/usr/bin/python3", str(fake_app), mode])
+
+                if use_ack:
+                    proc_obj = subprocess.Popen(
+                        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    try:
+                        wait_end = proof.time.monotonic() + 5.0
+                        while proof.time.monotonic() < wait_end and not stage_file.exists():
+                            proof.time.sleep(0.05)
+                        self.assertTrue(stage_file.exists(), "stage file never written during hold-inject")
+                        # Give fake_app time to inject LeaveAlternateScreen + foreign banner during screenshot hold.
+                        proof.time.sleep(0.45)
+                        assert proc_obj.stdin is not None
+                        proc_obj.stdin.write("\n")
+                        proc_obj.stdin.flush()
+                        out_txt, err_txt = proc_obj.communicate(timeout=15)
+                    finally:
+                        if proc_obj.poll() is None:
+                            proc_obj.kill()
+                            proc_obj.wait(timeout=5)
+                    rc = proc_obj.returncode
+                else:
+                    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+                    rc, out_txt, err_txt = cp.returncode, cp.stdout, cp.stderr
+
+                self.assertNotEqual(rc, 0, mode)
+                for p in all_pws:
+                    self.assertFalse(p.exists(), f"{mode}: {p} leaked")
+                res_obj = json.loads(res_file.read_text(encoding="utf-8"))
+                self.assertEqual(res_obj["status"], "fail", mode)
+                self.assertEqual(res_obj["list_prompt_state"], expect_state, f"{mode}: {res_obj}")
+                for txt in (out_txt, err_txt, res_file.read_text(), scr_file.read_text(), tr_file.read_text()):
+                    self.assertNotIn(secret, txt)
+
+    def test_step_upgraded_040_sc_ui_failure_locks_credentials_and_cleans_all_four_pw_files(self):
+        sudo_vms = []
+        removed_calls = []
+        retired_imgs = []
+
+        def fake_sudo(vm, _pw):
+            if proof.credentials_locked(vm):
+                raise AssertionError("sudo_auth_vt called while credentials are locked")
+            sudo_vms.append(vm)
+
+        def fake_run_guest(vm, _proof, _script, marker, _timeout):
+            if marker in ("TLS.done", "UPG_PRE.done"):
+                return True, ""
+            raise AssertionError("unexpected marker " + marker)
+
+        def fake_wait(_vm, _proof, marker, _timeout):
+            if marker == "UPG_UPGRADE.done":
+                return True, ""
+            raise AssertionError("unexpected wait " + marker)
+
+        def fake_sc_ui(vm, _proof, _script, _marker, _timeout, stage_pngs):
+            self.assertIn("polkit_list_post", stage_pngs)
+            proof.lock_credentials(vm)
+            return False, "guest script failed (rc=1)", {k: False for k in stage_pngs}
+
+        def fake_remove(img, names=proof.UPDATEALL_PW_FILES):
+            removed_calls.append((img, names))
+            return []
+
+        def fake_retire(img):
+            retired_imgs.append(img)
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vm_upg = mock.Mock(name="vm_upg")
+            vm_sc = mock.Mock(name="vm_sc")
+            vm_upg.wait_exit.return_value = 0
+            vm_upg.alive.return_value = True
+            vm_sc.alive.return_value = True
+            vm_upg.credentials_locked = False
+            vm_sc.credentials_locked = False
+            with mock.patch.object(proof, "step_install", return_value=(os.path.join(tmp, "disk.qcow2"), {"status": "PASS", "checks": {}})), \
+                 mock.patch.object(proof, "make_proof"), \
+                 mock.patch.object(proof, "VM", side_effect=[vm_upg, vm_sc]), \
+                 mock.patch.object(proof.time, "sleep"), \
+                 mock.patch.object(proof, "firstboot_tui"), \
+                 mock.patch.object(proof, "vt2_login"), \
+                 mock.patch.object(proof, "screen"), \
+                 mock.patch.object(proof, "write_proof_secret_files") as write_pw, \
+                 mock.patch.object(proof, "remove_proof_secret_files", side_effect=fake_remove), \
+                 mock.patch.object(proof, "retire_proof_image", side_effect=fake_retire), \
+                 mock.patch.object(proof, "read_proof", return_value="BEFORE"), \
+                 mock.patch.object(proof, "read_proof_final", return_value=""), \
+                 mock.patch.object(proof, "evaluate_upgraded_040_upgrade", return_value={"upgrade": True}), \
+                 mock.patch.object(proof, "run_guest", side_effect=fake_run_guest), \
+                 mock.patch.object(proof, "run_guest_sc_ui", side_effect=fake_sc_ui), \
+                 mock.patch.object(proof, "sudo_auth_vt", side_effect=fake_sudo), \
+                 mock.patch.object(proof, "wait_done", side_effect=fake_wait):
+                res = proof.step_upgraded_040(
+                    ("/c", "/v"), "/kit", tmp, 60, "qa", "pw", 2048, 10,
+                )
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("Software Center UI run failed: guest script failed (rc=1)", res.get("error", ""))
+            self.assertIn("post-check skipped: credentials locked", res.get("error", ""))
+            self.assertIs(proof.credentials_locked(vm_sc), True)
+            self.assertEqual(sudo_vms, [vm_upg, vm_upg])
+            vm_sc.line.assert_not_called()
+            vm_sc.keys.assert_not_called()
+            vm_sc.line_secret.assert_not_called()
+            vm_sc.powerdown.assert_called()
+            write_pw.assert_called_once()
+            self.assertEqual(write_pw.call_args[0][2], proof.U040_PW_FILES)
+            self.assertEqual(len(removed_calls), 1)
+            self.assertEqual(removed_calls[0][1], proof.U040_PW_FILES)
+            self.assertEqual(len(retired_imgs), 2)
 
 
 class FirstbootTuiClassifierAndWaitTests(unittest.TestCase):

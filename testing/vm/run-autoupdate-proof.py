@@ -140,7 +140,7 @@ UPDATEALL_POLKIT_ACTION = "org.avalonos.softwarecenter.update-all"
 UPDATELIST_POLKIT_ACTION = "org.avalonos.softwarecenter.update-list"
 AUTOUPDATE_POLKIT_ACTION = "org.avalonos.softwarecenter.autoupdate"
 UPDATEALL_PW_FILES = ("UA_PLAN.pw", "UA_REPLAN.pw", "UA_APPLY.pw")
-U040_PW_FILES = ("UPG_LIST.pw", "UPG_PLAN.pw", "UPG_APPLY.pw")
+U040_PW_FILES = ("UPG_LIST.pw", "UPG_PLAN.pw", "UPG_APPLY.pw", "UPG_LIST_POST.pw")
 SU_PW_FILES = ("SU_SET_OFF.pw", "SU_SET_SEC.pw", "SU_SET_ALL.pw")
 AR_PW_FILES = ("AR_SET_ALL.pw",)
 U040_SC_STAGE_PNGS = {
@@ -5197,19 +5197,89 @@ def detect_winsize() -> tuple[int, int]:
     return 30, 120
 
 
+_ALT_SCREEN_RE = re.compile(rb"\x1b\[\?([0-9;]{1,64})([hl])")
+_ANY_ESC_RE = re.compile(r"\x1b(?:\[[\x20-\x3f]*[\x40-\x7e]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[^\[\]])")
+
+
+def _line_has_auth_signal(raw_line: str) -> bool:
+    if not raw_line:
+        return False
+    if polkit_banner_action(raw_line) is not None or polkit_line_is_auth_end(raw_line):
+        return True
+    if polkit_line_is_password_prompt(raw_line, allow_redacted=True):
+        return True
+    raw_stripped = raw_line.rstrip("\r")
+    raw_no_esc = raw_stripped.replace("\x1b", "")
+    norm = normalize_transcript_line(raw_line)
+    norm_no_esc = norm.replace("\x1b", "")
+    esc_stripped = _ANY_ESC_RE.sub("", raw_stripped)
+    for candidate in (raw_no_esc, norm, norm_no_esc, esc_stripped):
+        if "====" in candidate or "AUTHENTICAT" in candidate or "Password:" in candidate:
+            return True
+    return False
+
+
+def _find_last_alt_transitions(raw: bytes) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    last_leave: tuple[int, int] | None = None
+    last_enter: tuple[int, int] | None = None
+    for m in _ALT_SCREEN_RE.finditer(raw):
+        params = m.group(1).split(b";")
+        if any(p in (b"47", b"1047", b"1049") for p in params):
+            span = (m.start(), m.end())
+            if m.group(2) == b"l":
+                last_leave = span
+            else:
+                last_enter = span
+    return last_leave, last_enter
+
+
 def extract_polkit_segment(raw: bytes, *, in_alt: bool = False) -> str:
-    leave = b"\x1b[?1049l"
-    enter = b"\x1b[?1049h"
-    leave_idx = raw.rfind(leave)
-    enter_idx = raw.rfind(enter)
-    if leave_idx >= 0 and leave_idx > enter_idx:
-        seg = raw[leave_idx + len(leave):]
-        return seg.decode("utf-8", errors="replace")
-    if in_alt or enter_idx >= 0:
-        bidx = raw.find(b"====")
-        if bidx < 0:
-            return ""
-        return raw[bidx:].decode("utf-8", errors="replace")
+    if not raw:
+        return ""
+    if b"\x00" in raw:
+        return raw.decode("utf-8", errors="replace")
+    last_leave, last_enter = _find_last_alt_transitions(raw)
+
+    # Case 1: Left alternate screen after the last EnterAlternateScreen.
+    # Never discard authentication-like output that appeared before the exit;
+    # preserve it so check_prompt rejects foreign, malformed, duplicate, or
+    # screen-transition-split prompts (fail closed).
+    if last_leave is not None and (last_enter is None or last_leave[0] > last_enter[0]):
+        prefix_text = raw[:last_leave[0]].decode("utf-8", errors="replace")
+        tail_text = raw[last_leave[1]:].decode("utf-8", errors="replace")
+        prior_auth = [ln for ln in split_transcript_lines(prefix_text) if _line_has_auth_signal(ln)]
+        if not prior_auth:
+            return tail_text
+        return "\n".join(prior_auth) + "\n==== SCREEN TRANSITION AFTER POLKIT BANNER ====\n" + tail_text
+
+    # Case 2: In alternate screen (or entered alternate screen after last leave).
+    if in_alt or last_enter is not None:
+        prior_auth: list[str] = []
+        if last_enter is not None:
+            prefix_text = raw[:last_enter[0]].decode("utf-8", errors="replace")
+            prior_auth = [ln for ln in split_transcript_lines(prefix_text) if _line_has_auth_signal(ln)]
+            body_text = raw[last_enter[1]:].decode("utf-8", errors="replace")
+        else:
+            body_text = raw.decode("utf-8", errors="replace")
+        body_lines = split_transcript_lines(body_text)
+        first_idx = -1
+        for idx, ln in enumerate(body_lines):
+            if _line_has_auth_signal(ln):
+                first_idx = idx
+                break
+        tail_text = ""
+        if first_idx >= 0:
+            kept = list(body_lines[first_idx:])
+            first_line = kept[0]
+            bidx = first_line.find("====")
+            if bidx > 0 and not _line_has_auth_signal(first_line[:bidx]):
+                kept[0] = first_line[bidx:]
+            tail_text = "\n".join(kept)
+        if not prior_auth:
+            return tail_text
+        return "\n".join(prior_auth) + "\n==== SCREEN TRANSITION AFTER POLKIT BANNER ====\n" + tail_text
+
+    # Case 3: Plain main-screen output with no alternate-screen transitions.
     return raw.decode("utf-8", errors="replace")
 
 
@@ -5232,6 +5302,7 @@ def parse_args(argv: list[str]) -> tuple[dict[str, object], list[str]]:
         "--action-id": "action_id",
         "--list-action-id": "list_action_id",
         "--list-pw-file": "list_pw_file",
+        "--list-post-pw-file": "list_post_pw_file",
         "--plan-pw-file": "plan_pw_file",
         "--apply-pw-file": "apply_pw_file",
         "--stage-file": "stage_file",
@@ -5265,7 +5336,8 @@ def parse_args(argv: list[str]) -> tuple[dict[str, object], list[str]]:
         else:
             raise ValueError("unknown option: " + tok)
     required = (
-        "action_id", "list_action_id", "list_pw_file", "plan_pw_file", "apply_pw_file",
+        "action_id", "list_action_id", "list_pw_file", "list_post_pw_file",
+        "plan_pw_file", "apply_pw_file",
         "stage_file", "result_file", "screens_file", "transcript_file",
     )
     for req in required:
@@ -5288,6 +5360,7 @@ def main(argv: list[str]) -> int:
     action_id = str(opts["action_id"])
     list_action_id = str(opts["list_action_id"])
     list_pw_file = str(opts["list_pw_file"])
+    list_post_pw_file = str(opts["list_post_pw_file"])
     plan_pw_file = str(opts["plan_pw_file"])
     apply_pw_file = str(opts["apply_pw_file"])
     stage_file = str(opts["stage_file"])
@@ -5322,6 +5395,7 @@ def main(argv: list[str]) -> int:
         "list_prompt_state": "not_run",
         "plan_prompt_state": "not_run",
         "apply_prompt_state": "not_run",
+        "list_post_prompt_state": "not_run",
         "app_exit_rc": None,
         "stages_completed": [],
     }
@@ -5417,6 +5491,37 @@ def main(argv: list[str]) -> int:
             raise RuntimeError("host screendump ack timed out at stage " + stage_name)
         result["stages_completed"].append(stage_name)
 
+    def answer_ready_polkit_prompt(
+        tag: str,
+        stage_name: str,
+        prompt_key: str,
+        pw_path: str,
+        expected_action_id: str,
+        raw_buf: bytearray,
+    ) -> None:
+        hold_stage(stage_name, polkit_sink=raw_buf)
+        if check_prompt(extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), expected_action_id) != "ready":
+            result[prompt_key] = "prompt_lost"
+            transcripts[tag] = redact_text(
+                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+            )
+            raise RuntimeError("polkit prompt lost during screendump for " + tag)
+        try:
+            pw = read_and_delete_pw(pw_path)
+        except (OSError, ValueError):
+            result[prompt_key] = "pw_file_error"
+            transcripts[tag] = redact_text(
+                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+            )
+            raise
+        secrets.append(pw)
+        assert master_fd is not None
+        write_all_fd(master_fd, (pw + "\n").encode("utf-8"))
+        result[prompt_key] = "prompt_seen"
+        transcripts[tag] = redact_text(
+            extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+        )
+
     def wait_polkit_and_auth(
         tag: str,
         stage_name: str,
@@ -5451,34 +5556,15 @@ def main(argv: list[str]) -> int:
             )
             raise RuntimeError("polkit prompt timed out for " + tag)
 
-        hold_stage(stage_name, polkit_sink=raw_buf)
-        if check_prompt(extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), expected_action_id) != "ready":
-            result[prompt_key] = "prompt_lost"
-            transcripts[tag] = redact_text(
-                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
-            )
-            raise RuntimeError("polkit prompt lost during screendump for " + tag)
-        try:
-            pw = read_and_delete_pw(pw_path)
-        except (OSError, ValueError):
-            result[prompt_key] = "pw_file_error"
-            transcripts[tag] = redact_text(
-                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
-            )
-            raise
-        secrets.append(pw)
-        assert master_fd is not None
-        write_all_fd(master_fd, (pw + "\n").encode("utf-8"))
-        result[prompt_key] = "prompt_seen"
-        transcripts[tag] = redact_text(
-            extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+        answer_ready_polkit_prompt(
+            tag, stage_name, prompt_key, pw_path, expected_action_id, raw_buf,
         )
 
     def write_artifacts() -> None:
         write_text_file(result_file, json.dumps(result, indent=2) + "\n", sync_fs=True)
         write_text_file(screens_file, redact_text("\n".join(captured_screens), secrets), sync_fs=True)
         t_parts = []
-        for tag_name in ("UPG_LIST", "UPG_PLAN", "UPG_APPLY"):
+        for tag_name in ("UPG_LIST", "UPG_PLAN", "UPG_APPLY", "UPG_LIST_POST"):
             if tag_name in transcripts:
                 t_parts.append("--- %s ---\n%s\n" % (tag_name, redact_text(transcripts[tag_name], secrets)))
         write_text_file(transcript_file, "\n".join(t_parts), sync_fs=True)
@@ -5618,38 +5704,123 @@ def main(argv: list[str]) -> int:
         hold_stage("result")
 
         # Stage 7: Close Result overlay (Enter), refresh Updates tab ('r'), capture Updates after.
+        # Accept both cached (no prompt) and uncached/expired (update-list polkit prompt)
+        # paths across both Result overlay close and post-update refresh.
+        post_raw_buf = bytearray()
+        post_after_buf = bytearray()
+        post_prompt_answered = False
+        post_prompt_started_at: float | None = None
+
+        def poll_post_polkit() -> bool:
+            nonlocal post_prompt_answered, post_prompt_started_at
+            if post_prompt_answered:
+                if post_after_buf:
+                    after_text = post_after_buf.decode("utf-8", errors="replace")
+                    for ln in split_transcript_lines(after_text):
+                        if polkit_banner_action(ln) is not None:
+                            result["list_post_prompt_state"] = "unexpected_second_prompt"
+                            raise RuntimeError("unexpected second polkit prompt during post-update refresh")
+                        norm_ln = normalize_transcript_line(ln)
+                        if norm_ln in ("==== AUTHENTICATION FAILED ====", "==== AUTHENTICATION CANCELED ===="):
+                            result["list_post_prompt_state"] = "auth_ended"
+                            raise RuntimeError("post-update polkit authentication failed")
+                return False
+            seg = extract_polkit_segment(bytes(post_raw_buf), in_alt=scr.in_alt)
+            if not seg:
+                return False
+            if post_prompt_started_at is None:
+                post_prompt_started_at = time.monotonic()
+            state = check_prompt(seg, list_action_id)
+            if state == "ready":
+                answer_ready_polkit_prompt(
+                    "UPG_LIST_POST",
+                    "polkit_list_post",
+                    "list_post_prompt_state",
+                    list_post_pw_file,
+                    list_action_id,
+                    post_raw_buf,
+                )
+                post_prompt_answered = True
+                post_prompt_started_at = None
+                return True
+            if state in ("wrong_action", "auth_ended"):
+                result["list_post_prompt_state"] = state
+                transcripts["UPG_LIST_POST"] = redact_text(seg, secrets)
+                raise RuntimeError("polkit prompt rejected (%s) for UPG_LIST_POST" % state)
+            if (time.monotonic() - post_prompt_started_at) >= prompt_timeout:
+                result["list_post_prompt_state"] = "prompt_timeout"
+                transcripts["UPG_LIST_POST"] = redact_text(seg, secrets)
+                raise RuntimeError("polkit prompt timed out for UPG_LIST_POST")
+            return True
+
         write_all_fd(master_fd, b"\r")
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            _, exited = pump_once(0.15)
+        close_deadline = time.monotonic() + max(30.0, prompt_timeout)
+        overlay_closed = False
+        while time.monotonic() < close_deadline:
+            sink = post_after_buf if post_prompt_answered else post_raw_buf
+            _, exited = pump_once(0.15, sink)
+            was_answered = post_prompt_answered
+            prompt_active = poll_post_polkit()
+            if post_prompt_answered and not was_answered:
+                close_deadline = max(close_deadline, time.monotonic() + load_timeout)
             txt = scr.text()
-            if "AvalonOS Software Center" in txt and "Update complete" not in txt:
+            if not prompt_active and "AvalonOS Software Center" in txt and "Update complete" not in txt:
+                overlay_closed = True
                 break
             if exited is not None:
                 result["app_exit_rc"] = exited
                 raise RuntimeError("Software Center exited after closing Result overlay (rc=%d)" % exited)
-        write_all_fd(master_fd, b"r")
+        if not overlay_closed:
+            raise RuntimeError("timed out closing Result overlay")
+        pre_refresh_txt = scr.text()
+        saw_loading = ("Progress: \u2026" in pre_refresh_txt or "Refreshing" in pre_refresh_txt)
+        if not post_prompt_answered and not saw_loading:
+            write_all_fd(master_fd, b"r")
         refresh_sent = time.monotonic()
-        saw_loading = False
         deadline = refresh_sent + load_timeout
         loaded_after = False
         while time.monotonic() < deadline:
-            _, exited = pump_once(min(0.2, max(0.0, deadline - time.monotonic())))
+            sink = post_after_buf if post_prompt_answered else post_raw_buf
+            _, exited = pump_once(min(0.2, max(0.0, deadline - time.monotonic())), sink)
+            was_answered = post_prompt_answered
+            prompt_active = poll_post_polkit()
+            if post_prompt_answered and not was_answered:
+                refresh_sent = time.monotonic()
+                deadline = max(deadline, refresh_sent + load_timeout)
+                pre_refresh_txt = scr.text()
+                saw_loading = False
+                continue
             txt = scr.text()
+            if ("Backend worker stopped." in txt or "Unexpected error:" in txt
+                    or "authentication was cancelled" in txt or "Authentication failed" in txt
+                    or "Not authorized" in txt):
+                raise RuntimeError("Software Center backend error during post-update refresh")
             if "Progress: \u2026" in txt or "Refreshing" in txt:
                 saw_loading = True
-            m = SC_UPDATES_SUMMARY_RE.search(txt)
-            if m and "Updates loaded." in txt:
-                cnt = int(m.group(1))
-                if saw_loading or cnt == 0 or (time.monotonic() - refresh_sent) >= 3.0:
-                    result["ui_count_after"] = cnt
-                    result["ui_summary_after"] = m.group(0)
-                    loaded_after = True
-                    break
+            if not prompt_active:
+                m = SC_UPDATES_SUMMARY_RE.search(txt)
+                if m and "Updates loaded." in txt and "Progress: \u2026" not in txt and "Update complete" not in txt:
+                    cnt = int(m.group(1))
+                    if (
+                        cnt == 0
+                        or (saw_loading and (time.monotonic() - refresh_sent) >= 0.5)
+                        or (txt != pre_refresh_txt and (time.monotonic() - refresh_sent) >= 3.0)
+                    ):
+                        result["ui_count_after"] = cnt
+                        result["ui_summary_after"] = m.group(0)
+                        if not post_prompt_answered:
+                            result["list_post_prompt_state"] = "not_needed_cached"
+                        loaded_after = True
+                        break
             if exited is not None:
                 result["app_exit_rc"] = exited
                 raise RuntimeError("Software Center exited before post-update refresh finished (rc=%d)" % exited)
         if not loaded_after:
+            if not post_prompt_answered:
+                seg = extract_polkit_segment(bytes(post_raw_buf), in_alt=scr.in_alt)
+                if seg:
+                    result["list_post_prompt_state"] = "prompt_timeout"
+                    transcripts["UPG_LIST_POST"] = redact_text(seg, secrets)
             raise RuntimeError("timed out waiting for post-update Updates tab refresh")
         hold_stage("updates_after")
 
@@ -5691,7 +5862,7 @@ def main(argv: list[str]) -> int:
             unlink_sync(stage_file, sync_fs=True)
         except OSError as exc:
             sys.stderr.write("sc-ui-pty-driver: stage-file unlink failed: %s\n" % type(exc).__name__)
-        for pwf in (list_pw_file, plan_pw_file, apply_pw_file):
+        for pwf in (list_pw_file, list_post_pw_file, plan_pw_file, apply_pw_file):
             try:
                 unlink_owned_pw(pwf)
             except OSError as exc:
@@ -6104,6 +6275,7 @@ def build_guest_u040_sc_script() -> str:
         "  --action-id \"" + UPDATEALL_POLKIT_ACTION + "\" \\\n"
         "  --list-action-id \"" + UPDATELIST_POLKIT_ACTION + "\" \\\n"
         "  --list-pw-file \"$P/UPG_LIST.pw\" \\\n"
+        "  --list-post-pw-file \"$P/UPG_LIST_POST.pw\" \\\n"
         "  --plan-pw-file \"$P/UPG_PLAN.pw\" \\\n"
         "  --apply-pw-file \"$P/UPG_APPLY.pw\" \\\n"
         "  --stage-file \"$P/UPG_SC.stage\" \\\n"
@@ -7433,13 +7605,23 @@ def evaluate_upgraded_040_evidence(
 
     transcripts = parse_labeled_transcripts(
         sec.get("prompt_transcript", ""),
-        ("UPG_LIST", "UPG_PLAN", "UPG_APPLY"),
+        ("UPG_LIST", "UPG_PLAN", "UPG_APPLY", "UPG_LIST_POST"),
     )
+    list_post_state = sc_res.get("list_post_prompt_state") if sc_res is not None else None
+    if list_post_state == "prompt_seen":
+        list_post_ok = validate_prompt_transcript(
+            transcripts.get("UPG_LIST_POST", ""), UPDATELIST_POLKIT_ACTION,
+        )
+    elif list_post_state == "not_needed_cached":
+        list_post_ok = "UPG_LIST_POST" not in transcripts
+    else:
+        list_post_ok = False
     prompts_ok = (
         sc_res is not None
         and sc_res.get("list_prompt_state") == "prompt_seen"
         and sc_res.get("plan_prompt_state") == "prompt_seen"
         and sc_res.get("apply_prompt_state") == "prompt_seen"
+        and list_post_ok
         and validate_prompt_transcript(transcripts.get("UPG_LIST", ""), UPDATELIST_POLKIT_ACTION)
         and validate_prompt_transcript(transcripts.get("UPG_PLAN", ""), UPDATEALL_POLKIT_ACTION)
         and validate_prompt_transcript(transcripts.get("UPG_APPLY", ""), UPDATEALL_POLKIT_ACTION)
@@ -9456,6 +9638,7 @@ def step_upgraded_040(
     # Phase 3: Post-upgrade boot, Software Center UI Updates parity + Update all + libdnf5 perms.
     tag_sc = "upgraded-040-sc"
     stage_pngs = {stage: os.path.join(out, fname) for stage, fname in U040_SC_STAGE_PNGS.items()}
+    stage_pngs["polkit_list_post"] = os.path.join(out, "upgraded-040-polkit-list-post.png")
     shots: dict[str, bool] = {stage: False for stage in stage_pngs}
     got_post = False
     err_msg = ""
