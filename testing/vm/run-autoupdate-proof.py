@@ -23,13 +23,13 @@ Flow (single UEFI VM, disk under --out):
   3. prep_security (manual setup, documented as setup, not part of automatic proof):
      Boot, VT2 login as qa, install kernel 6.19.10-300.fc44 from Fedora repo,
      set default with grubby, manually reboot, verify uname is 6.19, remove
-     non-running kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
+     non-running kernel*-7.3.9-200.fc44*, verify boot-baseline rc=0, poweroff.
   4. mode_security + post_reboot_security:
      Boot, VT2 login as qa, enable mode 'security' via polkit
      (pkexec /usr/libexec/avalonos/sc-autoupdate autoupdate-set with JSON stdin),
      screenshot the pkttyagent prompt before entering the test password,
      run avalonos-autoupdate.service (against host HTTPS --repo-dir serving
-     updateinfo.xml for kernel 7.3.8-200), prove kernel 7.3.8-200 is installed
+     updateinfo.xml for kernel 7.3.9-200), prove kernel 7.3.9-200 is installed
      with NO automatic reboot (boot_id unchanged, list-boots unchanged,
      needs-restarting rc=1, status.json reboot_pending=true, baseline rc=0),
      then perform a manual reboot and run boot_and_check(first_boot=False).
@@ -37,7 +37,7 @@ Flow (single UEFI VM, disk under --out):
      Set default back to already-installed 6.19, rebaseline boot integrity via
      hardening-recovery rebaseline (after verifying diff is limited to the
      default-kernel change), manually reboot, verify 6.19, remove
-     kernel*-7.3.8-200.fc44*, verify boot-baseline rc=0, poweroff.
+     kernel*-7.3.9-200.fc44*, verify boot-baseline rc=0, poweroff.
   6. mode_all + post_reboot_all:
      Boot, VT2 login as qa, change mode security -> all via polkit (admin auth
      prompt screenshot), run avalonos-autoupdate.service, run the same no-reboot
@@ -102,8 +102,8 @@ CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C.UTF-8"}
 # Kernel versions used in the 0.4.5 proof setup and verification.
 OLD_KERNEL_VR = "6.19.10-300.fc44"
 OLD_KERNEL_VMLINUZ = "/boot/vmlinuz-6.19.10-300.fc44.x86_64"
-NEW_KERNEL_VR = "7.3.8-200.fc44"
-NEW_KERNEL_REMOVE_GLOB = "kernel*-7.3.8-200.fc44*"
+NEW_KERNEL_VR = "7.3.9-200.fc44"
+NEW_KERNEL_REMOVE_GLOB = "kernel*-7.3.9-200.fc44*"
 
 # Autoupdate guest paths verified against rust/sc-helper/src/{autoupdate,autorun,core}.rs.
 AUTOUPDATE_LINK = "/etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf"
@@ -3208,7 +3208,7 @@ mount -L AOSPROOF "$P" || mount "/dev/$(lsblk -rno NAME,LABEL | awk '$2=="AOSPRO
   rpm -q kernel-core
   echo "=== SECTION: remove_738 ==="
   if uname -r | grep -q '^6\.19\.10-300\.fc44'; then
-    /usr/bin/dnf5 -y remove 'kernel*-7.3.8-200.fc44*' </dev/null
+    /usr/bin/dnf5 -y remove 'kernel*-7.3.9-200.fc44*' </dev/null
     echo "remove_rc=$?"
   else
     echo "REFUSED: running kernel is not 6.19.10-300.fc44"
@@ -7358,7 +7358,7 @@ def evaluate_prep_b(ev: str, exit_rc: int | None) -> dict[str, bool]:
     return {
         "prep_b evidence present": bool(sec),
         "running kernel is 6.19": uname is not None and uname.startswith(OLD_KERNEL_VR),
-        "removed 7.3.8 kernel": remove_rc == 0 and not has_kernel_vr(rpms_after, NEW_KERNEL_VR),
+        "removed 7.3.9 kernel": remove_rc == 0 and not has_kernel_vr(rpms_after, NEW_KERNEL_VR),
         "6.19 kernel still installed": has_kernel_vr(rpms_after, OLD_KERNEL_VR),
         "baseline verify rc 0": baseline_rc == 0,
         "poweroff clean exit": exit_rc == 0,
@@ -7467,7 +7467,7 @@ def evaluate_mode_evidence(mode: str, ev: str, got: bool, pkexec_shot_ok: bool,
         "pkexec prompt screendump": pkexec_shot_ok,
         "pkexec sc-autoupdate rc 0": pkexec_rc == 0,
         "pkexec json ok for mode": pkexec_json_ok,
-        "started on 6.19 without 7.3.8": (
+        "started on 6.19 without 7.3.9": (
             uname_before is not None
             and uname_before.startswith(OLD_KERNEL_VR)
             and not has_kernel_vr(rpms_before, NEW_KERNEL_VR)
@@ -7475,7 +7475,7 @@ def evaluate_mode_evidence(mode: str, ev: str, got: bool, pkexec_shot_ok: bool,
         "symlink matches mode": symlink_target == AUTOUPDATE_TARGETS[mode],
         "timer enabled": timer_state == "enabled",
         "service rc 0": service_rc == 0,
-        "kernel-core-7.3.8-200 installed": has_kernel_vr(rpms_after, NEW_KERNEL_VR),
+        "kernel-core-7.3.9-200 installed": has_kernel_vr(rpms_after, NEW_KERNEL_VR),
         "running kernel unchanged (6.19)": (
             uname_after is not None and uname_after == uname_before
         ),
@@ -9400,7 +9400,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
                         out: str, label: str, user: str, pw: str, proof: str,
                         mem_mb: int, boot_wait: int, *, install_619: bool,
                         seed_image: str = "") -> dict:
-    """Manual setup step (not part of the automatic proof): boot into 6.19 and remove 7.3.8."""
+    """Manual setup step (not part of the automatic proof): boot into 6.19 and remove 7.3.9."""
     # Boot A: install 6.19 (if requested), set default to 6.19, manual reboot.
     tag_a = "prep-%s-set619" % label
     make_proof(proof, out)
@@ -9460,7 +9460,7 @@ def step_prep_downgrade(name: str, fw_pair: tuple[str, str], disk: str, kit: str
             fail["checks"]["proof image shredded"] = False
         return fail
 
-    # Boot B: verify running 6.19, remove non-running 7.3.8, verify baseline rc=0, poweroff.
+    # Boot B: verify running 6.19, remove non-running 7.3.9, verify baseline rc=0, poweroff.
     tag_b = "prep-%s-remove738" % label
     make_proof(proof, out)
     vm_b = VM(name, fw_pair, disk, out, tag_b, ["-no-reboot"], proof, kit, mem_mb)
