@@ -794,7 +794,13 @@ fn run_selected_plan(runner: &dyn Runner, root: &Path, req: SelectedPlanRequest)
     if core::scan_gate(runner).is_err() {
         return DispatchOutcome::err("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL);
     }
-    match resolve_selected(runner, &selection, false) {
+    if let Err(err) = sc_helper::updatelist::refresh_for_selected_plan(runner, TIMEOUT) {
+        return match err {
+            sc_helper::updatelist::ListError::OutputLimit => DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+            _ => DispatchOutcome::err("repo-failed", "Required repository unavailable", core::EXIT_FAIL),
+        };
+    }
+    match resolve_selected(runner, &selection, true) {
         Ok(resolved) => {
             let response = SelectedPlanResponse {
                 keys: resolved.sorted_keys,
@@ -855,6 +861,12 @@ fn run_selected_apply(
         Ok(out) if sc_helper::metadata_refresh_ok(&out) && detect_repo_failure(&out.stdout, &out.stderr).is_none() => {},
         Err(CoreError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
         _ => return DispatchOutcome::err("repo-failed", "Repository metadata refresh refused", core::EXIT_FAIL),
+    }
+    if let Err(err) = sc_helper::updatelist::verify_required_repo(runner, TIMEOUT) {
+        return match err {
+            sc_helper::updatelist::ListError::OutputLimit => DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
+            _ => DispatchOutcome::err("repo-failed", "Required repository unavailable", core::EXIT_FAIL),
+        };
     }
     let selection = if sorted_keys.is_empty() { SelectedSelection::All } else { SelectedSelection::Keys(sorted_keys) };
     let resolved = match resolve_selected(runner, &selection, true) {
@@ -1570,6 +1582,7 @@ mod selected_tests {
 
     struct MockRunner {
         calls: RefCell<Vec<(String, Vec<String>)>>,
+        repo_list: String,
         pending_table: String,
         selected_table: Option<String>,
         after_refresh_table: Option<String>,
@@ -1581,6 +1594,7 @@ mod selected_tests {
         scan_rc: i32,
         hostile_dump: bool,
         refuse_makecache: bool,
+        unloaded_repo: bool,
         tx_rc: i32,
         tx_stderr: String,
         verify: VerifyMode,
@@ -1599,6 +1613,7 @@ mod selected_tests {
         fn new() -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
+                repo_list: "repo id   repo name\navalonos  AvalonOS\nfedora Fedora\n".to_owned(),
                 pending_table: PENDING_TABLE.to_owned(),
                 selected_table: None,
                 after_refresh_table: None,
@@ -1610,6 +1625,7 @@ mod selected_tests {
                 scan_rc: 0,
                 hostile_dump: false,
                 refuse_makecache: false,
+                unloaded_repo: false,
                 tx_rc: 0,
                 tx_stderr: String::new(),
                 verify: VerifyMode::Match,
@@ -1647,9 +1663,12 @@ mod selected_tests {
                 };
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout, stderr: vec![] });
             }
+            if argv.iter().any(|a| a == "--enabled") {
+                return Ok(Output { status: ExitStatus::from_raw(0), stdout: self.repo_list.as_bytes().to_vec(), stderr: vec![] });
+            }
             if argv.iter().any(|a| a == "makecache") {
                 self.refreshed.set(true);
-                let stderr = if self.refuse_makecache { b"Importing OpenPGP key 1234\n".to_vec() } else { vec![] };
+                let stderr = if self.refuse_makecache { b"Importing OpenPGP key 1234\n".to_vec() } else if self.unloaded_repo { b"Error loading repo \"avalonos\"\n".to_vec() } else { vec![] };
                 return Ok(Output { status: ExitStatus::from_raw(0), stdout: vec![], stderr });
             }
             if prog == core::DNF5 && argv.iter().any(|a| a == VERIFY_QF) {
@@ -1733,6 +1752,54 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_paths_reject_missing_or_unloaded_required_repo() {
+        let root = test_root();
+        let good = MockRunner::new();
+        let plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&good, root.path(), SelectedPlanRequest { keys: Some(vec!["bash.x86_64".into()]), all: None }).detail).unwrap();
+        for repos in ["fedora Fedora\n", "fedora Fedora\navalonos-disabled Disabled\n", "updates Updates\n"] {
+            let mut r = MockRunner::new();
+            r.repo_list = repos.into();
+            r.pending_table = "Nothing to do.\n".into();
+            r.pending_rc = 0;
+            let result = run_selected_plan(&r, root.path(), SelectedPlanRequest { keys: None, all: Some(true) });
+            assert_eq!(result.code, "repo-failed");
+            let result = run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false);
+            assert_eq!(result.code, "repo-failed");
+            assert!(!has_affirmative_dnf(&r.calls.borrow()));
+        }
+        let mut unloaded = MockRunner::new();
+        unloaded.unloaded_repo = true;
+        assert_eq!(run_selected_plan(&unloaded, root.path(), SelectedPlanRequest { keys: None, all: Some(true) }).code, "repo-failed");
+        assert_eq!(run_selected_apply(&unloaded, root.path(), 1000, SelectedApplyRequest { keys: plan.keys, plan_id: plan.plan_id }, &CaptureLog::new(), false).code, "repo-failed");
+        assert!(!has_affirmative_dnf(&unloaded.calls.borrow()));
+    }
+
+    #[test]
+    fn selected_plan_rejects_stdout_failures_throughout_table() {
+        let root = test_root();
+        let good = MockRunner::new();
+        let plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&good, root.path(), SelectedPlanRequest { keys: Some(vec!["bash.x86_64".into()]), all: None }).detail).unwrap();
+        for diag in ["Failed to download metadata for repository \"avalonos\"", "GPG check FAILED", "Importing OpenPGP key 1234", "Is this ok [y/N]"] {
+            for rc in [0, 1] {
+                for pos in 0..4 {
+                    let mut r = MockRunner::new();
+                    let parts = ["Upgrading:\n", " bash x86_64 5.2.32-1.fc41 updates 2 MiB\n", " nano x86_64 8.1-1.fc41 fedora 1 MiB\n", "Transaction Summary:\n"];
+                    let mut table = String::new();
+                    for (i, part) in parts.iter().enumerate() {
+                        if i == pos && pos != 3 { table.push_str(diag); table.push('\n'); }
+                        table.push_str(part);
+                    }
+                    if pos == 3 { table.push_str(diag); table.push('\n'); }
+                    r.pending_table = table; r.pending_rc = rc;
+                    assert_eq!(run_selected_plan(&r, root.path(), SelectedPlanRequest { keys: None, all: Some(true) }).code, "repo-failed");
+                    assert_eq!(run_selected_apply(&r, root.path(), 1000, SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() }, &CaptureLog::new(), false).code, "repo-failed");
+                    assert!(!has_affirmative_dnf(&r.calls.borrow()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resolved_item_bound_includes_dependencies() {
         let root = test_root();
         for count in [200usize, 201] {
@@ -1753,7 +1820,7 @@ mod selected_tests {
         let mut r = MockRunner::new();
         let table = "Upgrading:\n bash x86_64 5.2.32-1.fc41 updates 1 KiB\nInstalling dependencies:\n libdep x86_64 1.0-1.fc41 updates 1 KiB\nTransaction Summary:\n";
         r.selected_table = Some(table.into());
-        r.tx_table = Some(format!("{table}\x1b[31m\nNothing to do.\nGPG check FAILED\n"));
+        r.tx_table = Some(format!("{table}\x1b[31m\nNothing to do.\n"));
         let plan: SelectedPlanResponse = serde_json::from_value(run_selected_plan(&r, root.path(), parse_selected_plan_request(br#"{"keys":["bash.x86_64"]}"#).unwrap()).detail).unwrap();
         let request = || SelectedApplyRequest { keys: plan.keys.clone(), plan_id: plan.plan_id.clone() };
         assert!(run_selected_apply(&r, root.path(), 1000, request(), &CaptureLog::new(), false).ok);

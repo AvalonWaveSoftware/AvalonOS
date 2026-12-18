@@ -348,3 +348,4 @@ xkeyboard-config	X Keyboard Extension configuration data
 xmlsec1	Library providing support for "XML Signature" and "XML Encryption" standards
 xmodmap	Edit and display the X11 core keyboard map
 zfs-release	OpenZFS Repository Configuration
+mod_ssl	SSL/TLS module for the Apache HTTP Server

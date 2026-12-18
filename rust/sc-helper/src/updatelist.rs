@@ -405,26 +405,6 @@ fn repo_failed_msg(repo_id: Option<&str>) -> String {
     }
 }
 
-fn is_table_boundary_line(trimmed: &str) -> bool {
-    trimmed == "Transaction Summary:"
-        || trimmed
-            .split_ascii_whitespace()
-            .eq(["Package", "Arch", "Version", "Repository", "Size"])
-        || matches!(
-            trimmed,
-            "Upgrading:"
-                | "Installing:"
-                | "Installing dependencies:"
-                | "Installing weak dependencies:"
-                | "Removing:"
-                | "Removing dependent packages:"
-                | "Removing unused dependencies:"
-                | "Replacing:"
-                | "Downgrading:"
-                | "Reinstalling:"
-        )
-}
-
 fn is_anchored_stdout_diagnostic(lower: &str) -> bool {
     [
         "error loading repo",
@@ -485,7 +465,7 @@ fn is_anchored_stdout_diagnostic(lower: &str) -> bool {
 /// (description, changelogs, or advisory JSON) and the command succeeded, only
 /// `stderr` is inspected; otherwise `stdout` is inspected only for strictly
 /// anchored dnf5/librepo diagnostic lines (never tab-delimited structured rows,
-/// never once a transaction table has started, and never post-summary scriptlets).
+/// and never valid transaction package rows).
 pub fn detect_repo_failure(
     stdout: &[u8],
     stderr: &[u8],
@@ -504,17 +484,20 @@ pub fn detect_repo_failure(
         let text = String::from_utf8_lossy(stream);
         for line in text.lines() {
             if !is_stderr {
-                if is_table_boundary_line(line.trim()) {
-                    break;
-                }
                 if line.contains('\t') {
                     continue;
                 }
+                // A valid transaction row may begin with diagnostic-looking text.
+                // Validate it with the same grammar used by the transaction parser.
+                if is_anchored_stdout_diagnostic(&line.trim_start().to_ascii_lowercase())
+                    && parse_rpm(&format!("Upgrading:\n{line}\nTransaction Summary:\n")).is_ok() {
+                    continue;
+                }
             }
-            let lower = line.to_ascii_lowercase();
+            let lower = line.trim_start().to_ascii_lowercase();
             // Structured stdout may contain arbitrary package names, summaries,
             // URLs, or licenses. Only real anchored dnf5/librepo diagnostics are
-            // meaningful there, and never table rows or scriptlets.
+            // meaningful there, while valid table rows are excluded.
             if !is_stderr && !is_anchored_stdout_diagnostic(&lower) {
                 continue;
             }
@@ -547,10 +530,9 @@ pub fn detect_repo_failure(
                 || lower.contains("does not have any openpgp keys")
                 || lower.contains("skipped openpgp checks")
                 || (has_key_noun && has_key_failure)
-                || (!is_upgrade_assumeno
-                    && (lower.contains("is this ok [y/n]")
-                        || lower.contains("is this ok?")
-                        || lower.contains("operation aborted by the user")))
+                || lower.contains("is this ok [y/n]")
+                || lower.contains("is this ok?")
+                || (!is_upgrade_assumeno && lower.contains("operation aborted by the user"))
             {
                 return Some("Repository key import refused".to_owned());
             }
@@ -688,6 +670,30 @@ fn refresh_metadata(runner: &dyn Runner, deadline: Instant) -> Result<(), ListEr
         return Err(ListError::RepoFailed(
             "Repository metadata refresh failed".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+pub fn refresh_for_selected_plan(runner: &dyn Runner, timeout: Duration) -> Result<(), ListError> {
+    let deadline = Instant::now().checked_add(timeout).ok_or(ListError::Timeout)?;
+    refresh_metadata(runner, deadline)?;
+    verify_required_repo(runner, remaining_timeout(deadline)?)
+}
+
+/// Verify the exact required enabled repository against the pinned metadata cache.
+pub fn verify_required_repo(runner: &dyn Runner, timeout: Duration) -> Result<(), ListError> {
+    let out = runner.run(core::DNF5, &dnf_readonly_cached(&["repo", "list", "--enabled"]), None, timeout)
+        .map_err(map_runner_error)?;
+    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, false, out.status.success()) {
+        return Err(ListError::RepoFailed(reason));
+    }
+    if !out.status.success() {
+        return Err(ListError::RepoFailed("Required repository query failed".to_owned()));
+    }
+    let text = std::str::from_utf8(&out.stdout)
+        .map_err(|_| ListError::RepoFailed("Invalid repository list".to_owned()))?;
+    if !text.lines().any(|line| line.split_ascii_whitespace().next() == Some("avalonos")) {
+        return Err(ListError::RepoFailed("required repository \"avalonos\" is disabled or missing".to_owned()));
     }
     Ok(())
 }
@@ -1544,6 +1550,7 @@ fn list_pending_with_deadline(
 ) -> Result<PendingList, ListError> {
     scan_gate_with_deadline(runner, deadline)?;
     refresh_metadata(runner, deadline)?;
+    verify_required_repo(runner, remaining_timeout(deadline)?)?;
 
     let (table_text, table_rc) =
         run_dnf_structured(runner, &dnf_readonly_cached(&["upgrade", "--"]), true, deadline)?;
@@ -1717,11 +1724,13 @@ fn package_info_with_deadline(
 ) -> Result<PackageInfo, ListError> {
     validate_package_info_request(req)?;
     scan_gate_with_deadline(runner, deadline)?;
+    refresh_metadata(runner, deadline)?;
+    verify_required_repo(runner, remaining_timeout(deadline)?)?;
 
     let arch_flag = format!("--arch={}", req.arch);
     let (header_text, _) = run_dnf_structured(
         runner,
-        &dnf_readonly(&[
+        &dnf_readonly_cached(&[
             "repoquery",
             "--upgrades",
             "--latest-limit=1",
@@ -1975,6 +1984,7 @@ Transaction Summary:
         makecache_rc: i32,
         makecache_stdout: String,
         makecache_stderr: String,
+        repo_list: String,
         table: String,
         table_rc: i32,
         table_stderr: String,
@@ -2011,6 +2021,7 @@ Transaction Summary:
                 makecache_rc: 0,
                 makecache_stdout: "Metadata cache created.\n".to_owned(),
                 makecache_stderr: String::new(),
+                repo_list: "repo id   repo name\navalonos  AvalonOS\nfedora Fedora\n".to_owned(),
                 table: SAMPLE_TABLE.to_owned(),
                 table_rc: 1,
                 table_stderr: "Operation aborted by the user.\n".to_owned(),
@@ -2089,6 +2100,8 @@ Transaction Summary:
                     &self.makecache_stdout,
                     &self.makecache_stderr,
                 )
+            } else if argv.iter().any(|a| a == "--enabled") {
+                (0, &self.repo_list, &self.makecache_stderr)
             } else if argv.iter().any(|a| a == "upgrade") {
                 (self.table_rc, &self.table, &self.table_stderr)
             } else if argv.iter().any(|a| a == "advisory") {
@@ -2262,7 +2275,7 @@ Transaction Summary:
         }
         let line = b"2026-12-13T22:42:16+0000 WARNING Skipping repositories: fedora";
         assert!(detect_repo_failure(b"", line, false, false, true).unwrap().contains("fedora"));
-        assert!(detect_repo_failure(b"Transaction Summary:\nGPG check FAILED\n", b"", false, false, true).is_none());
+        assert!(detect_repo_failure(b"Transaction Summary:\nGPG check FAILED\n", b"", false, false, true).is_some());
     }
 
     #[test]
@@ -2930,9 +2943,9 @@ sscg\tx86_64\t3.0.5-1.fc44\tupdates\t92160\tSimple Signed SSL certificate genera
         let out_info = execute_verb(&r_info, "package-info", br#"{"name":"sscg","arch":"x86_64"}"#);
         assert!(out_info.ok, "false positive on package-info header: {out_info:?}");
 
-        // Diagnostics between table rows or after Transaction Summary on stdout are ignored.
+        // Diagnostics between table rows and after Transaction Summary are fatal.
         let between_rows = b"Package Arch Version Repository Size\nUpgrading:\nGPG check FAILED\n curl x86_64 0:8.18.0-17.fc44 updates 1 KiB\nTransaction Summary:\n";
-        assert!(detect_repo_failure(between_rows, b"", true, false, false).is_none());
+        assert!(detect_repo_failure(between_rows, b"", true, false, false).is_some());
 
         // Benign non-key stderr lines do not false-positive.
         assert!(detect_repo_failure(b"", b"keyboard layout imported\nmonkey refused\n", false, false, true).is_none());
@@ -2961,6 +2974,46 @@ sscg\tx86_64\t3.0.5-1.fc44\tupdates\t92160\tSimple Signed SSL certificate genera
     }
 
     #[test]
+    fn missing_disabled_and_unloaded_required_repo_fail_closed() {
+        for repos in ["repo id repo name\nfedora Fedora\n", "fedora Fedora\navalonos-disabled Disabled\n", "fedora Fedora\n"] {
+            let mut r = FakeRunner::new();
+            r.repo_list = repos.into();
+            r.table = "Nothing to do.\n".into();
+            r.table_rc = 0;
+            r.table_stderr.clear();
+            for (verb, request) in [("list-updates", &b"{}"[..]), ("package-info", &br#"{"name":"curl","arch":"x86_64"}"#[..])] {
+                let out = execute_verb(&r, verb, request);
+                assert_eq!(out.code, "repo-failed");
+            }
+            assert!(!r.calls.borrow().iter().any(|(_, a)| a.iter().any(|v| v == "upgrade" || v == "-y")));
+        }
+        let mut unloaded = FakeRunner::new();
+        unloaded.makecache_stderr = "Error loading repo \"avalonos\"\n".into();
+        assert_eq!(execute_verb(&unloaded, "list-updates", b"{}").code, "repo-failed");
+        assert_eq!(execute_verb(&unloaded, "package-info", br#"{"name":"curl","arch":"x86_64"}"#).code, "repo-failed");
+    }
+
+    #[test]
+    fn fatal_stdout_diagnostics_at_all_table_positions() {
+        for diag in ["Failed to download metadata for repository \"avalonos\"", "GPG check FAILED", "Importing OpenPGP key 1234", "Is this ok [y/N]"] {
+            for position in 0..4 {
+                for rc in [0, 1] {
+                    let mut r = FakeRunner::new();
+                    let parts = ["Package Arch Version Repository Size\nUpgrading:\n", " curl x86_64 1-1 updates 1 KiB\n", " bash x86_64 1-1 updates 1 KiB\n", "Transaction Summary:\n"];
+                    let mut table = String::new();
+                    for (i, part) in parts.iter().enumerate() {
+                        if i == position && position != 3 { table.push_str(diag); table.push('\n'); }
+                        table.push_str(part);
+                    }
+                    if position == 3 { table.push_str(diag); table.push('\n'); }
+                    r.table = table; r.table_rc = rc; r.table_stderr.clear();
+                    assert_eq!(execute_verb(&r, "list-updates", b"{}").code, "repo-failed", "{diag}, {position}, {rc}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn refresh_cache_pinning_argv_separators_and_overall_deadline() {
         // 1. list-updates runs makecache --refresh first, then pins follow-ups with cacheonly=metadata.
         let r = FakeRunner::new();
@@ -2972,8 +3025,8 @@ sscg\tx86_64\t3.0.5-1.fc44\tupdates\t92160\tSimple Signed SSL certificate genera
             .filter(|(p, _)| p == core::DNF5)
             .map(|(_, a)| a)
             .collect();
-        assert_eq!(dnf_calls.len(), 5);
-        assert_eq!(r.timeouts.borrow().len(), 6);
+        assert_eq!(dnf_calls.len(), 6);
+        assert_eq!(r.timeouts.borrow().len(), 7);
         assert!(r.timeouts.borrow().iter().all(|d| *d <= OPERATION_TIMEOUT));
         assert!(dnf_calls[0].iter().any(|a| a == "makecache"));
         assert!(dnf_calls[0].iter().any(|a| a == "--refresh"));
@@ -3024,7 +3077,8 @@ sscg\tx86_64\t3.0.5-1.fc44\tupdates\t92160\tSimple Signed SSL certificate genera
             .filter(|(p, _)| p == core::DNF5)
             .map(|(_, a)| a)
             .collect();
-        assert_eq!(pi_dnf.len(), 6);
+        assert_eq!(pi_dnf.len(), 8);
+        let pi_dnf = &pi_dnf[2..];
         let check_sep = |argv: &[String], expected_arg: &str| {
             let pos = argv
                 .iter()
