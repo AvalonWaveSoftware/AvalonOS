@@ -658,7 +658,7 @@ fn scan_gate_with_deadline(runner: &dyn Runner, deadline: Instant) -> Result<(),
 
 fn refresh_metadata(runner: &dyn Runner, deadline: Instant) -> Result<(), ListError> {
     let budget = remaining_timeout(deadline)?;
-    let argv = dnf_readonly(&["makecache", "--refresh"]);
+    let argv = readonly_refresh_args();
     let out = runner
         .run(core::DNF5, &argv, None, budget)
         .map_err(map_runner_error)?;
@@ -674,15 +674,23 @@ fn refresh_metadata(runner: &dyn Runner, deadline: Instant) -> Result<(), ListEr
     Ok(())
 }
 
-pub fn refresh_for_selected_plan(runner: &dyn Runner, timeout: Duration) -> Result<(), ListError> {
-    let deadline = Instant::now().checked_add(timeout).ok_or(ListError::Timeout)?;
-    refresh_metadata(runner, deadline)?;
-    verify_required_repo(runner, remaining_timeout(deadline)?)
+pub fn readonly_refresh_args() -> Vec<String> {
+    dnf_readonly(&["makecache", "--refresh"])
+}
+
+pub fn readonly_repo_list_args() -> Vec<String> {
+    dnf_readonly_cached(&["repo", "list", "--enabled"])
+}
+
+pub fn repo_list_has_required_repo(stdout: &[u8]) -> Result<bool, ListError> {
+    let text = std::str::from_utf8(stdout)
+        .map_err(|_| ListError::RepoFailed("Invalid repository list".to_owned()))?;
+    Ok(text.lines().any(|line| line.split_ascii_whitespace().next() == Some("avalonos")))
 }
 
 /// Verify the exact required enabled repository against the pinned metadata cache.
 pub fn verify_required_repo(runner: &dyn Runner, timeout: Duration) -> Result<(), ListError> {
-    let out = runner.run(core::DNF5, &dnf_readonly_cached(&["repo", "list", "--enabled"]), None, timeout)
+    let out = runner.run(core::DNF5, &readonly_repo_list_args(), None, timeout)
         .map_err(map_runner_error)?;
     if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, false, out.status.success()) {
         return Err(ListError::RepoFailed(reason));
@@ -690,9 +698,7 @@ pub fn verify_required_repo(runner: &dyn Runner, timeout: Duration) -> Result<()
     if !out.status.success() {
         return Err(ListError::RepoFailed("Required repository query failed".to_owned()));
     }
-    let text = std::str::from_utf8(&out.stdout)
-        .map_err(|_| ListError::RepoFailed("Invalid repository list".to_owned()))?;
-    if !text.lines().any(|line| line.split_ascii_whitespace().next() == Some("avalonos")) {
+    if !repo_list_has_required_repo(&out.stdout)? {
         return Err(ListError::RepoFailed("required repository \"avalonos\" is disabled or missing".to_owned()));
     }
     Ok(())

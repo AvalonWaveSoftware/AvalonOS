@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use crate::core::{self, CoreError, Runner};
 use sc_helper::rpm_parse::{parse_rpm, token, repo, Rpm};
@@ -564,6 +564,47 @@ fn detect_repo_failure(stdout: &[u8], stderr: &[u8]) -> Option<String> {
     sc_helper::updatelist::detect_repo_failure(stdout, stderr, true, false, false)
 }
 
+fn selected_runner_error(err: CoreError) -> sc_helper::updatelist::ListError {
+    use sc_helper::updatelist::ListError;
+    match err {
+        CoreError::OutputLimit => ListError::OutputLimit,
+        CoreError::Timeout => ListError::Timeout,
+        CoreError::Unauthorized => ListError::Unauthorized,
+        _ => ListError::ResolveFailed("Unable to resolve updates safely"),
+    }
+}
+
+fn verify_required_repo(runner: &dyn Runner, timeout: Duration) -> Result<(), sc_helper::updatelist::ListError> {
+    use sc_helper::updatelist::{self, ListError};
+    let out = runner.run(core::DNF5, &updatelist::readonly_repo_list_args(), None, timeout)
+        .map_err(selected_runner_error)?;
+    if let Some(reason) = updatelist::detect_repo_failure(&out.stdout, &out.stderr, false, false, out.status.success()) {
+        return Err(ListError::RepoFailed(reason));
+    }
+    if !out.status.success() {
+        return Err(ListError::RepoFailed("Required repository query failed".to_owned()));
+    }
+    if !updatelist::repo_list_has_required_repo(&out.stdout)? {
+        return Err(ListError::RepoFailed("required repository \"avalonos\" is disabled or missing".to_owned()));
+    }
+    Ok(())
+}
+
+fn refresh_for_selected_plan(runner: &dyn Runner, timeout: Duration) -> Result<(), sc_helper::updatelist::ListError> {
+    use sc_helper::updatelist::{self, ListError};
+    let deadline = Instant::now().checked_add(timeout).ok_or(ListError::Timeout)?;
+    let remaining = || deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(ListError::Timeout);
+    let out = runner.run(core::DNF5, &updatelist::readonly_refresh_args(), None, remaining()?)
+        .map_err(selected_runner_error)?;
+    if let Some(reason) = updatelist::detect_repo_failure(&out.stdout, &out.stderr, false, false, out.status.success()) {
+        return Err(ListError::RepoFailed(reason));
+    }
+    if !sc_helper::metadata_refresh_ok(&out) {
+        return Err(ListError::RepoFailed("Repository metadata refresh failed".to_owned()));
+    }
+    verify_required_repo(runner, remaining()?)
+}
+
 fn run_dnf_selected_readonly(
     runner: &dyn Runner,
     argv: Vec<String>,
@@ -794,7 +835,7 @@ fn run_selected_plan(runner: &dyn Runner, root: &Path, req: SelectedPlanRequest)
     if core::scan_gate(runner).is_err() {
         return DispatchOutcome::err("resolve-failed", "Unable to resolve updates safely", core::EXIT_FAIL);
     }
-    if let Err(err) = sc_helper::updatelist::refresh_for_selected_plan(runner, TIMEOUT) {
+    if let Err(err) = refresh_for_selected_plan(runner, TIMEOUT) {
         return match err {
             sc_helper::updatelist::ListError::OutputLimit => DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
             _ => DispatchOutcome::err("repo-failed", "Required repository unavailable", core::EXIT_FAIL),
@@ -862,7 +903,7 @@ fn run_selected_apply(
         Err(CoreError::OutputLimit) => return DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
         _ => return DispatchOutcome::err("repo-failed", "Repository metadata refresh refused", core::EXIT_FAIL),
     }
-    if let Err(err) = sc_helper::updatelist::verify_required_repo(runner, TIMEOUT) {
+    if let Err(err) = verify_required_repo(runner, TIMEOUT) {
         return match err {
             sc_helper::updatelist::ListError::OutputLimit => DispatchOutcome::err("output-limit", "Output limit exceeded", core::EXIT_FAIL),
             _ => DispatchOutcome::err("repo-failed", "Required repository unavailable", core::EXIT_FAIL),
