@@ -461,19 +461,18 @@ fn is_anchored_stdout_diagnostic(lower: &str) -> bool {
 /// Classify any repository, metadata, signature, TLS, or key-prompt failure in
 /// `dnf5` output.
 ///
-/// `stderr` is scanned in full. On `stdout`, when `freeform_stdout` is true
-/// (description, changelogs, or advisory JSON) and the command succeeded, only
-/// `stderr` is inspected; otherwise `stdout` is inspected only for strictly
-/// anchored dnf5/librepo diagnostic lines (never tab-delimited structured rows,
-/// and never valid transaction package rows).
+/// Stderr is scanned in full. Successful freeform output is not scanned;
+/// other stdout is scanned for anchored diagnostics, except tab-delimited rows.
+#[derive(Clone, Copy)]
+pub enum StdoutMode { Structured, TabDelimited, Freeform }
 pub fn detect_repo_failure(
     stdout: &[u8],
     stderr: &[u8],
     is_upgrade_assumeno: bool,
-    freeform_stdout: bool,
+    mode: StdoutMode,
     succeeded: bool,
 ) -> Option<String> {
-    let check_stdout = !freeform_stdout || !succeeded;
+    let check_stdout = !matches!(mode, StdoutMode::Freeform) || !succeeded;
     let stdout_slice = if check_stdout { stdout } else { b"" };
 
     let streams: [(bool, &[u8]); 2] = [(true, stderr), (false, stdout_slice)];
@@ -483,16 +482,8 @@ pub fn detect_repo_failure(
         }
         let text = String::from_utf8_lossy(stream);
         for line in text.lines() {
-            if !is_stderr {
-                if line.contains('\t') {
-                    continue;
-                }
-                // A valid transaction row may begin with diagnostic-looking text.
-                // Validate it with the same grammar used by the transaction parser.
-                if is_anchored_stdout_diagnostic(&line.trim_start().to_ascii_lowercase())
-                    && parse_rpm(&format!("Upgrading:\n{line}\nTransaction Summary:\n")).is_ok() {
-                    continue;
-                }
+            if !is_stderr && matches!(mode, StdoutMode::TabDelimited) && line.contains('\t') {
+                continue;
             }
             let lower = line.trim_start().to_ascii_lowercase();
             // Structured stdout may contain arbitrary package names, summaries,
@@ -663,7 +654,7 @@ fn refresh_metadata(runner: &dyn Runner, deadline: Instant) -> Result<(), ListEr
         .run(core::DNF5, &argv, None, budget)
         .map_err(map_runner_error)?;
     let succeeded = out.status.success();
-    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, false, succeeded) {
+    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, StdoutMode::Structured, succeeded) {
         return Err(ListError::RepoFailed(reason));
     }
     if !crate::metadata_refresh_ok(&out) {
@@ -685,14 +676,29 @@ pub fn readonly_repo_list_args() -> Vec<String> {
 pub fn repo_list_has_required_repo(stdout: &[u8]) -> Result<bool, ListError> {
     let text = std::str::from_utf8(stdout)
         .map_err(|_| ListError::RepoFailed("Invalid repository list".to_owned()))?;
-    Ok(text.lines().any(|line| line.split_ascii_whitespace().next() == Some("avalonos")))
+    if text.chars().any(|c| (c.is_control() && c != '\n' && c != '\r') || is_bidi_or_separator(c)) {
+        return Err(ListError::RepoFailed("Invalid repository list".to_owned()));
+    }
+    let mut header_seen = false;
+    for line in text.lines() {
+        if !header_seen {
+            let lower = line.to_ascii_lowercase();
+            let mut columns = lower.split_ascii_whitespace();
+            header_seen = columns.next() == Some("repo") && columns.next() == Some("id")
+                && columns.next() == Some("repo") && columns.next() == Some("name");
+        } else if !line.starts_with(char::is_whitespace)
+            && line.split_ascii_whitespace().next() == Some("avalonos") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Verify the exact required enabled repository against the pinned metadata cache.
 pub fn verify_required_repo(runner: &dyn Runner, timeout: Duration) -> Result<(), ListError> {
     let out = runner.run(core::DNF5, &readonly_repo_list_args(), None, timeout)
         .map_err(map_runner_error)?;
-    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, false, out.status.success()) {
+    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, StdoutMode::Structured, out.status.success()) {
         return Err(ListError::RepoFailed(reason));
     }
     if !out.status.success() {
@@ -719,7 +725,7 @@ fn run_dnf_structured(
         &out.stdout,
         &out.stderr,
         allow_exit_1,
-        false,
+        if argv.iter().any(|arg| arg == "repoquery") { StdoutMode::TabDelimited } else { StdoutMode::Structured },
         succeeded,
     ) {
         return Err(ListError::RepoFailed(reason));
@@ -1518,7 +1524,7 @@ fn fetch_advisories(
     };
 
     let succeeded = out.status.success();
-    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, true, succeeded) {
+    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, StdoutMode::Freeform, succeeded) {
         return Err(ListError::RepoFailed(reason));
     }
     if !succeeded {
@@ -1696,7 +1702,7 @@ fn fetch_changelog_for(
         .run(core::DNF5, &argv, None, budget)
         .map_err(map_runner_error)?;
     let succeeded = out.status.success();
-    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, true, succeeded) {
+    if let Some(reason) = detect_repo_failure(&out.stdout, &out.stderr, false, StdoutMode::Freeform, succeeded) {
         return Err(ListError::RepoFailed(reason));
     }
     if !succeeded {
@@ -1798,7 +1804,7 @@ fn package_info_with_deadline(
         )
         .map_err(map_runner_error)?;
     let desc_ok = desc_out.status.success();
-    if let Some(reason) = detect_repo_failure(&desc_out.stdout, &desc_out.stderr, false, true, desc_ok)
+    if let Some(reason) = detect_repo_failure(&desc_out.stdout, &desc_out.stderr, false, StdoutMode::Freeform, desc_ok)
     {
         return Err(ListError::RepoFailed(reason));
     }
@@ -1991,6 +1997,8 @@ Transaction Summary:
         makecache_stdout: String,
         makecache_stderr: String,
         repo_list: String,
+        repo_list_rc: i32,
+        repo_list_stderr: String,
         table: String,
         table_rc: i32,
         table_stderr: String,
@@ -2028,6 +2036,8 @@ Transaction Summary:
                 makecache_stdout: "Metadata cache created.\n".to_owned(),
                 makecache_stderr: String::new(),
                 repo_list: "repo id   repo name\navalonos  AvalonOS\nfedora Fedora\n".to_owned(),
+                repo_list_rc: 0,
+                repo_list_stderr: String::new(),
                 table: SAMPLE_TABLE.to_owned(),
                 table_rc: 1,
                 table_stderr: "Operation aborted by the user.\n".to_owned(),
@@ -2107,7 +2117,7 @@ Transaction Summary:
                     &self.makecache_stderr,
                 )
             } else if argv.iter().any(|a| a == "--enabled") {
-                (0, &self.repo_list, &self.makecache_stderr)
+                (self.repo_list_rc, &self.repo_list, &self.repo_list_stderr)
             } else if argv.iter().any(|a| a == "upgrade") {
                 (self.table_rc, &self.table, &self.table_stderr)
             } else if argv.iter().any(|a| a == "advisory") {
@@ -2273,15 +2283,15 @@ Transaction Summary:
     fn package_names_are_not_diagnostics() {
         for name in include_str!("../tests/fixtures/repo-diagnostic-package-names.txt").lines() {
             for text in [format!(" {name} x86_64 1-1 updates 1 KiB\n"), format!("{name}-1-1.x86_64\tupdates\n")] {
-                assert!(detect_repo_failure(text.as_bytes(), b"", false, false, true).is_none(), "{text}");
+                assert!(detect_repo_failure(text.as_bytes(), b"", false, StdoutMode::TabDelimited, true).is_none(), "{text}");
             }
         }
         for line in ["Error loading repo \"updates\"", "Skipping repositories: fedora", "GPG check FAILED", "Importing OpenPGP key", "Cannot download repomd.xml"] {
-            assert!(detect_repo_failure(line.as_bytes(), b"", false, false, true).is_some(), "{line}");
+            assert!(detect_repo_failure(line.as_bytes(), b"", false, StdoutMode::TabDelimited, true).is_some(), "{line}");
         }
         let line = b"2026-12-13T22:42:16+0000 WARNING Skipping repositories: fedora";
-        assert!(detect_repo_failure(b"", line, false, false, true).unwrap().contains("fedora"));
-        assert!(detect_repo_failure(b"Transaction Summary:\nGPG check FAILED\n", b"", false, false, true).is_some());
+        assert!(detect_repo_failure(b"", line, false, StdoutMode::TabDelimited, true).unwrap().contains("fedora"));
+        assert!(detect_repo_failure(b"Transaction Summary:\nGPG check FAILED\n", b"", false, StdoutMode::TabDelimited, true).is_some());
     }
 
     #[test]
@@ -2896,9 +2906,9 @@ Transaction Summary:
                 "{name}\tx86_64\t1.0-1.fc44\tupdates\t1024\t2048\thttps://example.invalid\tMIT\t{summary}\n"
             ));
         }
-        assert!(detect_repo_failure(upg_buf.as_bytes(), b"", false, false, true).is_none());
-        assert!(detect_repo_failure(inst_buf.as_bytes(), b"", false, false, true).is_none());
-        assert!(detect_repo_failure(info_buf.as_bytes(), b"", false, false, true).is_none());
+        assert!(detect_repo_failure(upg_buf.as_bytes(), b"", false, StdoutMode::TabDelimited, true).is_none());
+        assert!(detect_repo_failure(inst_buf.as_bytes(), b"", false, StdoutMode::TabDelimited, true).is_none());
+        assert!(detect_repo_failure(info_buf.as_bytes(), b"", false, StdoutMode::TabDelimited, true).is_none());
         let parsed_upg = parse_upgrades_enriched(&upg_buf).unwrap();
         assert_eq!(parsed_upg.len(), corpus_rows.len());
         let parsed_inst = parse_installed(&inst_buf).unwrap();
@@ -2915,7 +2925,7 @@ Transaction Summary:
                 tbl.push_str(&format!(" {name} x86_64 0:1.0-1.fc44 updates 1.0 KiB\n"));
             }
             tbl.push_str("Transaction Summary:\n");
-            assert!(detect_repo_failure(tbl.as_bytes(), b"", true, false, false).is_none());
+            assert!(detect_repo_failure(tbl.as_bytes(), b"", true, StdoutMode::Structured, false).is_none());
             assert_eq!(parse_rpm(&tbl).unwrap().len(), chunk.len());
         }
 
@@ -2951,10 +2961,10 @@ sscg\tx86_64\t3.0.5-1.fc44\tupdates\t92160\tSimple Signed SSL certificate genera
 
         // Diagnostics between table rows and after Transaction Summary are fatal.
         let between_rows = b"Package Arch Version Repository Size\nUpgrading:\nGPG check FAILED\n curl x86_64 0:8.18.0-17.fc44 updates 1 KiB\nTransaction Summary:\n";
-        assert!(detect_repo_failure(between_rows, b"", true, false, false).is_some());
+        assert!(detect_repo_failure(between_rows, b"", true, StdoutMode::Structured, false).is_some());
 
         // Benign non-key stderr lines do not false-positive.
-        assert!(detect_repo_failure(b"", b"keyboard layout imported\nmonkey refused\n", false, false, true).is_none());
+        assert!(detect_repo_failure(b"", b"keyboard layout imported\nmonkey refused\n", false, StdoutMode::TabDelimited, true).is_none());
 
         // Real dnf5/libdnf5/librepo failures still fail closed.
         for diag in [
@@ -2969,11 +2979,11 @@ sscg\tx86_64\t3.0.5-1.fc44\tupdates\t92160\tSimple Signed SSL certificate genera
             "GPG verification is enabled, but GPG signature repomd.xml.asc is not available.",
         ] {
             assert!(
-                detect_repo_failure(b"", diag.as_bytes(), false, false, false).is_some(),
+                detect_repo_failure(b"", diag.as_bytes(), false, StdoutMode::Structured, false).is_some(),
                 "missed stderr failure: {diag}"
             );
             assert!(
-                detect_repo_failure(diag.as_bytes(), b"", false, false, false).is_some(),
+                detect_repo_failure(diag.as_bytes(), b"", false, StdoutMode::Structured, false).is_some(),
                 "missed anchored stdout failure: {diag}"
             );
         }
@@ -3001,21 +3011,36 @@ sscg\tx86_64\t3.0.5-1.fc44\tupdates\t92160\tSimple Signed SSL certificate genera
 
     #[test]
     fn fatal_stdout_diagnostics_at_all_table_positions() {
-        for diag in ["Failed to download metadata for repository \"avalonos\"", "GPG check FAILED", "Importing OpenPGP key 1234", "Is this ok [y/N]"] {
-            for position in 0..4 {
+        for diag in ["Failed to download metadata for repository \"avalonos\"", "GPG check FAILED", "Importing OpenPGP key 1234", "Is this ok [y/N]", "Failed to download metadata 404", "Failed to download metadata 404 error", "GPG check FAILED code 1", "Public key import failed 1", "SSL certificate verify failed 1", "GPG check FAILED\tcode 1"] {
+            for position in 0..5 {
                 for rc in [0, 1] {
                     let mut r = FakeRunner::new();
                     let parts = ["Package Arch Version Repository Size\nUpgrading:\n", " curl x86_64 1-1 updates 1 KiB\n", " bash x86_64 1-1 updates 1 KiB\n", "Transaction Summary:\n"];
                     let mut table = String::new();
                     for (i, part) in parts.iter().enumerate() {
-                        if i == position && position != 3 { table.push_str(diag); table.push('\n'); }
+                        if i == position { table.push_str(diag); table.push('\n'); }
                         table.push_str(part);
                     }
-                    if position == 3 { table.push_str(diag); table.push('\n'); }
+                    if position == 4 { table.push_str(diag); table.push('\n'); }
                     r.table = table; r.table_rc = rc; r.table_stderr.clear();
                     assert_eq!(execute_verb(&r, "list-updates", b"{}").code, "repo-failed", "{diag}, {position}, {rc}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn repo_list_requires_valid_table_and_successful_query() {
+        for text in ["avalonos AvalonOS\n", "repo id repo name\nfedora Fedora\n  avalonos mirror\n", "repo id repo name\navalonos AvalonOS\0\n", "repo id repo name\navalonos AvalonOS\x01\n"] {
+            let mut r = FakeRunner::new();
+            r.repo_list = text.into();
+            assert_eq!(execute_verb(&r, "list-updates", b"{}").code, "repo-failed", "{text:?}");
+        }
+        for (rc, stderr) in [(1, ""), (0, "Failed to download metadata for repository avalonos\n")] {
+            let mut r = FakeRunner::new();
+            r.repo_list_rc = rc;
+            r.repo_list_stderr = stderr.into();
+            assert_eq!(execute_verb(&r, "list-updates", b"{}").code, "repo-failed");
         }
     }
 
