@@ -52,7 +52,7 @@ move, and numbered workspaces, plus i3-style tabbed stacking.
   are written in Rust.
 - **Software Center.** The terminal UI has Browse, Search, Installed,
   Categories, Updates, and Sources tabs for RPM and Flatpak software.
-  Five privileged helpers each require an administrator polkit check.
+  Seven privileged helpers each require an administrator polkit check.
   It shows a banner when a restart is needed and keeps an action history.
   Open it from the launcher, where the entry is named "Update Center".
 - **Boot and hardening integrity.** The greeter (login screen) stays down
@@ -165,7 +165,7 @@ full list.
 <p align="center">
   <img src="docs/screenshots/0.4.0/greeter.png" alt="The AvalonOS 0.4.0 login screen: a green box titled Authenticate into avalonos with AvalonOS and a Username field, and key hints for Reset, Change command, Choose session and Power along the bottom." width="820">
   <br>
-  <sub>The login screen. In 0.4.0 it appears only after the hardening and boot-integrity check passes.</sub>
+  <sub>The login screen. Since 0.4.0 it appears only after the hardening and boot-integrity check passes.</sub>
 </p>
 
 <p align="center">
@@ -174,38 +174,41 @@ full list.
   <sub>Night light on. The moon button in the top bar is green.</sub>
 </p>
 
-## What's new in 0.4.0
+## What's new in 0.4.5
 
-- The Software Center replaces the Update Center, with tabs for RPM and Flatpak software.
-- The greeter waits for the hardening and boot-integrity check to pass.
-- Fresh installs and upgrades from 0.3.2 reach the login screen on UEFI and BIOS.
-- Upgrade migration records the current boot files when no baseline exists yet.
-- A repository policy check (`dnf-config-scan`) rejects repositories the policy does not list. A warning still lets the system reach the login screen.
-- The installer accepts repository scan warnings before and after its install-time upgrade.
-- The package transaction removes a leftover CIS banner from older installs.
+- Automatic updates are opt-in and Off by default. In **Software Center > More > Settings**, choose **Off**, **Security updates only**, or **All updates**, then press `a`. AvalonOS never restarts automatically; a notice appears when a restart is needed.
+- Software Center separates update listing (`sc-update-list`, `auth_admin_keep`) from update execution (`sc-update-all`, `auth_admin`, bound to a `plan_id`), and listing and selected-update planning fail closed when a repository is disabled or broken.
+- Repository handling fails closed for verified update paths, and the 21 release RPMs are signed with the AvalonOS GPG key.
+- Software Center repairs DNF state permissions on upgrade while retaining its own restrictive file permissions.
+- Software Center Settings loads documentation and automatic-update status together, stages changes, and redraws after authentication.
+- The release was verified with `hardening.ok` recovery and includes kernel `7.3.9-200.fc44`.
 
-See the [0.4.0 release notes](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0) for details.
+See the [0.4.5 release notes](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5) for details.
 
 ## Known issues
 
-Software Center 'Update all' refuses on stock installs (scanner warning treated as an error). Update with `sudo dnf upgrade --refresh` until the fix ships.
+Software Center 'Update all' had an issue on stock 0.4.0 installs; the fix shipped in 0.4.5.
 
-If you upgrade from 0.3.2, read [Upgrading from 0.3.2](#upgrading-from-032) first.
+- Manual command-line upgrades need `sudo dnf upgrade --refresh` to refresh repository metadata.
+- Running `pkexec sc-autoupdate autoupdate-set` as root through `sudo` is refused by design. Use Software Center Settings or invoke `pkexec` directly as a `wheel` user.
+- Independent RPM rebuilds across different environments are not reproducible in `avalonos-rs` payloads because `avalonos-monitor-menu` embeds a build path. Same-environment ISO builds are byte-identical.
+- The carried limitation P-H3 remains open.
+- The legacy `sc-update-all update-all-plan` returns an empty list when a repository is disabled or broken. `avalonos-autoupdate.service` exits successfully when `avalonos.repo` has `enabled=0`; it fails closed when the repository is enabled but unreachable. Both edge cases are tracked for the next batch.
 
-See the [full known-issues list](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0).
+See the [full known-issues list](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5).
 
 ## Get it
 
 > [!WARNING]
 > **Internet connection required.** The AvalonOS ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs, so you need a working internet connection during installation. A wired Ethernet connection is the most reliable option.
 
-The current release is **[v0.4.0](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0)**.
+The current release is **[v0.4.5](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5)**.
 
 Download these two files into the same directory:
 
-- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.0/AvalonOS-netinst-x86_64.iso)
+- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.5/AvalonOS-netinst-x86_64.iso)
   (about **1.2** GB)
-- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.0/AvalonOS-netinst-x86_64.iso.sha256)
+- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.5/AvalonOS-netinst-x86_64.iso.sha256)
 
 Then verify the ISO:
 
@@ -216,7 +219,7 @@ sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
 The expected SHA-256 is:
 
 ```text
-81254e347a2df2b7d22a1faef67184093b43d5c7d832d33b415d8b908d30544f
+53202b9eb753db52ac2e08666902342046dbc3f78e3944d87fb8da10e02e8e02
 ```
 
 A checksum downloaded with the ISO detects corruption. It does not by
@@ -236,16 +239,19 @@ write it to a USB stick (BIOS and UEFI), first login, and
 troubleshooting are in [How-to-Install.md](How-to-Install.md).
 
 Updates come from the Software Center, whose launcher entry is named
-"Update Center", or from `sudo dnf upgrade`; see
+"Update Center", or from `sudo dnf upgrade --refresh`; see
 [Updates.md](docs/avalonos-docs-vault/Updates.md). During installation
 AvalonOS tries to install current updates before its single reboot. There
-is no recurring automatic update service. The Software Center restart
-banner is a notification only; it never restarts the machine. See
-[Known issues](#known-issues) for Software Center 'Update all'.
+are optional automatic updates, Off by default. AvalonOS never restarts
+automatically; the Software Center restart banner is a notification only.
 
-### Upgrading from 0.3.2
+### Upgrading from 0.4.0
 
-Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. The tested path is 0.3.2 to 0.4.0.
+Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain Off by default on upgrade. QA tested the 0.4.0 to 0.4.5 upgrade on UEFI and BIOS.
+
+### Upgrading from 0.3.2 to 0.4.0 (history)
+
+Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. This historical path was tested from 0.3.2 to 0.4.0.
 
 On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed.
 
@@ -374,6 +380,7 @@ copy opens as an Obsidian vault starting at Welcome. Browse the
 **Updates**
 
 - [Updates.md](docs/avalonos-docs-vault/Updates.md) — installing updates and the DNF repository
+- [Automatic-Updates.md](docs/avalonos-docs-vault/Automatic-Updates.md) — automatic update settings
 
 **Desktop**
 

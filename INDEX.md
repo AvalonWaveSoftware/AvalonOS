@@ -21,7 +21,7 @@ AvalonOS source repository for the daily user.
 
 Install ISO from GitHub Releases of the AvalonOS repository
 (`AvalonOS-netinst-x86_64.iso` + `.sha256`). The current release is
-[v0.4.0](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.0).
+[v0.4.5](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5).
 Installed systems update from the signed DNF repository at
 https://avalonwavesoftware.github.io/AvalonOS/ (see `docs/dnf-repo.md`).
 

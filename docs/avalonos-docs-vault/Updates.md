@@ -40,21 +40,27 @@ Search, Installed, Categories, Updates, and Sources tabs, requires an
 administrator polkit check for privileged operations, shows a banner when a
 restart is needed, and keeps an action history — or run
 `sudo dnf upgrade --refresh` for system packages so DNF refreshes repository
-metadata before upgrading.
+metadata before upgrading. The 0.4.0 Software Center 'Update all' issue was
+fixed in 0.4.5.
 
-AvalonOS 0.4.5 adds an optional, user opt-in automatic update setting in
+AvalonOS 0.4.5 restores an optional, user opt-in automatic update setting —
+**Off** by default on fresh installs and upgrades — in
 **Software Center > More > Settings** (**Off**, **Security updates only**, or
-**All updates**); this restores an automatic patching option only when you
-explicitly enable it (the old automatic security-patching service was removed
-in 0.3.2). AvalonOS never restarts by itself after manual or automatic updates
-— you will be told when a restart is needed. See
+**All updates**; press `a` to apply, which requires administrator approval
+through polkit). The old automatic security-patching service was removed in
+0.3.2. AvalonOS never restarts by itself after manual or automatic updates — a
+notice appears when a restart is needed. See
 [Automatic-Updates](Automatic-Updates.md) for details and how to undo an
 automatic update.
 
-## Upgrading from 0.3.2
+## Upgrading from 0.4.0 to 0.4.5
 
-The tested path is 0.3.2 to 0.4.0. Before upgrading, if root has put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600`. A wrong-mode marker can lock you out after upgrading, and online `hardening-recovery` does not repair it. Stock 0.3.2 does not write that file. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
+The current tested upgrade path is 0.4.0 to 0.4.5 (tested on UEFI and BIOS). Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain **Off** by default on upgrade. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed.
+
+## Earlier upgrade: 0.3.2 to 0.4.0
+
+For historical reference, the earlier tested path was 0.3.2 to 0.4.0 (a direct 0.3.2 to 0.4.5 upgrade was not tested). Before upgrading from 0.3.2 to 0.4.0, if root has put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600`. A wrong-mode marker can lock you out after upgrading, and online `hardening-recovery` does not repair it on that path. Stock 0.3.2 does not write that file. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
 
 Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning (scanner exit 1). The greeter appears after `hardening-verify` and `boot-baseline verify` succeed.
 
-`avalonos-update-center` is replaced by `avalonos-software-center`. Later updates come from the Software Center or `sudo dnf upgrade`.
+`avalonos-update-center` is replaced by `avalonos-software-center`. Later updates come from the Software Center or `sudo dnf upgrade --refresh`.

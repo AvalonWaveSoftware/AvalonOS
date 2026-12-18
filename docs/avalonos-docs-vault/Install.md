@@ -106,7 +106,7 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 On the first boot a text screen on tty1 asks for a **username and password**
 for the daily account, then a root password and a GRUB password (no default
 account exists; admin via `sudo` still works). See [First-boot](First-boot.md) for what
-happens if a prompt is skipped or fails. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [Updates](Updates.md)). The Software Center's launcher entry is still named "Update Center". See [Updates](Updates.md).
+happens if a prompt is skipped or fails. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (the 0.4.0 Software Center 'Update all' issue was fixed in 0.4.5; see [Updates](Updates.md)). The Software Center's launcher entry is still named "Update Center". See [Updates](Updates.md).
 
 The installer image includes the Fedora `flatpak` package only. When a
 network route is up, first boot adds Flathub and installs Obsidian
@@ -115,7 +115,7 @@ network route is up, first boot adds Flathub and installs Obsidian
 There is no browser until the network is up and Zen installs. Links wait
 for Zen. The ISO does not contain Flathub content.
 
-First-boot user creation also copies the Admin Reference Manual (the AvalonOS-Docs Obsidian vault)
+First-boot user creation also copies the Admin Reference Manual
 from `/usr/share/avalonos/docs` to `~/AvalonOS-Docs` (it will not
 overwrite that folder if it already exists). Open that folder in
 Obsidian to read the install guide, network, monitor, updates, GPU,
@@ -125,9 +125,13 @@ Machines with an NVIDIA GPU build `akmod-nvidia` during install (Secure Boot
 off; see step 3); the first boot may take a little longer.
 
 
-## Upgrading from 0.3.2 to 0.4.0
+## Upgrading from 0.4.0 to 0.4.5
 
-The tested path is 0.3.2 to 0.4.0. If root has put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600` before upgrading. A wrong-mode marker can lock you out, and online recovery does not repair it. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
+The current tested upgrade path is 0.4.0 to 0.4.5 (tested on UEFI and BIOS). Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain **Off** by default on upgrade. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed. See [Updates](Updates.md), [Automatic-Updates](Automatic-Updates.md), and [Boot-integrity-recovery](Boot-integrity-recovery.md).
+
+### Earlier upgrade: 0.3.2 to 0.4.0
+
+For historical reference, the earlier tested path was 0.3.2 to 0.4.0 (a direct 0.3.2 to 0.4.5 upgrade was not tested). On 0.3.2, if root had put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600` before upgrading to 0.4.0. A wrong-mode marker can lock you out, and online recovery does not repair it on that path. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
 
 Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed. See [Updates](Updates.md) and [Boot-integrity-recovery](Boot-integrity-recovery.md).
 

@@ -5,15 +5,17 @@ the integrity and hardening packages with RPM. If a recovery file has changed,
 reinstall the integrity packages from trusted media before proceeding.
 Configuration failures can be repaired once and checked again.
 
-## Before you upgrade
+## Upgrading from 0.4.0 to 0.4.5
 
-A 0.3.2 system with a `hardening.ok` in the wrong mode can lock you out after upgrading, and online recovery does not repair it. Before upgrading, remove or `chmod 0600` `/var/lib/avalonos/hardening.ok`, or use ISO rescue. The ISO-rescue route has not been tested end to end.
-
-## Upgrading from 0.3.x
-
-The tested upgrade path is 0.3.2 to 0.4.0. On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning (scanner exit 1). An upgrade migration runs before verification and records the current boot files if no baseline exists. Verification continues on every boot to detect changes. If migration fails, hardening recovery takes over: repair the reported problem and use its rebaseline path to recover.
+The current tested upgrade path is 0.4.0 to 0.4.5 (tested on UEFI and BIOS). Upgrade from the signed AvalonOS repository with `sudo dnf upgrade --refresh`, then reboot. Automatic updates remain **Off** by default on upgrade. The 0.4.5 release was verified with `hardening.ok` recovery.
 
 Before the greeter starts, `hardening-verify` checks for a root-owned, mode `0600`, non-empty `/var/lib/avalonos/hardening.ok`, a clean `rpm -V`, `dnf-config-scan` exiting 0 or 1 (warning), and a successful `boot-baseline verify`.
+
+## Earlier upgrade: 0.3.2 to 0.4.0
+
+For historical reference, the earlier tested upgrade path was 0.3.2 to 0.4.0 (a direct 0.3.2 to 0.4.5 upgrade was not tested). A 0.3.2 system with a `hardening.ok` in the wrong mode could lock you out after upgrading to 0.4.0, and online recovery did not repair it on that path. Before upgrading from 0.3.2 to 0.4.0, remove or `chmod 0600` `/var/lib/avalonos/hardening.ok`, or use ISO rescue. The ISO-rescue route has not been tested end to end.
+
+On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning (scanner exit 1). An upgrade migration runs before verification and records the current boot files if no baseline exists. Verification continues on every boot to detect changes. If migration fails, hardening recovery takes over: repair the reported problem and use its rebaseline path to recover.
 
 ## If recovery wrote a baseline but the scan then failed
 

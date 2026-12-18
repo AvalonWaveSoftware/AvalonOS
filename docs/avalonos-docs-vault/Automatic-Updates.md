@@ -54,7 +54,7 @@ and `Persistent=true`) and `avalonos-autoupdate.service`, which runs
 
 - **Same sources and signatures:** automatic runs use the same signed
   repositories, GPG checks (`gpgcheck=1`), and `dnf-config-scan` gate as manual
-  updates (see [[Updates]]).
+  updates (see [Updates](Updates.md)).
 - **Config integrity check:** before running `dnf5 automatic`, the runner
   verifies that `/etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf` points
   exclusively to `/usr/share/avalonos/autoupdate/security.conf` or
@@ -92,7 +92,7 @@ hook.
 If the boot-integrity login gate appears on the next boot, review the reported
 changes and use `hardening-recovery` (either the interactive tty1 recovery
 prompt or `sudo /usr/libexec/avalonos/hardening-recovery rebaseline`). See
-[[Boot-integrity-recovery]] for the full recovery procedure.
+[Boot-integrity-recovery](Boot-integrity-recovery.md) for the full recovery procedure.
 
 The privileged helper checks both stock timer names directly. If the compatibility
 name is an alias, it accepts only a strictly validated target of

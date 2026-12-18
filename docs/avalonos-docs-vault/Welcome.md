@@ -24,6 +24,7 @@ login works but there is no browser until the network is up and Zen installs.
 - [Email-Alerts](Email-Alerts.md) — where alert emails go (address, relay, test email)
 - [Monitors](Monitors.md) — monitor menu and kanshi profiles
 - [Updates](Updates.md) — installing updates, the Software Center, and the DNF repository
+- [Automatic-Updates](Automatic-Updates.md) — opt-in automatic updates (off by default) and rollback
 - [GPU](GPU.md) — GPU selection, software rendering, and NVIDIA Secure Boot
 - [Boot-integrity-recovery](Boot-integrity-recovery.md) — boot integrity checks and recovery
 - [Hardening](Hardening.md) — the AvalonOS hardening standard

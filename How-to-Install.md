@@ -1,6 +1,6 @@
 # How to install AvalonOS
 
-Current release: v0.4.0. Expected ISO SHA-256: `81254e347a2df2b7d22a1faef67184093b43d5c7d832d33b415d8b908d30544f`.
+Current release: v0.4.5. Expected ISO SHA-256: `53202b9eb753db52ac2e08666902342046dbc3f78e3944d87fb8da10e02e8e02`.
 
 > Rewritten in October 2026 from `docs/iso.md`; the original page was not
 > on the ISO.
@@ -124,7 +124,7 @@ password**. This replaces the earlier "root stays locked" outcome when those
 prompts succeed (Master Chief, 2026-11-29). Admin via `sudo` still works.
 If a prompt is skipped or fails, root stays locked, GRUB is left without a
 password file, and the screen returns at the next boot. No password is
-stored on the ISO. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [Known issue](#known-issue)). The Software Center's launcher entry is still named "Update Center".
+stored on the ISO. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh`. The Software Center's launcher entry is still named "Update Center".
 
 The installer image includes the Fedora `flatpak` package only. When a
 network route is up, first boot adds Flathub and installs Obsidian
@@ -133,7 +133,7 @@ network route is up, first boot adds Flathub and installs Obsidian
 There is no browser until the network is up and Zen installs. Links wait
 for Zen. The ISO does not contain Flathub content.
 
-First-boot user creation also copies the Admin Reference Manual (the AvalonOS-Docs Obsidian vault)
+First-boot user creation also copies the Admin Reference Manual
 from `/usr/share/avalonos/docs` to `~/AvalonOS-Docs` (it will not
 overwrite that folder if it already exists). Open that folder in
 Obsidian to read the install guide, network, monitor, updates, and GPU
@@ -143,17 +143,27 @@ Machines with an NVIDIA GPU build `akmod-nvidia` during install (Secure Boot
 off; see step 3); the first boot may take a little longer.
 
 
-## Upgrading from 0.3.2 to 0.4.0
+## Upgrading from 0.4.0 to 0.4.5
 
-The tested path is 0.3.2 to 0.4.0. Before upgrading, if root has put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600`. A wrong-mode marker can lock you out after upgrading, and online `hardening-recovery` does not repair it. Stock 0.3.2 does not write that file. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
+Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain Off by default on upgrade. QA tested this path on UEFI and BIOS.
+
+## Upgrading from 0.3.2 to 0.4.0 (history)
+
+This historical path was tested from 0.3.2 to 0.4.0. Before upgrading, if root has put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600`. A wrong-mode marker can lock you out after upgrading, and online `hardening-recovery` does not repair it. Stock 0.3.2 does not write that file. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
 
 Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. On a normal 0.3.2 system, the first boot into 0.4.0 sets a root-owned `/var/lib/avalonos` to mode `0700`, writes a non-empty root-owned mode `0600` marker beginning `avalonos-hardening v1`, and accepts a repository-policy warning (scanner exit 1). The greeter appears after `hardening-verify` and `boot-baseline verify` succeed.
 
-`avalonos-update-center` is replaced by `avalonos-software-center`. Later updates come from the Software Center or `sudo dnf upgrade`.
+`avalonos-update-center` is replaced by `avalonos-software-center`. Later updates come from the Software Center or `sudo dnf upgrade --refresh`.
 
-## Known issue
+## Known issues
 
-Software Center 'Update all' refuses on stock installs (scanner warning treated as an error). Update with `sudo dnf upgrade --refresh` until the fix ships.
+Software Center 'Update all' had an issue on stock 0.4.0 installs; the fix shipped in 0.4.5.
+
+- Manual command-line upgrades need `sudo dnf upgrade --refresh` to refresh repository metadata.
+- Running `pkexec sc-autoupdate autoupdate-set` as root through `sudo` is refused by design. Use Software Center Settings or invoke `pkexec` directly as a `wheel` user.
+- Independent RPM rebuilds across different environments are not reproducible in `avalonos-rs` payloads because `avalonos-monitor-menu` embeds a build path. Same-environment ISO builds are byte-identical.
+- The carried limitation P-H3 remains open.
+- The legacy `sc-update-all update-all-plan` returns an empty list when a repository is disabled or broken. `avalonos-autoupdate.service` exits successfully when `avalonos.repo` has `enabled=0`; it fails closed when the repository is enabled but unreachable. Both edge cases are tracked for the next batch.
 
 ## Monitors
 

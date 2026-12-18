@@ -17,7 +17,7 @@ Then the daily user is created, root is set or locked, and the GRUB password is 
 
 If setup stops part-way (for example the GRUB step fails), the completion marker is not written and the window comes back. A daily user that was already created is kept and shown as already created; you only fill in the root and GRUB fields again. If a root password was set and the GRUB step then fails, the root password is kept.
 
-During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (Software Center 'Update all' has a known issue; see [Updates](Updates.md)). The Software Center's launcher entry is still named "Update Center". See [Updates](Updates.md) and [Install](Install.md).
+During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (the 0.4.0 Software Center 'Update all' issue was fixed in 0.4.5; see [Updates](Updates.md)). The Software Center's launcher entry is still named "Update Center". See [Updates](Updates.md) and [Install](Install.md).
 
 When a network route is up, first boot installs Obsidian and the default browser Zen from Flathub. Login works offline, but there is no browser until the network is up and Zen installs. Links wait for Zen.
 
