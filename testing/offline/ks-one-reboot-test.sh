@@ -17,6 +17,20 @@ for build in 0 1; do
             AVALONOS_TEST_BUILD="$build" "$root/scripts/render-kickstart.sh" --erase-all "$ks"
         fi
         "$root/scripts/check-ks-order.sh" "$ks"
+        # TEST renders scope the seed dnf to the ISO repo. Release renders do not.
+        if [ "$build" = 1 ]; then
+            grep -Fq -- "--disablerepo='*'" "$ks" || fail "TEST render missing --disablerepo='*'"
+            grep -Fq -- '--enablerepo=avalonos-local' "$ks" || fail 'TEST render missing --enablerepo=avalonos-local'
+            grep -Fq -- '--setopt=avalonos-local.gpgcheck=1' "$ks" || fail 'TEST render missing local gpgcheck'
+            grep -Fq -- '--setopt=avalonos-local.repo_gpgcheck=1' "$ks" || fail 'TEST render missing local repo_gpgcheck'
+            grep -Fq -- '--setopt=avalonos-local.skip_if_unavailable=0' "$ks" || fail 'TEST render missing skip_if_unavailable=0'
+            grep -Fq -- 'install avalonos-testseed' "$ks" || fail 'TEST render missing testseed install'
+        else
+            if grep -Fq -- '--disablerepo=' "$ks"; then fail 'release render contains --disablerepo'; fi
+            if grep -Fq -- '--enablerepo=avalonos-local' "$ks"; then fail 'release render enables avalonos-local'; fi
+            if grep -Fq 'avalonos-testseed' "$ks"; then fail 'release render contains avalonos-testseed'; fi
+            grep -Fq -- '# (release build: no test seed)' "$ks" || fail 'release render missing empty test-seed marker'
+        fi
         grep -Fqx '%packages --exclude-weakdeps --excludedocs --ignoremissing' "$ks" || fail 'package options'
         for pin in fwupd-efi fwupd-plugin-uefi-capsule-data libdnf5-plugin-systemd-inhibit libdnf5-plugin-expired-pgp-keys dosfstools libdnf5-plugin-actions; do
             grep -Fxq -- "$pin" "$ks" || fail "missing package $pin"
@@ -29,7 +43,7 @@ for build in 0 1; do
           /^%end$/ {p=0} p {print > (dir "/post" p)}
         ' dir="$tmp" "$ks"
         main="$tmp/post1"; hw="$tmp/post2"; final="$tmp/post3"
-        for pattern in 'gpg --batch --show-keys --with-colons' 'primary_count' '"${PIN[$f]}"' '/usr/libexec/avalonos/dnf-config-scan' 'rpm --verifydb' 'for delay in 10 30 90' 'sleep "$delay"' 'dnf5 -y --setopt=install_weak_deps=False --setopt=skip_if_unavailable=0 --setopt=sslverify=1 upgrade' 'dnf5 check' 'if [ "$preflight" -eq 0 ]; then' 'if [ "$upgrade_rc" -ne 0 ]; then' '/var/lib/avalonos/upgrade-deferred' 'grubby --set-default' '/usr/libexec/avalonos/cis-apply'; do
+        for pattern in 'gpg --batch --show-keys --with-colons' 'primary_count' '"${PIN[$f]}"' '/usr/libexec/avalonos/dnf-config-scan' 'rpm --verifydb' 'for delay in 10 30 90' 'sleep "$delay"' 'dnf5 -y --setopt=install_weak_deps=False --setopt=skip_if_unavailable=0 --setopt=sslverify=1 --setopt=gpgcheck=1 upgrade' 'dnf5 check' 'if [ "$preflight" -eq 0 ]; then' 'if [ "$upgrade_rc" -ne 0 ]; then' '/var/lib/avalonos/upgrade-deferred' 'grubby --set-default' '/usr/libexec/avalonos/cis-apply'; do
             grep -Fq "$pattern" "$main" || fail "missing $pattern"
         done
         [ "$(grep -Fxc 'scan_ok' "$main")" -eq 1 ] || fail 'post-upgrade scan must be unconditional'

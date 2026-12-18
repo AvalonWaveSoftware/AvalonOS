@@ -1,11 +1,11 @@
 # Fedora 44 rust/cargo 1.100.0; use the packaged registry, never a vendor tree.
 Name:           avalonos-rs
-Version:        0.4.0
+Version:        0.4.5
 Release:        1%{?dist}
 Summary:        AvalonOS Rust desktop and first-boot programs
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
 License:        Apache-2.0 AND MIT AND (Apache-2.0 WITH LLVM-exception) AND BSL-1.0 AND Unicode-3.0 AND Unicode-DFS-2016 AND (MIT OR Unlicense) AND Zlib
-Source0:        avalonos-rs-0.4.0.tar.gz
+Source0:        avalonos-rs-%{version}.tar.gz
 # The product and its Fedora build are currently targeted at x86_64.
 ExclusiveArch:  x86_64
 # Reproducible binaries (QA I-1): rustc puts the absolute build directory into
@@ -32,10 +32,13 @@ BuildRequires:  dbus-daemon
 BuildRequires:  python3-gobject-base
 # %%check only: update-center sanitize_rich tests compare against rich.text.Text.
 BuildRequires:  python3-rich
+BuildRequires:  systemd-rpm-macros
 # GTK4 loads libGLESv2 at run time through libepoxy (dlopen), so rpm cannot
 # generate this dependency; without it avalonos-net-menu and
 # avalonos-monitor-menu abort at launch on a system with weak deps off.
 Requires:       libglvnd-gles%{?_isa}
+Requires:       dnf5-plugin-automatic
+%{?systemd_requires}
 
 %description
 Rust programs used by AvalonOS desktop tools, first boot and Update Center.
@@ -71,14 +74,45 @@ install -Dpm 0755 rust/target/rpm/avalonos-net-menu %{buildroot}%{_libexecdir}/a
 install -Dpm 0755 rust/target/rpm/avalonos-make-user %{buildroot}%{_bindir}/avalonos-make-user
 install -Dpm 0755 rust/target/rpm/avalonos-software-center %{buildroot}%{_bindir}/avalonos-software-center
 ln -s avalonos-software-center %{buildroot}%{_bindir}/avalonos-update-center
-for bin in sc-apps sc-docs sc-update-all sc-source sc-core-source dnf-config-scan \
+for bin in sc-apps sc-docs sc-update-all sc-update-list sc-autoupdate autoupdate-run sc-source sc-core-source dnf-config-scan \
     boot-baseline hardening-verify hardening-recovery avalonos-polkit-agent avalonos-polkit-prompt; do
     install -Dpm 0755 "rust/target/rpm/$bin" "%{buildroot}%{_libexecdir}/avalonos/$bin"
 done
+install -d %{buildroot}%{_tmpfilesdir}
+printf 'd /run/avalonos-autoupdate 0755 root root -\n' > %{buildroot}%{_tmpfilesdir}/avalonos-autoupdate.conf
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.service %{buildroot}%{_unitdir}/avalonos-autoupdate.service
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-autoupdate.timer %{buildroot}%{_unitdir}/avalonos-autoupdate.timer
+install -Dpm 0644 rust/sc-helper/data/systemd/dnf5-automatic.service.d/50-avalonos.conf %{buildroot}%{_unitdir}/dnf5-automatic.service.d/50-avalonos.conf
+install -Dpm 0644 rust/sc-helper/data/systemd/dnf-automatic.service.d/50-avalonos.conf %{buildroot}%{_unitdir}/dnf-automatic.service.d/50-avalonos.conf
+install -Dpm 0644 rust/sc-helper/data/autoupdate/security.conf %{buildroot}%{_datadir}/avalonos/autoupdate/security.conf
+install -Dpm 0644 rust/sc-helper/data/autoupdate/all.conf %{buildroot}%{_datadir}/avalonos/autoupdate/all.conf
+install -Dpm 0644 rust/sc-helper/data/autoupdate/50-avalonos.conf %{buildroot}%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
+install -d %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d
+: > %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
+install -d %{buildroot}%{_presetdir}
+cat > %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset <<'EOF'
+disable avalonos-autoupdate.timer
+disable dnf5-automatic.timer
+disable dnf-automatic.timer
+EOF
+chmod 0644 %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset
+
+%post
+%systemd_post avalonos-autoupdate.timer
+%tmpfiles_create %{_tmpfilesdir}/avalonos-autoupdate.conf
+
+%preun
+%systemd_preun avalonos-autoupdate.timer
+
+%postun
+%systemd_postun avalonos-autoupdate.timer
 
 %check
 cd rust
-%cargo_test
+# test-hooks is not passed to %%build. The installed binary is already copied
+# from that build. %%check uses the rpm profile, which is not the debug harness,
+# so the feature is enabled only here.
+%cargo_test -f software-center/test-hooks
 
 %files
 %license rust/LICENSE.dependencies
@@ -91,6 +125,9 @@ cd rust
 %{_libexecdir}/avalonos/sc-apps
 %{_libexecdir}/avalonos/sc-docs
 %{_libexecdir}/avalonos/sc-update-all
+%{_libexecdir}/avalonos/sc-update-list
+%{_libexecdir}/avalonos/sc-autoupdate
+%{_libexecdir}/avalonos/autoupdate-run
 %{_libexecdir}/avalonos/sc-source
 %{_libexecdir}/avalonos/sc-core-source
 %{_libexecdir}/avalonos/dnf-config-scan
@@ -99,8 +136,36 @@ cd rust
 %{_libexecdir}/avalonos/hardening-recovery
 %{_libexecdir}/avalonos/avalonos-polkit-agent
 %{_libexecdir}/avalonos/avalonos-polkit-prompt
+%{_unitdir}/avalonos-autoupdate.service
+%{_unitdir}/avalonos-autoupdate.timer
+%dir %{_unitdir}/dnf5-automatic.service.d
+%{_unitdir}/dnf5-automatic.service.d/50-avalonos.conf
+%dir %{_unitdir}/dnf-automatic.service.d
+%{_unitdir}/dnf-automatic.service.d/50-avalonos.conf
+%{_tmpfilesdir}/avalonos-autoupdate.conf
+%ghost %dir %attr(0755,root,root) /run/avalonos-autoupdate
+%{_presetdir}/80-avalonos-autoupdate.preset
+%dir %{_datadir}/avalonos
+%dir %{_datadir}/avalonos/autoupdate
+%{_datadir}/avalonos/autoupdate/security.conf
+%{_datadir}/avalonos/autoupdate/all.conf
+%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
+%ghost %{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
 
 %changelog
+* Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Log failing automatic-update runner steps and bounded sanitized child
+  output to the journal and standard error, and record the failing step in
+  history and status.
+- Allow SELinux RPM scriptlet transitions during automatic updates.
+- Software Center opt-in automatic updates: Off, Security only, or All;
+  polkit auth_admin authorization and no automatic reboots.
+- Accept validated dnf5 replacing rows in Software Center transaction previews.
+- Resolve stock timer aliases safely and log helper failures to the journal.
+- Add automatic-run guard and release-URL gate.
+- Include 0.4.0 fix batch: QA-H1 scan, QA-M1, P-L57..62,
+  QA-L1..L3, and P-I109/111/112.
+
 * Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
 - Package the Software Center, helpers, integrity tools and polkit agent.
 

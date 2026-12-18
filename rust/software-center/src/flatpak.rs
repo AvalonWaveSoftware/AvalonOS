@@ -4,7 +4,8 @@ pub const FLATPAK: &str = "/usr/bin/flatpak";
 pub const COLUMNS: &str = "ref,application,name,branch,origin,version";
 pub const INSTALLATIONS: [&str; 2] = ["system", "user"];
 fn executable() -> String {
-    if std::env::var("AVALONOS_TEST_HOOKS").as_deref() == Ok("1") { if let Ok(v) = std::env::var("AVALONOS_FLATPAK") { if !v.is_empty() { return v; } } }
+    #[cfg(any(test, feature = "test-hooks", avalonos_test_hooks))]
+    if crate::test_hooks_enabled() { if let Ok(v) = std::env::var("AVALONOS_FLATPAK") { if !v.is_empty() { return v; } } }
     FLATPAK.into()
 }
 fn clean(s: &str) -> String { strip_controls(s).replace(['\n', '\t'], " ") }
@@ -33,7 +34,7 @@ impl FlatpakBackend for FlatpakCliBackend {
                 out.push(FlatpakUpdate { r#ref: clean(r), app_id: clean(app), name: clean(if name.is_empty() { raw_app } else { name }), branch: clean(f[3].trim()), origin: clean(f[4].trim()), installation: inst.into(), new_version: clean(f[5].trim()) });
             }
         }
-        if errors.len() == INSTALLATIONS.len() && out.is_empty() { return Err(BackendError::Error(format!("flatpak remote-ls failed: {}", errors.join("; ")))); }
+        if !errors.is_empty() { return Err(BackendError::Error(format!("flatpak remote-ls failed: {}", errors.join("; ")))); }
         out.sort_by(|a,b| (&a.app_id, &a.installation).cmp(&(&b.app_id, &b.installation))); Ok(out)
     }
     fn update(&mut self, keys: &[String], mut progress: Option<&mut Progress<'_>>) -> Result<TransactionResult> {

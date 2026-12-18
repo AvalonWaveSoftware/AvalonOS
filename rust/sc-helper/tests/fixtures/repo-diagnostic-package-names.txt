@@ -1,0 +1,7 @@
+gnupg2
+gpgme
+libgpg-error
+librepo
+libreport
+python3-gpg
+libdnf5-plugin-expired-pgp-keys

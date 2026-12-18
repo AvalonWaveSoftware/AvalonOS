@@ -212,6 +212,7 @@ chk "/avalonos/repo has the avalonos meta-package" bash -c "ls '$T'/avalonos/rep
 # Test seed (decision 2026-11-14 11:31 CT).
 find "$T/avalonos/repo" -name '*.rpm' -exec rpm -qp --nosignature --qf '%{NAME}\n' {} + 2>/dev/null | sort > "$T/names" || true
 if [ "$TEST_BUILD" = 0 ]; then
+    chk "release: RPM repository URL gate" "$ROOT/testing/offline/release-repo-url-gate.sh" "$T/avalonos/repo"
     echo "verify-iso: release ISO: no test-seed artifact allowed"
     chk "release: no avalonos-testseed RPM" bash -c "! grep -qx avalonos-testseed '$T/names' && ! find '$T/avalonos' -iname '*testseed*' | grep -q ."
     chk "release: kickstarts, GRUB configs and updates.img carry no seed strings" \

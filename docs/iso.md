@@ -26,7 +26,9 @@ desktop-file-utils rpmlint`.
 
 `AVALONOS_TEST_BUILD` (default `0`) selects a release build. `1` builds a QA
 test ISO instead; see "Test builds (QA only)" below. CI release jobs pin it
-to `0`.
+to `0`. TEST and release RPMs use the same production HTTPS repository URL.
+The VM proof redirects it only inside the test VM; `AVALONOS_TEST_REPO_BASEURL`
+is no longer supported.
 
 Pipeline (`scripts/build-iso.sh`):
 

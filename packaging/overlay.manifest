@@ -3138,3 +3138,8 @@ d	0755	0	./usr/share/avalonos/cis
 f	0644	0	./usr/share/avalonos/cis/auditd.conf
 f	0644	0	./usr/share/avalonos/cis/faillock.conf
 f	0644	0	./usr/share/avalonos/cis/pwhistory.conf
+f	0644	1797139765	./usr/lib/systemd/user/avalonos-update-center-notify.path
+l	0777	1797139765	./usr/lib/systemd/user/niri.service.wants/avalonos-update-center-notify.path
+d	0755	1797210071	./etc/dnf
+d	0755	1797210071	./etc/dnf/protected.d
+f	0644	1797210071	./etc/dnf/protected.d/avalonos.conf

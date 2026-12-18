@@ -1,0 +1,351 @@
+R-R.rsp	Dynamic Generation of Scientific Reports
+R-brew	Templating Framework for Report Generation
+R-git2r	Provides Access to Git Repositories
+R-import	An Import Mechanism for R
+R-openssl	Toolkit for Encryption, Signatures and Certificates Based on OpenSSL
+ServiceReport	A tool to validate and repair First Failure Data Capture (FFDC) configuration
+abrt	Automatic bug detection and reporting tool
+acme-tiny	Tiny auditable script to issue, renew Let's Encrypt certificates
+adoptium-temurin-java-repository	Fedora package repository files for yum and dnf along with gpg public keys
+akonadi-import-wizard	Akonadi Import Wizard
+akonadi-import-wizard-devel	Development files for akonadi-import-wizard
+aqbanking	A library for online banking functions and financial data import/export
+archlinux-keyring	GPG keys used by Arch Linux distribution to sign packages
+assimp	Library to import various 3D model formats into applications
+beets+lastimport	Metapackage for beets: lastimport extras
+bodr	Blue Obelisk Data Repository
+brise	The official Rime schema repository
+ca-certificates	The Mozilla CA root certificate bundle
+cepces	Certificate Enrollment through CEP/CES
+cepces-user-enroll	User Certificate Enrollment
+ceph-mgr-diskprediction-local	Ceph Manager module for predicting disk failures
+certbot	A free, automated certificate authority client
+certmonger	Certificate status monitor and PKI enrollment client
+certwatch	SSL/TLS certificate expiry warning generator
+certwatch-mod_ssl	SSL/TLS certificate expiry warnings for mod_ssl
+check-create-certificate	A non-interactive script that creates an SSL certificate if it does not exist
+clamav-data	Virus signature data for the Clam Antivirus scanner
+clamav-unofficial-sigs	Scripts to download unofficial clamav signatures
+clean-rpm-gpg-pubkey	Remove old PGP keys from the RPM database
+cloud-utils-vcs-run	Script to run commands over a VCS repository contents
+cmconvert	CacheMate import file converter
+compat-gpgme124	GnuPG Made Easy - high level crypto API
+compat-gpgmepp124	C++ bindings/wrapper for GPGME
+compat-qgpgme124-qt5	Qt5 API bindings/wrapper for GPGME
+compat-qgpgme124-qt6	Qt6 API bindings/wrapper for GPGME
+comskip	A free commercial detector
+console-login-helper-messages-profile	Profile script showing systemd failed units
+createrepo-agent	Rapidly and repeatedly generate RPM repository metadata
+createrepo_c	Creates a common metadata repository
+creds	Simple encrypted credential management with GPG
+deepin-qt-dbus-factory	A repository stores auto-generated Qt5 dbus code
+dehydrated	Client for signing certificates with an ACME server
+diskscan	Scan disk for bad or near failure sectors, performs disk diagnostics
+distribution-gpg-keys	GPG keys of various Linux distributions
+distribution-gpg-keys-copr	GPG keys for Copr projects
+efitools	Tools to manipulate EFI secure boot keys and signatures
+erlang-certifi	Dummy certifi (certificate bundle) package for erlang
+erlang-pkix	PKIX certificates management for Erlang
+erlang-public_key	API to public key infrastructure
+evolution-pst	PST importer plugin for Evolution
+fail2ban	Daemon to ban hosts that cause multiple authentication errors
+fail2ban-all	Install all Fail2Ban packages and dependencies
+fail2ban-firewalld	Firewalld support for Fail2Ban
+fail2ban-hostsdeny	Hostsdeny (tcp_wrappers) support for Fail2Ban
+fail2ban-mail	Mail actions for Fail2Ban
+fail2ban-selinux	SELinux policies for Fail2Ban
+fail2ban-sendmail	Sendmail actions for Fail2Ban
+fail2ban-server	Core server component for Fail2Ban
+fail2ban-shorewall	Shorewall support for Fail2Ban
+fail2ban-shorewall-lite	Shorewall lite support for Fail2Ban
+fail2ban-systemd	Systemd journal configuration for Fail2Ban
+fail2ban-tests	Fail2Ban testcases
+fedora-gpg-keys	Fedora RPM keys
+fedora-repo-zdicts	Zstd dictionaries for Fedora repository metadata
+fedora-repos	Fedora package repositories
+fedora-repos-archive	Fedora updates archive package repository
+fedora-third-party	Tool for handling third-party RPM and Flatpak repositories in Fedora
+fedora-workstation-repositories	Repository files for searchable repositories
+fetch-crl	Downloads Certificate Revocation Lists
+firmitas	Simple notification service for X.509-standard TLS certificate statuses
+gap-pkg-openmath	Import and export of OpenMath objects for GAP
+geany-plugins-geanypg	encrypt, decrypt and verify signatures with GnuPG
+gengo	Get the language distribution stats of your repository
+ghc-HsOpenSSL-x509-system	Use the system's native CA certificate store with HsOpenSSL
+ghc-crypto-pubkey-types	Generic cryptography Public keys algorithm types
+ghc-crypton-x509-validation	X.509 Certificate and CRL validation
+ghc-ed25519	Ed25519 cryptographic signatures
+ghc-explicit-exception	Exceptions which are explicit in the type signature
+ghc-retry	Retry combinators for monadic actions that may fail
+ghc-tasty-rerun	Rerun only tests which failed in a previous test run
+ghc-xss-sanitize	Sanitize untrusted HTML to prevent XSS attacks
+git-archive-all	Archive git repository with its submodules
+git-cvs	Git tools for importing CVS repositories
+git-dumper	A tool to dump a git repository from a website
+git-evtag	Strong GPG verification of git tags
+git-fame	Pretty-print git repository collaborators sorted by contributions
+git-filter-repo	Quickly rewrite git repository history (git-filter-branch replacement)
+git-instaweb	Repository browser in gitweb
+git-repair	Repairs a damaged git repository
+git-secret	A bash-tool to store your private data inside a git repository
+gitk	Git repository browser
+gnupg2-dirmngr	GnuPG network certificate management service
+gnupg2-gpg-agent	GnuPG cryptographic agent
+gnupg2-gpgconf	GnuPG core configuration utilities
+gnupg2-keyboxd	GnuPG public key material service
+gnupg2-verify	GnuPG signature verification tool
+golang-aead-minisign	A dead simple tool to sign files and verify digital signatures
+golang-aead-minisign-devel	A dead simple tool to sign files and verify digital signatures
+golang-github-awslabs-aws-multi-module-repository-tools	None
+golang-github-awslabs-aws-multi-module-repository-tools-devel	None
+golang-github-etcd-io-gofail	Failpoints for Go
+golang-github-etcd-io-gofail-devel	Failpoints for Go
+golang-github-google-certificate-transparency-devel	Auditing for TLS certificates, Go code
+golang-github-googleapis-enterprise-certificate-proxy-devel	Repository for the Enterprise Certificate Proxy project
+golang-github-nats-io-nkeys	Public-key signature system based on Ed25519 for the NATS ecosystem
+golang-github-nats-io-nkeys-devel	Public-key signature system based on Ed25519 for the NATS ecosystem
+golang-github-skip2-qrcode	QR Code encoder (Go)
+golang-github-skip2-qrcode-devel	QR Code encoder (Go)
+golang-github-zmap-zcertificate	Command line utility for parsing certificates
+golang-github-zmap-zcertificate-devel	Command line utility for parsing certificates
+golang-github-zmap-zlint-3	X.509 Certificate Linter focused on Web PKI standards and requirements
+golang-github-zmap-zlint-3-devel	X.509 Certificate Linter focused on Web PKI standards and requirements
+golang-x-tools-bisect	Tool to find changes responsible for causing a failure
+golang-x-tools-fiximports	Fixes import declarations to use the canonical import path
+golang-x-tools-goimports	Go programming language import line formatter
+golang-x-tools-gomvpkg	Tool to move Go packages, updating import declarations
+golang-x-tools-signature-fuzzer	Utilities for fuzz testing of Go function signatures
+golang-x-tools-stress	Tool for catching sporadic failures
+gpgme	GnuPG Made Easy - high level crypto API
+gpgme-devel	Development headers and libraries for gpgme
+gpgmepp	C++ bindings/wrapper for GPGME
+gpgmepp-devel	Development libraries and header files for gpgme-pp
+gpgverify	Signature verifier for easy and safe scripting
+hash-slinger	Generate and verify various DNS records such as SSHFP, TLSA and OPENPGPKEY
+inkscape-psd	Inkscape PSD Importer
+jetring	GPG keyring maintenance using changesets
+jglobus-ssl-proxies	Globus Java - SSL and proxy certificate support
+kata-containers	Kata Containers version 3.x repository
+kbd	Tools for configuring the console (keyboard, virtual terminals, etc.)
+kcm-plasma-keyboard	KDE KCM for plasma-keyboard
+kdepimlibs-gpgme	C++ bindings/wrapper for gpgme
+keychecker	Generate list of installed packages sorted by GPG key
+keyutils	Linux Key Management Utilities
+keyutils-libs	Key utilities library
+kf5-mailimporter	Mail importer library
+kf5-mailimporter-akonadi	The MailImporterAkondi runtime library
+kf5-mailimporter-devel	Development files for kf5-mailimporter
+kglobalacceld	Daemon providing Global Keyboard Shortcut functionality
+kgpg	Manage GPG encryption keys
+khealthcertificate	Handling of digital vaccination, test and recovery certificates.
+khealthcertificate-devel	Development files for khealthcertificate
+kleopatra	KDE certificate manager and unified crypto GUI
+ksig	A graphical application to manage multiple email signatures
+libabw	A library for import of AbiWord files
+libcdr	A library for import of CorelDRAW drawings
+libcom_err	Common error description library
+libdnf5-plugin-appstream	Libdnf5 plugin to install repository AppStream data
+libdnf5-plugin-expired-pgp-keys	Libdnf5 plugin for detecting and removing expired PGP keys
+libdnf5-plugin-local	Libdnf5 plugin that automatically copies all downloaded packages to a local repository
+libe-book	A library for import of reflowable e-book formats
+libetonyek	A library for import of Apple iWork documents
+libfakekey	Library for converting characters to X key-presses
+libfreehand	A library for import of Macromedia/Adobe FreeHand documents
+libgpg-error	Library for error values used by GnuPG components
+libgpg-error-devel	Development files for the libgpg-error package
+liblerc	Library for Limited Error Raster Compression
+libmspub	A library for import of Microsoft Publisher documents
+libmwaw	A library for import of many old Mac document formats
+liborcus	Standalone file import filter library for spreadsheet documents
+libpagemaker	A library for import of Adobe PageMaker documents
+libqxp	Library for import of QuarkXPress documents
+libreoffice-filters	All import / export filters
+libreoffice-pdfimport	PDF Importer for LibreOffice Draw
+librepo	Repository metadata downloading library
+libreport	Generic library for reporting various problems
+libreport-fedora	Default configuration for reporting bugs via Fedora infrastructure
+libreport-filesystem	Filesystem layout for libreport
+libreport-gtk	GTK front-end for libreport
+libreport-plugin-bugzilla	libreport's bugzilla plugin
+libreport-plugin-kerneloops	libreport's kerneloops reporter plugin
+libreport-plugin-logger	libreport's logger reporter plugin
+libreport-plugin-reportuploader	libreport's reportuploader plugin
+libreport-plugin-systemd-journal	libreport's systemd journal reporter plugin
+libreport-plugin-ureport	libreport's micro report plugin
+libreport-web	Library providing network API for libreport
+librepository	Hierarchical repository abstraction layer
+librepository-javadoc	Javadoc for librepository
+libreswan	Internet Key Exchange (IKEv1 and IKEv2) implementation for IPsec
+libreswan-minimal	Internet Key Exchange (IKEv1 and IKEv2) implementation for IPsec (minimal version)
+librevenge	A base library for writing document import filters
+libsss_certmap	SSSD Certificate Mapping Library
+libsss_certmap-devel	SSSD Certificate Mapping Library
+libsss_nss_idmap	Library for SID and certificate based lookups
+libsss_nss_idmap-devel	Library for SID and certificate based lookups
+libstaroffice	A library for import of binary StarOffice documents
+libvisio	A library for import of Microsoft Visio diagrams
+libwpd	A library for import of WordPerfect documents
+libwpg	A library for import of WordPerfect Graphics images
+libwps	A library for import of Microsoft Works documents
+libxkbcommon-x11	X.Org X11 XKB keymap creation library
+libzmf	A library for import of Zoner document formats
+mariadb-errmsg	The error messages files required by server and embedded
+maven-failsafe-plugin	Maven plugin for running integration tests
+mgarepo	Tools for Mageia repository access and management
+mingw32-libgpg-error	MinGW Windows libgpg-error compression library for the win32 target
+mingw32-libgpg-error-static	Static library for mingw32-libgpg-error development
+mingw64-libgpg-error	MinGW Windows libgpg-error compression library for the win64 target
+mingw64-libgpg-error-static	Static library for mingw64-libgpg-error development
+minisign	A dead simple tool to sign files and verify digital signatures
+mkcert	Make and install locally trusted development certificates
+mock-rpmfusion-free	Mock config files for the RPM Fusion Free Repository
+mock-rpmfusion-nonfree	Mock config files for the RPM Fusion NonFree Repository
+mod_md	Certificate provisioning using ACME for the Apache HTTP Server
+mokutil	Tool to manage UEFI Secure Boot MoK Keys
+myproxy	Manage X.509 Public Key Infrastructure (PKI) security credentials
+myproxy-admin	Server for X.509 Public Key Infrastructure (PKI) security credentials
+myproxy-devel	Develop X.509 Public Key Infrastructure (PKI) security credentials
+myproxy-doc	Documentation for X.509 Public Key Infrastructure (PKI) security credentials
+myproxy-libs	Manage X.509 Public Key Infrastructure (PKI) security credentials
+myproxy-server	Server for X.509 Public Key Infrastructure (PKI) security credentials
+myproxy-voms	Manage X.509 Public Key Infrastructure (PKI) security credentials
+myrepos	A multiple SCM repository management tool
+ocaml-ppx-assert	Assert-like extension nodes that raise useful errors on failure
+openpgpverify	Signature verifier for easy and safe scripting
+openqa-plugin-fedoraupdaterestart	openQA plugin for restarting failed Fedora update tests
+opensips-tls_mgm	Management for TLS certificates and parameters
+pagure-exporter	Simple exporter tool that helps migrate repository files, data assets and issue tickets from projects on Pagure to GitLab
+paperkey	An OpenPGP key archiver
+pass-audit	A pass extension for auditing your password repository
+pcp-selinux-import	SELinux policy for PCP local context recording tools
+perl	Practical Extraction and Report Language
+perl-AWS-Signature4	Create a version4 signature for Amazon Web Services
+perl-BSSolv	OBS solver and repository management using libsolv
+perl-Carmel	CPAN Artifact Repository Manager
+perl-Crypt-DSA	Perl module for DSA signatures and key generation
+perl-Crypt-OpenSSL-ECDSA	Perl extension for OpenSSL ECDSA (Elliptic Curve Digital Signature Algorithm)
+perl-Crypt-X509	Parse a X.509 certificate
+perl-DBD-Multi	DB Proxy with fail-over and load balancing
+perl-DBM_Filter	Filter DBM keys and values
+perl-Dist-Zilla-Plugin-Config-Git	Dist::Zilla configuration for a Git repository
+perl-Dist-Zilla-Plugin-Git	Update your git repository after release
+perl-Env	Perl module that imports environment variables as scalars or arrays
+perl-Error	Error/exception handling in an OO-ish way
+perl-Exporter	Implements default import method for modules
+perl-ExtUtils-Constant	Generate XS code to import C header constants
+perl-Filter-signatures	Very simplistic signatures for Perl < 5.20
+perl-Git-Repository	Perl interface to Git repositories
+perl-Git-Repository-Plugin-AUTOLOAD	Git subcommands as Git::Repository methods
+perl-IPC-Open3	Open a process for reading, writing, and error handling
+perl-Mail-DKIM	Sign and verify Internet mail with DKIM/DomainKey signatures
+perl-Method-Signatures-Simple	Basic method declarations with signatures, without source filters
+perl-Module-Install-ManifestSkip	Generate a MANIFEST.SKIP file
+perl-Module-Manifest-Skip	MANIFEST.SKIP Manangement for Modules
+perl-Module-Manifest-Skip-tests	Tests for perl-Module-Manifest-Skip
+perl-Module-Signature	CPAN signature management utilities and modules
+perl-MooseX-LazyRequire	Required attributes which fail only when trying to use them
+perl-MooseX-Method-Signatures	Method declarations with type constraints and no source filter
+perl-Mozilla-CA	Mozilla's CA certificate bundle in PEM format
+perl-Net-FTP-AutoReconnect	FTP client class with automatic reconnect on failure
+perl-Object-Signature	Cryptographically strong objects
+perl-Parse-Method-Signatures	Perl6 like method signature parser
+perl-Pod-Checker	Check POD documents for syntax errors
+perl-Retry	Perl function wrapper providing exponential back-off and callbacks on failure
+perl-Search-Dict	Search for a key in a dictionary file
+perl-TermReadKey	A perl module for simple terminal control
+perl-Test-DiagINC	List modules and versions loaded if tests fail
+perl-Test-FailWarnings	Add test failures if warnings are caught
+perl-Test-Is	Skip test in a declarative way
+perl-Test-Needs	Skip tests when modules not available
+perl-Test-Signature	Automated SIGNATURE testing
+perl-Test-TempDir-Tiny	Temporary directories that stick around when tests fail
+perl-Test2-Plugin-NoWarnings	Fail if tests warn
+perl-Tie-RefHash	Use references as hash keys
+perl-failures	Minimalist exception hierarchy generator
+perl-srpm-macros	RPM macros for building Perl source package from source repository
+pg_auto_failover	Postgres extension and service for automated failover and high-availability
+plasma-keyboard	Virtual Keyboard for Qt based desktops
+python3-autocommand	Generate argparse parsers from function signatures
+python3-azure-keyvault-certificates	Microsoft Azure Key Vault Certificates Client Library for Python
+python3-dbus-signature-pyparsing	Parser for a D-Bus Signature
+python3-ecdsa	ECDSA cryptographic signature library
+python3-funcsigs	Python function signatures from PEP362 for Python 2.6, 2.7 and 3.2+
+python3-gnupg	A wrapper for the Gnu Privacy Guard (GPG or GnuPG)
+python3-gpg	gpgme bindings for Python 3
+python3-griffelib	Python library to extract the structure and signatures of Python programs
+python3-hawkey	Python 3 bindings for the hawkey library
+python3-httpsig-cffi	Secure HTTP request signing using the HTTP Signature draft specification
+python3-itsdangerous	Library for passing trusted data to untrusted environments
+python3-libreport	Python 3 bindings for report-libs
+python3-makefun	Dynamically create python functions with a proper signature
+python3-rpmfusion-cert	Fedora certificate tool and python library
+python3-signedjson	Sign JSON with Ed25519 signatures
+python3-truststore	Verify certificates using native system trust stores
+python3-xeddsa	Python implementation of the XEdDSA signature scheme
+qdigidoc	Estonian digital signature and encryption application
+qgpgme-common-devel	Common development header files for gpgme-qt5 and gpgme-qt6
+qgpgme-qt5	Qt5 API bindings/wrapper for GPGME
+qgpgme-qt5-devel	Development libraries and header files for gpgme-qt5
+qgpgme-qt6	Qt6 API bindings/wrapper for GPGME
+qgpgme-qt6-devel	Development libraries and header files for gpgme-qt6
+qphotorec	Signature based file carver. Recover lost files
+qt6-qtvirtualkeyboard	Qt6 - VirtualKeyboard component
+qtkeychain-qt6	Development files for qtkeychain-qt5
+remmina-plugins-secret	Keyring integration for Remmina Remote Desktop Client
+rpm-plugin-fsverity	Rpm plugin for fsverity file signatures
+rpmfusion-free-release	RPM Fusion (free) Repository Configuration
+rpmfusion-nonfree-release	RPM Fusion (nonfree) Repository Configuration
+rsakeyfind	Locate BER-encoded RSA private and public keys in memory images
+rubygem-rspec-pending_for	Mark specs pending or skipped for specific Ruby engine
+rust-openpgp-cert-d+default-devel	Shared OpenPGP Certificate Directory
+rust-openpgp-cert-d-devel	Shared OpenPGP Certificate Directory
+rust-openssh-keys+default-devel	Read and write OpenSSH public keys
+rust-openssh-keys-devel	Read and write OpenSSH public keys
+rust-openssl-probe0.1+default-devel	Tool for helping to find SSL certificate locations on the system for OpenSSL
+rust-openssl-probe0.1-devel	Tool for helping to find SSL certificate locations on the system for OpenSSL
+rust-rpki+untrusted-devel	Library for validating and creating RPKI data
+rust-sequoia-gpg-agent+default-devel	Library for interacting with GnuPG's gpg-agent
+rust-sequoia-gpg-agent-devel	Library for interacting with GnuPG's gpg-agent
+rust-sequoia-keystore+gpg-agent-devel	Sequoia's private key store server
+rust-sequoia-keystore-gpg-agent+default-devel	Gpg-agent backend for Sequoia's private key store
+rust-sequoia-keystore-gpg-agent-devel	Gpg-agent backend for Sequoia's private key store
+rust-spki+alloc-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+arbitrary-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+base64-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+default-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+digest-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+fingerprint-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+pem-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+sha2-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki+std-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+alloc-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+arbitrary-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+base64-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+default-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+fingerprint-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+pem-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+sha2-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7+std-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-spki0.7-devel	X.509 Subject Public Key Info (RFC5280) describing public keys
+rust-untrusted+default-devel	Safe, fast, zero-panic, zero-crashing, zero-allocation parsing of untrusted inputs
+rust-untrusted-devel	Safe, fast, zero-panic, zero-crashing, zero-allocation parsing of untrusted inputs
+satyr	Tools to create anonymous, machine-friendly problem reports
+sequoia-sqv	Simple OpenPGP signature verification program
+setxkbmap	X11 keymap client
+skopeo	Inspect container images and repositories on registries
+sscg	Simple Signed Certificate Generator
+texlive-bxghost	Ghost insertion for proper xkanjiskip
+texlive-listparskip	Adjust vertical space around lists
+texlive-parskip	Layout with zero \parindent, non-zero \parskip
+texlive-zhlineskip	Line spacing for CJK documents
+uacme	Lightweight SSL certificate verification and issue client
+volume_key-libs	A library for manipulating storage encryption keys and passphrases
+xcb-util-errors	XCB utility library that gives readable names to error, event, & request codes
+xcb-util-keysyms	Standard X key constants and keycodes conversion on top of libxcb
+xkbcomp	XKB keymap compiler
+xkeyboard-config	X Keyboard Extension configuration data
+xmlsec1	Library providing support for "XML Signature" and "XML Encryption" standards
+xmodmap	Edit and display the X11 core keyboard map
+zfs-release	OpenZFS Repository Configuration
+mod_ssl	SSL/TLS module for the Apache HTTP Server

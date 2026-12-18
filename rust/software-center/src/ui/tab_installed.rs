@@ -21,7 +21,7 @@ impl InstalledView {
             if item.protected_reason.is_none() && plan.key == item.key && ["rpm", "flatpak"].contains(&item.kind.as_str()) {
                 self.status = match call(Wrapper::Apps, "remove", &serde_json::json!({"names": [item.key], "kind": item.kind})) {
                     Ok(out) if out.success => "Removal completed. Refresh installed apps.".into(),
-                    Ok(out) => format!("Removal failed: {}", out.result),
+                    Ok(out) => format!("Removal failed: {}", super::docs_dialog::refusal(&out.result)),
                     Err(error) => clean(&helper_client::describe("Removal", &error)),
                 };
             }
@@ -98,6 +98,20 @@ mod tests {
             v.review = true; v.remove_with(call); assert!(!v.review); assert!(v.status.contains(expected));
             if expected == "may still be running" { assert!(!v.status.contains("failed")); }
         }
+    }
+    #[test]
+    fn untrusted_repository_key_is_visible() {
+        const PHRASE: &str = "repository key not yet trusted: fedora aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fn refused(_: Wrapper, _: &str, _: &serde_json::Value) -> Result<HelperOutcome, ClientError> {
+            Ok(HelperOutcome { progress: vec![], success: false, result: serde_json::json!({"detail": PHRASE}) })
+        }
+        let mut v = InstalledView::default();
+        v.items.push(item());
+        v.plan = Some(RemovalPlan { key: "notes".into(), effects: vec![], exceptions: vec![], download: None, freed: None });
+        v.review = true;
+        v.remove_with(refused);
+        assert!(v.status.contains(PHRASE));
+        assert!(render(&v).contains(PHRASE));
     }
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};

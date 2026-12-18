@@ -1,27 +1,46 @@
 //! Bounded client for the privileged Software Center wrappers.
 use std::{env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc, thread, time::{Duration, Instant}};
-use crossterm::{execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
+    sync::{atomic::{AtomicBool, Ordering}, mpsc}, thread, time::{Duration, Instant}};
+use crossterm::{cursor::{Hide, Show}, event::{DisableMouseCapture, EnableMouseCapture}, execute,
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use serde_json::Value;
+
+static NEEDS_FULL_REDRAW: AtomicBool = AtomicBool::new(false);
+
+/// Mark that the terminal left and re-entered the alternate screen so the
+/// terminal-owner loop clears ratatui's diff buffer and forces a full repaint.
+pub fn mark_needs_full_redraw() {
+    NEEDS_FULL_REDRAW.store(true, Ordering::SeqCst);
+}
+
+/// Consume the pending full-redraw flag on the terminal-owner path.
+pub fn take_needs_full_redraw() -> bool {
+    NEEDS_FULL_REDRAW.swap(false, Ordering::SeqCst)
+}
 
 const LIMIT: usize = 1024 * 1024;
 const LINES: usize = 10_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const UPDATE_LIST_TIMEOUT: Duration = Duration::from_secs(180);
 #[derive(Clone, Copy, Debug)]
-pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource }
+pub enum Wrapper { Apps, Docs, UpdateAll, Source, CoreSource, AutoUpdate, UpdateList }
 impl Wrapper {
     fn path(self) -> &'static str { match self {
         Self::Apps => "/usr/libexec/avalonos/sc-apps", Self::Docs => "/usr/libexec/avalonos/sc-docs",
         Self::UpdateAll => "/usr/libexec/avalonos/sc-update-all", Self::Source => "/usr/libexec/avalonos/sc-source",
         Self::CoreSource => "/usr/libexec/avalonos/sc-core-source",
+        Self::AutoUpdate => "/usr/libexec/avalonos/sc-autoupdate",
+        Self::UpdateList => "/usr/libexec/avalonos/sc-update-list",
     } }
     fn accepts(self, verb: &str) -> bool { match self {
         Self::Apps => ["install", "remove", "update", "undo"].contains(&verb),
         Self::Docs => ["docs-restore", "docs-undo", "docs-default", "docs-state", "repair-dnf-config"].contains(&verb),
-        Self::UpdateAll => ["update-all", "update-all-plan"].contains(&verb),
+        Self::UpdateAll => ["update-all", "update-all-plan", "update-selected-plan", "update-selected"].contains(&verb),
         Self::Source => ["repo-list", "repo-add", "repo-edit", "repo-remove", "repo-enable", "repo-disable", "repo-undo", "remote-list", "remote-add", "remote-remove", "flathub-readd"].contains(&verb),
         Self::CoreSource => ["core-on", "core-off"].contains(&verb),
+        Self::AutoUpdate => ["autoupdate-state", "autoupdate-set", "autoupdate-reset"].contains(&verb),
+        Self::UpdateList => ["list-updates", "package-info"].contains(&verb),
     } }
 }
 #[cfg(test)]
@@ -60,9 +79,10 @@ mod verb_tests {
         let sources = include_str!("ui/tab_sources.rs");
         let files = [include_str!("ui/tab_installed.rs"), include_str!("ui/review.rs"),
             include_str!("ui/docs_dialog.rs"), include_str!("ui/settings.rs"),
-            include_str!("ui/update_all.rs"), sources];
+            include_str!("ui/update_all.rs"), include_str!("helper_backend.rs"), sources];
         for (name, wrapper) in [("CoreSource", Wrapper::CoreSource), ("Source", Wrapper::Source),
-            ("Apps", Wrapper::Apps), ("Docs", Wrapper::Docs), ("UpdateAll", Wrapper::UpdateAll)] {
+            ("Apps", Wrapper::Apps), ("Docs", Wrapper::Docs), ("UpdateAll", Wrapper::UpdateAll),
+            ("UpdateList", Wrapper::UpdateList), ("AutoUpdate", Wrapper::AutoUpdate)] {
             let mut count = 0;
             for file in files {
                 for verb in literals(file, name) {
@@ -74,6 +94,10 @@ mod verb_tests {
         }
         assert_eq!(literals(sources, "CoreSource"), ["core-off", "core-on"]);
         assert!(!literals(sources, "Source").is_empty());
+        let mut autoupdate = literals(include_str!("ui/settings.rs"), "AutoUpdate");
+        autoupdate.sort();
+        autoupdate.dedup();
+        assert_eq!(autoupdate, ["autoupdate-reset", "autoupdate-set", "autoupdate-state"]);
     }
 
     #[test]
@@ -88,6 +112,25 @@ mod verb_tests {
         for verb in ["core-on", "core-off"] { assert!(Wrapper::CoreSource.accepts(verb)); }
         for verb in ["", "core-source-enable", "core-source-disable", "core", "core-ON", "core-on ", "repo-enable"] {
             assert!(!Wrapper::CoreSource.accepts(verb), "unexpectedly accepted {verb}");
+        }
+    }
+
+    #[test]
+    fn update_wrappers_accept_exact_verbs() {
+        for verb in ["list-updates", "package-info"] { assert!(Wrapper::UpdateList.accepts(verb)); }
+        for verb in ["", "package-info ", "update-selected", "LIST-UPDATES"] { assert!(!Wrapper::UpdateList.accepts(verb)); }
+        for verb in ["update-all", "update-all-plan", "update-selected-plan", "update-selected"] { assert!(Wrapper::UpdateAll.accepts(verb)); }
+        for verb in ["", "update-selected ", "package-info", "UPDATE-ALL"] { assert!(!Wrapper::UpdateAll.accepts(verb)); }
+    }
+
+    #[test]
+    fn autoupdate_accepts_only_current_verbs() {
+        assert_eq!(Wrapper::AutoUpdate.path(), "/usr/libexec/avalonos/sc-autoupdate");
+        for verb in ["autoupdate-state", "autoupdate-set", "autoupdate-reset"] {
+            assert!(Wrapper::AutoUpdate.accepts(verb));
+        }
+        for verb in ["", "autoupdate", "autoupdate-run", "autoupdate-STATE", "autoupdate-set ", "docs-state", "reboot"] {
+            assert!(!Wrapper::AutoUpdate.accepts(verb), "unexpectedly accepted {verb}");
         }
     }
 }
@@ -208,16 +251,21 @@ mod env_validation_tests {
         assert!(!valid_env("XDG_SESSION_ID", &OsString::from_vec(vec![0xff])));
     }
 }
-fn parse_output<R: BufRead>(mut input: R) -> Result<(Vec<Value>, Value), ClientError> {
+fn parse_output_bounded<R: BufRead>(mut input: R, limit: usize) -> Result<(Vec<Value>, Value), ClientError> {
     let mut progress = Vec::new();
     let mut result = None;
     let mut total = 0usize;
     for _ in 0..LINES {
         let mut line = Vec::new();
-        let count = input.by_ref().take((LIMIT + 1) as u64).read_until(b'\n', &mut line)?;
+        let remaining = limit.saturating_sub(total).min(LIMIT);
+        let take_cap = u64::try_from(remaining)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ClientError::ResponseTooLarge)?;
+        let count = input.by_ref().take(take_cap).read_until(b'\n', &mut line)?;
         if count == 0 { return result.map(|v| (progress, v)).ok_or(ClientError::NoResponse); }
         total = total.checked_add(count).ok_or(ClientError::ResponseTooLarge)?;
-        if count > LIMIT || total > 16 * LIMIT { return Err(ClientError::ResponseTooLarge); }
+        if count > LIMIT || total > limit { return Err(ClientError::ResponseTooLarge); }
         let value: Value = serde_json::from_slice(&line).map_err(|_| ClientError::InvalidResponse)?;
         match value.get("type").and_then(Value::as_str) {
             Some("progress") if result.is_none() && value.get("msg").and_then(Value::as_str).is_some() => progress.push(value),
@@ -227,6 +275,8 @@ fn parse_output<R: BufRead>(mut input: R) -> Result<(Vec<Value>, Value), ClientE
     }
     if input.fill_buf()?.is_empty() { result.map(|v| (progress, v)).ok_or(ClientError::InvalidResponse) } else { Err(ClientError::ResponseTooLarge) }
 }
+#[cfg(test)]
+fn parse_output<R: BufRead>(input: R) -> Result<(Vec<Value>, Value), ClientError> { parse_output_bounded(input, 16 * LIMIT) }
 fn exit_error(code: Option<i32>) -> Option<ClientError> {
     match code { Some(75) => Some(ClientError::PlanDrift), Some(126) => Some(ClientError::AuthCancelled), Some(127) => Some(ClientError::AuthFailed), _ => None }
 }
@@ -264,7 +314,8 @@ fn run_args(program: &str, args: &[&str], wrapper: Wrapper, verb: &str, request:
         Err(error) => { stop_child(&mut child); return Err(ClientError::Io(error)); }
     };
     let (read_tx, read_rx) = mpsc::channel();
-    let reader = match thread::Builder::new().spawn(move || { let _ = read_tx.send(parse_output(BufReader::new(stdout))); }) {
+    let output_limit = if matches!(wrapper, Wrapper::UpdateList) || (matches!(wrapper, Wrapper::UpdateAll) && ["update-selected-plan", "update-selected"].contains(&verb)) { 512 * 1024 } else { 16 * LIMIT };
+    let reader = match thread::Builder::new().spawn(move || { let _ = read_tx.send(parse_output_bounded(BufReader::new(stdout), output_limit)); }) {
         Ok(handle) => handle,
         Err(error) => { stop_child(&mut child); return Err(ClientError::Io(error)); }
     };
@@ -322,19 +373,40 @@ fn run_args(program: &str, args: &[&str], wrapper: Wrapper, verb: &str, request:
 pub fn call(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
     if !wrapper.accepts(verb) { return Err(ClientError::InvalidInput); }
     disable_raw_mode().map_err(ClientError::Terminal)?;
-    if let Err(e) = execute!(io::stdout(), LeaveAlternateScreen) {
+    if let Err(e) = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen, Show) {
         let _ = enable_raw_mode(); return Err(ClientError::Terminal(e));
     }
     let outcome = run("/usr/bin/pkexec", wrapper.path(), wrapper, verb, request, CALL_TIMEOUT);
-    let screen = execute!(io::stdout(), EnterAlternateScreen);
+    let screen = execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All), Hide, EnableMouseCapture);
     let raw = enable_raw_mode();
+    mark_needs_full_redraw();
     screen.map_err(ClientError::Terminal)?;
     raw.map_err(ClientError::Terminal)?;
     outcome
 }
+
+fn worker_timeout(wrapper: Wrapper) -> Duration {
+    if matches!(wrapper, Wrapper::UpdateList) {
+        UPDATE_LIST_TIMEOUT
+    } else {
+        CALL_TIMEOUT
+    }
+}
+
+/// Run a helper on the worker thread without touching terminal state.
+pub(crate) fn call_worker(wrapper: Wrapper, verb: &str, request: &Value) -> Result<HelperOutcome, ClientError> {
+    run("/usr/bin/pkexec", wrapper.path(), wrapper, verb, request, worker_timeout(wrapper))
+}
+
+pub fn query_update_list() -> Result<Vec<crate::backend::UpdateItem>, String> {
+    let mut backend = crate::helper_backend::HelperBackend::new();
+    crate::backend::Backend::list_updates(&mut backend).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test] fn parses_protocol_and_rejects_bad_streams() {
         let input = b"{\"type\":\"progress\",\"msg\":\"working\"}\n{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":{}}\n";
         let (p, r) = parse_output(&input[..]).unwrap();
@@ -386,12 +458,118 @@ mod tests {
         assert!(matches!(result, Err(ClientError::Timeout)));
         assert!(start.elapsed() < Duration::from_secs(3));
     }
+    #[test] fn update_list_accepts_only_its_verb() {
+        assert_eq!(Wrapper::UpdateList.path(), "/usr/libexec/avalonos/sc-update-list");
+        assert!(Wrapper::UpdateList.accepts("list-updates"));
+        assert!(Wrapper::UpdateList.accepts("package-info"));
+        for verb in ["", "update-all", "update-all-plan", "list-updates ", "LIST-UPDATES", "install"] {
+            assert!(!Wrapper::UpdateList.accepts(verb), "unexpectedly accepted {verb}");
+            let result = run("/usr/bin/false", "/usr/libexec/avalonos/sc-update-list", Wrapper::UpdateList, verb, &json!({}), Duration::from_secs(2));
+            assert!(matches!(result, Err(ClientError::InvalidInput)));
+        }
+    }
+    #[test] fn update_list_deadline_is_timeout() {
+        let start = Instant::now();
+        let result = run_args("/bin/sh", &["-c", "/bin/sleep 5 & exit 0"], Wrapper::UpdateList, "list-updates", &json!({}), Duration::from_millis(200));
+        assert!(matches!(result, Err(ClientError::Timeout)));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
     #[test] fn auth_errors_are_short_fixed_text() {
         assert_eq!(ClientError::AuthCancelled.to_string(), "Authentication was cancelled.");
         assert_eq!(ClientError::AuthFailed.to_string(), "Authentication failed.");
         assert_eq!(ClientError::Timeout.to_string(), "The helper did not finish in time and may still be running. Check History before trying again.");
         assert_eq!(ClientError::Io(io::Error::other("secret\x1b[31m")).to_string(),
             "Could not communicate with the helper.");
+    }
+    #[test] fn full_redraw_flag_sets_and_consumes_once() {
+        let _ = take_needs_full_redraw();
+        assert!(!take_needs_full_redraw());
+        mark_needs_full_redraw();
+        assert!(take_needs_full_redraw());
+        assert!(!take_needs_full_redraw());
+    }
+    #[test] fn worker_timeout_keeps_update_list_at_180s() {
+        assert_eq!(worker_timeout(Wrapper::UpdateList), Duration::from_secs(180));
+        assert_eq!(worker_timeout(Wrapper::UpdateAll), Duration::from_secs(1800));
+    }
+    fn exact_result_payload(target: usize) -> Vec<u8> {
+        let prefix = br#"{"type":"result","ok":true,"code":"ok","detail":""#;
+        let suffix = b"\"}\n";
+        let pad = target - prefix.len() - suffix.len();
+        let mut buf = Vec::with_capacity(target);
+        buf.extend_from_slice(prefix);
+        buf.resize(prefix.len() + pad, b'a');
+        buf.extend_from_slice(suffix);
+        assert_eq!(buf.len(), target);
+        buf
+    }
+    #[test] fn parse_output_bounded_enforces_exact_512k_limit_and_multiline_budget() {
+        const CAP: usize = 512 * 1024;
+        let exact = exact_result_payload(CAP);
+        assert!(parse_output_bounded(&exact[..], CAP).is_ok());
+
+        let over = exact_result_payload(CAP + 1);
+        assert!(matches!(parse_output_bounded(&over[..], CAP), Err(ClientError::ResponseTooLarge)));
+
+        let mut exact_plus_trailing = exact.clone();
+        exact_plus_trailing.push(b'\n');
+        assert!(matches!(parse_output_bounded(&exact_plus_trailing[..], CAP), Err(ClientError::ResponseTooLarge)));
+
+        let progress = br#"{"type":"progress","msg":"working"}"#;
+        let mut progress_line = progress.to_vec();
+        progress_line.push(b'\n');
+        let result_exact = exact_result_payload(CAP - progress_line.len());
+        let mut multi_exact = progress_line.clone();
+        multi_exact.extend_from_slice(&result_exact);
+        assert_eq!(multi_exact.len(), CAP);
+        let (p, r) = parse_output_bounded(&multi_exact[..], CAP).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(r["ok"], true);
+
+        let result_over = exact_result_payload(CAP - progress_line.len() + 1);
+        let mut multi_over = progress_line;
+        multi_over.extend_from_slice(&result_over);
+        assert_eq!(multi_over.len(), CAP + 1);
+        assert!(matches!(parse_output_bounded(&multi_over[..], CAP), Err(ClientError::ResponseTooLarge)));
+    }
+    #[test] fn run_args_enforces_512k_boundary_for_update_wrappers() {
+        const CAP: usize = 512 * 1024;
+        let mut exact_file = tempfile::NamedTempFile::new().unwrap();
+        exact_file.write_all(&exact_result_payload(CAP)).unwrap();
+        exact_file.flush().unwrap();
+        let mut over_file = tempfile::NamedTempFile::new().unwrap();
+        over_file.write_all(&exact_result_payload(CAP + 1)).unwrap();
+        over_file.flush().unwrap();
+        let exact_path = exact_file.path().to_str().unwrap();
+        let over_path = over_file.path().to_str().unwrap();
+        for (wrapper, verb) in [
+            (Wrapper::UpdateList, "list-updates"),
+            (Wrapper::UpdateList, "package-info"),
+            (Wrapper::UpdateAll, "update-selected-plan"),
+            (Wrapper::UpdateAll, "update-selected"),
+        ] {
+            let ok = run_args(
+                "/bin/sh",
+                &["-c", "cat >/dev/null; exec cat \"$1\"", "sh", exact_path],
+                wrapper,
+                verb,
+                &json!({}),
+                Duration::from_secs(5),
+            );
+            assert!(ok.is_ok(), "{wrapper:?} {verb} failed at exact 512 KiB: {ok:?}");
+            let err = run_args(
+                "/bin/sh",
+                &["-c", "cat >/dev/null; exec cat \"$1\"", "sh", over_path],
+                wrapper,
+                verb,
+                &json!({}),
+                Duration::from_secs(5),
+            );
+            assert!(
+                matches!(err, Err(ClientError::ResponseTooLarge)),
+                "{wrapper:?} {verb} did not reject 512 KiB + 1: {err:?}"
+            );
+        }
     }
 
 }
@@ -432,10 +610,23 @@ mod timeout_tests {
 
     #[test]
     fn child_inherits_callers_process_group() {
-        // Fixed shell script is test-only and emits a valid helper response.
-        let script = "pgid=$(/bin/ps -o pgid= -p $$); printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":\"%s\"}\\n' \"$pgid\"";
+        // Fixed shell script is test-only: drain stdin first so the request writer
+        // cannot race child exit with EPIPE, then emit a valid helper response.
+        let script = "cat >/dev/null; pgid=$(/bin/ps -o pgid= -p $$); printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":\"%s\"}\\n' \"$pgid\"";
         let outcome = run_args("/bin/sh", &["-c", script], Wrapper::Apps, "install",
             &serde_json::json!({}), Duration::from_secs(2)).unwrap();
+        let pgid: i32 = outcome.result["detail"].as_str().unwrap().trim().parse().unwrap();
+        assert_eq!(pgid, nix::unistd::getpgrp().as_raw());
+    }
+
+    #[test]
+    fn child_inherits_callers_process_group_drains_large_request() {
+        // B24 regression: draining stdin prevents BrokenPipe even when the request
+        // exceeds the kernel pipe buffer and the child would otherwise exit first.
+        let script = "cat >/dev/null; pgid=$(/bin/ps -o pgid= -p $$); printf '{\"type\":\"result\",\"ok\":true,\"code\":\"ok\",\"detail\":\"%s\"}\\n' \"$pgid\"";
+        let request = serde_json::json!({"data": "x".repeat(LIMIT / 2)});
+        let outcome = run_args("/bin/sh", &["-c", script], Wrapper::Apps, "install",
+            &request, Duration::from_secs(5)).unwrap();
         let pgid: i32 = outcome.result["detail"].as_str().unwrap().trim().parse().unwrap();
         assert_eq!(pgid, nix::unistd::getpgrp().as_raw());
     }

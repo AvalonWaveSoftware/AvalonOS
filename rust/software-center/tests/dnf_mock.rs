@@ -1,10 +1,11 @@
 //! Scripted conversations against a private bus, never the host system bus.
+#![cfg(feature = "test-hooks")]
 use std::{fs, io::{BufRead, BufReader}, process::{Child, Command, Stdio}, thread, time::{Duration, Instant}};
 use software_center::{backend::{Backend, BackendError}, dnf5daemon::{Dnf5DaemonBackend, ALLOWED_OPTION_KEYS}};
 use zbus::blocking::connection::Builder;
 
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-struct Processes { bus: Child, service: Child, log: std::path::PathBuf, address: String, _lock: std::sync::MutexGuard<'static, ()> }
+struct Processes { bus: Child, service: Child, log: std::path::PathBuf, address: String }
 impl Drop for Processes {
     fn drop(&mut self) {
         let _ = self.service.kill(); let _ = self.service.wait();
@@ -12,7 +13,9 @@ impl Drop for Processes {
         let _ = fs::remove_file(&self.log);
     }
 }
-fn start(scenario: &str) -> (Dnf5DaemonBackend, Processes) {
+fn start(scenario: &str) -> (std::sync::MutexGuard<'static, ()>, Dnf5DaemonBackend, Processes) {
+    // The guard is the first binding so it drops after the backend. Dropping
+    // Processes first used to unlock while the signal thread was still alive.
     let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut bus = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address=1"]).stdout(Stdio::piped()).spawn().expect("private dbus-daemon");
     let mut address = String::new();
@@ -24,19 +27,40 @@ fn start(scenario: &str) -> (Dnf5DaemonBackend, Processes) {
     let mut service = Command::new("python3").arg(script).arg(address).arg(&log).arg(scenario).stdout(Stdio::piped()).spawn().expect("fake daemon");
     let mut ready = String::new();
     BufReader::new(service.stdout.take().unwrap()).read_line(&mut ready).unwrap();
-    let processes = Processes { bus, service, log, address: address.to_owned(), _lock: lock };
+    let processes = Processes { bus, service, log, address: address.to_owned() };
     assert_eq!(ready.trim(), "READY");
     let client = Builder::address(address).unwrap().method_timeout(Duration::from_secs(5)).build().unwrap();
-    (Dnf5DaemonBackend::with_connection(client, None), processes)
+    (lock, Dnf5DaemonBackend::with_mocked_bus(client, None), processes)
 }
 fn calls(processes: &Processes) -> Vec<serde_json::Value> {
     fs::read_to_string(&processes.log).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 fn has(calls: &[serde_json::Value], name: &str) -> bool { calls.iter().any(|call| call["method"] == name) }
+// `pthread_setname_np` runs in the new thread after `spawn` returns, and a
+// joined thread stays in `/proc` until it is scheduled to exit. One sample is
+// a race under the rpm profile. Wait until the count matches.
+fn listener_count() -> usize {
+    let mut count = 0usize;
+    for entry in fs::read_dir("/proc/self/task").expect("read /proc/self/task") {
+        let entry = entry.expect("read /proc/self/task entry");
+        // The task can exit between readdir and the comm read.
+        let Ok(name) = fs::read_to_string(entry.path().join("comm")) else { continue };
+        if name.trim() == "uc-dnf-signals" { count += 1; }
+    }
+    count
+}
+fn await_listeners(expected: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let count = listener_count();
+        if count == expected || Instant::now() >= deadline { return count; }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[test]
 fn discovery_preview_commit_and_exact_wire_signatures() {
-    let (mut backend, processes) = start("normal");
+    let (_lock, mut backend, processes) = start("normal");
     backend.refresh(None).unwrap();
     let updates = backend.list_updates().unwrap();
     assert_eq!(updates.iter().map(|u| u.key()).collect::<Vec<_>>(), ["openssl-libs.x86_64", "vim-data.noarch"]);
@@ -93,15 +117,15 @@ fn discovery_preview_commit_and_exact_wire_signatures() {
 
 #[test]
 fn failed_resolution_denial_and_advisory_failure() {
-    let (mut backend, process) = start("resolve_failure");
+    let (_lock, mut backend, process) = start("resolve_failure");
     let result = backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap();
     assert!(!result.ok); assert_eq!(result.details, ["nothing provides libfoo"]);
     assert!(has(&calls(&process), "reset")); assert!(!has(&calls(&process), "do_transaction"));
-    drop(backend); drop(process);
-    let (mut backend, process) = start("denied");
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("denied");
     assert!(matches!(backend.update_packages(&["openssl-libs.x86_64".into()], None), Err(BackendError::AuthorizationDenied(_))));
-    drop(backend); drop(process);
-    let (mut backend, process) = start("advisory_failure");
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("advisory_failure");
     assert_eq!(backend.list_updates().unwrap().len(), 2);
     assert!(backend.advisory_error.contains("advisory data unavailable"));
     backend.close(); drop(process);
@@ -109,14 +133,27 @@ fn failed_resolution_denial_and_advisory_failure() {
 
 #[test]
 fn refresh_cache_failure_and_key_refusal() {
-    let (mut backend, process) = start("cache");
-    let mut messages = Vec::new();
-    backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
-    assert!(messages.iter().any(|m| m.contains("could not be expired") && m.contains("Cannot iterate")));
+    let (_lock, mut backend, process) = start("cache");
+    let error = backend.refresh(None).unwrap_err().to_string();
+    assert!(error.contains("could not be expired") && error.contains("Cannot iterate"));
+    assert!(!has(&calls(&process), "read_all_repos"));
+    assert!(has(&calls(&process), "close_session"));
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("absent_cache");
+    backend.refresh(None).unwrap();
     assert!(has(&calls(&process), "read_all_repos"));
-    drop(backend); drop(process);
-    let (mut backend, process) = start("key_request");
-    backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap();
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("refresh_key");
+    let error = backend.refresh(None).unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"));
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("unmatched");
+    let error = backend.list_updates().unwrap_err().to_string();
+    assert!(error.contains("incomplete update data"));
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("key_request");
+    let error = backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"));
     let deadline = Instant::now() + Duration::from_secs(2);
     while !has(&calls(&process), "confirm_key") && Instant::now() < deadline { thread::sleep(Duration::from_millis(10)); }
     let calls = calls(&process);
@@ -126,8 +163,31 @@ fn refresh_cache_failure_and_key_refusal() {
 }
 
 #[test]
+fn package_info_and_preview_finish_key_refusal() {
+    let (_lock, mut backend, process) = start("info_key");
+    let error = backend.package_info("openssl-libs.x86_64").unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"), "{error}");
+    let calls = calls(&process);
+    let confirm = calls.iter().find(|c| c["method"] == "confirm_key").unwrap();
+    assert_eq!(confirm["args"], serde_json::json!(["ABCD1234", false]));
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("info_key_u64");
+    let error = backend.package_info("openssl-libs.x86_64").unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"), "{error}");
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("info_key_bad");
+    let error = backend.package_info("openssl-libs.x86_64").unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: unreadable repository key"), "{error}");
+    drop(backend); drop(process); drop(_lock);
+    let (_lock, mut backend, _process) = start("preview_key");
+    let error = backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap_err().to_string();
+    assert!(error.contains("repository key not trusted/imported: FPR"), "{error}");
+    drop(backend);
+}
+
+#[test]
 fn invalid_specs_full_update_and_idempotent_close() {
-    let (mut backend, process) = start("normal");
+    let (_lock, mut backend, process) = start("normal");
     for bad in ["../x.rpm", "http://evil/x.rpm", "/tmp/x.rpm", "*", "-x.y", "noarchsep", "a?.b"] {
         assert!(backend.update_packages(&[bad.into()], None).is_err());
     }
@@ -143,25 +203,32 @@ fn invalid_specs_full_update_and_idempotent_close() {
 
 #[test]
 fn close_stops_listener_before_reopening_session() {
-    let (mut backend, process) = start("normal");
-    let listener_count = || -> usize {
-        fs::read_dir("/proc/self/task").unwrap().filter_map(std::result::Result::ok)
-            .filter(|entry| fs::read_to_string(entry.path().join("comm")).map(|s| s.trim() == "uc-dnf-signals").unwrap_or(false)).count()
-    };
+    let (_lock, mut backend, process) = start("normal");
+    // list_updates joins the listener before returning so a refusal cannot sit
+    // on a detached thread. Repeating that, then close, must not leak a thread.
     for _ in 0..3 {
         assert_eq!(backend.list_updates().unwrap().len(), 2);
-        assert_eq!(listener_count(), 1);
+        assert_eq!(await_listeners(0), 0, "list_updates left a signal listener running");
         backend.close();
-        assert_eq!(listener_count(), 0, "listener survived close_session");
+        assert_eq!(await_listeners(0), 0, "listener survived close_session");
     }
+    // preview keeps the session listener. close must stop it before the next session.
+    assert!(backend.preview_full_update().unwrap().ok);
+    assert_eq!(await_listeners(1), 1, "preview did not keep the signal listener");
+    backend.close();
+    assert_eq!(await_listeners(0), 0, "listener survived close_session");
+    assert_eq!(backend.list_updates().unwrap().len(), 2);
+    assert_eq!(await_listeners(0), 0, "reopen leaked a signal listener");
+    backend.close();
+    assert_eq!(await_listeners(0), 0, "listener survived close_session");
     let calls = calls(&process);
-    assert_eq!(calls.iter().filter(|c| c["method"] == "open_session").count(), 3);
-    assert_eq!(calls.iter().filter(|c| c["method"] == "close_session").count(), 3);
+    assert_eq!(calls.iter().filter(|c| c["method"] == "open_session").count(), 5);
+    assert_eq!(calls.iter().filter(|c| c["method"] == "close_session").count(), 5);
 }
 
 #[test]
 fn refresh_reopens_the_session_after_external_changes() {
-    let (mut backend, process) = start("normal");
+    let (_lock, mut backend, process) = start("normal");
     assert_eq!(backend.list_updates().unwrap().len(), 2);
     let connection = Builder::address(process.address.as_str()).unwrap().build().unwrap();
     let control = zbus::blocking::Proxy::new(&connection, "org.rpm.dnf.v0", "/org/rpm/dnf/v0", "org.rpm.dnf.v0.TestControl").unwrap();
@@ -178,36 +245,41 @@ fn refresh_reopens_the_session_after_external_changes() {
 
 #[test]
 fn changelog_fallback_obsolete_and_control_stripping() {
-    let (mut backend, process) = start("new_changelog");
+    let (_lock, mut backend, process) = start("new_changelog");
     let info = backend.package_info("openssl-libs.x86_64").unwrap();
     assert_eq!(info.changelog_source, "available");
     assert_eq!(info.changelog[0].text, "- CVE fix");
-    backend.close(); drop(process);
-    let (mut backend, process) = start("obsolete");
+    backend.close(); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("obsolete");
     let preview = backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap();
     assert!(preview.needs_confirm && preview.beyond_selection.contains(&"obsoleted old-1.i686".into()));
-    backend.close(); drop(process);
-    let (mut backend, process) = start("controls");
+    backend.close(); drop(process); drop(_lock);
+    let (_lock, mut backend, process) = start("controls");
     let names: Vec<_> = backend.list_updates().unwrap().into_iter().map(|u| u.name).collect();
     assert!(names.iter().any(|n| n == "badpkg"));
     assert!(names.iter().all(|n| !n.contains('\x1b')));
     let mut messages = Vec::new();
-    backend.full_system_update(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
+    // The mock emits a real repo_key_import_request during the transaction.
+    // Refusal fails closed after the progress lines have been recorded.
+    let update_error = backend.full_system_update(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap_err().to_string();
+    assert!(update_error.contains("repository key not trusted/imported: FPR"));
+    assert!(!update_error.contains('\x1b') && !update_error.contains('\x07'));
     let cleaned = messages.iter().filter(|message| message.contains("before]0;titleafter")).count();
     assert_eq!(cleaned, 3);
     assert!(messages.iter().all(|message| !message.contains('\x1b') && !message.contains('\x07')));
-    backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap();
-    assert!(messages.iter().any(|message| message.contains("before]0;titleafter")));
+    let error = backend.refresh(Some(&mut |message, _| messages.push(message.to_owned()))).unwrap_err().to_string();
+    assert!(error.contains("before]0;titleafter"));
+    assert!(!error.contains('\x1b') && !error.contains('\x07'));
     backend.close(); drop(process);
 }
 
 #[test]
 fn missing_service_maps_to_unavailable() {
-    let (mut backend, mut process) = start("normal");
+    let (_lock, mut backend, mut process) = start("normal");
     process.service.kill().unwrap();
     process.service.wait().unwrap();
     assert!(matches!(backend.list_updates(), Err(BackendError::Unavailable(_))));
-    drop(backend); drop(process);
+    drop(backend); drop(process); drop(_lock);
 }
 
 #[test]
@@ -223,7 +295,7 @@ fn progress_panic_waits_for_transaction_and_session_close_before_helper_stop() {
         }
     }
 
-    let (mut backend, process) = start("panic_progress");
+    let (_lock, mut backend, process) = start("panic_progress");
     backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap();
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = backend.commit_preview(Some(&mut |message, _| {
@@ -240,4 +312,103 @@ fn progress_panic_waits_for_transaction_and_session_close_before_helper_stop() {
     let errors = stop_with_bus(&mut systemd, &state, Instant::now() + Duration::from_secs(3));
     assert!(errors.is_empty());
     assert_eq!(systemd.units, ["dnf5daemon-server.service", "flatpak-system-helper.service"]);
+}
+
+#[test]
+fn unloaded_avalonos_repo_fails_closed_across_all_operations() {
+    let (_lock, mut backend, process) = start("avalonos_unloaded");
+    for error in [
+        backend.refresh(None).unwrap_err().to_string(),
+        backend.list_updates().unwrap_err().to_string(),
+        backend.package_info("openssl-libs.x86_64").unwrap_err().to_string(),
+        backend.preview_update(&["openssl-libs.x86_64".into()]).unwrap_err().to_string(),
+        backend.preview_full_update().unwrap_err().to_string(),
+        backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap_err().to_string(),
+        backend.full_system_update(None).unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("avalonos") && error.contains("could not be loaded"), "{error}");
+    }
+    let recorded = calls(&process);
+    assert!(!recorded.iter().any(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Rpm" && c["method"] == "list"));
+    assert!(!has(&recorded, "upgrade"));
+    assert!(!has(&recorded, "resolve"));
+    assert!(!has(&recorded, "do_transaction"));
+    let repo_list = recorded.iter().find(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Repo" && c["method"] == "list").expect("Repo.list call");
+    assert_eq!(repo_list["signature"], "a{sv}");
+    assert_eq!(repo_list["args"][0]["enable_disable"], "all");
+    assert_eq!(repo_list["args"][0]["patterns"], serde_json::json!(["avalonos"]));
+    assert_eq!(repo_list["args"][0]["repo_attrs"], serde_json::json!(["id", "enabled", "cache_updated", "pkgs"]));
+    assert_eq!(repo_list["args"][0]["interactive"], true);
+    assert_eq!(recorded.iter().filter(|c| c["method"] == "close_session").count(), 7);
+    assert_eq!(await_listeners(0), 0);
+    drop(backend); drop(process); drop(_lock);
+
+    // Even when no other updates exist, unloaded [avalonos] must error instead of reporting empty/"Nothing to update."
+    let (_lock, mut backend, process) = start("avalonos_empty_unloaded");
+    assert!(backend.list_updates().unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.preview_full_update().unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.full_system_update(None).unwrap_err().to_string().contains("avalonos"));
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
+
+    // Expired on-disk cache still has cache_updated > 0, but pkgs == 0 when skipped.
+    let (_lock, mut backend, process) = start("avalonos_expired_unloaded");
+    assert!(backend.refresh(None).unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.list_updates().unwrap_err().to_string().contains("avalonos"));
+    assert!(backend.full_system_update(None).unwrap_err().to_string().contains("avalonos"));
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
+}
+
+#[test]
+fn avalonos_download_error_malformed_reply_and_disabled_repo() {
+    let (_lock, mut backend, process) = start("avalonos_download_error");
+    for error in [
+        backend.refresh(None).unwrap_err().to_string(),
+        backend.list_updates().unwrap_err().to_string(),
+        backend.full_system_update(None).unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("avalonos") && error.contains("Cannot download repomd.xml"), "{error}");
+        assert!(!error.contains('\x1b') && !error.contains('\x07'), "{error}");
+    }
+    assert!(!has(&calls(&process), "do_transaction"));
+    assert_eq!(await_listeners(0), 0);
+    drop(backend); drop(process); drop(_lock);
+
+    let (_lock, mut backend, process) = start("avalonos_malformed");
+    let error = backend.list_updates().unwrap_err().to_string();
+    assert!(error.contains("malformed repository metadata reply"), "{error}");
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
+
+    // When [avalonos] is explicitly disabled in config, normal operations still succeed.
+    let (_lock, mut backend, _process) = start("avalonos_disabled");
+    backend.refresh(None).unwrap();
+    assert_eq!(backend.list_updates().unwrap().len(), 2);
+    assert!(backend.preview_full_update().unwrap().ok);
+    backend.close();
+}
+
+#[test]
+fn avalonos_failure_after_preview_blocks_commit() {
+    // Second Repo.list (re-verify before the transaction) reports [avalonos] unloaded.
+    let (_lock, mut backend, process) = start("avalonos_late_unloaded");
+    let error = backend.update_packages(&["openssl-libs.x86_64".into()], None).unwrap_err().to_string();
+    assert!(error.contains("avalonos"), "{error}");
+    let recorded = calls(&process);
+    assert!(!has(&recorded, "do_transaction"));
+    assert!(recorded.iter().filter(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Repo" && c["method"] == "list").count() >= 2);
+    drop(backend); drop(process); drop(_lock);
+
+    // A download_end failure signalled after the preview's Repo.list must stop the commit.
+    let (_lock, mut backend, process) = start("avalonos_late_signal");
+    // Preview must succeed so the failure is caught by commit's own gate, not by preview.
+    backend.preview_update(&["openssl-libs.x86_64".into()]).expect("preview must succeed");
+    let error = backend.commit_preview(None).map(|r| r.message).unwrap_err().to_string();
+    assert!(error.contains("late failure") || error.contains("avalonos"), "{error}");
+    let recorded = calls(&process);
+    assert!(recorded.iter().filter(|c| c["interface"] == "org.rpm.dnf.v0.rpm.Repo" && c["method"] == "list").count() >= 2);
+    assert!(!error.contains("Nothing to update"));
+    assert!(!has(&calls(&process), "do_transaction"));
+    drop(backend); drop(process); drop(_lock);
 }

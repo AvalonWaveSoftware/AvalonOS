@@ -1,6 +1,8 @@
 //! Read-only operations. All executable paths and arguments are fixed here.
 use std::io::{self, Read};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use nix::sys::stat::{umask, Mode};
 use serde::Deserialize;
 
 mod paths {
@@ -21,12 +23,35 @@ pub(crate) trait Runner {
     fn docs(&self) -> io::Result<Option<Vec<u8>>>;
 }
 
+static SPAWN_UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+struct UmaskGuard(Mode);
+impl UmaskGuard {
+    fn set(mode: Mode) -> Self { Self(umask(mode)) }
+}
+impl Drop for UmaskGuard {
+    fn drop(&mut self) { let _ = umask(self.0); }
+}
+
+fn child_umask(path: &str) -> Option<Mode> {
+    // CIS umask 027: group-write plus every other-class bit.
+    (path == paths::DNF).then_some(Mode::S_IWGRP | Mode::S_IRWXO)
+}
+
+fn spawn_with_umask(path: &str, command: &mut Command) -> io::Result<Child> {
+    let _lock = SPAWN_UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = child_umask(path).map(UmaskGuard::set);
+    command.spawn()
+}
+
 pub(crate) struct SystemRunner;
 impl Runner for SystemRunner {
     fn output(&self, path: &str, args: &[&str]) -> io::Result<Vec<u8>> {
-        let mut child = Command::new(path).args(args).env_clear()
+        let mut cmd = Command::new(path);
+        cmd.args(args).env_clear()
             .env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8")
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = spawn_with_umask(path, &mut cmd)?;
         let mut output = Vec::new();
         let read = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?
             .take((LIMIT + 1) as u64).read_to_end(&mut output);
@@ -59,7 +84,7 @@ pub(crate) fn dispatch<R: Runner>(runner: &R, verb: &str, input: &[u8]) -> Optio
     if !matches!(verb, "repo-list" | "remote-list" | "docs-state") { return None; }
     if serde_json::from_slice::<Empty>(input).is_err() { return Some(Err("invalid-input")); }
     Some(match verb {
-        "repo-list" => runner.output(paths::DNF, &["--dump-repo-config=*"])
+        "repo-list" => runner.output(paths::DNF, &["--assumeno", "--dump-repo-config=*"])
             .and_then(|bytes| String::from_utf8(bytes).map_err(|_| io::Error::other("invalid UTF-8")))
             .map(|output| serde_json::json!({"output": output})).map_err(|_| "command-failed"),
         "remote-list" => runner.output(paths::FLATPAK, &["remotes", "--system", "--columns=name,url,collection,filter,options"])
@@ -94,6 +119,7 @@ mod tests {
         assert!(dispatch(&f, "repo-list", b"{}").unwrap().is_ok());
         assert!(dispatch(&f, "remote-list", b"{}").unwrap().is_ok());
         assert_eq!(f.calls.borrow()[0].0, paths::DNF);
+        assert_eq!(f.calls.borrow()[0].1, ["--assumeno", "--dump-repo-config=*"]);
         assert_eq!(f.calls.borrow()[1].0, paths::FLATPAK);
     }
     #[test] fn docs_state_only_recognizes_owned_template() {
@@ -107,5 +133,47 @@ mod tests {
     #[test] fn child_failure_is_not_success() {
         let mut f = fake(); f.fail = true;
         assert!(dispatch(&f, "remote-list", b"{}").unwrap().is_err());
+    }
+    #[test] fn readonly_dnf5_spawn_uses_027_and_flatpak_keeps_helper_umask() {
+        const MARKER: &str = "AVALON_TEST_READONLY_UMASK_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            // Same process as autoupdate::core quiescence tests: an extra child
+            // makes those tests fail closed. Hold their gate until this probe exits.
+            let _gate = crate::autoupdate::core::lock_subprocess_gate();
+            let exe = std::env::current_exe().unwrap();
+            let status = Command::new(&exe)
+                .arg("readonly_dnf5_spawn_uses_027_and_flatpak_keeps_helper_umask")
+                .env(MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child readonly umask test failed");
+            return;
+        }
+        let private = Mode::S_IRWXG | Mode::S_IRWXO; // 0o077
+        let _ = umask(private);
+        assert_eq!(child_umask(paths::DNF), Some(Mode::S_IWGRP | Mode::S_IRWXO));
+        assert_eq!(child_umask(paths::FLATPAK), None);
+        let read_current_umask = || {
+            let current = umask(private);
+            let _ = umask(current);
+            current
+        };
+        let mut dnf_probe = Command::new("/bin/sh");
+        dnf_probe.args(["-c", "umask"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let dnf_out = spawn_with_umask(paths::DNF, &mut dnf_probe).unwrap().wait_with_output().unwrap();
+        assert!(dnf_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&dnf_out.stdout).trim(), "0027");
+        assert_eq!(read_current_umask(), private);
+
+        let mut flatpak_probe = Command::new("/bin/sh");
+        flatpak_probe.args(["-c", "umask"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let flatpak_out = spawn_with_umask(paths::FLATPAK, &mut flatpak_probe).unwrap().wait_with_output().unwrap();
+        assert!(flatpak_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&flatpak_out.stdout).trim(), "0077");
+        assert_eq!(read_current_umask(), private);
+
+        let mut bad = Command::new("/nonexistent-avalonos-umask-test");
+        assert!(spawn_with_umask(paths::DNF, &mut bad).is_err());
+        assert_eq!(read_current_umask(), private);
     }
 }

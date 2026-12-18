@@ -52,4 +52,4 @@ the journal; the RPM transaction itself is not aborted.
 
 # Login banner
 
-Master Chief ordered the login banner dropped on 2026-12-02. avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text and the tuigreet greeter shows 'AvalonOS' again; the 16 banner rules are excluded in the avalonos-scap-l2 0.1.0-3 tailoring. A cleanup scriptlet restores Fedora issue and motd defaults when the files contain exactly the old AvalonOS banner (also accepting the Fedora default followed by that banner), and leaves admin-edited files alone. A normal `dnf upgrade` to 0.3.0-1 runs the cleanup scriptlet.
+Master Chief ordered the login banner dropped on 2026-12-02. avalonos-cis no longer installs /etc/issue, /etc/issue.net or /etc/motd banner text and the tuigreet greeter shows 'AvalonOS' again; the 16 banner rules are excluded in the avalonos-scap-l2 0.1.0-3 tailoring. A cleanup scriptlet restores Fedora issue and motd defaults when the files contain exactly the old AvalonOS banner (also accepting the Fedora default followed by that banner), and leaves admin-edited files alone. A normal `dnf upgrade --refresh` to 0.3.0-1 runs the cleanup scriptlet.

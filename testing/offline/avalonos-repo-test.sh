@@ -90,5 +90,28 @@ else
     echo "SKIP  dnf not installed (INI and gpg field checks still ran)"
 fi
 
+# Both build kinds retain the spec's production URL and reject obsolete overrides.
+awk '/^ROOT="/ { print "ROOT=\"$TEST_SOURCE_ROOT\""; next }
+     /^# Source0 carries only/ { print "exit 0"; exit } { print }' \
+    "$ROOT/scripts/build-rpms.sh" > "$T/validate-build.sh"
+export TEST_SOURCE_ROOT="$ROOT"
+for kind in 0 1; do
+    if env -u AVALONOS_TEST_REPO_BASEURL AVALONOS_TEST_BUILD="$kind" bash "$T/validate-build.sh" "$T/top" "$T/repo" >/dev/null 2>&1; then
+        ok "build kind $kind accepted"
+    else
+        nok "build kind $kind rejected"
+    fi
+    if AVALONOS_TEST_BUILD="$kind" AVALONOS_TEST_REPO_BASEURL='http://10.0.2.2:18080/repo' bash "$T/validate-build.sh" "$T/top" "$T/repo" >/dev/null 2>&1; then
+        nok "obsolete URL override accepted"
+    else
+        ok "obsolete URL override refused"
+    fi
+done
+if ! grep -q 'avalonos_repo_baseurl\|TEST_REPO_BASEURL=' "$ROOT/scripts/build-rpms.sh"; then
+    ok "build script does not override the spec URL"
+else
+    nok "build script overrides the spec URL"
+fi
+
 echo "avalonos-repo-test: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

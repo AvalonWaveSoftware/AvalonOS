@@ -46,8 +46,15 @@ run_gate() {
     elif (( rc != 0 )); then failures+=("$name (rc=$rc)"); fi
 }
 run_gate test-key-input-test.sh bash "$root/testing/offline/test-key-input-test.sh"
+run_gate key-record-status-test.sh bash "$root/testing/offline/key-record-status-test.sh"
+run_gate sign-rpms-path-test.sh bash "$root/testing/offline/sign-rpms-path-test.sh"
+run_gate alias-helper-entry-test.sh bash "$root/testing/offline/alias-helper-entry-test.sh"
 run_gate rpmlint-all-test.sh "$root/testing/offline/rpmlint-all-test.sh" "$repo"
 run_gate check-packaged-dirs "$root/scripts/check-packaged-dirs.sh" --tree
+run_gate update-list-policy-test.sh bash "$root/testing/offline/update-list-policy-test.sh" "$root"
+run_gate protected-packaging-test.py python3 "$root/testing/offline/protected-packaging-test.py"
+run_gate release-repo-url-gate.sh "$root/testing/offline/release-repo-url-gate.sh" "$repo"
+run_gate release-repo-url-gate-reverse.sh "$root/testing/offline/release-repo-url-gate-reverse.sh"
 run_gate rpm-install-gate.sh "$root/testing/offline/rpm-install-gate.sh" --repo "$repo"
 run_gate pwquality-dict-gate.sh "$root/testing/offline/pwquality-dict-gate.sh" --repo "$repo"
 run_gate auditd-conf-gate.sh "$root/testing/offline/auditd-conf-gate.sh" ${auditd_args[@]+"${auditd_args[@]}"}
@@ -103,6 +110,11 @@ run_gate nightlight-migrate-test.sh "$root/testing/offline/nightlight-migrate-te
 run_gate firstboot-timezone-test.py python3 "$root/testing/offline/firstboot-timezone-test.py"
 run_gate chrony-nist-test.sh "$root/testing/offline/chrony-nist-test.sh"
 run_gate autotyper-static-test.sh "$root/testing/offline/autotyper-static-test.sh"
+run_gate autoupdate-noreboot-gate.sh "$root/testing/offline/autoupdate-noreboot-gate.sh"
+run_gate autoupdate-guard-test.sh "$root/testing/offline/autoupdate-guard-test.sh"
+run_gate nvim-lsp-prep-checksum-test.sh "$root/testing/offline/nvim-lsp-prep-checksum-test.sh"
+run_gate dnf5-sysimage-umask-gate.sh "$root/testing/offline/dnf5-sysimage-umask-gate.sh"
+run_gate 'dnf5-sysimage-umask-gate.sh --negative-control' "$root/testing/offline/dnf5-sysimage-umask-gate.sh" --negative-control
 run_gate screen-record-toggle-test.sh "$root/testing/offline/screen-record-toggle-test.sh"
 # QA H-1: avalonos-rs must Require libglvnd-gles (GTK4 menus dlopen libGLESv2).
 run_gate rs-runtime-deps-gate.sh "$root/testing/offline/rs-runtime-deps-gate.sh" --repo "$repo"
@@ -160,33 +172,10 @@ done
 shopt -s nullglob
 parity_gates=("$root"/testing/offline/rust-parity-*.sh)
 shopt -u nullglob
-# The Update Center shell wrapper currently exits nonzero unconditionally in
-# negative-control mode. Check its UI and backend controls individually until
-# the component job fixes the wrapper; require the specific fixture failure.
-update_center_negative_control() {
-    local output rc=0
-    python3 "$root/testing/offline/rust-parity-update-center.py" --negative-control || return 1
-    output="$(mktemp)" || return 1
-    python3 "$root/testing/offline/rust-parity-update-center-backend.py" --negative-control >"$output" 2>&1 || rc=$?
-    cat "$output"
-    if (( rc != 0 )) && grep -q '^FAIL 0:' "$output" && \
-        grep -Eq '^[0-9]+ pass / 1 fail$' "$output" && ! grep -q '^ERROR ' "$output"; then
-        rm -f "$output"
-        echo 'PASS: Update Center backend negative control detected the perturbation'
-        return 0
-    fi
-    rm -f "$output"
-    echo 'FAIL: Update Center backend negative control was not isolated' >&2
-    return 1
-}
 for gate in ${parity_gates[@]+"${parity_gates[@]}"}; do
     name="$(basename "$gate")"
     run_gate "$name" "$gate"
-    if [[ $name == rust-parity-update-center.sh ]]; then
-        run_gate "$name --negative-control" update_center_negative_control
-    else
-        run_gate "$name --negative-control" "$gate" --negative-control
-    fi
+    run_gate "$name --negative-control" "$gate" --negative-control
 done
 run_gate pwquality-check-test.py python3 "$root/testing/offline/pwquality-check-test.py"
 # This Python test deliberately exits nonzero after corrupting the policy.

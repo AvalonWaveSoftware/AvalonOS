@@ -242,9 +242,24 @@ def capture(argv, cases):
                 proc.wait(timeout=4)
             except (OSError, subprocess.TimeoutExpired):
                 proc.kill()
-                proc.wait()
+                proc.wait(timeout=5)
         os.close(master)
         os.close(slave)
+
+
+def has_test_hooks(path):
+    try:
+        return b"AVALONOS_TEST_HOOKS" in path.read_bytes()
+    except OSError:
+        return False
+
+
+def resolve_binary():
+    name = "avalonos-software-center"
+    bin_dir = os.environ.get("AVALONOS_RS_BIN_DIR")
+    if bin_dir:
+        return Path(bin_dir) / name
+    return ROOT / "rust/target/release" / name
 
 
 def main():
@@ -253,7 +268,12 @@ def main():
         print("usage: rust-parity-update-center.sh [--negative-control]", file=sys.stderr)
         return 2
     cases = json.loads(FIXTURE.read_text())
-    binary = Path(os.environ.get("AVALONOS_RS_BIN_DIR", ROOT / "rust/target/release")) / "avalonos-software-center"
+    binary = resolve_binary()
+    if os.environ.get("AVALONOS_RS_BIN_DIR"):
+        if not (binary.is_file() and os.access(binary, os.X_OK) and has_test_hooks(binary)):
+            print("FAIL launch or interaction: {} is missing, not executable, or lacks AVALONOS_TEST_HOOKS".format(binary))
+            print("0 pass / 1 fail")
+            return 1
     python = [sys.executable, "-c", "from avalonos_update_center.main import main; raise SystemExit(main(['--demo']))"]
     try:
         old, _ = capture(python, cases)

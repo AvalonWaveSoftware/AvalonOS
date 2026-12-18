@@ -1,7 +1,7 @@
 //! Parsing and conservative policy checks for effective dnf5 configuration.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -81,6 +81,8 @@ fn flag(v: Option<&String>) -> Option<bool> {
 }
 fn tokens(s: &str) -> BTreeSet<&str> { s.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|s| !s.is_empty()).collect() }
 fn https(s: &str) -> bool {
+    // A comma joins another URL. Callers split on it; this still rejects an unsplit value.
+    if s.is_empty() || s.contains(',') { return false; }
     let Some(rest) = s.strip_prefix("https://") else { return false };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') || authority.contains('\\') || authority.bytes().any(|c| c.is_ascii_control() || c.is_ascii_whitespace()) { return false; }
@@ -95,36 +97,144 @@ fn https(s: &str) -> bool {
 fn valid_port(s: &str) -> bool {
     s.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0))
 }
+/// Every comma- or whitespace-separated URL must be HTTPS with a checked authority.
+/// An empty value (no URL) stays allowed. An empty slot beside a comma does not.
+fn every_https(value: &str) -> bool {
+    if !value.contains(',') { return value.split_ascii_whitespace().all(https); }
+    let mut saw = false;
+    for slot in value.split(',') {
+        let slot = slot.trim();
+        if slot.is_empty() { return false; }
+        for url in slot.split_ascii_whitespace() {
+            if !https(url) { return false; }
+            saw = true;
+        }
+    }
+    saw
+}
+/// `all` drops every exclude. A token that names avalonos (or a glob of it) drops
+/// the excludes that keep third-party repos off AvalonOS and system packages.
+fn disable_excludes_blocked(value: &str) -> bool {
+    value.split(|c: char| c == ',' || c.is_ascii_whitespace()).any(|token| {
+        if token.is_empty() { return false; }
+        token.eq_ignore_ascii_case("all") || token == "*" || token.to_ascii_lowercase().contains("avalonos")
+    })
+}
 fn key_path(s: &str) -> bool {
     let Some(name) = s.strip_prefix("file:///etc/pki/rpm-gpg/") else { return false };
     !name.is_empty() && name != "." && name != ".." && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
+/// SHA-256 (FIPS 180-4). Compression additions wrap modulo 2^32 by definition.
+/// `None` when the bit length does not fit in u64 or the buffer cannot be reserved.
+fn sha256_hex(data: &[u8]) -> Option<String> {
+    let bits = u64::try_from(data.len()).ok()?.checked_mul(8)?;
+    const K: [u32; 64] = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    let mut h = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut padded = Vec::new();
+    padded.try_reserve(data.len().checked_add(72)?).ok()?;
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 { padded.push(0); }
+    padded.extend_from_slice(&bits.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, b) in chunk.chunks_exact(4).enumerate() { w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]); }
+        for i in 16..64 {
+            let a = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let b = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(a).wrapping_add(w[i - 7]).wrapping_add(b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut z] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let t1 = z.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g)).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            z = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, z]) { *x = x.wrapping_add(y); }
+    }
+    Some(h.iter().map(|v| format!("{v:08x}")).collect())
+}
+/// Known repository ids from a dnf dump may be reported. Every other dump id is
+/// `unrecognized-` plus the first 12 hex digits of SHA-256(id). Scanner labels
+/// (`main`, `inventory`, `scan`, `provenance`) are not dump ids; `label` emits them.
+fn known_report_id(id: &str) -> bool {
+    matches!(id, "fedora" | "updates" | "updates-testing" | "fedora-cisco-openh264" | "flathub")
+        || matches!(id, "rpmfusion-free" | "rpmfusion-free-updates" | "rpmfusion-nonfree" | "rpmfusion-nonfree-updates" | "avalonos")
+}
+fn reported_id(id: &str) -> String {
+    if known_report_id(id) { return id.to_owned(); }
+    match sha256_hex(id.as_bytes()).as_deref().and_then(|hex| hex.get(..12)) {
+        Some(prefix) => format!("unrecognized-{prefix}"),
+        None => "unrecognized-unavailable".to_owned(),
+    }
+}
 #[derive(Debug)]
 pub struct Finding { pub id: String, pub severity: &'static str, pub file: String, pub key: String, pub expected: String, pub actual: String }
-fn finding(out: &mut Vec<Finding>, id: &str, severity: &'static str, key: &str, expected: &str, actual: &str) {
+fn push_finding(out: &mut Vec<Finding>, id: String, severity: &'static str, key: &str, expected: &str, actual: &str) {
     // Never echo untrusted values: URLs and arbitrary configuration can contain secrets.
-    out.push(Finding { id: id.into(), severity, file: String::new(), key: key.into(), expected: expected.into(), actual: actual.into() });
+    out.push(Finding { id, severity, file: String::new(), key: key.into(), expected: expected.into(), actual: actual.into() });
+}
+fn label(out: &mut Vec<Finding>, id: &'static str, severity: &'static str, key: &str, expected: &str, actual: &str) {
+    push_finding(out, id.to_owned(), severity, key, expected, actual);
+}
+fn finding(out: &mut Vec<Finding>, id: &str, severity: &'static str, key: &str, expected: &str, actual: &str) {
+    push_finding(out, reported_id(id), severity, key, expected, actual);
+}
+/// Exact Fedora 44 RPM Fusion metalink and signing-key path.
+/// Metalinks are the installer pins in `installer/updates/.../avalonos-rpmfusion.repo`.
+/// Key paths are the files `rpmfusion-*-release` writes and the kickstart checks
+/// (`/etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-{free,nonfree}-fedora-44`), not the
+/// installer image's `/etc/pki/avalonos-installer/*-2020` names.
+fn rpmfusion_pins(id: &str) -> Option<(String, String)> {
+    let (query, kind) = match id {
+        "rpmfusion-free" => (format!("free-fedora-{FEDORA_RELEASE}"), "free"),
+        "rpmfusion-free-updates" => (format!("free-fedora-updates-released-{FEDORA_RELEASE}"), "free"),
+        "rpmfusion-nonfree" => (format!("nonfree-fedora-{FEDORA_RELEASE}"), "nonfree"),
+        "rpmfusion-nonfree-updates" => (format!("nonfree-fedora-updates-released-{FEDORA_RELEASE}"), "nonfree"),
+        _ => return None,
+    };
+    Some((
+        format!("https://mirrors.rpmfusion.org/metalink?repo={query}&arch=x86_64"),
+        format!("file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-{kind}-fedora-{FEDORA_RELEASE}"),
+    ))
 }
 pub fn check(main: &Config, repos: &Repos, inventory: &BTreeMap<String, bool>, policy: &Repos) -> Vec<Finding> {
     let mut out = Vec::new();
     for (key, wanted) in [("gpgcheck", true), ("install_weak_deps", false)] {
-        if flag(main.get(key)) != Some(wanted) { finding(&mut out, "main", "FAIL", key, if wanted {"1"} else {"0"}, "invalid or missing"); }
+        if flag(main.get(key)) != Some(wanted) { label(&mut out, "main", "FAIL", key, if wanted {"1"} else {"0"}, "invalid or missing"); }
     }
-    if main.get("tsflags").map(|v| tokens(v).iter().all(|t| *t == "nodocs")) != Some(true) { finding(&mut out, "main", "FAIL", "tsflags", "empty or nodocs", "invalid or missing"); }
-    finding(&mut out, "main", "OK", "localpkg_gpgcheck", "reported", match flag(main.get("localpkg_gpgcheck")) { Some(true) => "1", Some(false) => "0", None => "invalid or missing" });
-    if main.get("proxy").is_some_and(|v| !v.is_empty() && v != "_none_") { finding(&mut out, "main", "WARN", "proxy", "unset", "[redacted]"); }
-    if !main.get("proxy").is_some_and(|v| !v.is_empty() && v != "_none_") { finding(&mut out, "main", "OK", "proxy", "unset", "unset"); }
-    if repos.keys().ne(inventory.keys()) { finding(&mut out, "inventory", "FAIL", "ids", "matching inventories", "mismatch"); }
+    if main.get("tsflags").map(|v| tokens(v).iter().all(|t| *t == "nodocs")) != Some(true) { label(&mut out, "main", "FAIL", "tsflags", "empty or nodocs", "invalid or missing"); }
+    label(&mut out, "main", "OK", "localpkg_gpgcheck", "reported", match flag(main.get("localpkg_gpgcheck")) { Some(true) => "1", Some(false) => "0", None => "invalid or missing" });
+    if main.get("proxy").is_some_and(|v| !v.is_empty() && v != "_none_") { label(&mut out, "main", "WARN", "proxy", "unset", "[redacted]"); }
+    if !main.get("proxy").is_some_and(|v| !v.is_empty() && v != "_none_") { label(&mut out, "main", "OK", "proxy", "unset", "unset"); }
+    // plugins=0 turns off libdnf5 actions (the guard and the boot-baseline hooks).
+    if let Some(value) = main.get("plugins") {
+        if !matches!(value.as_str(), "1" | "true" | "True" | "yes" | "Yes" | "on" | "ON") {
+            label(&mut out, "main", "FAIL", "plugins", "1", "0");
+        }
+    }
+    if main.get("disable_excludes").is_some_and(|v| disable_excludes_blocked(v)) {
+        label(&mut out, "main", "FAIL", "disable_excludes", "unset", "all or avalonos");
+    }
+    if repos.keys().ne(inventory.keys()) { label(&mut out, "inventory", "FAIL", "ids", "matching inventories", "mismatch"); }
     for (id, repo) in repos {
         let enabled = flag(repo.get("enabled"));
         if enabled != inventory.get(id).copied() || enabled.is_none() { finding(&mut out, id, "FAIL", "enabled", "matching boolean", "invalid or mismatch"); }
         if enabled != Some(true) { continue; }
         for key in ["gpgcheck", "sslverify"] { if flag(repo.get(key)) != Some(true) { finding(&mut out, id, "FAIL", key, "1", "invalid or missing"); } }
         for key in ["baseurl", "metalink", "mirrorlist"] {
-            match repo.get(key) { None if id == "fedora-cisco-openh264" && key == "mirrorlist" => (), Some(v) if v.split_ascii_whitespace().all(https) => (), _ => finding(&mut out, id, "FAIL", key, "empty or HTTPS without credentials", "invalid or missing") }
+            match repo.get(key) { None if id == "fedora-cisco-openh264" && key == "mirrorlist" => (), Some(v) if every_https(v) => (), _ => finding(&mut out, id, "FAIL", key, "empty or HTTPS without credentials", "invalid or missing") }
         }
         match repo.get("gpgkey") { Some(v) if !v.trim().is_empty() && v.split_ascii_whitespace().all(key_path) => (), _ => finding(&mut out, id, "FAIL", "gpgkey", "local RPM key path", "invalid or missing") }
-        match flag(repo.get("repo_gpgcheck")) { Some(true) => finding(&mut out, id, "OK", "repo_gpgcheck", "1", "1"), Some(false) => finding(&mut out, id, "WARN", "repo_gpgcheck", "1", "0"), None => finding(&mut out, id, "FAIL", "repo_gpgcheck", "boolean", "invalid or missing") }
+        match flag(repo.get("repo_gpgcheck")) {
+            Some(true) => finding(&mut out, id, "OK", "repo_gpgcheck", "1", "1"),
+            // The AvalonOS repo signs its metadata. Other repos stay WARN (rc 1 still proceeds).
+            Some(false) if id == "avalonos" => finding(&mut out, id, "FAIL", "repo_gpgcheck", "1", "0"),
+            Some(false) => finding(&mut out, id, "WARN", "repo_gpgcheck", "1", "0"),
+            None => finding(&mut out, id, "FAIL", "repo_gpgcheck", "boolean", "invalid or missing"),
+        }
         if id == "fedora-cisco-openh264" {
             for key in ["baseurl", "mirrorlist"] {
                 if repo.get(key).map_or(key == "baseurl", |v| !v.is_empty()) {
@@ -137,6 +247,19 @@ pub fn check(main: &Config, repos: &Repos, inventory: &BTreeMap<String, bool>, p
                 if repo.get(key) != Some(expected) {
                     finding(&mut out, id, "FAIL", key, "Fedora release value", "invalid or missing");
                 }
+            }
+        }
+        if let Some((metalink, gpgkey)) = rpmfusion_pins(id) {
+            for key in ["baseurl", "mirrorlist"] {
+                if repo.get(key).map_or(key == "baseurl", |v| !v.is_empty()) {
+                    finding(&mut out, id, "FAIL", key, "empty", "invalid or missing");
+                }
+            }
+            if repo.get("metalink") != Some(&metalink) {
+                finding(&mut out, id, "FAIL", "metalink", "RPM Fusion release metalink", "invalid or missing");
+            }
+            if repo.get("gpgkey") != Some(&gpgkey) {
+                finding(&mut out, id, "FAIL", "gpgkey", "RPM Fusion release key", "invalid or missing");
             }
         }
         let builtin = matches!(id.as_str(), "fedora" | "updates" | "avalonos" | "fedora-cisco-openh264") || id.starts_with("rpmfusion-");
@@ -265,6 +388,58 @@ fn diagnostic(step: &'static str, error: &str) -> Diag {
     Diag { step, reason: error_class(error) }
 }
 
+const ACTIONS_CONF: &str = "etc/dnf/libdnf5-plugins/actions.conf";
+
+/// True when [main] enabled is an explicit off value or not a boolean.
+/// A present file that does not set enabled leaves the plugin at its default (on).
+fn actions_disables(text: &str) -> bool {
+    let mut in_main = false;
+    let mut disabled = false;
+    for (n, line) in text.lines().enumerate() {
+        if n >= MAX_LINES || line.len() > MAX_LINE { return true; }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if name.trim().is_empty() { return true; }
+            in_main = name.trim() == "main";
+            continue;
+        }
+        if line.starts_with('[') || line.ends_with(']') { return true; }
+        let Some((key, value)) = line.split_once('=') else { return true; };
+        if key.trim().is_empty() { return true; }
+        if !in_main { continue; }
+        if key.trim() != "enabled" { continue; }
+        match value.trim() {
+            "1" | "true" | "True" | "yes" | "Yes" | "on" | "ON" => disabled = false,
+            _ => disabled = true,
+        }
+    }
+    disabled
+}
+
+enum ActionsStatus { Missing, Blocked, Enabled }
+
+/// Only an absent path is a warning; O_NOFOLLOW prevents links hiding a disable.
+fn actions_plugin_status(root: &Path) -> ActionsStatus {
+    let path = root.join(ACTIONS_CONF);
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => ActionsStatus::Missing,
+                _ => ActionsStatus::Blocked,
+            };
+        }
+        Err(_) => return ActionsStatus::Blocked,
+    };
+    let meta = match file.metadata() { Ok(meta) => meta, Err(_) => return ActionsStatus::Blocked };
+    if !meta.is_file() { return ActionsStatus::Blocked; }
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > LIMIT { return ActionsStatus::Blocked; }
+    let Ok(text) = std::str::from_utf8(&bytes) else { return ActionsStatus::Blocked };
+    if actions_disables(text) { ActionsStatus::Blocked } else { ActionsStatus::Enabled }
+}
+
 fn scan_detailed(runner: &dyn Runner, root: &Path) -> Result<Vec<Finding>, Diag> {
     let policy = read_policy(root).map_err(|e| diagnostic("policy", e))?;
     for _ in 0..2 {
@@ -279,6 +454,11 @@ fn scan_detailed(runner: &dyn Runner, root: &Path) -> Result<Vec<Finding>, Diag>
             let repos = parse_repos(&repos).map_err(|e| diagnostic("parse_repos", e))?;
             let ids = parse_inventory(&ids).map_err(|e| diagnostic("parse_inventory", e))?;
             let mut findings = check(&main, &repos, &ids, &policy);
+            match actions_plugin_status(root) {
+                ActionsStatus::Missing => label(&mut findings, "main", "WARN", "actions.conf", "present and not disabled", "missing"),
+                ActionsStatus::Blocked => label(&mut findings, "main", "FAIL", "actions.conf", "present and not disabled", "disabled or invalid"),
+                ActionsStatus::Enabled => {},
+            }
             findings.extend(provenance.into_iter().map(|f| Finding {
                 id: f.id,
                 severity: match f.severity {
@@ -300,7 +480,7 @@ pub fn scan_with_diagnosis(runner: &dyn Runner, root: &Path) -> (Report, Option<
         Ok(findings) => (Report::from_findings(findings), None),
         Err(diag) => {
             let mut findings = Vec::new();
-            finding(&mut findings, "scan", "FAIL", "scan", "successful stable scan and release policy", "unavailable or invalid");
+            label(&mut findings, "scan", "FAIL", "scan", "successful stable scan and release policy", "unavailable or invalid");
             (Report::from_findings(findings), Some(diag))
         }
     }
@@ -316,6 +496,25 @@ pub fn scan_with(runner: &dyn Runner, root: &Path) -> Report {
 pub fn diagnose(runner: &dyn Runner, root: &Path) -> Option<Diag> {
     scan_detailed(runner, root).err()
 }
+
+/// Write scan stdout. `--diagnose` prints only the fixed diagnostic labels.
+/// A successful diagnose run prints nothing. Normal mode prints findings and
+/// `SCAN_RESULT`. Repository ids in findings are already sanitized.
+pub fn write_scan_output(out: &mut impl Write, diagnose: bool, report: &Report, diagnostic: Option<Diag>) -> io::Result<()> {
+    if diagnose {
+        if let Some(diag) = diagnostic {
+            let line = serde_json::json!({"diagnose": {"step": diag.step, "reason": diag.reason}});
+            writeln!(out, "{line}")?;
+        }
+    } else {
+        for f in &report.findings {
+            let line = serde_json::json!({"id": f.id, "severity": f.severity, "file": f.file, "key": f.key, "expected": f.expected, "actual": f.actual});
+            writeln!(out, "{line}")?;
+        }
+        writeln!(out, "{}", serde_json::json!({"SCAN_RESULT": report.result}))?;
+    }
+    out.flush()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,6 +527,11 @@ mod tests {
         let ids = parse_inventory(IDS).expect("ids");
         let policy = parse_repos(REPOS).expect("policy");
         (main, repos, ids, policy)
+    }
+    fn plant_actions(dir: &std::path::Path) {
+        let path = dir.join("etc/dnf/libdnf5-plugins/actions.conf");
+        std::fs::create_dir_all(path.parent().expect("actions parent")).expect("actions dir");
+        std::fs::write(path, "[main]\nenabled=1\n").expect("actions");
     }
     #[test] fn accepts_valid_dump_and_rejects_bad_values() {
         let (mut m, mut r, i, p) = sample();
@@ -401,7 +605,9 @@ mod tests {
             let mut inventory = ids.clone();
             changed.insert(unknown.into(), repos[id].clone());
             inventory.insert(unknown.into(), true);
-            assert!(check(&main, &changed, &inventory, &policy).iter().any(|f| f.id == unknown && f.key == "id" && f.actual == "unrecognized" && f.severity == "FAIL"));
+            let findings = check(&main, &changed, &inventory, &policy);
+            assert!(findings.iter().any(|f| f.id == reported_id(unknown) && f.key == "id" && f.actual == "unrecognized" && f.severity == "FAIL"), "{unknown}: {findings:?}");
+            assert!(!format!("{findings:?}").contains(unknown), "{unknown}");
         }
     }
     struct RpmfusionRunner(&'static str);
@@ -418,6 +624,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dnf-scan-rpmfusion-{}-{skip}", std::process::id()));
         std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
         std::fs::write(dir.join(POLICY), "rpmfusion-free.priority=99\nrpmfusion-free.cost=1000\nrpmfusion-free.skip_if_unavailable=1\n").expect("policy");
+        plant_actions(&dir);
         let report = scan_with(&RpmfusionRunner(skip), &dir);
         std::fs::remove_dir_all(dir).expect("cleanup");
         report
@@ -434,7 +641,7 @@ mod tests {
         let main = parse_main("# comment\n======== Main configuration: ========\ngpgcheck\nproxy\n").expect("main");
         assert_eq!(main.get("proxy").map(String::as_str), Some(""));
         let findings = check(&main, &Repos::new(), &BTreeMap::new(), &Repos::new());
-        assert!(findings.iter().any(|f| f.key == "gpgcheck" && f.severity == "FAIL"));
+        assert!(findings.iter().any(|f| f.id == "main" && f.key == "gpgcheck" && f.severity == "FAIL"));
         assert!(parse_main("======== Main configuration: ========\n======== Main configuration: ========\nkey=value\n").is_err());
         assert!(parse_main("key=value\n======== Main configuration: ========\n").is_err());
         assert!(parse_main("======== Other configuration: ========\nkey=value\n").is_err());
@@ -461,6 +668,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dnf-scan-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
         std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        plant_actions(&dir);
         let fake = Fake { calls: std::cell::Cell::new(0), fail: false };
         assert_eq!(scan_with(&fake, &dir).result, "OK"); assert_eq!(fake.calls.get(), 5);
         let failed = Fake { calls: std::cell::Cell::new(0), fail: true };
@@ -471,6 +679,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dnf-scan-diagnose-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
         std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        plant_actions(&dir);
         let failed = Fake { calls: std::cell::Cell::new(0), fail: true };
         let (report, diag) = scan_with_diagnosis(&failed, &dir);
         let diag = diag.expect("diagnostic");
@@ -521,6 +730,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dnf-scan-retry-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
         std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        plant_actions(&dir);
         let fake = Changing { calls: std::cell::Cell::new(0), always: false }; assert_eq!(scan_with(&fake, &dir).result, "OK"); assert_eq!(fake.calls.get(), 10);
         let fake = Changing { calls: std::cell::Cell::new(0), always: true }; assert_eq!(scan_with(&fake, &dir).result, "FAIL"); assert_eq!(fake.calls.get(), 10);
         std::fs::remove_dir_all(dir).expect("cleanup");
@@ -531,6 +741,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dnf-scan-inventory-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
         std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        plant_actions(&dir);
         let repos = dir.join("etc/yum.repos.d");
         let overrides = dir.join("etc/dnf/repos.override.d");
         std::fs::create_dir_all(&repos).expect("repos directory");
@@ -542,7 +753,8 @@ mod tests {
         let report = scan_with(&fake, &dir);
         assert_eq!(report.exit_code(), 2);
         assert!(report.findings.iter().any(|f| f.id == "fedora" && f.key == "id" && f.severity == "FAIL" && f.file.ends_with("b.repo")));
-        assert!(report.findings.iter().any(|f| f.id == "missing" && f.key == "gpgcheck" && f.severity == "WARN"));
+        assert!(report.findings.iter().any(|f| f.id == reported_id("missing") && f.key == "gpgcheck" && f.severity == "WARN"));
+        assert!(report.findings.iter().all(|f| !f.id.contains("missing")));
         std::fs::remove_file(repos.join("b.repo")).expect("remove duplicate");
         std::fs::set_permissions(repos.join("a.repo"), std::fs::Permissions::from_mode(0o666)).expect("chmod");
         let report = scan_with(&fake, &dir);
@@ -554,6 +766,242 @@ mod tests {
         assert_eq!(failed.calls.get(), 3); // inventory failed before either after-dump
         assert!(report.findings.iter().any(|f| f.id == "scan" && f.severity == "FAIL"));
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn sha256_and_repo_id_reporting() {
+        assert_eq!(sha256_hex(b"").as_deref(), Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        assert_eq!(sha256_hex(b"abc").as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert_eq!(sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").as_deref(), Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+        assert_eq!(reported_id("CANARY_INJECTED_72"), "unrecognized-3c79d66e4e2f");
+        for id in ["fedora", "updates", "updates-testing", "fedora-cisco-openh264", "flathub", "rpmfusion-free", "rpmfusion-free-updates", "rpmfusion-nonfree", "rpmfusion-nonfree-updates", "avalonos"] {
+            assert_eq!(reported_id(id), id, "{id}");
+        }
+        assert!(reported_id("updates-testing-debuginfo").starts_with("unrecognized-"));
+        assert!(reported_id("flathub-beta").starts_with("unrecognized-"));
+        assert!(reported_id("avalonos-CANARY_SECRET").starts_with("unrecognized-"));
+        assert!(reported_id("rpmfusion-CANARY_SECRET").starts_with("unrecognized-"));
+        assert_ne!(reported_id("main"), "main");
+        assert_ne!(reported_id("scan"), "scan");
+    }
+
+    #[test]
+    fn canary_repo_id_and_values_are_not_echoed() {
+        let (main, mut repos, mut ids, policy) = sample();
+        let raw = "CANARY_INJECTED_72";
+        let mut repo = repos.get("fedora").expect("fedora").clone();
+        repo.insert("baseurl".into(), "https://user:CANARY_SECRET@example.invalid/a".into());
+        repos.insert(raw.into(), repo);
+        ids.insert(raw.into(), true);
+        let findings = check(&main, &repos, &ids, &policy);
+        let dumped = format!("{findings:?}");
+        assert!(!dumped.contains(raw));
+        assert!(!dumped.contains("CANARY_SECRET"));
+        assert!(findings.iter().any(|f| f.id == "unrecognized-3c79d66e4e2f" && f.key == "baseurl" && f.severity == "FAIL"));
+        let report = Report::from_findings(findings);
+        let mut normal = Vec::new();
+        write_scan_output(&mut normal, false, &report, None).expect("write");
+        let text = String::from_utf8(normal).expect("utf8");
+        assert!(text.contains("\"id\":\"unrecognized-3c79d66e4e2f\""));
+        assert!(text.contains("\"SCAN_RESULT\":\"FAIL\""));
+        assert!(!text.contains(raw));
+        assert!(!text.contains("CANARY_SECRET"));
+        let mut diag_out = Vec::new();
+        write_scan_output(&mut diag_out, true, &report, Some(Diag { step: "parse_repos", reason: "bad_header" })).expect("write");
+        let text = String::from_utf8(diag_out).expect("utf8");
+        assert_eq!(text.lines().count(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
+        assert_eq!(parsed, serde_json::json!({"diagnose": {"step": "parse_repos", "reason": "bad_header"}}));
+        assert!(!text.contains(raw));
+        assert!(!text.contains("unrecognized-"));
+        assert!(!text.contains("SCAN_RESULT"));
+        let mut quiet = Vec::new();
+        write_scan_output(&mut quiet, true, &report, None).expect("write");
+        assert!(quiet.is_empty());
+    }
+
+    #[test]
+    fn rpmfusion_f44_pins_match_stock_install() {
+        let installer = include_str!("../../../installer/updates/etc/anaconda.repos.d/avalonos-rpmfusion.repo");
+        let kickstart = include_str!("../../../kickstart/AvalonOS.ks");
+        let main = parse_main(MAIN).expect("main");
+        let mut repos = Repos::new();
+        let mut ids = BTreeMap::new();
+        let mut policy = Repos::new();
+        for (id, kind) in [
+            ("rpmfusion-free", "free"),
+            ("rpmfusion-free-updates", "free"),
+            ("rpmfusion-nonfree", "nonfree"),
+            ("rpmfusion-nonfree-updates", "nonfree"),
+        ] {
+            let (metalink, gpgkey) = rpmfusion_pins(id).expect("pin");
+            assert!(installer.contains(&metalink), "{metalink}");
+            let host = metalink.strip_prefix("https://").expect("https").split(['/', '?', '#']).next().expect("host");
+            assert_eq!(host, "mirrors.rpmfusion.org");
+            let filename = gpgkey.rsplit('/').next().expect("filename");
+            assert_eq!(filename, format!("RPM-GPG-KEY-rpmfusion-{kind}-fedora-{FEDORA_RELEASE}"));
+            assert!(kickstart.contains(&format!("/etc/pki/rpm-gpg/{filename}")));
+            assert!(!gpgkey.contains("2020"));
+            assert!(!gpgkey.contains("avalonos-installer"));
+            repos.insert(id.into(), Config::from([
+                ("enabled".into(), "1".into()),
+                ("gpgcheck".into(), "1".into()),
+                ("sslverify".into(), "1".into()),
+                ("repo_gpgcheck".into(), "0".into()),
+                ("baseurl".into(), String::new()),
+                ("metalink".into(), metalink),
+                ("mirrorlist".into(), String::new()),
+                ("gpgkey".into(), gpgkey),
+                ("excludepkgs".into(), String::new()),
+                ("includepkgs".into(), String::new()),
+                ("priority".into(), "99".into()),
+                ("cost".into(), "1000".into()),
+                ("skip_if_unavailable".into(), "1".into()),
+            ]));
+            ids.insert(id.into(), true);
+            policy.insert(id.into(), Config::from([
+                ("priority".into(), "99".into()),
+                ("cost".into(), "1000".into()),
+                ("skip_if_unavailable".into(), "1".into()),
+            ]));
+        }
+        let findings = check(&main, &repos, &ids, &policy);
+        assert!(findings.iter().all(|f| f.severity != "FAIL"), "{findings:?}");
+        let mut changed = repos.clone();
+        changed.get_mut("rpmfusion-free").expect("repo").insert("metalink".into(), "https://evil.example/metalink?repo=free-fedora-44&arch=x86_64&secret=CANARY_SECRET".into());
+        let findings = check(&main, &changed, &ids, &policy);
+        assert!(findings.iter().any(|f| f.id == "rpmfusion-free" && f.key == "metalink" && f.severity == "FAIL"));
+        assert!(!format!("{findings:?}").contains("CANARY_SECRET"));
+        assert!(!format!("{findings:?}").contains("evil.example"));
+        let mut changed = repos.clone();
+        changed.get_mut("rpmfusion-free-updates").expect("repo").insert("metalink".into(), "https://mirrors.rpmfusion.org/metalink?repo=free-fedora-updates-released-44&arch=x86_64&extra=1".into());
+        assert!(check(&main, &changed, &ids, &policy).iter().any(|f| f.id == "rpmfusion-free-updates" && f.key == "metalink" && f.severity == "FAIL"));
+        let mut changed = repos.clone();
+        changed.get_mut("rpmfusion-nonfree").expect("repo").insert("gpgkey".into(), "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-nonfree-fedora-2020".into());
+        let findings = check(&main, &changed, &ids, &policy);
+        assert!(findings.iter().any(|f| f.id == "rpmfusion-nonfree" && f.key == "gpgkey" && f.severity == "FAIL"));
+        assert!(!format!("{findings:?}").contains("2020"));
+        let mut changed = repos.clone();
+        changed.get_mut("rpmfusion-nonfree-updates").expect("repo").insert("gpgkey".into(), "file:///usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-44".into());
+        assert!(check(&main, &changed, &ids, &policy).iter().any(|f| f.id == "rpmfusion-nonfree-updates" && f.key == "gpgkey" && f.severity == "FAIL"));
+        let mut changed = repos.clone();
+        changed.get_mut("rpmfusion-free").expect("repo").insert("baseurl".into(), "https://evil.example/secret".into());
+        let findings = check(&main, &changed, &ids, &policy);
+        assert!(findings.iter().any(|f| f.id == "rpmfusion-free" && f.key == "baseurl" && f.severity == "FAIL"));
+        assert!(!format!("{findings:?}").contains("secret"));
+        let mut changed = repos.clone();
+        changed.get_mut("rpmfusion-free").expect("repo").insert("mirrorlist".into(), "https://evil.example/mirrorlist".into());
+        assert!(check(&main, &changed, &ids, &policy).iter().any(|f| f.id == "rpmfusion-free" && f.key == "mirrorlist" && f.severity == "FAIL"));
+    }
+
+    #[test]
+    fn comma_joined_urls_fail_and_every_https_url_is_checked() {
+        assert!(!https("https://a/x,http://b/y"));
+        assert!(!https(",file:///x"));
+        assert!(!every_https("https://a/x,http://b/y"));
+        assert!(!every_https(",file:///x"));
+        assert!(!every_https("https://a.example/x,file:///x"));
+        assert!(every_https(""));
+        assert!(every_https("https://a.example/x,https://b.example/y"));
+        assert!(every_https("https://a.example/x https://b.example/y"));
+        let (main, mut repos, ids, policy) = sample();
+        for value in ["https://a/x,http://canary.invalid/y", ",file:///x", "https://a.example/x,file:///x", "https://a.example/x, http://canary.invalid/y"] {
+            repos.get_mut("fedora").expect("repo").insert("baseurl".into(), value.into());
+            let findings = check(&main, &repos, &ids, &policy);
+            assert!(findings.iter().any(|f| f.id == "fedora" && f.key == "baseurl" && f.severity == "FAIL"), "{value}: {findings:?}");
+            assert!(!format!("{findings:?}").contains("canary"), "{value}");
+        }
+        repos.get_mut("fedora").expect("repo").insert("baseurl".into(), "https://a.example/x,https://b.example/y".into());
+        let findings = check(&main, &repos, &ids, &policy);
+        assert!(findings.iter().all(|f| !(f.id == "fedora" && f.key == "baseurl" && f.severity == "FAIL")), "{findings:?}");
+    }
+
+    #[test]
+    fn avalonos_repo_gpgcheck_plugins_and_disable_excludes() {
+        let main = parse_main(include_str!("../tests/fixtures/f44-main.txt")).expect("main");
+        let repos = parse_repos(include_str!("../tests/fixtures/f44-repos.txt")).expect("repos");
+        let ids = parse_inventory(include_str!("../tests/fixtures/f44-ids.json")).expect("ids");
+        let policy = shipped_policy();
+        let clean = check(&main, &repos, &ids, &policy);
+        assert!(clean.iter().all(|f| f.severity != "FAIL"), "{clean:?}");
+        assert!(clean.iter().any(|f| f.id == "updates" && f.key == "repo_gpgcheck" && f.severity == "WARN"));
+        assert!(clean.iter().all(|f| f.key != "plugins"));
+        assert!(clean.iter().all(|f| f.key != "disable_excludes"));
+
+        for value in ["0", "false", "False", "no", "off"] {
+            let mut changed = main.clone();
+            changed.insert("plugins".into(), value.into());
+            assert!(check(&changed, &repos, &ids, &policy).iter().any(|f| f.id == "main" && f.key == "plugins" && f.severity == "FAIL"), "{value}");
+        }
+        let mut changed = main.clone();
+        changed.insert("plugins".into(), "1".into());
+        assert!(check(&changed, &repos, &ids, &policy).iter().all(|f| f.key != "plugins"));
+
+        for value in ["all", "ALL", "avalonos", "avalonos-sc-example", "*", "fedora, avalonos", "AvalonOS*"] {
+            let mut changed = main.clone();
+            changed.insert("disable_excludes".into(), value.into());
+            let findings = check(&changed, &repos, &ids, &policy);
+            assert!(findings.iter().any(|f| f.id == "main" && f.key == "disable_excludes" && f.severity == "FAIL" && f.expected == "unset" && f.actual == "all or avalonos"), "{value}: {findings:?}");
+            // "all" and "avalonos" are substrings of the fixed actual label.
+            if !"all or avalonos".contains(value) {
+                assert!(!format!("{findings:?}").contains(value), "{value}");
+            }
+        }
+        for value in ["", "fedora", "updates", "main"] {
+            let mut changed = main.clone();
+            changed.insert("disable_excludes".into(), value.into());
+            assert!(check(&changed, &repos, &ids, &policy).iter().all(|f| f.key != "disable_excludes"), "{value}");
+        }
+
+        let mut repos_bad = repos.clone();
+        repos_bad.get_mut("avalonos").expect("avalonos").insert("repo_gpgcheck".into(), "0".into());
+        let findings = check(&main, &repos_bad, &ids, &policy);
+        assert!(findings.iter().any(|f| f.id == "avalonos" && f.key == "repo_gpgcheck" && f.severity == "FAIL"));
+        let mut repos_warn = repos.clone();
+        repos_warn.get_mut("fedora").expect("fedora").insert("repo_gpgcheck".into(), "0".into());
+        let findings = check(&main, &repos_warn, &ids, &policy);
+        assert!(findings.iter().any(|f| f.id == "fedora" && f.key == "repo_gpgcheck" && f.severity == "WARN"));
+        assert!(findings.iter().all(|f| !(f.id == "fedora" && f.key == "repo_gpgcheck" && f.severity == "FAIL")));
+    }
+
+    #[test]
+    fn actions_conf_missing_warns_and_invalid_fails() {
+        let dir = std::env::temp_dir().join(format!("dnf-scan-actions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("usr/share/avalonos")).expect("directory");
+        std::fs::write(dir.join(POLICY), "fedora.priority=99\nfedora.cost=1000\nfedora.skip_if_unavailable=0\n").expect("policy");
+        let fake = Fake { calls: std::cell::Cell::new(0), fail: false };
+        let missing = scan_with(&fake, &dir);
+        assert_eq!(missing.exit_code(), 1); // WARN is accepted by the update gate.
+        assert!(missing.findings.iter().any(|f| f.id == "main" && f.key == "actions.conf" && f.severity == "WARN" && f.actual == "missing"), "{:?}", missing.findings);
+        let path = dir.join("etc/dnf/libdnf5-plugins/actions.conf");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        for text in ["[main]\nenabled=0\n", "[main]\nenabled=false\n", "[main]\nenabled=no\n", "[main]\nenabled=maybe\n", "[main\nenabled=1\n", "[main]\ninvalid\n"] {
+            std::fs::write(&path, text).expect("write");
+            let report = scan_with(&fake, &dir);
+            assert!(report.findings.iter().any(|f| f.key == "actions.conf" && f.severity == "FAIL"), "{text}: {:?}", report.findings);
+            assert_eq!(report.exit_code(), 2);
+        }
+        for text in ["[main]\nenabled=1\n", "[main]\nenabled=true\n", "# plugin stays at the libdnf5 default\n"] {
+            std::fs::write(&path, text).expect("write");
+            let report = scan_with(&fake, &dir);
+            assert!(report.findings.iter().all(|f| f.key != "actions.conf"), "{text}: {:?}", report.findings);
+            assert_eq!(report.result, "OK", "{text}");
+        }
+        std::fs::remove_file(&path).expect("remove");
+        std::os::unix::fs::symlink("nonexistent-target", &path).expect("symlink");
+        let report = scan_with(&fake, &dir);
+        assert!(report.findings.iter().any(|f| f.key == "actions.conf" && f.severity == "FAIL"), "{:?}", report.findings);
+        assert!(!format!("{report:?}").contains("nonexistent-target"));
+        std::fs::remove_file(&path).expect("remove symlink");
+        std::fs::write(&path, vec![b'x'; LIMIT as usize + 1]).expect("oversized");
+        assert_eq!(scan_with(&fake, &dir).exit_code(), 2);
+        std::fs::write(&path, [0xff]).expect("invalid UTF-8");
+        assert_eq!(scan_with(&fake, &dir).exit_code(), 2);
+        std::fs::remove_file(&path).expect("remove file");
+        std::fs::create_dir(&path).expect("directory in place of file");
+        assert_eq!(scan_with(&fake, &dir).exit_code(), 2);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
 }

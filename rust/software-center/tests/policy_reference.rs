@@ -1,6 +1,5 @@
 //! Assertions carried from test_polkit_and_dropin.py and test_no_gpgcheck_disable.py.
 use std::{fs, path::PathBuf};
-use software_center::dnf5daemon::ALLOWED_OPTION_KEYS;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -26,8 +25,10 @@ fn shipped_polkit_rule_and_dropin_match_reference() {
         assert!(files.contains(shipped), "missing shipped file {shipped}");
     }
 }
+#[cfg(feature = "test-hooks")]
 #[test]
 fn daemon_options_never_allow_signature_overrides() {
+    use software_center::dnf5daemon::ALLOWED_OPTION_KEYS;
     assert!(!ALLOWED_OPTION_KEYS.contains(&"config"));
     assert!(ALLOWED_OPTION_KEYS.iter().all(|key| !key.contains("gpg")));
 }
@@ -36,7 +37,7 @@ fn daemon_options_never_allow_signature_overrides() {
 fn rust_backend_does_not_contain_signature_bypass_options() {
     let pattern = regex::Regex::new(r"(?i)no[-_]?gpg|nogpgcheck|gpgcheck\s*[=:]\s*['\x22]?(0|false|no)|pkg_gpgcheck|localpkg_gpgcheck|repo_gpgcheck|skip[-_]?(signature|digest)|nosignature|nodigest|--no-verify|allow[-_]?untrusted|insecure").unwrap();
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    for file in ["backend.rs", "dnf5daemon.rs", "fake.rs", "flatpak.rs", "helper_shutdown.rs", "palette.rs", "process.rs", "restart.rs", "sanitize.rs"] {
+    for file in ["backend.rs", "dnf5daemon.rs", "fake.rs", "flatpak.rs", "helper_backend.rs", "helper_client.rs", "helper_shutdown.rs", "palette.rs", "process.rs", "restart.rs", "sanitize.rs"] {
         let text = fs::read_to_string(src.join(file)).unwrap();
         assert!(!pattern.is_match(&text), "signature bypass in {file}");
     }
@@ -62,7 +63,7 @@ fn palette_is_the_shared_theme_source() {
 fn backend_is_notify_only_and_never_invokes_reboot_operations() {
     let forbidden = regex::Regex::new(r"\b(reboot|poweroff|shutdown|halt)\b\s*\(|systemctl|loginctl|org\.freedesktop\.login1").unwrap();
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    for file in ["backend.rs", "dnf5daemon.rs", "fake.rs", "flatpak.rs", "helper_shutdown.rs", "palette.rs", "process.rs", "restart.rs", "sanitize.rs"] {
+    for file in ["backend.rs", "dnf5daemon.rs", "fake.rs", "flatpak.rs", "helper_backend.rs", "helper_client.rs", "helper_shutdown.rs", "palette.rs", "process.rs", "restart.rs", "sanitize.rs"] {
         let text = fs::read_to_string(src.join(file)).unwrap();
         assert!(!forbidden.is_match(&text), "power operation in {file}");
     }

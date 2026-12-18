@@ -21,7 +21,7 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.4.0
+Version:        0.4.5
 Release:        1%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
@@ -305,6 +305,11 @@ Requires:       alacritty
 Requires:       flatpak
 Requires:       /usr/bin/notify-send
 Requires:       lxpolkit
+%{?systemd_requires}
+Requires(post): systemd
+Requires(post): avalonos-rs = %{version}-%{release}
+Requires(post): coreutils
+Requires(post): findutils
 
 %description software-center
 A terminal interface for the Software Center in a floating Alacritty
@@ -393,6 +398,9 @@ done
 # Nothing to build: scripts and data only.
 
 %install
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.path %{buildroot}%{_unitdir}/avalonos-libdnf5-state-repair.path
+install -Dpm 0644 rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.service %{buildroot}%{_unitdir}/avalonos-libdnf5-state-repair.service
+install -Dpm 0644 packaging/rpm/79-avalonos-libdnf5.preset %{buildroot}%{_presetdir}/79-avalonos-libdnf5.preset
 install -Dpm 0644 packaging/sc-helper/org.avalonos.softwarecenter.policy %{buildroot}%{_datadir}/polkit-1/actions/org.avalonos.softwarecenter.policy
 install -Dpm 0644 packaging/sc-helper/50-avalonos-softwarecenter.rules %{buildroot}%{_datadir}/polkit-1/rules.d/50-avalonos-softwarecenter.rules
 # Install the integrity gate, its transaction actions and PAM policy as plain files.
@@ -402,6 +410,8 @@ done
 for file in packaging/integrity/systemd/*.service.d/*.conf; do
     install -Dpm 0644 "$file" "%{buildroot}%{_unitdir}/${file#packaging/integrity/systemd/}"
 done
+install -Dpm 0755 packaging/integrity/autoupdate-guard %{buildroot}%{_libexecdir}/avalonos/autoupdate-guard
+install -Dpm 0644 packaging/integrity/actions.d/00-avalonos-autoupdate-guard.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/00-avalonos-autoupdate-guard.actions
 install -Dpm 0644 packaging/integrity/actions.d/avalonos-boot-baseline.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
 install -Dpm 0644 packaging/integrity/avalonos-rebaseline.pam %{buildroot}%{_sysconfdir}/pam.d/avalonos-rebaseline
 for file in packaging/polkit-agent/*.service; do
@@ -498,6 +508,24 @@ done
 
 %post software-center
 systemctl --global preset avalonos-polkit-agent.service >/dev/null 2>&1 || :
+# Repair /usr/lib/sysimage/libdnf5 using descriptor-relative no-follow opens.
+# A failure is reported but must not abort the package transaction.
+/usr/libexec/avalonos/sc-autoupdate repair-libdnf5-state || {
+    echo "avalonos-software-center: libdnf5 state repair failed" >&2
+    logger -t avalonos-software-center "libdnf5 state repair failed" 2>/dev/null || :
+}
+%systemd_post avalonos-libdnf5-state-repair.path
+# Load and start the watch before libdnf5 saves this transaction’s state.
+systemctl daemon-reload || :
+systemctl preset avalonos-libdnf5-state-repair.path || :
+systemctl start avalonos-libdnf5-state-repair.path || :
+:
+
+%preun software-center
+%systemd_preun avalonos-libdnf5-state-repair.path
+
+%postun software-center
+%systemd_postun avalonos-libdnf5-state-repair.path
 
 %post integrity
 # Apply the preset on both fresh installs and upgrades from before this package.
@@ -505,11 +533,16 @@ systemctl preset avalonos-hardening-verify.service avalonos-boot-baseline-init.s
 
 %posttrans integrity
 # Schedule migration only; the boot service establishes trust after the scan.
-if [ -e /var/lib/avalonos/user-ready ] && [ ! -e /var/lib/avalonos/hardening.ok ] && \
-   [ ! -e /var/lib/avalonos/boot-baseline.v1 ]; then
+if [ -f /var/lib/avalonos/user-ready ] && [ ! -L /var/lib/avalonos/user-ready ] && \
+   [ ! -e /var/lib/avalonos/hardening.ok ] && [ ! -L /var/lib/avalonos/hardening.ok ] && \
+   [ ! -e /var/lib/avalonos/boot-baseline.v1 ] && [ ! -L /var/lib/avalonos/boot-baseline.v1 ]; then
+    _dir_stat="$(LC_ALL=C stat -c '%u:%g %a' /var/lib/avalonos 2>/dev/null || true)"
     if [ -d /var/lib/avalonos ] && [ ! -L /var/lib/avalonos ] && \
-       [ ! -L /var/lib/avalonos/integrity-migrate ]; then
-        ( umask 077 && : > /var/lib/avalonos/integrity-migrate ) || \
+       { [ "$_dir_stat" = "0:0 700" ] || [ "$_dir_stat" = "0:0 755" ]; } && \
+       [ ! -e /var/lib/avalonos/integrity-migrate ] && \
+       [ ! -L /var/lib/avalonos/integrity-migrate ] && \
+       [ ! -p /var/lib/avalonos/integrity-migrate ]; then
+        ( umask 077 && set -C && : > /var/lib/avalonos/integrity-migrate ) || \
             echo "avalonos-integrity: failed to create migration stamp" >&2
     else
         echo "avalonos-integrity: unsafe migration stamp or state directory" >&2
@@ -650,6 +683,8 @@ fi
 
 
 %files dnf-config
+%dir %attr(0755,root,root) %{_sysconfdir}/dnf/protected.d
+%attr(0644,root,root) %config(noreplace) %{_sysconfdir}/dnf/protected.d/avalonos.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d
 %attr(0644,root,root) %{_sysconfdir}/dnf/libdnf5.conf.d/50-avalonos-optimize.conf
 
@@ -677,8 +712,11 @@ fi
 %{_unitdir}/systemd-user-sessions.service.d/20-avalonos-gate.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins
 %dir %attr(0755,root,root) %{_sysconfdir}/dnf/libdnf5-plugins/actions.d
+%config %{_sysconfdir}/dnf/libdnf5-plugins/actions.d/00-avalonos-autoupdate-guard.actions
 %config %{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
 %config %{_sysconfdir}/pam.d/avalonos-rebaseline
+%dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/autoupdate-guard
 %dir %attr(0755,root,root) %{_datadir}/avalonos
 %{_datadir}/avalonos/dnf-policy.v1
 
@@ -939,6 +977,9 @@ fi
 %{_bindir}/tailwhip
 
 %files software-center
+%attr(0644,root,root) %{_unitdir}/avalonos-libdnf5-state-repair.path
+%attr(0644,root,root) %{_unitdir}/avalonos-libdnf5-state-repair.service
+%attr(0644,root,root) %{_presetdir}/79-avalonos-libdnf5.preset
 %{_userunitdir}/avalonos-polkit-agent.service
 %{_userunitdir}/avalonos-polkit-lxpolkit.service
 %dir %attr(0755,root,root) %{_userpresetdir}
@@ -950,8 +991,10 @@ fi
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/update-center-notify
 %{_userunitdir}/avalonos-update-center-notify.service
+%{_userunitdir}/avalonos-update-center-notify.path
 %dir %{_userunitdir}/niri.service.wants
 %{_userunitdir}/niri.service.wants/avalonos-update-center-notify.service
+%{_userunitdir}/niri.service.wants/avalonos-update-center-notify.path
 %{_datadir}/applications/avalonos-update-center.desktop
 %{_datadir}/polkit-1/rules.d/50-avalonos-update-center.rules
 %{_datadir}/polkit-1/rules.d/50-avalonos-update-center-stop.rules
@@ -967,6 +1010,13 @@ fi
 %endif
 
 %changelog
+* Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Software Center opt-in automatic updates: Off, Security only, or All;
+  polkit auth_admin authorization and no automatic reboots.
+- Add automatic-run guard and release-URL gate.
+- Include 0.4.0 fix batch: QA-H1 scan, QA-M1, P-L57..62,
+  QA-L1..L3, and P-I109/111/112.
+
 * Fri Dec 11 2026 AvalonOS <avalonos@localhost> - 0.4.0-1
 - Package the Software Center, integrity units and repository policy.
 

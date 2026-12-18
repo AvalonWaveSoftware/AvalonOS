@@ -1,3 +1,4 @@
+#![cfg(feature = "test-hooks")]
 use software_center::{backend::BackendError, dnf5daemon::*};
 use zvariant::Type;
 #[test]

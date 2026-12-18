@@ -1,0 +1,40 @@
+[Unit]
+Description=AvalonOS automatic updates
+Wants=network-online.target
+After=network-online.target
+StartLimitAction=none
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/libexec/avalonos/autoupdate-run
+SyslogIdentifier=avalonos-autoupdate
+Nice=19
+# Allow the two-hour update plus the scan and baseline checks.
+TimeoutStartSec=7800
+# RPM scriptlets must transition to rpm_script_t under SELinux; NNP blocks
+# that transition (nnp_transition denied).
+NoNewPrivileges=no
+# Isolate transient package-manager files from other services.
+PrivateTmp=yes
+# Automatic updates do not need access to user home directories.
+ProtectHome=yes
+# ProtectClock installs a system call filter that could impose NNP.
+ProtectClock=no
+# Kernel packages invoke depmod; updates must write system and boot files.
+ProtectKernelModules=no
+ProtectSystem=no
+# Package installation may need to create setuid/setgid files.
+RestrictSUIDSGID=no
+# Vetted hardening compatible with root CAP_SYS_ADMIN and SELinux RPM scriptlets
+# (per systemd.exec(5), these do not imply NoNewPrivileges for root with
+# CAP_SYS_ADMIN; ProtectClock=no stays disabled until VM-retested).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+SystemCallArchitectures=native
+KeyringMode=private
+CapabilityBoundingSet=~CAP_SYS_TIME CAP_WAKE_ALARM CAP_SYS_BOOT

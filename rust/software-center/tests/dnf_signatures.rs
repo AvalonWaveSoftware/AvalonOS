@@ -31,6 +31,7 @@ fn every_dnf_and_systemd_method_body_signature() {
     assert_eq!(signature("StopUnit", &("dnf5daemon-server.service", "replace")), "ss");
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn option_values_keep_the_reference_variant_types() {
     use software_center::dnf5daemon::{opts, OptionValue};

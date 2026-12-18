@@ -1,6 +1,6 @@
 //! Add a repository after rechecking the key shown in the preview.
 use crate::{core::{self, Runner}, fetch};
-use std::{collections::BTreeSet, fs::{self, OpenOptions}, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}, time::Duration};
+use std::{collections::BTreeSet, fs::{self, OpenOptions}, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, time::Duration};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -8,7 +8,8 @@ pub struct AddRequest { name: String, baseurl: String, key_url: String, preview_
 
 // Keep URLs out of both command option parsing and repository configuration syntax.
 fn valid_url(s: &str) -> bool {
-    if s.len() > 8192 || !s.is_ascii() || s.bytes().any(|b| b <= 32 || b == 127 || matches!(b, b'\\' | b'?' | b'#' | b'$')) { return false; }
+    // A comma joins a second URL (https://a/x,http://b/y). Reject it before any fetch.
+    if s.len() > 8192 || !s.is_ascii() || s.bytes().any(|b| b <= 32 || b == 127 || matches!(b, b'\\' | b'?' | b'#' | b'$' | b',')) { return false; }
     let Some(rest) = s.strip_prefix("https://") else { return false };
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') || authority.contains('%') { return false; }
@@ -35,6 +36,7 @@ fn slug(name: &str) -> Option<String> {
 fn rooted(root: &Path, path: &str) -> PathBuf { root.join(path.trim_start_matches('/')) }
 fn reserve(path: &Path) -> Result<(), &'static str> {
     let f = OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).map_err(|_| "collision")?;
+    f.set_permissions(fs::Permissions::from_mode(0o644)).map_err(|_| "write-failed")?;
     f.sync_all().map_err(|_| "write-failed")
 }
 fn keys<R: Runner>(runner: &R) -> Result<BTreeSet<String>, &'static str> {
@@ -148,11 +150,21 @@ mod tests {
     #[test] fn changed_key_and_invalid_requests() {
         let d = setup(); let f = fake(); let mut r = request(); r.preview_key_sha256 = "0".repeat(64);
         assert_eq!(add(d.path(), &f, r, 1000), Err("key-changed")); assert!(!f.calls.borrow().contains(&core::RPMKEYS));
-        for url in ["http://8.8.8.8", "https://u@8.8.8.8/", "https://8.8.8.8/?q=x", "https:///foo", "https://8.8.8.8/#x"] { let mut r = request(); r.baseurl = url.into(); assert_eq!(add(d.path(), &f, r, 1000), Err("invalid-input")); }
+        for url in ["http://8.8.8.8", "https://u@8.8.8.8/", "https://8.8.8.8/?q=x", "https:///foo", "https://8.8.8.8/#x", "https://a/x,http://b/y", ",file:///x"] { let mut r = request(); r.baseurl = url.into(); assert_eq!(add(d.path(), &f, r, 1000), Err("invalid-input")); }
         let mut r = request(); r.name = "Fedоra".into(); assert_eq!(add(d.path(), &f, r, 1000), Err("invalid-input"));
         fs::write(d.path().join("etc/yum.repos.d/avalonos-sc-example-source.repo"), b"existing").unwrap();
         assert_eq!(add(d.path(), &f, request(), 1000), Err("collision"));
         assert_eq!(fs::read(d.path().join("etc/yum.repos.d/avalonos-sc-example-source.repo")).unwrap(), b"existing");
+    }
+    #[test] fn rejects_comma_joined_urls() {
+        let d = setup(); let f = fake();
+        for url in ["https://a/x,http://b/y", ",file:///x"] {
+            let mut base = request(); base.baseurl = url.into();
+            assert_eq!(add(d.path(), &f, base, 1000), Err("invalid-input"));
+            let mut key = request(); key.key_url = url.into();
+            assert_eq!(add(d.path(), &f, key, 1000), Err("invalid-input"));
+        }
+        assert!(d.path().join("etc/yum.repos.d").read_dir().unwrap().next().is_none());
     }
     #[test] fn scan_failure_removes_files() {
         let d = setup(); let mut f = fake(); f.scan_ok = false;

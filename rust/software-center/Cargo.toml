@@ -13,6 +13,11 @@ workspace = true
 name = "avalonos-software-center"
 path = "src/main.rs"
 
+[features]
+# Process harness only. The RPM %build does not pass this feature.
+# Debug-profile cargo test opts in through build.rs (CARGO_BIN_EXE is not cfg(test)).
+test-hooks = []
+
 [dependencies]
 ratatui.workspace = true
 crossterm.workspace = true
@@ -22,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 nix.workspace = true
 regex.workspace = true
+sc-helper = { path = "../sc-helper" }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -14,6 +14,7 @@
 # testing/testseed in Source0 and build avalonos-testseed (rpmbuild --with
 # testseed). Release builds contain no test-seed code at all.
 set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -eq 2 ] || { echo "usage: $0 TOPDIR REPODIR" >&2; exit 2; }
 TOP="$1"; REPO="$2"
@@ -23,6 +24,9 @@ export SOURCE_DATE_EPOCH="$EPOCH"
 SPEC="$ROOT/packaging/rpm/avalonos.spec"
 VER="$(awk '/^Version:/ {print $2; exit}' "$SPEC")"
 TEST_BUILD="${AVALONOS_TEST_BUILD:-0}"
+if [[ ${AVALONOS_TEST_REPO_BASEURL+x} ]]; then
+    echo "build-rpms: AVALONOS_TEST_REPO_BASEURL is no longer supported" >&2; exit 2
+fi
 case "$TEST_BUILD" in
     0) WITH=(--without testseed); TESTSRC=() ;;
     1) WITH=(--with testseed); TESTSRC=(testing/testseed)
@@ -40,7 +44,8 @@ rm -rf "$TOP" "$REPO"; mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS} "$REPO" 
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/avalonos-$VER"
 (cd "$ROOT" && cp -a --parents LICENSE README.md INDEX.md How-to-Install.md docs overlay autotyper \
-    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/50-avalonos-optimize.conf packaging/sc-helper packaging/integrity packaging/polkit-agent packaging/dnf-config-scan packaging/rpm/80-avalonos.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
+    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/50-avalonos-optimize.conf packaging/sc-helper packaging/integrity packaging/polkit-agent packaging/dnf-config-scan packaging/rpm/80-avalonos.preset packaging/rpm/79-avalonos-libdnf5.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
+    rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.path rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.service \
     ${TESTSRC[@]+"${TESTSRC[@]}"} \
     "$stage/avalonos-$VER/")
 mkdir -p "$stage/avalonos-$VER/keys"
@@ -54,21 +59,22 @@ tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 
 # Pin rust/cargo 1.100.0; install the generated SRPM's dependencies first
 # using scripts/rust-builddeps.sh. Run rpmbuild in a network-disabled build root.
 [ -f "$ROOT/rust/Cargo.lock" ] || { echo "build-rpms: Rust Cargo.lock missing" >&2; exit 1; }
-# Layout: avalonos-rs-0.4.0/rust/ (workspace) plus the read-only files its tests
+# Layout: avalonos-rs-0.4.5/rust/ (workspace) plus the read-only files its tests
 # read via ../../ (fixtures, niri config, palette env/css, waybar style.css, Update Center
 # launcher, polkit rules, dnf drop-in, avalonos.spec).
-mkdir -p "$stage/avalonos-rs-0.4.0/rust"
-cp -a "$ROOT/rust/." "$stage/avalonos-rs-0.4.0/rust/"
-rm -rf "$stage/avalonos-rs-0.4.0/rust/target"
+mkdir -p "$stage/avalonos-rs-0.4.5/rust"
+cp -a "$ROOT/rust/." "$stage/avalonos-rs-0.4.5/rust/"
+rm -rf "$stage/avalonos-rs-0.4.5/rust/target"
 (cd "$ROOT" && tar -cf - testing/offline/fixtures/rust-parity overlay/etc/niri/config.kdl \
     overlay/usr/share/AvalonOS/palette.env overlay/usr/share/AvalonOS/palette.css \
     overlay/etc/xdg/avalonos/waybar/style.css overlay/usr/bin/avalonos-update-center-launch \
     overlay/usr/share/polkit-1/rules.d \
-    overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec) \
-    | tar -C "$stage/avalonos-rs-0.4.0" -xf -
+    overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec \
+    installer/updates/etc/anaconda.repos.d/avalonos-rpmfusion.repo kickstart/AvalonOS.ks) \
+    | tar -C "$stage/avalonos-rs-0.4.5" -xf -
 tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner \
-    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.4.0 \
-    | gzip -n -9 > "$TOP/SOURCES/avalonos-rs-0.4.0.tar.gz"
+    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.4.5 \
+    | gzip -n -9 > "$TOP/SOURCES/avalonos-rs-0.4.5.tar.gz"
 
 # ---- pinned upstream sources (parsers, language servers) ---------------------
 # Each spec's sources are fetched once into the cache and must match the
@@ -98,8 +104,9 @@ fetch_pinned() {  # SPEC SHA256FILE
 }
 fetch_pinned avalonos-nvim-parsers.spec nvim-parsers.sha256
 fetch_pinned avalonos-nvim-lsp.spec nvim-lsp.sha256
-# P-I33: the parsers spec verifies this list in %%prep (Source10).
+# P-I33 / P-I116: the parsers and lsp specs verify their sha256 lists in %%prep.
 cp -p "$ROOT/packaging/rpm/nvim-parsers.sha256" "$TOP/SOURCES/"
+cp -p "$ROOT/packaging/rpm/nvim-lsp.sha256" "$TOP/SOURCES/"
 
 # ---- rpmbuild ------------------------------------------------------------------
 for s in "${SPECS[@]}"; do

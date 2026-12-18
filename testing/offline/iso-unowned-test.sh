@@ -4,10 +4,13 @@
 # files. Offline, on COPIES of the pinned upstream netinst (no ISO is built):
 #   testing/offline/iso-unowned-test.sh UPSTREAM_ISO
 set -uo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 UP="$(realpath "${1:?upstream ISO}")"
 CU="$ROOT/scripts/check-iso-unowned.sh"; K="$ROOT/keys/RPM-GPG-KEY-avalonos-test"
-T="$(mktemp -d -p "${TMPDIR:-/var/tmp}")"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d -p "${TMPDIR:-/var/tmp}")" || exit 1
+trap 'rm -rf -- "$T"' EXIT
 pass=0; fails=0; skips=0
 ok()  { echo "ok    $*"; pass=$((pass+1)); }
 nok() { echo "FAIL  $*"; fails=$((fails+1)); }
@@ -44,9 +47,41 @@ read -r s z < <(X -indev "$UP" -find /.discinfo -exec report_lba -- 2>/dev/null 
 [ "$(stat -c %s "$T/k.gz")" -lt $((2048 - z)) ] || echo "note: k.gz larger than the slack"
 dd if="$T/k.gz" of="$T/iso" bs=1 seek="$((s * 2048 + z))" conv=notrunc status=none
 rejectw "U4 gzip(TEST key) in the slack after a file's last byte" 'gap-.*material' rel "$CU" "$T/iso"
-rm -f "$T/iso"; cp --reflink=auto "$UP" "$T/iso"; mkdir "$T/sq"; cp "$K" "$T/sq/k"; mksquashfs "$T/sq" "$T/sq.img" -quiet -noappend >/dev/null 2>&1
-dd if="$T/sq.img" of="$T/iso" bs=512 seek="$((g3s + 20))" conv=notrunc status=none
-rejectw "U6 squashfs image (uninspectable) in unowned sectors" 'squashfs data at offset' rel "$CU" "$T/iso"
+rm -rf -- "$T/iso" "$T/sq" "$T/sq.img"
+if cp --reflink=auto -- "$UP" "$T/iso" && mkdir -p -- "$T/sq" && cp -- "$K" "$T/sq/k"; then
+    sq_ok=1
+    if command -v mksquashfs >/dev/null 2>&1; then
+        if ! env -u SOURCE_DATE_EPOCH mksquashfs "$T/sq" "$T/sq.img" -quiet -noappend >"$T/sq.log" 2>&1; then
+            sq_ok=0
+            nok "U6 mksquashfs failed to build $T/sq.img"
+            sed 's/^/      /' "$T/sq.log" | head -8
+        fi
+    else
+        if ! python3 - "$T/sq.img" <<'PY'
+import struct, sys
+none = 0xFFFFFFFFFFFFFFFF
+hdr = struct.pack(
+    "<4sIIIIHHHHHHQQQQQQQQ",
+    b"hsqs", 0, 0, 131072, 0, 1, 17, 0, 0, 4, 0,
+    0, 4096, none, none, none, none, none, none,
+)
+assert len(hdr) == 96
+with open(sys.argv[1], "wb") as f:
+    f.write(hdr.ljust(4096, b"\x00"))
+PY
+        then
+            sq_ok=0
+            nok "U6 failed to create minimal squashfs fixture $T/sq.img"
+        fi
+    fi
+    if [[ $sq_ok == 1 && -s $T/sq.img ]] && dd if="$T/sq.img" of="$T/iso" bs=512 seek="$((g3s + 20))" conv=notrunc status=none; then
+        rejectw "U6 squashfs image (uninspectable) in unowned sectors" 'squashfs data at offset' rel "$CU" "$T/iso"
+    elif [[ $sq_ok == 1 ]]; then
+        nok "U6 failed to write squashfs fixture $T/sq.img into $T/iso"
+    fi
+else
+    nok "U6 failed to prepare squashfs fixture directory"
+fi
 rm -f "$T/iso"; cp --reflink=auto "$UP" "$T/iso"; base64 -w0 "$T/k.bin" >> "$T/iso"
 rejectw "U5 base64 TEST key appended after the image" 'gap-.*material' rel "$CU" "$T/iso"
 rm -f "$T/iso"
@@ -55,11 +90,13 @@ read -r es ez < <(X -indev "$UP" -report_system_area plain 2>/dev/null | awk '$1
 dd if="$UP" of="$T/up-esp.img" bs=512 skip="$es" count="$ez" status=none
 X -osirrox on -indev "$UP" -extract /EFI/BOOT/grub.cfg "$T/grub.cfg" >/dev/null 2>&1; chmod u+w "$T/grub.cfg"
 patch -s --no-backup-if-mismatch "$T/grub.cfg" < "$ROOT/boot/grub-efi.patch" || echo "note: grub-efi.patch did not apply"
-mkesp() { cp "$T/up-esp.img" "$T/esp.img"; for f in grub.cfg BOOT.conf; do SOURCE_DATE_EPOCH=1791756588 MTOOLS_SKIP_CHECK=1 mcopy -o -i "$T/esp.img" "$T/grub.cfg" "::/EFI/BOOT/$f"; done; }
+ESP_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 1791756588)}"
+[[ $ESP_EPOCH =~ ^[1-9][0-9]*$ ]] || ESP_EPOCH=1791756588
+mkesp() { cp "$T/up-esp.img" "$T/esp.img"; for f in grub.cfg BOOT.conf; do SOURCE_DATE_EPOCH="$ESP_EPOCH" MTOOLS_SKIP_CHECK=1 mcopy -o -i "$T/esp.img" "$T/grub.cfg" "::/EFI/BOOT/$f"; done; }
 mkesp; accept "E1 ESP built as build-iso.sh does (other SOURCE_DATE_EPOCH) == rebuild" "$CU" --esp "$T/esp.img" "$T/up-esp.img" "$T/grub.cfg"
 mkesp; dd if="$T/k.gz" of="$T/esp.img" bs=1 seek="$(( $(stat -c %s "$T/esp.img") - 65536 ))" conv=notrunc status=none
 rejectw "E2 gzip(TEST key) in free ESP clusters" 'differs from the rebuilt ESP' "$CU" --esp "$T/esp.img" "$T/up-esp.img" "$T/grub.cfg"
-mkesp; SOURCE_DATE_EPOCH=1791756588 MTOOLS_SKIP_CHECK=1 mcopy -i "$T/esp.img" "$T/k.gz" ::/EFI/BOOT/fonts.bin
+mkesp; SOURCE_DATE_EPOCH="$ESP_EPOCH" MTOOLS_SKIP_CHECK=1 mcopy -i "$T/esp.img" "$T/k.gz" ::/EFI/BOOT/fonts.bin
 rejectw "E3 extra file in the ESP" 'differs from the rebuilt ESP' "$CU" --esp "$T/esp.img" "$T/up-esp.img" "$T/grub.cfg"
 mkesp; cp "$T/grub.cfg" "$T/grub2.cfg"; echo "# x" >> "$T/grub2.cfg"
 rejectw "E4 ESP grub.cfg differs from the ISO9660 one" 'differs from the rebuilt ESP|size' "$CU" --esp "$T/esp.img" "$T/up-esp.img" "$T/grub2.cfg"

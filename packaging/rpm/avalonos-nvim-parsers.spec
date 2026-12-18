@@ -17,8 +17,8 @@
 %global commit_vimdoc     23daa416c1ff5d15f59a1aa648f031d6e3ee15c5
 
 Name:           avalonos-nvim-parsers
-Version:        0.1.0
-Release:        4%{?dist}
+Version:        0.4.5
+Release:        1%{?dist}
 Summary:        Tree-sitter parsers for the AvalonOS Neovim setup
 # bash, c, cpp, json, lua, markdown, markdown_inline, python, vim: MIT;
 # query, vimdoc: Apache-2.0
@@ -113,6 +113,13 @@ done
 %{_libdir}/avalonos/nvim-parsers/
 
 %changelog
+* Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
+- Software Center opt-in automatic updates: Off, Security only, or All;
+  polkit auth_admin authorization and no automatic reboots.
+- Add automatic-run guard and release-URL gate.
+- Include 0.4.0 fix batch: QA-H1 scan, QA-M1, P-L57..62,
+  QA-L1..L3, and P-I109/111/112.
+
 * Sun Nov 29 2026 AvalonOS <avalonos@localhost> - 0.1.0-4
 - Python grammar is pinned to commit 293fdc02 (v0.25.0) with sha256-verified
   sources; the python.so build-id changed with identical sources

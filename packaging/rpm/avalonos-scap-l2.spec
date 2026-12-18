@@ -1,6 +1,6 @@
 Name:           avalonos-scap-l2
-Version:        0.1.0
-Release:        3%{?dist}
+Version:        0.4.5
+Release:        1%{?dist}
 Summary:        AvalonOS Workstation Level 2 SCAP content
 
 License:        Apache-2.0 AND BSD-3-Clause
@@ -46,6 +46,13 @@ install -Dpm 0644 %{SOURCE1} %{buildroot}%{_datadir}/xml/scap/ssg/avalonos-works
 %{_datadir}/xml/scap/ssg/avalonos-workstation-l2-tailoring.xml
 
 %changelog
+* Sun Dec 13 2026 AvalonWave Software - 0.4.5-1
+- Software Center opt-in automatic updates: Off, Security only, or All;
+  polkit auth_admin authorization and no automatic reboots.
+- Add automatic-run guard and release-URL gate.
+- Include 0.4.0 fix batch: QA-H1 scan, QA-M1, P-L57..62,
+  QA-L1..L3, and P-I109/111/112.
+
 * Wed Dec 02 2026 AvalonWave Software - 0.1.0-3
 - Master Chief 2026-12-02 8:06 PM CT: drop the CIS login banner from the tailored profile: 16 banner rules deselected (banner_etc_issue_cis, banner_etc_issue_net_cis, banner_etc_motd_cis, the AvalonOS banner-text and tuigreet-issue rules, the GNOME banner rules, and owner/group/permission rules for /etc/issue, /etc/issue.net, /etc/motd); cis_banner_text value removed; datastream unchanged
 

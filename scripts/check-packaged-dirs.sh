@@ -25,7 +25,7 @@ os_owned() {
             return 0 ;;
         /etc|/etc/pki|/etc/pki/rpm-gpg|/etc/yum.repos.d|/etc/xdg|/etc/systemd|/etc/systemd/system|/etc/systemd/user)
             return 0 ;;
-        /etc/profile.d|/etc/skel|/etc/greetd|/etc/pam.d|/etc/dnf)
+        /etc/profile.d|/etc/skel|/etc/greetd|/etc/pam.d|/etc/dnf|/etc/dnf/automatic.conf.d)
             return 0 ;;
         /etc/modprobe.d|/etc/sysctl.d|/etc/sudoers.d|/etc/cron.d|/etc/security|/etc/security/limits.d|/etc/security/pwquality.conf.d)
             return 0 ;;
@@ -43,7 +43,7 @@ os_owned() {
             return 0 ;;
         # filesystem owns applications/; polkit (required by
         # avalonos-update-center) owns polkit-1/rules.d and polkit-1/actions (0.3.2 Email Alerts).
-        /usr/share/applications|/usr/share/polkit-1|/usr/share/polkit-1/rules.d|/usr/share/polkit-1/actions|/usr/share/dnf5|/usr/share/dnf5/libdnf.conf.d)
+        /usr/share/applications|/usr/share/polkit-1|/usr/share/polkit-1/rules.d|/usr/share/polkit-1/actions|/usr/share/dnf5|/usr/share/dnf5/libdnf.conf.d|/usr/share/dnf5/dnf5-plugins|/usr/share/dnf5/dnf5-plugins/automatic.conf.d)
             return 0 ;;
         *)
             return 1 ;;
@@ -197,7 +197,7 @@ OS_OWNED = {
     "/usr/lib/sysctl.d", "/usr/lib/tmpfiles.d",
     "/etc", "/etc/pki", "/etc/pki/rpm-gpg", "/etc/yum.repos.d", "/etc/xdg",
     "/etc/systemd", "/etc/systemd/system", "/etc/systemd/user",
-    "/etc/profile.d", "/etc/skel", "/etc/greetd", "/etc/pam.d", "/etc/dnf",
+    "/etc/profile.d", "/etc/skel", "/etc/greetd", "/etc/pam.d", "/etc/dnf", "/etc/dnf/automatic.conf.d",
     "/etc/modprobe.d", "/etc/sysctl.d", "/etc/sudoers.d", "/etc/cron.d",
     "/etc/security", "/etc/security/limits.d", "/etc/security/pwquality.conf.d",
     "/etc/audit", "/etc/audit/rules.d", "/etc/aide.conf.d",
@@ -212,7 +212,7 @@ OS_OWNED = {
     "/usr/share/nvim", "/usr/share/nvim/site/plugin", "/usr/share/licenses", "/usr/share/doc",
     "/usr/share/xml", "/usr/share/xml/scap", "/usr/share/xml/scap/ssg",
     "/usr/share/applications", "/usr/share/polkit-1", "/usr/share/polkit-1/rules.d", "/usr/share/polkit-1/actions",
-    "/usr/share/dnf5", "/usr/share/dnf5/libdnf.conf.d",
+    "/usr/share/dnf5", "/usr/share/dnf5/libdnf.conf.d", "/usr/share/dnf5/dnf5-plugins", "/usr/share/dnf5/dnf5-plugins/automatic.conf.d",
 }
 
 def expand(s: str) -> str:

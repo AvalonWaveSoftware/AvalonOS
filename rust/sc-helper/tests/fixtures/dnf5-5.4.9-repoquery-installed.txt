@@ -1,0 +1,10 @@
+curl	x86_64	8.18.0-16.fc44
+dbus	x86_64	1:1.16.4-2.fc44
+dbus-common	noarch	1:1.16.4-2.fc44
+dbus-daemon	x86_64	1:1.16.4-2.fc44
+kernel-core	x86_64	7.2.11-200.fc44
+kernel-core	x86_64	7.2.15-200.fc44
+kernel-core	x86_64	7.3.8-200.fc44
+libcurl	i686	8.18.0-16.fc44
+libcurl	x86_64	8.18.0-16.fc44
+libdeflate	x86_64	1.26-1.fc44

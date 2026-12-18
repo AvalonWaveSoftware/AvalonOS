@@ -79,19 +79,37 @@ fn dispatch(effect: Effect, app: &mut App, worker: &Worker) -> bool {
         Effect::CommitPreview => Command::Commit, Effect::CancelPreview => Command::Cancel,
         Effect::UpdateFlatpak(keys) => Command::Flatpak(keys), Effect::Quit => return true,
     };
-    if worker.sender.send(command).is_err() { app.busy = false; app.loading = false; app.set_status("Backend worker stopped."); }
+    if worker.sender.send(command).is_err() { app.busy = false; app.loading = false; app.fail_rpm("Backend worker stopped."); app.fail_flatpak("Backend worker stopped."); app.set_status("Backend worker stopped."); }
     false
+}
+fn query_status_locked(app: &App) -> bool {
+    matches!(app.query, ui::Query::Unknown | ui::Query::Disagree)
+        && matches!(&app.rpm_state, ui::RpmState::Failed(_))
 }
 fn apply_reply(app: &mut App, reply: Reply, theme_warning: &Option<String>) {
     match reply {
         Reply::Progress(message, progress) => { app.set_status(&message); app.progress = progress; },
         Reply::Rpm(rows, advisory) => { app.advisory_error = advisory; app.replace_rpm(rows); },
+        Reply::RpmError(error) => app.fail_rpm(&error),
+        Reply::SystemQuery { query, rows, advisory, status } => app.apply_query(query, rows, advisory, &status),
         Reply::Flatpak(rows) => app.replace_flatpak(rows),
+        Reply::FlatpakError(error) => app.fail_flatpak(&error),
         Reply::Restart(status) => {
-            app.restart = if status.reboot_required { format!("Restart required: {}. AvalonOS never restarts automatically.", if status.reasons.is_empty() { "system updates".into() } else { status.reasons.join(", ") }) } else { String::new() };
-            if !status.error.is_empty() { app.set_status(&status.error); }
+            app.restart = if !status.error.is_empty() { format!("Restart status unknown: {}", ui::clean(&status.error)) } else if status.reboot_required { format!("Restart required: {}. AvalonOS never restarts automatically.", if status.reasons.is_empty() { "system updates".into() } else { status.reasons.join(", ") }) } else { String::new() };
+            if !status.error.is_empty() && !query_status_locked(app) { app.set_status(&status.error); }
         },
-        Reply::Loaded(message) => { app.loading = false; app.progress = Some(0.0); app.set_status(if message == "Updates loaded." { theme_warning.as_deref().unwrap_or(&message) } else { &message }); },
+        Reply::Loaded(message) => {
+            app.loading = false;
+            app.progress = Some(0.0);
+            // Unknown and Disagree keep their status, including "Updates loaded."
+            if !query_status_locked(app) {
+                if message == "Updates loaded." && app.query == ui::Query::Ready {
+                    app.set_status(theme_warning.as_deref().unwrap_or(&message));
+                } else if message != "Updates loaded." {
+                    app.set_status(&message);
+                }
+            }
+        },
         Reply::Info(body) => if matches!(app.screen, Screen::Info(_)) { app.screen = Screen::Info(body); },
         Reply::Preview(preview) => {
             if !preview.ok { app.busy = false; let details = preview.problems.iter().take(3).cloned().collect::<Vec<_>>(); app.set_status(&format!("Dependency resolution failed.{}", if details.is_empty() { String::new() } else { format!(" — {}", details.join("; ")) })); }
@@ -124,6 +142,18 @@ fn route_action(action: Action, tabs: &mut TabApp, worker: &Worker) -> bool {
     }
 }
 
+fn draw_frame<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    tabs: &TabApp,
+    force_redraw: bool,
+) -> Result<(), String> {
+    if force_redraw {
+        terminal.clear().map_err(|e| e.to_string())?;
+    }
+    terminal.draw(|frame| tabs.render(frame)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>, demo: bool) -> Result<(), String> {
     let _guard = TerminalGuard::enter().map_err(|e| e.to_string())?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).map_err(|e| e.to_string())?;
@@ -133,10 +163,16 @@ fn session(worker: &Worker, signal_rx: &mpsc::Receiver<Signal>, demo: bool) -> R
     app.loading = true;
     app.set_status(theme.warning.as_deref().unwrap_or("Ready"));
     worker.sender.send(Command::Load).map_err(|e| e.to_string())?;
+    let mut disconnected = false;
     loop {
-        while let Ok(reply) = worker.receiver.try_recv() { apply_reply(tabs.apply_update_effect_target(), reply, &theme.warning); }
+        loop { match worker.receiver.try_recv() {
+            Ok(reply) => apply_reply(tabs.apply_update_effect_target(), reply, &theme.warning),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => { if !disconnected { let app = tabs.apply_update_effect_target(); if !matches!(&app.rpm_state, ui::RpmState::Failed(_)) { app.fail_rpm("Backend worker disconnected."); } app.fail_flatpak("Backend worker disconnected."); app.set_status("Backend worker disconnected."); app.loading = false; app.busy = false; disconnected = true; } break; }
+        } }
         tabs.poll();
-        terminal.draw(|frame| tabs.render(frame)).map_err(|e| e.to_string())?;
+        let force_redraw = software_center::helper_client::take_needs_full_redraw();
+        draw_frame(&mut terminal, &tabs, force_redraw)?;
         if signal_rx.try_recv().is_ok() { break; }
         if event::poll(Duration::from_millis(100)).map_err(|e| e.to_string())? {
             let action = match event::read().map_err(|e| e.to_string())? {
@@ -158,7 +194,7 @@ fn run() -> i32 {
         match arg.as_str() {
             "--demo" => demo = true,
             "--version" => { println!("0.1.0"); software_center::backend::stop_helper_daemons(); return 0; },
-            "-h" | "--help" => { println!("usage: avalonos-software-center [-h] [--demo] [--version]\n\nAvalonOS Software Center (dnf5daemon + Flatpak)\n\noptions:\n  -h, --help  show this help message and exit\n  --demo      run against built-in sample data\n  --version   show program's version number and exit"); software_center::backend::stop_helper_daemons(); return 0; },
+            "-h" | "--help" => { println!("usage: avalonos-software-center [-h] [--demo] [--version]\n\nAvalonOS Software Center (helpers + Flatpak)\n\noptions:\n  -h, --help  show this help message and exit\n  --demo      run against built-in sample data\n  --version   show program's version number and exit"); software_center::backend::stop_helper_daemons(); return 0; },
             _ => { eprintln!("usage: avalonos-software-center [-h] [--demo] [--version]\navalonos-software-center: error: unrecognized arguments: {}", arg); software_center::backend::stop_helper_daemons(); return 2; }
         }
     }
@@ -282,6 +318,21 @@ mod tests {
     }
 
     #[test]
+    fn rpm_error_survives_progress_and_invalidates_prior_success() {
+        let mut app = App::default();
+        app.replace_rpm(vec![ui::Row { key: "pkg".into(), cells: vec![], security: false }]);
+        app.selected.insert("pkg".into());
+        apply_reply(&mut app, Reply::RpmError("failure\u{1b}\nmessage".into()), &None);
+        apply_reply(&mut app, Reply::Progress("later progress".into(), None), &None);
+        apply_reply(&mut app, Reply::Loaded("later completion".into()), &None);
+        assert!(app.rpm.is_empty() && app.selected.is_empty());
+        assert!(app.summary().contains("update state unknown"));
+        assert!(app.summary().contains("failure message"));
+        assert!(!app.summary().contains('\u{1b}'));
+        apply_reply(&mut app, Reply::Restart(software_center::backend::RestartStatus { error: "failed".into(), ..Default::default() }), &None);
+        assert!(app.restart.contains("Restart status unknown"));
+    }
+    #[test]
     fn failure_and_loading_restore_idle_state() {
         let mut app = App::default();
         app.loading = true;
@@ -294,6 +345,9 @@ mod tests {
         assert!(app.status.contains("Not authorized"));
         apply_reply(&mut app, Reply::Finished("Dependency resolution failed. — fake resolver problem".into()), &None);
         assert!(app.status.contains("fake resolver problem"));
+        let phrase = "repository key not yet trusted: fedora aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        apply_reply(&mut app, Reply::Finished(phrase.into()), &None);
+        assert_eq!(app.status, phrase);
     }
     #[test]
     fn completed_transactions_clear_only_the_affected_selection() {
@@ -305,6 +359,73 @@ mod tests {
         assert!(app.flatpak_selected.contains("flatpak"));
         apply_reply(&mut app, Reply::FlatpakDone(vec![]), &None);
         assert!(app.flatpak_selected.is_empty());
+    }
+    #[test]
+    fn loaded_does_not_overwrite_disagree_or_restore_rows() {
+        let mut app = App::default();
+        app.replace_rpm(vec![ui::Row { key: "openssl-libs.x86_64".into(), cells: vec!["openssl-libs".into()], security: true }]);
+        app.selected.insert("openssl-libs.x86_64".into());
+        apply_reply(&mut app, Reply::SystemQuery {
+            query: ui::Query::Disagree,
+            rows: vec![],
+            advisory: String::new(),
+            status: "Update lists disagree. Pending updates are unknown.".into(),
+        }, &Some("theme warning".into()));
+        assert!(app.rpm.is_empty() && app.selected.is_empty());
+        assert_eq!(app.query, ui::Query::Disagree);
+        assert_eq!(app.status, "Update lists disagree. Pending updates are unknown.");
+        apply_reply(&mut app, Reply::Loaded("Updates loaded.".into()), &Some("theme warning".into()));
+        assert!(!app.loading);
+        assert!(app.rpm.is_empty());
+        assert_eq!(app.status, "Update lists disagree. Pending updates are unknown.");
+        assert!(!app.status.contains("theme warning"));
+        assert!(!app.summary().contains("0 updates"));
+        assert_eq!(app.event(Event::Full), Effect::None);
+        assert!(matches!(app.screen, Screen::Main));
+        apply_reply(&mut app, Reply::SystemQuery {
+            query: ui::Query::Ready,
+            rows: vec![],
+            advisory: String::new(),
+            status: "Updates loaded.".into(),
+        }, &None);
+        apply_reply(&mut app, Reply::Loaded("Updates loaded.".into()), &Some("theme warning".into()));
+        assert_eq!(app.status, "theme warning");
+        assert!(app.summary().contains("0 updates"));
+        apply_reply(&mut app, Reply::Loaded("Flatpak: flatpak exploded".into()), &Some("theme warning".into()));
+        assert!(app.status.contains("flatpak exploded"));
+        assert!(app.rpm.is_empty());
+    }
+    #[test]
+    fn post_pkexec_redraw_flag_forces_full_repaint() {
+        use ratatui::backend::{Backend, TestBackend};
+        let tabs = demo_tabs();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+
+        draw_frame(&mut terminal, &tabs, false).unwrap();
+        let snapshot = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer();
+            (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+                .collect()
+        };
+        assert!(snapshot(&terminal).contains("AvalonOS Software Center"));
+
+        // Simulate LeaveAlternateScreen/EnterAlternateScreen wiping the visible screen
+        // while ratatui's previous-frame diff buffer still holds the old frame.
+        terminal.backend_mut().clear().unwrap();
+        assert!(snapshot(&terminal).trim().is_empty());
+
+        // Without force_redraw, ratatui's diff skips unchanged cells and leaves the screen blank.
+        draw_frame(&mut terminal, &tabs, false).unwrap();
+        assert!(snapshot(&terminal).trim().is_empty());
+
+        // Setting and consuming the post-pkexec draw-state flag forces terminal.clear() + full repaint.
+        software_center::helper_client::mark_needs_full_redraw();
+        let force = software_center::helper_client::take_needs_full_redraw();
+        assert!(force);
+        assert!(!software_center::helper_client::take_needs_full_redraw());
+        draw_frame(&mut terminal, &tabs, force).unwrap();
+        assert!(snapshot(&terminal).contains("AvalonOS Software Center"));
     }
 }
 
@@ -448,6 +569,9 @@ mod pilot_parity {
         h.finish();
         assert!(h.screen().contains("Not authorized"));
         assert!(!h.app.busy);
+        assert!(matches!(h.app.rpm_state, ui::RpmState::Loaded));
+        assert_eq!(h.app.rpm.len(), 5);
+        assert_eq!(h.app.selected.len(), 1);
         h.press(Event::Tab);
         assert!(h.screen().contains("Obsidian"));
         h.press(Event::Space);
@@ -491,6 +615,11 @@ mod pilot_parity {
         assert!(text.contains("Dependency resolution failed."));
         assert!(text.contains("fake resolver problem"));
         assert!(!h.app.busy);
+        assert!(matches!(h.app.rpm_state, ui::RpmState::Failed(_)));
+        assert!(h.app.selected.is_empty());
+        assert!(h.app.rpm.is_empty());
+        assert!(text.contains("update state unknown"));
+        assert!(!text.contains("5 updates"));
     }
 
     #[test]
@@ -559,12 +688,53 @@ mod extra_parity {
             if done { break; }
         }
         assert!(render(&app).contains("Unexpected error: boom"));
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
         worker.sender.send(Command::Info(app.rpm[0].key.clone())).unwrap();
         let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(reply, Reply::Info(_)));
         app.screen = Screen::Info(String::new());
         apply_reply(&mut app, reply, &None);
         assert!(render(&app).contains("Fix the thing"));
+        worker.close();
+    }
+
+    #[test]
+    fn rpm_panic_before_reply_marks_state_failed_and_never_zero() {
+        let mut fake = FakeBackend::new();
+        fake.panic_refresh = true;
+        let mut worker = Worker::with_fake(fake, software_center::fake::FakeFlatpakBackend::new());
+        let mut app = App { loading: true, ..App::default() };
+        worker.sender.send(Command::Load).unwrap();
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Loaded(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        assert!(app.rpm.is_empty());
+        assert!(matches!(&app.rpm_state, ui::RpmState::Failed(_)));
+        let text = render(&app);
+        assert!(text.contains("Unexpected error: fake refresh panic"));
+        assert!(text.contains("update state unknown"));
+        assert!(!text.contains("0 updates"));
+        app.event(Event::Full);
+        assert!(!render(&app).contains("There are 0 pending updates"));
+        app.confirm_cancel = false;
+        assert_eq!(app.event(Event::Accept), Effect::None);
+        app.screen = Screen::Main;
+        app.replace_rpm(vec![ui::Row { key: "stale.x86_64".into(), cells: vec!["stale".into()], security: false }]);
+        app.selected.insert("stale.x86_64".into());
+        assert_eq!(app.event(Event::Refresh), Effect::Refresh);
+        worker.sender.send(Command::Load).unwrap();
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(reply, Reply::Loaded(_));
+            apply_reply(&mut app, reply, &None);
+            if done { break; }
+        }
+        assert!(app.rpm.is_empty() && app.selected.is_empty());
+        assert!(matches!(&app.rpm_state, ui::RpmState::Failed(_)));
+        assert!(!render(&app).contains("0 updates"));
         worker.close();
     }
 
@@ -769,6 +939,158 @@ mod restart_notification_parity {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].reasons, vec!["kernel-core"]);
         drop(recorded);
+        worker.close();
+    }
+}
+
+#[cfg(all(test, any(feature = "test-hooks", avalonos_test_hooks)))]
+mod helper_backend_e2e {
+    use super::*;
+    use std::sync::Mutex;
+    use ratatui::{backend::TestBackend, style::Color};
+    use serde_json::json;
+    use software_center::{
+        fake::FakeFlatpakBackend,
+        helper_backend::HelperBackend,
+        helper_client::{ClientError, HelperOutcome, Wrapper},
+    };
+
+    fn render(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(137, 43)).unwrap();
+        terminal.draw(|f| ui::draw(f, app, Color::White, Color::Black, Color::Magenta, Color::Green)).unwrap();
+        let b = terminal.backend().buffer();
+        (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn drain(worker: &Worker, app: &mut App, theme_warning: &Option<String>, done: impl Fn(&Reply) -> bool) {
+        loop {
+            let reply = worker.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let finished = done(&reply);
+            apply_reply(app, reply, theme_warning);
+            if finished { break; }
+        }
+    }
+
+    #[test]
+    fn helper_backend_repo_failed_locks_unknown_and_never_renders_zero() {
+        let failure = HelperOutcome {
+            progress: vec![],
+            success: false,
+            result: json!({
+                "type": "result",
+                "ok": false,
+                "code": "repo-failed",
+                "detail": "repository \"avalonos\" metadata or signature check failed"
+            }),
+        };
+        let queue = Mutex::new(vec![Ok(failure)].into_iter());
+        let backend = HelperBackend::with_runner(move |_: Wrapper, _: &str, _: &serde_json::Value| {
+            queue.lock().unwrap().next().unwrap_or(Err(ClientError::NoResponse))
+        });
+        let mut worker = Worker::with_backend(Box::new(backend), Box::new(FakeFlatpakBackend::new()));
+        let mut app = App::default();
+        app.replace_rpm(vec![ui::Row { key: "stale.x86_64".into(), cells: vec!["stale".into()], security: false }]);
+        app.selected.insert("stale.x86_64".into());
+        app.loading = true;
+
+        let warning = Some("theme warning".into());
+        worker.sender.send(Command::Load).unwrap();
+        drain(&worker, &mut app, &warning, |r| matches!(r, Reply::Loaded(_)));
+
+        assert!(!app.loading);
+        assert_eq!(app.query, ui::Query::Unknown);
+        assert!(matches!(&app.rpm_state, ui::RpmState::Failed(msg) if msg.contains("avalonos")));
+        assert!(app.rpm.is_empty());
+        assert!(app.selected.is_empty());
+        assert!(app.status.contains("avalonos"));
+        assert!(!app.status.contains("theme warning"));
+        assert!(!app.status.contains("Updates loaded."));
+
+        let text = render(&app);
+        assert!(text.contains("update state unknown"));
+        assert!(text.contains("avalonos"));
+        assert!(!text.contains("0 updates"));
+        assert_eq!(app.event(Event::Full), Effect::None);
+        worker.close();
+    }
+
+    #[test]
+    fn helper_backend_auth_cancel_preserves_loaded_rows_across_info_preview_and_commit() {
+        let ok = |detail| Ok(HelperOutcome { progress: vec![], success: true, result: json!({"type": "result", "ok": true, "code": "ok", "detail": detail}) });
+        let list = json!({"count": 1, "packages": [{"name": "pkg", "arch": "x86_64", "installed_evr": "1", "available_evr": "2", "repo": "avalonos", "action": "upgrade", "summary": "test", "download_size": 1, "advisories": []}], "advisory_error": ""});
+        let plan = json!({"keys": ["pkg.x86_64"], "items": [{"object_type": "Package", "action": "Upgrade", "name": "pkg", "evr": "2", "arch": "x86_64"}], "problems": [], "plan_id": "a".repeat(64)});
+        let queue = Mutex::new(vec![
+            ok(list),
+            Err(ClientError::AuthCancelled),
+            Err(ClientError::AuthCancelled),
+            Err(ClientError::AuthFailed),
+            ok(plan),
+            Err(ClientError::AuthCancelled),
+        ].into_iter());
+        let backend = HelperBackend::with_runner(move |_: Wrapper, _: &str, _: &serde_json::Value| {
+            queue.lock().unwrap().next().unwrap_or(Err(ClientError::NoResponse))
+        });
+        let mut worker = Worker::with_backend(Box::new(backend), Box::new(FakeFlatpakBackend::new()));
+        let mut app = App { loading: true, ..App::default() };
+
+        worker.sender.send(Command::Load).unwrap();
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Loaded(_)));
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+
+        let effect = app.event(Event::Space);
+        assert!(!dispatch(effect, &mut app, &worker));
+        assert_eq!(app.selected.len(), 1);
+
+        let effect = app.event(Event::Info);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Info(_)));
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(matches!(&app.screen, Screen::Info(body) if body.contains("Authentication was cancelled.")));
+        app.event(Event::Cancel);
+
+        let effect = app.event(Event::Update);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Finished(_)));
+        assert!(!app.busy);
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.status.contains("Authentication was cancelled."));
+
+        app.event(Event::Full);
+        app.event(Event::Tab);
+        let effect = app.event(Event::Accept);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Finished(_)));
+        assert!(!app.busy);
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.status.contains("Authentication failed."));
+
+        let effect = app.event(Event::Update);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Preview(_)));
+        app.event(Event::Tab);
+        let effect = app.event(Event::Accept);
+        assert!(!dispatch(effect, &mut app, &worker));
+        drain(&worker, &mut app, &None, |r| matches!(r, Reply::Finished(_)));
+        assert!(!app.busy);
+        assert_eq!(app.query, ui::Query::Ready);
+        assert_eq!(app.rpm_state, ui::RpmState::Loaded);
+        assert_eq!(app.rpm.len(), 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.status.contains("Authentication was cancelled."));
         worker.close();
     }
 }

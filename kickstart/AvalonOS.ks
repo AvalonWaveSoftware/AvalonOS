@@ -207,7 +207,7 @@ if [ "$preflight" -eq 0 ]; then
     for delay in 10 30 90; do
         sleep "$delay"
         upgrade_rc=0
-        dnf5 -y --setopt=install_weak_deps=False --setopt=skip_if_unavailable=0 --setopt=sslverify=1 upgrade || upgrade_rc=$?
+        dnf5 -y --setopt=install_weak_deps=False --setopt=skip_if_unavailable=0 --setopt=sslverify=1 --setopt=gpgcheck=1 upgrade || upgrade_rc=$?
         [ "$upgrade_rc" -eq 0 ] && break
     done
     if [ "$upgrade_rc" -ne 0 ]; then

@@ -1,0 +1,17 @@
+Package                                        Arch   Version           Repository                            Size
+Upgrading:
+ curl                                          x86_64 0:8.18.0-17.fc44  updates                          480.1 KiB
+   replacing curl                              x86_64 0:8.18.0-16.fc44  updates                          480.0 KiB
+ dbus                                          x86_64 1:1.16.6-1.fc44   updates                            0.0   B
+   replacing dbus                              x86_64 1:1.16.4-2.fc44   updates                            0.0   B
+Installing:
+ kernel-core                                   x86_64 0:7.3.9-200.fc44  updates                          136.2 MiB
+Installing dependencies:
+ jxrlib                                        x86_64 0:1.4.7-2.fc44    updates                          771.5 KiB
+Installing weak dependencies:
+ libdnf5-plugin-expired-pgp-keys               x86_64 0:5.4.9.0-1.fc44  updates                          110.0 KiB
+
+Transaction Summary:
+ Installing:         3 packages
+ Upgrading:          2 packages
+ Replacing:          2 packages

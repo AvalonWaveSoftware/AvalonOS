@@ -48,7 +48,25 @@ def run(binary):
                        AVALONOS_TEST_HOOKS='1', AVALONOS_FLATPAK='/usr/bin/true', AVALONOS_DNF5='/usr/bin/true')
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 35, 110, 0, 0))
-            proc = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave, env=env)
+            # The binary checks absolute /usr/bin/dnf5 before do_transaction.
+            # A private mount answers that check with one disabled repository.
+            dump = (
+                '======== "disabled-example" repository configuration: ========\n'
+                'enabled = 0\n'
+                'gpgkey = https://example.invalid/not-used\n'
+            )
+            fixture = os.path.join(tmp, 'dnf5-dump')
+            Path(fixture).write_text('#!/usr/bin/python3\nimport sys\nsys.stdout.write(' + repr(dump) + ')\nraise SystemExit(0)\n', encoding='utf-8')
+            os.chmod(fixture, 0o755)
+            launch = (
+                'import os, subprocess, sys\n'
+                'subprocess.check_call(["/bin/mount", "--bind", sys.argv[1], "/usr/bin/dnf5"])\n'
+                'os.execv(sys.argv[2], [sys.argv[2]])\n'
+            )
+            proc = subprocess.Popen(
+                ['/usr/bin/unshare', '--propagation', 'private', '--user', '--map-root-user', '--mount', '--',
+                 sys.executable, '-c', launch, fixture, binary],
+                stdin=slave, stdout=slave, stderr=slave, env=env)
             os.close(slave)
             def lines():
                 try:

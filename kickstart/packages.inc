@@ -183,3 +183,4 @@ libdnf5-plugin-systemd-inhibit
 libdnf5-plugin-expired-pgp-keys
 dosfstools
 libdnf5-plugin-actions
+dnf5-plugin-automatic
