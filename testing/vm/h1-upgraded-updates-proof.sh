@@ -78,13 +78,9 @@ parse_check_update_keys() {
     awk 'NF >= 3 && $1 ~ /\./ && $1 !~ /^Obsoleting/ && $1 !~ /^Security:/ { print $1 }' | sort -u
 }
 
-run_check_update() {
-    local who=$1 out_file=$2 err_file=$3 rc=0
-    if [[ $who == root ]]; then
-        /usr/bin/dnf5 -q check-update >"$out_file" 2>"$err_file" || rc=$?
-    else
-        /usr/sbin/runuser -u "$who" -- /usr/bin/dnf5 -q check-update >"$out_file" 2>"$err_file" || rc=$?
-    fi
+run_root_check_update() {
+    local out_file=$1 err_file=$2 rc=0
+    /usr/bin/timeout 600 /usr/bin/dnf5 -q check-update </dev/null >"$out_file" 2>"$err_file" || rc=$?
     printf '%d' "$rc"
 }
 
@@ -95,7 +91,11 @@ check_cis_umask_intact
 check_sysimage_perms
 
 if [[ $MODE == pre ]]; then
-    root_rc=$(run_check_update root "$TMP/root.out" "$TMP/root.err")
+    # diag-045g: non-root `dnf5 check-update` uses ~/.cache/libdnf5 and fails on
+    # the OpenPGP key-import prompt (AvalonOS intentionally never imports keys).
+    # Parity is verified between root `dnf5 check-update`, the Option 2 root
+    # helper `sc-update-list`, and the Software Center GUI Updates count.
+    root_rc=$(run_root_check_update "$TMP/root.out" "$TMP/root.err")
     if (( root_rc == 0 || root_rc == 100 )); then
         pass "root dnf5 check-update exited cleanly (rc=$root_rc)"
     else
@@ -109,73 +109,44 @@ if [[ $MODE == pre ]]; then
         nok "expected >0 pending updates on upgraded 0.4.0 VM, got 0"
     fi
 
-    user_rc=$(run_check_update "$QA_USER" "$TMP/user.out" "$TMP/user.err")
-    if (( user_rc == root_rc )) && ! grep -qi 'packages\.toml\|error opening file' "$TMP/user.err"; then
-        pass "non-root ($QA_USER) dnf5 check-update rc=$user_rc matches root (no packages.toml error)"
-    else
-        nok "non-root ($QA_USER) dnf5 check-update rc=$user_rc (expected $root_rc): $(head -n 3 "$TMP/user.err")"
-    fi
-    parse_check_update_keys < "$TMP/user.out" > "$TMP/user.keys"
-    if diff -u "$TMP/root.keys" "$TMP/user.keys" >/dev/null; then
-        pass "non-root dnf5 check-update package set matches root ($root_count items)"
-    else
-        nok "non-root vs root dnf5 check-update mismatch"
-    fi
-
-    # Query dnf5daemon-server as QA_USER using the exact scopes of dnf5daemon.rs:255-256.
-    if /usr/sbin/runuser -u "$QA_USER" -- /usr/bin/python3 - >"$TMP/daemon.keys" 2>"$TMP/daemon.err" <<'PY'
-import sys
-from gi.repository import Gio, GLib
-
-bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-svc = "org.rpm.dnf.v0"
-mgr = "/org/rpm/dnf/v0"
-sess = bus.call_sync(
-    svc, mgr, "org.rpm.dnf.v0.SessionManager", "open_session",
-    GLib.Variant("(a{sv})", ({
-        "load_system_repo": GLib.Variant("b", True),
-        "load_available_repos": GLib.Variant("b", True),
-    },)),
-    GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 120000, None,
-).unpack()[0]
-try:
-    def rpm_list(opts):
-        return bus.call_sync(
-            svc, sess, "org.rpm.dnf.v0.rpm.Rpm", "list",
-            GLib.Variant("(a{sv})", (opts,)),
-            GLib.VariantType("(aa{sv})"), Gio.DBusCallFlags.NONE, 120000, None,
-        ).unpack()[0]
-
-    avail = rpm_list({
-        "package_attrs": GLib.Variant("as", ["name", "arch", "evr", "repo_id", "summary", "download_size"]),
-        "scope": GLib.Variant("s", "upgrades"),
-        "latest-limit": GLib.Variant("i", 1),
-    })
-    inst = rpm_list({
-        "package_attrs": GLib.Variant("as", ["name", "arch", "evr"]),
-        "scope": GLib.Variant("s", "upgradable"),
-    })
-    inst_keys = {(p["name"], p["arch"]) for p in inst}
-    keys = sorted({f'{p["name"]}.{p["arch"]}' for p in avail if (p["name"], p["arch"]) in inst_keys})
-    for k in keys:
-        print(k)
-finally:
-    bus.call_sync(
-        svc, mgr, "org.rpm.dnf.v0.SessionManager", "close_session",
-        GLib.Variant("(o)", (sess,)),
-        GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 30000, None,
-    )
+    # Query the Option 2 read-only root helper (`sc-update-list list-updates`).
+    qa_uid=$(/usr/bin/id -u "$QA_USER")
+    helper_rc=0
+    printf '{}' | /usr/bin/env "PKEXEC_UID=$qa_uid" /usr/bin/timeout 600 \
+        /usr/libexec/avalonos/sc-update-list list-updates >"$TMP/helper.out" 2>"$TMP/helper.err" || helper_rc=$?
+    if (( helper_rc == 0 )) && /usr/bin/python3 - "$TMP/helper.out" >"$TMP/helper.keys" 2>"$TMP/helper.parse.err" <<'PY'
+import json, sys
+MAX_BYTES = 512 * 1024
+with open(sys.argv[1], "rb") as fh:
+    raw = fh.read(MAX_BYTES + 1)
+assert len(raw) <= MAX_BYTES, "helper output exceeds 512 KiB"
+lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+result = None
+for ln in lines:
+    obj = json.loads(ln)
+    if obj.get("type") == "result":
+        result = obj
+assert result is not None, "missing result envelope"
+assert result.get("ok") is True and result.get("code") == "ok", f"helper error: {result}"
+detail = result.get("detail")
+assert isinstance(detail, dict), "missing detail"
+pkgs = detail.get("packages")
+assert isinstance(pkgs, list) and len(pkgs) <= 200 and detail.get("count") == len(pkgs), "count mismatch"
+for pkg in pkgs:
+    assert isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"]
+    assert isinstance(pkg.get("arch"), str) and pkg["arch"]
+    print(f'{pkg["name"]}.{pkg["arch"]}')
 PY
     then
-        sort -u -o "$TMP/daemon.keys" "$TMP/daemon.keys"
-        daemon_count=$(wc -l < "$TMP/daemon.keys")
-        if diff -u "$TMP/root.keys" "$TMP/daemon.keys" >/dev/null; then
-            pass "dnf5daemon updates as $QA_USER match root dnf check-update ($daemon_count items)"
+        sort -u -o "$TMP/helper.keys" "$TMP/helper.keys"
+        helper_count=$(wc -l < "$TMP/helper.keys")
+        if diff -u "$TMP/root.keys" "$TMP/helper.keys" >/dev/null; then
+            pass "sc-update-list list-updates matches root dnf5 check-update ($helper_count items)"
         else
-            nok "dnf5daemon ($daemon_count) != root dnf check-update ($root_count)"
+            nok "sc-update-list ($helper_count) != root dnf5 check-update ($root_count)"
         fi
     else
-        nok "dnf5daemon query as $QA_USER failed: $(head -n 3 "$TMP/daemon.err")"
+        nok "sc-update-list list-updates failed (rc=$helper_rc): $(head -n 3 "$TMP/helper.err" "$TMP/helper.parse.err" 2>/dev/null)"
     fi
 
     if [[ -n $GUI_COUNT ]]; then
@@ -186,8 +157,15 @@ PY
         fi
     fi
 
+    if pkaction --verbose --action-id org.avalonos.softwarecenter.update-list 2>/dev/null \
+        | grep -Eq 'implicit active:[[:space:]]*auth_admin_keep$'; then
+        pass "polkit org.avalonos.softwarecenter.update-list enforces auth_admin_keep"
+    else
+        nok "polkit org.avalonos.softwarecenter.update-list missing implicit active auth_admin_keep"
+    fi
+
     if pkaction --verbose --action-id org.avalonos.softwarecenter.update-all 2>/dev/null \
-        | grep -Eq 'implicit active:[[:space:]]*auth_admin'; then
+        | grep -Eq 'implicit active:[[:space:]]*auth_admin$'; then
         pass "polkit org.avalonos.softwarecenter.update-all enforces auth_admin"
     else
         nok "polkit org.avalonos.softwarecenter.update-all missing implicit active auth_admin"
@@ -205,12 +183,11 @@ else
         fi
     fi
 
-    root_rc=$(run_check_update root "$TMP/root.out" "$TMP/root.err")
-    user_rc=$(run_check_update "$QA_USER" "$TMP/user.out" "$TMP/user.err")
-    if (( root_rc == 0 && user_rc == 0 )); then
-        pass "root and $QA_USER dnf5 check-update both report 0 pending (rc=0)"
+    root_rc=$(run_root_check_update "$TMP/root.out" "$TMP/root.err")
+    if (( root_rc == 0 )); then
+        pass "root dnf5 check-update reports 0 pending (rc=0)"
     else
-        nok "expected rc=0 after Update all; got root_rc=$root_rc user_rc=$user_rc"
+        nok "expected root_rc=0 after Update all; got root_rc=$root_rc"
     fi
 
     if python3 - /var/lib/avalonos/software-center/history.jsonl "$EXPECTED_UPGRADED" <<'PY'

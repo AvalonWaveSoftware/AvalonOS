@@ -137,12 +137,14 @@ SERIAL_TAIL_CAP = 65536
 UPDATEALL_WARN_FIXTURE_PATH = "/etc/dnf/repos.override.d/99-avalonos-proof-warn.repo"
 UPDATEALL_FIXTURE_HEADER = "TEST-ONLY fixture: forced WARN finding"
 UPDATEALL_POLKIT_ACTION = "org.avalonos.softwarecenter.update-all"
+UPDATELIST_POLKIT_ACTION = "org.avalonos.softwarecenter.update-list"
 AUTOUPDATE_POLKIT_ACTION = "org.avalonos.softwarecenter.autoupdate"
 UPDATEALL_PW_FILES = ("UA_PLAN.pw", "UA_REPLAN.pw", "UA_APPLY.pw")
-U040_PW_FILES = ("UPG_PLAN.pw", "UPG_APPLY.pw")
+U040_PW_FILES = ("UPG_LIST.pw", "UPG_PLAN.pw", "UPG_APPLY.pw")
 SU_PW_FILES = ("SU_SET_OFF.pw", "SU_SET_SEC.pw", "SU_SET_ALL.pw")
 AR_PW_FILES = ("AR_SET_ALL.pw",)
 U040_SC_STAGE_PNGS = {
+    "polkit_list": "upgraded-040-polkit-list.png",
     "updates_before": "upgraded-040-updates-before.png",
     "polkit_plan": "upgraded-040-polkit-plan.png",
     "review": "upgraded-040-review.png",
@@ -154,13 +156,12 @@ U040_SC_STAGE_PNGS = {
 U040_SC_LOAD_TIMEOUT = 300
 U040_SC_APPLY_TIMEOUT = 1800
 U040_SC_HOST_TIMEOUT = 2400
-# Bound upgraded-040 check-update and repolist. GNU timeout reports 124.
+# Bound upgraded-040 root repolist and check-update. GNU timeout reports 124.
 U040_CU_TIMEOUT = 600
 U040_CU_STDERR_LINES = 40
 U040_CU_STDERR_CAP = 8192
-# Two check-update bounds plus margin. Repolist uses the same cap but is normally
-# seconds; if repolist and both check-updates all stall for the full cap, the host
-# wait can still fire, and that timeout locks credentials instead of typing a password.
+# Two bounded root dnf5 calls (repolist + check-update) plus margin. If either
+# hangs until the host wait fires, credentials are locked instead of typing a password.
 U040_PRE_HOST_TIMEOUT = 2 * U040_CU_TIMEOUT + 300
 U040_POST_HOST_TIMEOUT = 2 * U040_CU_TIMEOUT + 300
 U040_DIAG_HOST_TIMEOUT = 1500
@@ -5196,11 +5197,20 @@ def detect_winsize() -> tuple[int, int]:
     return 30, 120
 
 
-def extract_polkit_segment(raw: bytes) -> str:
+def extract_polkit_segment(raw: bytes, *, in_alt: bool = False) -> str:
     leave = b"\x1b[?1049l"
-    idx = raw.rfind(leave)
-    seg = raw[idx + len(leave):] if idx >= 0 else raw
-    return seg.decode("utf-8", errors="replace")
+    enter = b"\x1b[?1049h"
+    leave_idx = raw.rfind(leave)
+    enter_idx = raw.rfind(enter)
+    if leave_idx >= 0 and leave_idx > enter_idx:
+        seg = raw[leave_idx + len(leave):]
+        return seg.decode("utf-8", errors="replace")
+    if in_alt or enter_idx >= 0:
+        bidx = raw.find(b"====")
+        if bidx < 0:
+            return ""
+        return raw[bidx:].decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
 
 
 def parse_args(argv: list[str]) -> tuple[dict[str, object], list[str]]:
@@ -5220,6 +5230,8 @@ def parse_args(argv: list[str]) -> tuple[dict[str, object], list[str]]:
     }
     value_flags = {
         "--action-id": "action_id",
+        "--list-action-id": "list_action_id",
+        "--list-pw-file": "list_pw_file",
         "--plan-pw-file": "plan_pw_file",
         "--apply-pw-file": "apply_pw_file",
         "--stage-file": "stage_file",
@@ -5253,14 +5265,16 @@ def parse_args(argv: list[str]) -> tuple[dict[str, object], list[str]]:
         else:
             raise ValueError("unknown option: " + tok)
     required = (
-        "action_id", "plan_pw_file", "apply_pw_file", "stage_file",
-        "result_file", "screens_file", "transcript_file",
+        "action_id", "list_action_id", "list_pw_file", "plan_pw_file", "apply_pw_file",
+        "stage_file", "result_file", "screens_file", "transcript_file",
     )
     for req in required:
         if req not in opts or not isinstance(opts[req], str) or not opts[req]:
             raise ValueError("missing required option: " + req)
     if not ACTION_ID_RE.fullmatch(str(opts["action_id"])):
         raise ValueError("invalid action_id")
+    if not ACTION_ID_RE.fullmatch(str(opts["list_action_id"])):
+        raise ValueError("invalid list_action_id")
     return opts, cmd_argv
 
 
@@ -5272,6 +5286,8 @@ def main(argv: list[str]) -> int:
         return 2
 
     action_id = str(opts["action_id"])
+    list_action_id = str(opts["list_action_id"])
+    list_pw_file = str(opts["list_pw_file"])
     plan_pw_file = str(opts["plan_pw_file"])
     apply_pw_file = str(opts["apply_pw_file"])
     stage_file = str(opts["stage_file"])
@@ -5303,6 +5319,7 @@ def main(argv: list[str]) -> int:
         "result_complete": False,
         "rpm_updated": None,
         "rpm_failed": None,
+        "list_prompt_state": "not_run",
         "plan_prompt_state": "not_run",
         "apply_prompt_state": "not_run",
         "app_exit_rc": None,
@@ -5400,15 +5417,21 @@ def main(argv: list[str]) -> int:
             raise RuntimeError("host screendump ack timed out at stage " + stage_name)
         result["stages_completed"].append(stage_name)
 
-    def wait_polkit_and_auth(tag: str, stage_name: str, prompt_key: str, pw_path: str) -> None:
+    def wait_polkit_and_auth(
+        tag: str,
+        stage_name: str,
+        prompt_key: str,
+        pw_path: str,
+        expected_action_id: str,
+    ) -> None:
         raw_buf = bytearray()
         deadline = time.monotonic() + prompt_timeout
         prompt_ready = False
         while time.monotonic() < deadline:
             rem = min(0.2, max(0.0, deadline - time.monotonic()))
             _, exited = pump_once(rem, raw_buf)
-            text = extract_polkit_segment(bytes(raw_buf))
-            state = check_prompt(text, action_id)
+            text = extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt)
+            state = check_prompt(text, expected_action_id)
             if state == "ready":
                 prompt_ready = True
                 break
@@ -5423,26 +5446,39 @@ def main(argv: list[str]) -> int:
                 raise RuntimeError("app exited before polkit prompt for " + tag)
         if not prompt_ready:
             result[prompt_key] = "prompt_timeout"
-            transcripts[tag] = redact_text(extract_polkit_segment(bytes(raw_buf)), secrets)
+            transcripts[tag] = redact_text(
+                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+            )
             raise RuntimeError("polkit prompt timed out for " + tag)
 
         hold_stage(stage_name, polkit_sink=raw_buf)
-        if check_prompt(extract_polkit_segment(bytes(raw_buf)), action_id) != "ready":
+        if check_prompt(extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), expected_action_id) != "ready":
             result[prompt_key] = "prompt_lost"
-            transcripts[tag] = redact_text(extract_polkit_segment(bytes(raw_buf)), secrets)
+            transcripts[tag] = redact_text(
+                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+            )
             raise RuntimeError("polkit prompt lost during screendump for " + tag)
-        pw = read_and_delete_pw(pw_path)
+        try:
+            pw = read_and_delete_pw(pw_path)
+        except (OSError, ValueError):
+            result[prompt_key] = "pw_file_error"
+            transcripts[tag] = redact_text(
+                extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+            )
+            raise
         secrets.append(pw)
         assert master_fd is not None
         write_all_fd(master_fd, (pw + "\n").encode("utf-8"))
         result[prompt_key] = "prompt_seen"
-        transcripts[tag] = redact_text(extract_polkit_segment(bytes(raw_buf)), secrets)
+        transcripts[tag] = redact_text(
+            extract_polkit_segment(bytes(raw_buf), in_alt=scr.in_alt), secrets,
+        )
 
     def write_artifacts() -> None:
         write_text_file(result_file, json.dumps(result, indent=2) + "\n", sync_fs=True)
         write_text_file(screens_file, redact_text("\n".join(captured_screens), secrets), sync_fs=True)
         t_parts = []
-        for tag_name in ("UPG_PLAN", "UPG_APPLY"):
+        for tag_name in ("UPG_LIST", "UPG_PLAN", "UPG_APPLY"):
             if tag_name in transcripts:
                 t_parts.append("--- %s ---\n%s\n" % (tag_name, redact_text(transcripts[tag_name], secrets)))
         write_text_file(transcript_file, "\n".join(t_parts), sync_fs=True)
@@ -5483,13 +5519,19 @@ def main(argv: list[str]) -> int:
                     pass
                 os._exit(127)
 
-        # Stage 1: Wait for Updates tab to finish loading.
+        # Stage 1a: Wait for and answer initial update-list polkit prompt (Option 2 HelperBackend).
+        wait_polkit_and_auth(
+            "UPG_LIST", "polkit_list", "list_prompt_state", list_pw_file, list_action_id,
+        )
+
+        # Stage 1b: Wait for Updates tab to finish loading.
         deadline = time.monotonic() + load_timeout
         loaded_before = False
         while time.monotonic() < deadline:
             _, exited = pump_once(min(0.2, max(0.0, deadline - time.monotonic())))
             txt = scr.text()
-            if "Backend worker stopped." in txt or "Unexpected error:" in txt:
+            if ("Backend worker stopped." in txt or "Unexpected error:" in txt
+                    or "authentication was cancelled" in txt):
                 raise RuntimeError("Software Center backend error during load")
             m = SC_UPDATES_SUMMARY_RE.search(txt)
             if m and ("Updates loaded." in txt or ("Progress: 0%" in txt and "Progress: \u2026" not in txt and "AvalonOS Software Center" in txt)):
@@ -5508,7 +5550,7 @@ def main(argv: list[str]) -> int:
         # Stage 2: Press 'U' to launch Update all plan, handle polkit prompt.
         assert master_fd is not None
         write_all_fd(master_fd, b"U")
-        wait_polkit_and_auth("UPG_PLAN", "polkit_plan", "plan_prompt_state", plan_pw_file)
+        wait_polkit_and_auth("UPG_PLAN", "polkit_plan", "plan_prompt_state", plan_pw_file, action_id)
 
         # Stage 3: Wait for Review update all screen.
         deadline = time.monotonic() + load_timeout
@@ -5547,7 +5589,7 @@ def main(argv: list[str]) -> int:
 
         # Stage 5: Press Enter to confirm Update all, handle polkit prompt.
         write_all_fd(master_fd, b"\r")
-        wait_polkit_and_auth("UPG_APPLY", "polkit_apply", "apply_prompt_state", apply_pw_file)
+        wait_polkit_and_auth("UPG_APPLY", "polkit_apply", "apply_prompt_state", apply_pw_file, action_id)
 
         # Stage 6: Wait for Result screen.
         deadline = time.monotonic() + apply_timeout
@@ -5649,7 +5691,7 @@ def main(argv: list[str]) -> int:
             unlink_sync(stage_file, sync_fs=True)
         except OSError as exc:
             sys.stderr.write("sc-ui-pty-driver: stage-file unlink failed: %s\n" % type(exc).__name__)
-        for pwf in (plan_pw_file, apply_pw_file):
+        for pwf in (list_pw_file, plan_pw_file, apply_pw_file):
             try:
                 unlink_owned_pw(pwf)
             except OSError as exc:
@@ -5865,7 +5907,8 @@ def _u040_rc_fail_closed(*rc_vars: str) -> str:
 
 
 def build_guest_u040_pre_script() -> str:
-    """Post-reboot pre-check on upgraded 0.4.0 VM: root & qa dnf5 check-update counts + proof pw perms."""
+    """Post-reboot pre-check on upgraded 0.4.0 VM: root dnf5 check-update count + proof pw perms."""
+    pw_list = " ".join(U040_PW_FILES)
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
@@ -5875,7 +5918,7 @@ def build_guest_u040_pre_script() -> str:
         "if [ -f \"$P/sc-ui-pty-driver.py\" ] && [ ! -L \"$P/sc-ui-pty-driver.py\" ]; then\n"
         "  chmod 0644 \"$P/sc-ui-pty-driver.py\"\n"
         "fi\n"
-        "for pwf in UPG_PLAN.pw UPG_APPLY.pw; do\n"
+        "for pwf in " + pw_list + "; do\n"
         "  if [ -f \"$P/$pwf\" ] && [ ! -L \"$P/$pwf\" ]; then\n"
         "    chown qa:qa \"$P/$pwf\"\n"
         "    chmod 0600 \"$P/$pwf\"\n"
@@ -5900,25 +5943,8 @@ def build_guest_u040_pre_script() -> str:
         )
         + _U040_CU_AWK + "\"$P/UPG_ROOT_CU.out\" | /usr/bin/sort -u > \"$P/UPG_ROOT_CU.keys\"\n"
         "  root_count=$(/usr/bin/wc -l < \"$P/UPG_ROOT_CU.keys\")\n"
-        + _u040_bounded_dnf(
-            "user_rc", "/usr/sbin/runuser -u qa -- /usr/bin/dnf5 -q check-update",
-            outfile="UPG_USER_CU.out", errfile="UPG_USER_CU.err",
-        )
-        + _U040_CU_AWK + "\"$P/UPG_USER_CU.out\" | /usr/bin/sort -u > \"$P/UPG_USER_CU.keys\"\n"
-        "  user_count=$(/usr/bin/wc -l < \"$P/UPG_USER_CU.keys\")\n"
-        "  /usr/bin/diff -u \"$P/UPG_ROOT_CU.keys\" \"$P/UPG_USER_CU.keys\" >/dev/null 2>&1\n"
-        "  diff_rc=$?\n"
-        # rkh4 M1: scan the FULL non-root stderr, not only the bounded tail.
-        "  user_toml_hits=-1\n"
-        "  if [ -f \"$P/UPG_USER_CU.err\" ]; then\n"
-        "    toml_out=$(LC_ALL=C /usr/bin/grep -caiE -- 'packages[.]toml|error opening file' \"$P/UPG_USER_CU.err\")\n"
-        "    toml_rc=$?\n"
-        "    if [ \"$toml_rc\" -le 1 ]; then\n"
-        "      case \"$toml_out\" in \"\"|*[!0123456789]*) user_toml_hits=-1 ;; *) user_toml_hits=$toml_out ;; esac\n"
-        "    fi\n"
-        "  fi\n"
-        "  printf 'root_rc=%s\\nroot_count=%s\\nuser_rc=%s\\nuser_count=%s\\nuser_diff_rc=%s\\nrepolist_rc=%s\\nuser_toml_hits=%s\\n' "
-        "\"$root_rc\" \"$root_count\" \"$user_rc\" \"$user_count\" \"$diff_rc\" \"$repolist_rc\" \"$user_toml_hits\" > \"$P/UPG_PRE_COUNTS.txt\"\n"
+        "  printf 'root_rc=%s\\nroot_count=%s\\nrepolist_rc=%s\\n' "
+        "\"$root_rc\" \"$root_count\" \"$repolist_rc\" > \"$P/UPG_PRE_COUNTS.txt\"\n"
         "  echo \"=== SECTION: repolist_enabled ===\"\n"
         "  printf 'repolist_rc=%s\\n' \"${repolist_rc-}\"\n"
         "  if [ -f \"$P/UPG_REPOLIST.out\" ]; then /usr/bin/tail -n " + str(U040_CU_STDERR_LINES)
@@ -5928,8 +5954,7 @@ def build_guest_u040_pre_script() -> str:
         "  cat \"$P/UPG_PRE_COUNTS.txt\"\n"
         "  echo\n"
         + _u040_stderr_section("root_cu_stderr", "UPG_ROOT_CU.err")
-        + _u040_stderr_section("user_cu_stderr", "UPG_USER_CU.err")
-        + _u040_rc_fail_closed("repolist_rc", "root_rc", "user_rc")
+        + _u040_rc_fail_closed("repolist_rc", "root_rc")
         + "} > \"$P/UPG_PRE.txt\" 2>&1\n"
     )
 
@@ -6077,6 +6102,8 @@ def build_guest_u040_sc_script() -> str:
         "rm -f \"$P/UPG_SC.stage\" \"$P/UPG_SC_RESULT.json\" \"$P/UPG_SC_SCREENS.txt\" \"$P/UPG_SC.transcript\"\n"
         "/usr/bin/python3 \"$P/sc-ui-pty-driver.py\" \\\n"
         "  --action-id \"" + UPDATEALL_POLKIT_ACTION + "\" \\\n"
+        "  --list-action-id \"" + UPDATELIST_POLKIT_ACTION + "\" \\\n"
+        "  --list-pw-file \"$P/UPG_LIST.pw\" \\\n"
         "  --plan-pw-file \"$P/UPG_PLAN.pw\" \\\n"
         "  --apply-pw-file \"$P/UPG_APPLY.pw\" \\\n"
         "  --stage-file \"$P/UPG_SC.stage\" \\\n"
@@ -6102,11 +6129,12 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
     post_rpms = list(CORE_AVALONOS_PKGS)
     if pkg not in post_rpms:
         post_rpms.append(pkg)
+    rm_pw_args = " ".join("\"$P/" + pwf + "\"" for pwf in U040_PW_FILES)
     return (
         "export PATH=/usr/sbin:/usr/bin\n"
         "export LC_ALL=C\n"
         "P=/mnt/aosproof; mkdir -p \"$P\"\n"
-        "rm -f \"$P/UPG_PLAN.pw\" \"$P/UPG_APPLY.pw\"\n"
+        "rm -f " + rm_pw_args + "\n"
         "{\n"
         "  echo \"=== SECTION: boot_id_before ===\"\n"
         "  if [ -f \"$P/UPG_BOOT_BEFORE.txt\" ]; then cat \"$P/UPG_BOOT_BEFORE.txt\"; echo; fi\n"
@@ -6123,7 +6151,6 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
         + " \"$P/UPG_REPOLIST.out\" | /usr/bin/head -c " + str(U040_CU_STDERR_CAP) + "; echo; fi\n"
         + _u040_stderr_tail("UPG_REPOLIST.err")
         + _u040_stderr_section("root_cu_stderr", "UPG_ROOT_CU.err")
-        + _u040_stderr_section("user_cu_stderr", "UPG_USER_CU.err")
         + "  echo \"=== SECTION: sc_driver_rc ===\"\n"
         "  if [ -f \"$P/UPG_SC.rc\" ]; then cat \"$P/UPG_SC.rc\"; echo; else echo \"sc_driver_rc=-1\"; fi\n"
         "  echo \"=== SECTION: sc_result_json ===\"\n"
@@ -6141,15 +6168,10 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
             "post_root_rc", "/usr/bin/dnf5 -q check-update",
             outfile=None, errfile="UPG_POST_ROOT_CU.err",
         )
-        + _u040_bounded_dnf(
-            "post_user_rc", "/usr/sbin/runuser -u qa -- /usr/bin/dnf5 -q check-update",
-            outfile=None, errfile="UPG_POST_USER_CU.err",
-        )
-        + "  printf 'post_repolist_rc=%s\\npost_root_rc=%s\\npost_user_rc=%s\\n' "
-        "\"${post_repolist_rc-}\" \"${post_root_rc-}\" \"${post_user_rc-}\"\n"
+        + "  printf 'post_repolist_rc=%s\\npost_root_rc=%s\\n' "
+        "\"${post_repolist_rc-}\" \"${post_root_rc-}\"\n"
         + _u040_stderr_section("post_repolist_stderr", "UPG_POST_REPOLIST.err")
         + _u040_stderr_section("post_root_cu_stderr", "UPG_POST_ROOT_CU.err")
-        + _u040_stderr_section("post_user_cu_stderr", "UPG_POST_USER_CU.err")
         + "  echo \"=== SECTION: history_before ===\"\n"
         "  if [ -f \"$P/UPG_HISTORY_BEFORE.count\" ]; then cat \"$P/UPG_HISTORY_BEFORE.count\"; echo; else echo \"history_count_before=-1\"; fi\n"
         "  echo \"=== SECTION: history_after ===\"\n"
@@ -6197,7 +6219,7 @@ def build_guest_u040_post_script(held_pkg: str | None = None) -> str:
         "  echo \"=== SECTION: list_boots_after ===\"\n"
         "  journalctl --list-boots --no-pager 2>&1\n"
         + build_diagnostic_sections(mode=False)
-        + _u040_rc_fail_closed("post_repolist_rc", "post_root_rc", "post_user_rc")
+        + _u040_rc_fail_closed("post_repolist_rc", "post_root_rc")
         + "} > \"$P/UPG_POST.txt\" 2>&1\n"
     )
 
@@ -7392,16 +7414,7 @@ def evaluate_upgraded_040_evidence(
     pre_counts = sec.get("pre_counts", "")
     root_rc = parse_rc(pre_counts, "root_rc")
     root_count = parse_rc(pre_counts, "root_count")
-    user_rc = parse_rc(pre_counts, "user_rc")
-    user_count = parse_rc(pre_counts, "user_count")
-    user_diff_rc = parse_rc(pre_counts, "user_diff_rc")
     repolist_rc = parse_rc(pre_counts, "repolist_rc")
-    user_err = sec.get("user_cu_stderr", "").lower()
-    user_toml_hits = parse_rc(pre_counts, "user_toml_hits")
-    user_no_toml_err = (
-        "packages.toml" not in user_err and "error opening file" not in user_err
-        and user_toml_hits == 0
-    )
 
     sc_driver_rc = parse_rc(sec.get("sc_driver_rc", ""), "sc_driver_rc")
     sc_res = parse_json_object(sec.get("sc_result_json", ""))
@@ -7418,11 +7431,16 @@ def evaluate_upgraded_040_evidence(
         and ui_count_before == root_count
     )
 
-    transcripts = parse_labeled_transcripts(sec.get("prompt_transcript", ""), ("UPG_PLAN", "UPG_APPLY"))
+    transcripts = parse_labeled_transcripts(
+        sec.get("prompt_transcript", ""),
+        ("UPG_LIST", "UPG_PLAN", "UPG_APPLY"),
+    )
     prompts_ok = (
         sc_res is not None
+        and sc_res.get("list_prompt_state") == "prompt_seen"
         and sc_res.get("plan_prompt_state") == "prompt_seen"
         and sc_res.get("apply_prompt_state") == "prompt_seen"
+        and validate_prompt_transcript(transcripts.get("UPG_LIST", ""), UPDATELIST_POLKIT_ACTION)
         and validate_prompt_transcript(transcripts.get("UPG_PLAN", ""), UPDATEALL_POLKIT_ACTION)
         and validate_prompt_transcript(transcripts.get("UPG_APPLY", ""), UPDATEALL_POLKIT_ACTION)
     )
@@ -7442,7 +7460,6 @@ def evaluate_upgraded_040_evidence(
 
     post_cu = sec.get("post_check_update", "")
     post_root_rc = parse_rc(post_cu, "post_root_rc")
-    post_user_rc = parse_rc(post_cu, "post_user_rc")
     post_repolist_rc = parse_rc(post_cu, "post_repolist_rc")
 
     history_before = parse_rc(sec.get("history_before", ""), "history_count_before")
@@ -7497,14 +7514,10 @@ def evaluate_upgraded_040_evidence(
         ),
         "dnf5 check-update rc present and not timed out": (
             _u040_rc_not_timed_out(root_rc)
-            and _u040_rc_not_timed_out(user_rc)
             and _u040_rc_not_timed_out(repolist_rc)
         ),
         "root dnf5 check-update rc 0 or 100 with updates": (
             root_rc in (0, 100) and root_count is not None and root_count > 0
-        ),
-        "non-root dnf5 check-update matches root": (
-            user_rc == root_rc and user_count == root_count and user_diff_rc == 0 and user_no_toml_err
         ),
         "Software Center Updates count equals root count": ui_count_matches_root,
         "Software Center polkit prompts verified": prompts_ok,
@@ -7512,10 +7525,9 @@ def evaluate_upgraded_040_evidence(
         "history update-all result ok": history_ok,
         "post-run dnf5 check-update rc present and not timed out": (
             _u040_rc_not_timed_out(post_root_rc)
-            and _u040_rc_not_timed_out(post_user_rc)
             and _u040_rc_not_timed_out(post_repolist_rc)
         ),
-        "post-run root and non-root check-update 0 pending": post_root_rc == 0 and post_user_rc == 0,
+        "post-run root check-update 0 pending": post_root_rc == 0,
         "libdnf5 dir 0755 and all direct files 0644 owned root": evaluate_libdnf5_perms(
             sec.get("libdnf5_perms", ""),
         ),
@@ -7524,6 +7536,7 @@ def evaluate_upgraded_040_evidence(
         "boot_id unchanged": boot_before is not None and boot_before == boot_after,
         "no new boot in list-boots": no_new_boot,
         "baseline verify rc 0": parse_rc(sec.get("boot_baseline", ""), "baseline_rc") == 0,
+        "screenshot list prompt": bool(shots.get("polkit_list")),
         "screenshot updates before": bool(shots.get("updates_before")),
         "screenshot plan prompt": bool(shots.get("polkit_plan")),
         "screenshot updates during": bool(shots.get("polkit_apply")),
