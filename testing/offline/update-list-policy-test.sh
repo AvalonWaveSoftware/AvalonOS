@@ -2,12 +2,13 @@
 # Offline gate: the read-only update-list action and its packaging.
 # Does not spawn pkexec. Existing auth_admin actions must stay auth_admin.
 set -euo pipefail
-root=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
-policy=$root/packaging/sc-helper/org.avalonos.softwarecenter.policy
-spec=$root/packaging/rpm/avalonos-rs.spec
-rules=$root/packaging/sc-helper/50-avalonos-softwarecenter.rules
-bin=$root/rust/sc-helper/src/bin/sc-update-list.rs
-updateall=$root/rust/sc-helper/src/updateall.rs
+root="${1:-$(cd -- "$(dirname -- "$0")/../.." && pwd)}"
+policy="$root/packaging/sc-helper/org.avalonos.softwarecenter.policy"
+spec="$root/packaging/rpm/avalonos-rs.spec"
+rules="$root/packaging/sc-helper/50-avalonos-softwarecenter.rules"
+bin="$root/rust/sc-helper/src/bin/sc-update-list.rs"
+lib="$root/rust/sc-helper/src/updatelist.rs"
+updateall="$root/rust/sc-helper/src/updateall.rs"
 
 python3 - "$policy" "$spec" <<'PY'
 import sys
@@ -50,25 +51,50 @@ assert "%{_libexecdir}/avalonos/sc-update-list" in files
 assert "%dir %{_libexecdir}/avalonos/sc-update-list" not in text
 PY
 
-grep -q 'org.avalonos.softwarecenter.' "$rules"
-grep -q 'polkit.Result.NO' "$rules"
-grep -q 'isInGroup("wheel")' "$rules"
-if grep -q 'update-list' "$rules"; then
+grep -q -- 'org.avalonos.softwarecenter.' "$rules"
+grep -q -- 'polkit.Result.NO' "$rules"
+grep -q -- 'isInGroup("wheel")' "$rules"
+if grep -q -- 'update-list' "$rules"; then
     echo 'FAIL: softwarecenter rules must not special-case update-list' >&2
     exit 1
+else
+    status=$?
+    if [ "$status" -ne 1 ]; then
+        exit "$status"
+    fi
 fi
-grep -q 'privileged_entry' "$bin"
-grep -q 'list-updates' "$bin"
-grep -q 'HelperLock' "$bin"
-grep -q 'list_pending' "$bin"
-if grep -q 'dispatch' "$bin"; then
+grep -q -- 'privileged_entry' "$bin"
+grep -q -- 'updatelist::execute_verb_locked' "$bin"
+grep -q -- 'list-updates' "$lib"
+grep -q -- 'HelperLock' "$lib"
+grep -q -- 'list_pending' "$lib"
+if grep -q -- 'dispatch' "$bin"; then
     echo 'FAIL: sc-update-list must not call dispatch' >&2
     exit 1
+else
+    status=$?
+    if [ "$status" -ne 1 ]; then
+        exit "$status"
+    fi
 fi
-if grep -q '"list-updates" =>' "$updateall"; then
+if grep -qw -- 'dispatch' "$lib"; then
+    echo 'FAIL: updatelist must not call dispatch' >&2
+    exit 1
+else
+    status=$?
+    if [ "$status" -ne 1 ]; then
+        exit "$status"
+    fi
+fi
+if grep -q -- '"list-updates" =>' "$updateall"; then
     echo 'FAIL: dispatch must not gain a list-updates arm' >&2
     exit 1
+else
+    status=$?
+    if [ "$status" -ne 1 ]; then
+        exit "$status"
+    fi
 fi
-grep -q 'pub fn list_pending' "$updateall"
+grep -q -- 'pub fn list_pending' "$updateall"
 "$root/scripts/check-packaged-dirs.sh" --tree "$root"
 echo 'PASS: update-list policy and packaging'
