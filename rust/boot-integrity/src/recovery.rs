@@ -182,7 +182,7 @@ mod baseline {
             assert!(paths.is_empty());
             let mut shown = Vec::new();
             super::super::review_display(&lines, |line| shown.push(line.to_owned()), |_| panic!("one page"), || Ok(())).expect("review");
-            assert_eq!(shown, ["GRUB next entry: oldentry -> newentry"]);
+            assert_eq!(shown, ["Page 1/1", "GRUB next entry: oldentry -> newentry"]);
         }
         #[test]
         fn missing_baseline_lists_every_snapshot_path() {
@@ -253,9 +253,23 @@ fn review_display(display: &[String], mut emit: impl FnMut(&str), mut next_page:
     if lines.iter().any(|line| line.chars().count() > 512) {
         return Err(permanent("boot baseline diff line too long; inspect using offline rescue media"));
     }
-    let pages = lines.len().div_ceil(40);
-    for (index, page) in lines.chunks(40).enumerate() {
-        if pages > 1 { emit(&format!("Page {}/{}", index + 1, pages)); }
+    let mut page_ranges = Vec::new();
+    let mut start = 0;
+    let mut rows = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let height = line.chars().count().max(1).div_ceil(80);
+        if rows + height > 18 {
+            page_ranges.push(start..index);
+            start = index;
+            rows = 0;
+        }
+        rows += height;
+    }
+    if start < lines.len() { page_ranges.push(start..lines.len()); }
+    let pages = page_ranges.len();
+    for (index, range) in page_ranges.into_iter().enumerate() {
+        emit(&format!("Page {}/{}", index + 1, pages));
+        let page = &lines[range];
         for line in page { emit(line); }
         if index + 1 < pages {
             let prompt = format!("Page {}/{} — press Enter to view next page (or 'q' to abort): ", index + 1, pages);
@@ -560,24 +574,28 @@ fn post_user(reasons: &[String], actions: &mut impl RecoveryActions) -> io::Resu
 fn pre_user_for_mode(offline: bool, ready: impl FnOnce() -> io::Result<UserState>) -> io::Result<bool> {
     if offline { Ok(false) } else { Ok(ready()? == UserState::PreUser) }
 }
+fn pre_user_reasons(offline: bool, pre_user: bool, load: impl FnOnce() -> io::Result<Vec<String>>) -> io::Result<Option<Vec<String>>> {
+    if !offline && pre_user { Ok(Some(load()?)) } else { Ok(None) }
+}
 pub fn run() -> io::Result<()> {
     if !nix::unistd::Uid::effective().is_root() { return Err(bad("recovery must run as root")); }
     let args: Vec<_> = std::env::args_os().collect();
     let offline = args.len() == 2 && args[1] == "rebaseline";
     if args.len() != 1 && !offline { return Err(bad("usage: hardening-recovery [rebaseline]")); }
     let pre_user = pre_user_for_mode(offline, || user_ready(Path::new("/")))?;
+    let pre_user_reasons = pre_user_reasons(offline, pre_user, reasons)?;
     let result = verify_packages();
     let (code, stdout, stderr) = match result {
         Ok(output) => output,
         Err(_) => {
-            emit_report(&diagnostic_report(None, b"", b"RPM verification could not run", reasons()));
+            emit_report(&diagnostic_report(None, b"", b"RPM verification could not run", pre_user_reasons.clone().map_or_else(reasons, Ok)));
             if !offline && pre_user { return pre_user_recovery(); }
             return Err(permanent("RPM verification could not run"));
         }
     };
     let classification = boot_integrity::rpm::classify(code, &stdout, &stderr);
     if let Err(reason) = classification {
-        emit_report(&diagnostic_report(code, &stdout, &stderr, reasons()));
+        emit_report(&diagnostic_report(code, &stdout, &stderr, pre_user_reasons.clone().map_or_else(reasons, Ok)));
         if !offline && pre_user { return pre_user_recovery(); }
         return Err(permanent(reason));
     }
@@ -587,7 +605,7 @@ pub fn run() -> io::Result<()> {
         return Err(permanent(reason));
     }
     if !offline && pre_user {
-        emit_report(&diagnostic_report(code, &stdout, &stderr, reasons()));
+        emit_report(&diagnostic_report(code, &stdout, &stderr, pre_user_reasons.clone().map_or_else(reasons, Ok)));
         return pre_user_recovery();
     }
     if offline { return baseline::review_and_accept(Path::new("/"), true); }
@@ -678,8 +696,36 @@ mod authorization_tests {
             let events = events.into_inner();
             for line in &lines { assert!(events.contains(line)); }
             assert!(events.iter().position(|x| x == "/boot/file-44").unwrap() < events.len() - 1);
-            assert!(events.iter().any(|x| x == "Page 2/2"));
+            assert!(events.iter().any(|x| x == "Page 3/3"));
         }
+    }
+    #[test] fn review_paginates_by_visual_rows() {
+        use std::cell::RefCell;
+        let lines: Vec<_> = (0..5).map(|n| format!("{n}{}", "x".repeat(399))).collect();
+        let events = RefCell::new(Vec::new());
+        review_display(&lines, |line| events.borrow_mut().push(line.to_owned()), |prompt| {
+            events.borrow_mut().push(prompt.to_owned()); Ok(String::new())
+        }, || { events.borrow_mut().push("accept".into()); Ok(()) }).expect("review");
+        let events = events.into_inner();
+        let mut rows = 0;
+        let mut pages = 0;
+        let mut prompts = 0;
+        for event in &events {
+            if event.starts_with("Page ") && !event.contains("press Enter") {
+                assert!(rows <= 18);
+                rows = 0;
+                pages += 1;
+            } else if event.contains("press Enter") {
+                prompts += 1;
+            } else if event != "accept" {
+                rows += event.chars().count().max(1).div_ceil(80);
+            }
+        }
+        assert!(rows <= 18);
+        assert_eq!(pages, 2);
+        assert_eq!(prompts, pages - 1);
+        assert_eq!(events.last().map(String::as_str), Some("accept"));
+        for line in lines { assert!(events.contains(&line)); }
     }
     #[test] fn review_abort_and_long_lines_never_confirm_or_write() {
         for response in [Some("q"), None] {
@@ -691,7 +737,7 @@ mod authorization_tests {
                 Some(value) => Ok(value.into()), None => Err(bad("EOF")),
             }, || { fs::write(&baseline, b"accepted")?; Ok(()) });
             assert!(result.is_err());
-            assert!(!shown.iter().any(|line| line == "Page 2/2"));
+            assert!(!shown.iter().any(|line| line.starts_with("Page 2/")));
             assert!(!baseline.exists());
         }
         let d = tempfile::tempdir().expect("temp");
@@ -721,10 +767,11 @@ mod authorization_tests {
         fs::create_dir_all(d.path().join("run/avalonos")).expect("runtime");
         let path = d.path().join("run/avalonos/hardening.failed");
         let uid = nix::unistd::getuid().as_raw();
-        assert_eq!(exit_code(&reasons_at(d.path(), uid).unwrap_err()), 78);
+        assert_eq!(exit_code(&pre_user_reasons(false, true, || reasons_at(d.path(), uid)).unwrap_err()), 78);
         for contents in [Vec::new(), vec![0xff], b"\n".to_vec(), vec![b'x'; 65537]] {
             fs::write(&path, contents).expect("report");
             assert_eq!(exit_code(&reasons_at(d.path(), uid).unwrap_err()), 78);
+            assert_eq!(exit_code(&pre_user_reasons(false, true, || reasons_at(d.path(), uid)).unwrap_err()), 78);
         }
         fs::remove_file(&path).expect("remove");
         symlink("missing", &path).expect("link");
