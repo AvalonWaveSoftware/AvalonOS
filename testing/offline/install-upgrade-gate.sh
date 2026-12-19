@@ -135,30 +135,45 @@ recovery = 'avalonos-hardening-recovery.service'
 firstboot = ['avalonos-firstboot-timezone.service', 'avalonos-firstboot-user.service']
 required(recovery, 'Unit', 'Conflicts', firstboot)
 required(recovery, 'Unit', 'After', [hard, 'getty@tty1.service', 'plymouth-quit-wait.service'] + firstboot)
+def initrd_only(unit):
+    return unit.startswith(('dracut-', 'initrd'))
+
+unit_types = {'.service', '.socket', '.target', '.mount', '.automount',
+              '.swap', '.timer', '.path', '.slice', '.scope', '.device'}
 for root in roots:
-    files = list(root.glob('*.service')) + list(root.glob('*.service.d/*.conf'))
+    files = [path for path in root.iterdir() if path.is_file() and path.suffix in unit_types]
+    files += [path for path in root.glob('*.d/*.conf')
+              if pathlib.Path(path.parent.name[:-2]).suffix in unit_types]
     for path in files:
-        unit = path.parent.name[:-2] if path.parent.name.endswith('.service.d') else path.name
-        after[unit].update(values(path, 'Unit', 'After'))
+        unit = path.parent.name[:-2] if path.parent.name.endswith('.d') else path.name
+        if initrd_only(unit):
+            continue
+        after[unit].update(other for other in values(path, 'Unit', 'After') if not initrd_only(other))
         for other in values(path, 'Unit', 'Before'):
-            after[other].add(unit)
+            if not initrd_only(other):
+                after[other].add(unit)
 
 # Iterative depth-first search checks every component, including external nodes.
 state = {}
 for start in list(after):
     if state.get(start):
         continue
-    stack = [(start, False)]
+    state[start] = 1
+    path = [start]
+    stack = [iter(after.get(start, ()))]
     while stack:
-        node, exiting = stack.pop()
-        if exiting:
+        node = next(stack[-1], None)
+        if node is None:
+            node = path.pop()
+            stack.pop()
             state[node] = 2
         elif state.get(node) == 1:
-            raise AssertionError(f'ordering cycle at {node}')
+            cycle = path[path.index(node):] + [node]
+            raise AssertionError(f"ordering cycle: {' -> '.join(cycle)}")
         elif not state.get(node):
             state[node] = 1
-            stack.append((node, True))
-            stack.extend((neighbor, False) for neighbor in after.get(node, ()))
+            path.append(node)
+            stack.append(iter(after.get(node, ())))
 PY_ORDER
 ordering() {
     python3 "$work/ordering.py" "$root/packaging/integrity/systemd" \
@@ -187,19 +202,19 @@ start_container() {
 }
 inside() { local id=$1; shift; podman exec "$id" "$@"; }
 install_rpms() {
-    local id=$1 dir=$2
+    local id=$1 dir=$2 operation=${3:-install}
     inside "$id" /usr/bin/bash -c '
         set -euo pipefail
         /usr/bin/sed -i "/^\[fedora-cisco-openh264\]/,/^\[/ s/^enabled[[:space:]]*=.*/enabled=1/" /etc/yum.repos.d/fedora-cisco-openh264.repo
         shopt -s nullglob
         rpms=("$1"/*.rpm)
         ((${#rpms[@]} > 0))
-        /usr/bin/dnf -y --setopt=install_weak_deps=False --exclude=openh264 install "${rpms[@]}"
-    ' bash "$dir"
+        /usr/bin/dnf -y --setopt=install_weak_deps=False --exclude=openh264 "$2" "${rpms[@]}"
+    ' bash "$dir" "$operation"
 }
 install_with_log() {
-    local id=$1 dir=$2 rc=0
-    install_rpms "$id" "$dir" >"$work/install.log" 2>&1 || rc=$?
+    local id=$1 dir=$2 operation=${3:-install} rc=0
+    install_rpms "$id" "$dir" "$operation" >"$work/install.log" 2>&1 || rc=$?
     if (( rc != 0 )); then
         printf "Install command output (last 80 lines):\n" >&2
         tail -n 80 "$work/install.log" >&2 || return 1
@@ -304,7 +319,7 @@ installed_ordering() {
 }
 # Each state is checked independently, and cleanup always restores Off.
 autoupdate_states() (
-    local id=$1 state rc=0
+    local id=$1 state reason rc=0
     local config=/etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
     if ! inside "$id" /usr/bin/bash -c '[[ ! -e $1 && ! -L $1 ]]' bash "$config"; then
         printf 'automatic update path must initially be absent\n' >&2
@@ -351,6 +366,14 @@ autoupdate_states() (
                 if verify_hardening "$id"; then
                     printf 'hardening verification unexpectedly passed for %s\n' "$state" >&2; rc=1
                 fi
+                if [[ $state == regular ]]; then
+                    reason='autoupdate config is not a symlink'
+                else
+                    reason='autoupdate link owner is not root'
+                fi
+                if ! inside "$id" /usr/bin/grep -Fq "$reason" /run/avalonos/hardening.failed; then
+                    printf 'missing %s autoupdate failure report\n' "$state" >&2; rc=1
+                fi
                 ;;
         esac
     done
@@ -384,17 +407,48 @@ run_path() {
     else
         if ! install_with_log "$id" /gate-old; then record "$path previous RPM install" false; return; fi
         record "$path previous RPM install" true
-        if ! inside "$id" /usr/bin/bash -c '/usr/bin/install -d -m 0755 /var/lib/avalonos && /usr/bin/chmod 0755 /var/lib/avalonos && /usr/bin/touch /var/lib/avalonos/user-ready'; then record "$path old state" false; return; fi
+        if ! inside "$id" /usr/bin/bash -c '/usr/bin/install -d -m 0700 /var/lib/avalonos && /usr/bin/chmod 0700 /var/lib/avalonos && /usr/bin/touch /var/lib/avalonos/user-ready'; then record "$path old state" false; return; fi
+        if [[ $path == upgrade ]]; then
+            if ! inside "$id" /usr/bin/bash -euo pipefail /gate-input/marker ||
+               ! inside "$id" /usr/libexec/avalonos/boot-baseline init; then
+                record "$path initialize previous hardening state" false; return
+            fi
+            record "$path initialize previous hardening state" true
+            if ! state_check "$id"; then record "$path previous state valid" false; return; fi
+            record "$path previous state valid" true
+        else
+            if ! inside "$id" /usr/bin/bash -c '
+                set -euo pipefail
+                /usr/bin/rm -f -- /etc/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions \
+                    /var/lib/avalonos/{hardening.ok,boot-baseline.v1,boot-baseline.unreconciled,boot-baseline.log}
+                for f in /etc/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions \
+                    /var/lib/avalonos/{hardening.ok,boot-baseline.v1,boot-baseline.unreconciled,boot-baseline.log}; do
+                    [[ ! -e $f && ! -L $f ]]
+                done
+            '; then record "$path pre-hardening state" false; return; fi
+            record "$path pre-hardening state" true
+        fi
         record "$path old state" true
-        if ! install_with_log "$id" /gate-new; then record "$path RPM upgrade" false; return; fi
+        if ! install_with_log "$id" /gate-new upgrade; then record "$path RPM upgrade" false; return; fi
         record "$path RPM upgrade" true
-        if ! inside "$id" /usr/bin/bash -c 'f=/var/lib/avalonos/integrity-migrate; [[ -f $f && ! -L $f && $(/usr/bin/stat -c %a "$f") == 600 ]]'; then record "$path migration stamp" false; return; fi
-        record "$path migration stamp" true
+        if [[ $path == upgrade ]]; then
+            if ! inside "$id" /usr/bin/bash -c '
+                for f in /var/lib/avalonos/{integrity-migrate,integrity-migrate-pending,boot-baseline.unreconciled}; do
+                    [[ ! -e $f && ! -L $f ]] || exit 1
+                done
+            '; then record "$path no migration stamp or unreconciled baseline" false; return; fi
+            record "$path no migration stamp or unreconciled baseline" true
+            record "$path RPM verification" inside "$id" /usr/bin/rpm -V avalonos-integrity avalonos-rs
+        else
+            if ! inside "$id" /usr/bin/bash -c 'f=/var/lib/avalonos/integrity-migrate; [[ -f $f && ! -L $f && $(/usr/bin/stat -c %a "$f") == 600 ]]'; then record "$path migration stamp" false; return; fi
+            if ! inside "$id" /usr/bin/bash -c 'f=/var/lib/avalonos/boot-baseline.unreconciled; [[ ! -e $f && ! -L $f ]]'; then record "$path baseline reconciled" false; return; fi
+            record "$path migration stamp" true
+        fi
     fi
     record "$path openh264 repo stays enabled" repo_enabled "$id"
     if ! rpmfusion_repos "$id"; then record "$path rpmfusion repo files present" false; return; fi
     record "$path rpmfusion repo files present" true
-    if [[ $path == upgrade ]]; then
+    if [[ $path == migration ]]; then
         while IFS= read -r line; do
             ((n+=1))
             # ExecStart is a systemd argv, not a shell program. Reject shell
@@ -405,7 +459,7 @@ run_path() {
             record "$path ExecStart $n" true
         done < "$work/exec"
         record "$path stamp removed" inside "$id" /usr/bin/test ! -e /var/lib/avalonos/integrity-migrate
-    else
+    elif [[ $path == fresh ]]; then
         record "$path dnf scan" scan "$id"
         if ! inside "$id" /usr/bin/bash -c '/usr/bin/install -d -m 0700 /var/lib/avalonos && /usr/bin/touch /var/lib/avalonos/user-ready'; then record "$path user-ready (first-boot setup)" false; return; fi
         record "$path user-ready (first-boot setup)" true
@@ -420,4 +474,5 @@ run_path() {
 }
 run_path fresh
 run_path upgrade
+run_path migration
 finish
