@@ -414,13 +414,7 @@ install -Dpm 0755 packaging/integrity/autoupdate-guard %{buildroot}%{_libexecdir
 install -Dpm 0644 packaging/integrity/actions.d/00-avalonos-autoupdate-guard.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/00-avalonos-autoupdate-guard.actions
 install -Dpm 0644 packaging/integrity/actions.d/avalonos-boot-baseline.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
 install -Dpm 0644 packaging/integrity/avalonos-rebaseline.pam %{buildroot}%{_sysconfdir}/pam.d/avalonos-rebaseline
-install -d %{buildroot}%{_presetdir}
-cat > %{buildroot}%{_presetdir}/80-avalonos-integrity.preset <<'EOF'
-enable avalonos-hardening-verify.service
-enable avalonos-boot-baseline-init.service
-enable avalonos-integrity-migrate.service
-EOF
-chmod 0644 %{buildroot}%{_presetdir}/80-avalonos-integrity.preset
+install -Dpm 0644 packaging/rpm/80-avalonos-integrity.preset %{buildroot}%{_presetdir}/80-avalonos-integrity.preset
 for file in packaging/polkit-agent/*.service; do
     install -Dpm 0644 "$file" "%{buildroot}%{_userunitdir}/$(basename "$file")"
 done
@@ -557,6 +551,12 @@ if [ -f /var/lib/avalonos/user-ready ] && [ ! -L /var/lib/avalonos/user-ready ] 
 fi
 echo "avalonos-integrity: upgrade migration evaluated" || :
 :
+
+%preun integrity
+%systemd_preun avalonos-hardening-verify.service avalonos-boot-baseline-init.service avalonos-integrity-migrate.service
+
+%postun integrity
+%systemd_postun avalonos-hardening-verify.service avalonos-boot-baseline-init.service avalonos-integrity-migrate.service
 
 %post greeter
 if getent passwd greetd >/dev/null; then

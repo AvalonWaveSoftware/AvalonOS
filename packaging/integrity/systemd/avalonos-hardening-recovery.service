@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-ExecStartPre=-/usr/bin/plymouth quit
+ExecStartPre=-/usr/bin/plymouth quit --wait
 StandardInput=tty-force
 StandardOutput=tty
 StandardError=tty
@@ -18,4 +18,5 @@ TTYVTDisallocate=no
 TimeoutStartSec=infinity
 Restart=on-failure
 RestartSec=3
+RestartPreventExitStatus=78
 ExecStart=/usr/libexec/avalonos/hardening-recovery

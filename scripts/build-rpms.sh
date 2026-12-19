@@ -45,10 +45,22 @@ esac
 rm -rf "$TOP" "$REPO"; mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS} "$REPO" "$CACHE"
 
 # ---- Source0: the AvalonOS tree --------------------------------------------
-stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
+stage="$(mktemp -d)"
+ACTIVE_PART=""
+cleanup() {
+    if [ -n "${ACTIVE_PART:-}" ]; then
+        rm -f -- "$ACTIVE_PART"
+    fi
+    if [ -n "${stage:-}" ]; then
+        rm -rf -- "$stage"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$stage/avalonos-$VER"
 (cd "$ROOT" && cp -a --parents LICENSE README.md INDEX.md How-to-Install.md docs overlay autotyper \
-    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/50-avalonos-optimize.conf packaging/sc-helper packaging/integrity packaging/polkit-agent packaging/dnf-config-scan packaging/rpm/80-avalonos.preset packaging/rpm/79-avalonos-libdnf5.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
+    kickstart/AvalonOS.ks kickstart/packages.inc packaging/rpm/50-avalonos-optimize.conf packaging/sc-helper packaging/integrity packaging/polkit-agent packaging/dnf-config-scan packaging/rpm/80-avalonos.preset packaging/rpm/80-avalonos-integrity.preset packaging/rpm/79-avalonos-libdnf5.preset packaging/rpm/avalonos.repo.in scripts/tailwhip \
     rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.path rust/sc-helper/data/systemd/avalonos-libdnf5-state-repair.service \
     ${TESTSRC[@]+"${TESTSRC[@]}"} \
     "$stage/avalonos-$VER/")
@@ -94,22 +106,27 @@ while read -r sum file; do
     cp -p "$ROOT/packaging/rpm/scap-l2/$file" "$TOP/SOURCES/"
 done < "$ROOT/packaging/rpm/scap-l2.sha256"
 fetch_pinned() {  # SPEC SHA256FILE
-    local spec="$ROOT/packaging/rpm/$1" sums="$ROOT/packaging/rpm/$2" sum file url
+    local spec="$ROOT/packaging/rpm/$1" sums="$ROOT/packaging/rpm/$2" sum file url part
     while read -r sum file; do
         if ! echo "$sum  $CACHE/$file" | sha256sum -c --quiet 2>/dev/null; then
             url="$(rpmspec -P "$spec" 2>/dev/null | awk '/^Source[0-9]+:/ {print $2}' | grep -F -m1 "/${file%.tar.gz}" || true)"
             url="${url%%#*}"
             [ -n "$url" ] || { echo "build-rpms: no Source URL for $file in $1" >&2; exit 1; }
-            if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$CACHE/$file.part" "$url"; then
-                rm -f "$CACHE/$file.part"
+            part="$(mktemp "$CACHE/.$file.part.XXXXXX")"
+            ACTIVE_PART="$part"
+            if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$part" "$url"; then
+                rm -f -- "$part"
+                ACTIVE_PART=""
                 exit 1
             fi
-            if ! echo "$sum  $CACHE/$file.part" | sha256sum -c --quiet; then
-                rm -f "$CACHE/$file.part"
+            if ! echo "$sum  $part" | sha256sum -c --quiet; then
+                rm -f -- "$part"
+                ACTIVE_PART=""
                 echo "build-rpms: checksum mismatch: $file" >&2
                 exit 1
             fi
-            mv -f "$CACHE/$file.part" "$CACHE/$file"
+            mv -f -- "$part" "$CACHE/$file"
+            ACTIVE_PART=""
         fi
         cp -p "$CACHE/$file" "$TOP/SOURCES/"
     done < "$sums"

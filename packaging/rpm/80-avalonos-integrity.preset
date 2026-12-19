@@ -1,0 +1,4 @@
+# Verify boot and hardening state and initialize the first baseline.
+enable avalonos-hardening-verify.service
+enable avalonos-boot-baseline-init.service
+enable avalonos-integrity-migrate.service
