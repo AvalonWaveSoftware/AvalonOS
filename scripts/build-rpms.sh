@@ -46,14 +46,21 @@ rm -rf "$TOP" "$REPO"; mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS} "$REPO" 
 
 # ---- Source0: the AvalonOS tree --------------------------------------------
 stage="$(mktemp -d)"
-ACTIVE_PART=""
+ACTIVE_DL_DIR=""
 cleanup() {
-    if [ -n "${ACTIVE_PART:-}" ]; then
-        rm -f -- "$ACTIVE_PART"
+    local rc=$?
+    if [ -n "${ACTIVE_DL_DIR:-}" ]; then
+        if rm -rf -- "$ACTIVE_DL_DIR"; then
+            ACTIVE_DL_DIR=""
+        else
+            echo "build-rpms: cleanup warning" >&2
+            true
+        fi
     fi
     if [ -n "${stage:-}" ]; then
-        rm -rf -- "$stage"
+        rm -rf -- "$stage" || { echo "build-rpms: cleanup warning" >&2; true; }
     fi
+    exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -106,27 +113,26 @@ while read -r sum file; do
     cp -p "$ROOT/packaging/rpm/scap-l2/$file" "$TOP/SOURCES/"
 done < "$ROOT/packaging/rpm/scap-l2.sha256"
 fetch_pinned() {  # SPEC SHA256FILE
-    local spec="$ROOT/packaging/rpm/$1" sums="$ROOT/packaging/rpm/$2" sum file url part
+    local spec="$ROOT/packaging/rpm/$1" sums="$ROOT/packaging/rpm/$2" sum file url part dl_dir
     while read -r sum file; do
         if ! echo "$sum  $CACHE/$file" | sha256sum -c --quiet 2>/dev/null; then
             url="$(rpmspec -P "$spec" 2>/dev/null | awk '/^Source[0-9]+:/ {print $2}' | grep -F -m1 "/${file%.tar.gz}" || true)"
             url="${url%%#*}"
             [ -n "$url" ] || { echo "build-rpms: no Source URL for $file in $1" >&2; exit 1; }
-            part="$(mktemp "$CACHE/.$file.part.XXXXXX")"
-            ACTIVE_PART="$part"
-            if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$part" "$url"; then
-                rm -f -- "$part"
-                ACTIVE_PART=""
+            dl_dir="$(mktemp -d "$CACHE/.dl.XXXXXX")"
+            ACTIVE_DL_DIR="$dl_dir"
+            chmod 0700 "$dl_dir"
+            part="$dl_dir/$file.part"
+            if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$part" "$url"; then
                 exit 1
             fi
             if ! echo "$sum  $part" | sha256sum -c --quiet; then
-                rm -f -- "$part"
-                ACTIVE_PART=""
                 echo "build-rpms: checksum mismatch: $file" >&2
                 exit 1
             fi
             mv -f -- "$part" "$CACHE/$file"
-            ACTIVE_PART=""
+            rm -rf -- "$dl_dir"
+            ACTIVE_DL_DIR=""
         fi
         cp -p "$CACHE/$file" "$TOP/SOURCES/"
     done < "$sums"
