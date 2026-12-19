@@ -7,7 +7,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BASE: &str = "boot-baseline.v1";
@@ -144,12 +147,40 @@ fn saved(root: &Path) -> io::Result<(String, String)> {
 }
 #[derive(Debug)]
 struct Snapshot { record: Record, saved: String, next: String }
+fn grubby_output(program: &str, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut child = Command::new(program).args(args).env_clear().env("PATH", "/usr/sbin:/usr/bin")
+        .env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let Some(stdout) = child.stdout.take() else { let _ = child.kill(); let _ = child.wait(); return Err(bad("missing grubby output")); };
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut data = Vec::new();
+        let result = stdout.take(4097).read_to_end(&mut data).map(|_| data);
+        let _ = tx.send(result);
+    });
+    let start = Instant::now();
+    let mut output = None;
+    let mut status = None;
+    let result = loop {
+        if output.is_none() { if let Ok(result) = rx.try_recv() { match result {
+            Ok(data) if data.len() <= 4096 => output = Some(data),
+            Ok(_) => break Err(bad("grubby output too large")),
+            Err(e) => break Err(e),
+        } } }
+        if status.is_none() { match child.try_wait() { Ok(value) => status = value, Err(e) => break Err(e) } }
+        if let (Some(status), Some(_)) = (&status, &output) {
+            break if status.success() { Ok(output.take().unwrap_or_default()) } else { Err(bad("grubby failed")) };
+        }
+        if start.elapsed() >= timeout { break Err(io::Error::new(io::ErrorKind::TimedOut, "grubby timeout")); }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if result.is_err() { let _ = child.kill(); let _ = child.wait(); }
+    result
+}
 fn snapshot(root: &Path) -> io::Result<Snapshot> {
     let files = select(root)?;
     let default = if root == Path::new("/") {
-        let out = Command::new("/usr/sbin/grubby").arg("--default-kernel").env_clear().env("PATH", "/usr/sbin:/usr/bin").env("LC_ALL", "C.UTF-8").output()?;
-        if !out.status.success() || out.stdout.len() > 4096 { return Err(bad("grubby failed")); }
-        std::str::from_utf8(&out.stdout).map_err(|_| bad("invalid grubby output"))?.trim_end_matches('\n').to_owned()
+        let out = grubby_output("/usr/sbin/grubby", &["--default-kernel"], Duration::from_secs(10))?;
+        std::str::from_utf8(&out).map_err(|_| bad("invalid grubby output"))?.trim_end_matches('\n').to_owned()
     } else { files.keys().find(|p| p.starts_with("/boot/vmlinuz-")).cloned().ok_or_else(|| bad("no kernel"))? };
     let record = Record { default, files }; record.encode()?;
     let (saved, next) = saved(root)?;
@@ -286,6 +317,12 @@ mod tests {
         put(r, "/proc/self/status", b"PPid:\t123\n"); put(r, "/dev/urandom", &[7; 16]);
         let dir = at(r, "/var/lib/avalonos"); fs::create_dir_all(&dir).expect("state"); fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
         put(r, "/var/lib/avalonos/user-ready", b""); fs::create_dir_all(at(r, "/run")).expect("run parent"); d
+    }
+    #[test] fn grubby_runner_enforces_bounds() {
+        assert_eq!(grubby_output("/bin/sh", &["-c", "printf kernel"], Duration::from_secs(2)).expect("output"), b"kernel");
+        assert!(grubby_output("/bin/sh", &["-c", "exit 1"], Duration::from_secs(2)).is_err());
+        assert!(grubby_output("/bin/sh", &["-c", "yes x | head -c 4097"], Duration::from_secs(2)).is_err());
+        assert!(grubby_output("/bin/sh", &["-c", "exec sleep 2"], Duration::from_millis(50)).is_err());
     }
     #[test] fn private_directory_creation_repair_and_refusals() {
         let d = tempfile::tempdir().expect("tempdir");

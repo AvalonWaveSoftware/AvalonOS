@@ -73,8 +73,9 @@ fn rpm(runner: &impl Runner) -> Result<&'static str, &'static str> {
     let out = runner.run("/usr/bin/rpm", boot_integrity::rpm::PACKAGES).map_err(|_| "rpm verification could not run")?;
     boot_integrity::rpm::classify(out.code, &out.stdout, &out.stderr)
 }
-fn akmods_gid(group_file: &Path) -> io::Result<Option<u32>> {
-    let data = fs::read_to_string(group_file)?;
+fn akmods_gid(root: &Path) -> io::Result<Option<u32>> {
+    let bytes = read_file(root, "/etc/group")?;
+    let data = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid group file"))?;
     let mut found = None;
     for line in data.lines() {
         let mut fields = line.split(':');
@@ -103,6 +104,25 @@ fn check_akmods_attributes(uid: u32, gid: u32, mode: u32, lookup: impl FnOnce() 
         return Err("akmods tmp group is not root or akmods");
     }
     Ok("pass")
+}
+fn check_autoupdate_attributes(uid: u32, gid: u32, target: &Path) -> Result<&'static str, &'static str> {
+    if uid != 0 || gid != 0 { return Err("autoupdate link owner is not root"); }
+    if target.as_os_str() != Path::new("/usr/share/avalonos/autoupdate/security.conf").as_os_str() &&
+        target.as_os_str() != Path::new("/usr/share/avalonos/autoupdate/all.conf").as_os_str() {
+        return Err("autoupdate link target is not allowed");
+    }
+    Ok("pass")
+}
+fn check_autoupdate_link(path: &Path) -> Result<&'static str, &'static str> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("pass"),
+        Err(_) => return Err("autoupdate link metadata unreadable"),
+    };
+    if !meta.file_type().is_symlink() { return Err("autoupdate config is not a symlink"); }
+    if meta.uid() != 0 || meta.gid() != 0 { return Err("autoupdate link owner is not root"); }
+    let target = fs::read_link(path).map_err(|_| "autoupdate link target is not allowed")?;
+    check_autoupdate_attributes(meta.uid(), meta.gid(), &target)
 }
 fn dnf_config(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else { return false };
@@ -176,7 +196,8 @@ pub(crate) fn run(root: &Path, runner: &impl Runner) -> io::Result<()> {
         Ok(state) => checks.push(($name, state)), Err(reason) => { checks.push(($name, "fail")); reasons.push(reason); }
     } }; }
     check!("rpm", rpm(runner));
-    check!("akmods_tmp", check_akmods(&path(root, "/var/cache/akmods/tmp"), || akmods_gid(&path(root, "/etc/group"))));
+    check!("akmods_tmp", check_akmods(&path(root, "/var/cache/akmods/tmp"), || akmods_gid(root)));
+    check!("autoupdate_link", check_autoupdate_link(&path(root, "/etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf")));
     check!("dnf_scan", scan(runner));
     check!("dnf_config", if read_file(root, "/etc/dnf/dnf.conf").is_ok_and(|b| dnf_config(&b)) { Ok("pass") } else { Err("dnf.conf required settings missing or invalid") });
     check!("sshd", match exists(root, "/usr/sbin/sshd") { Ok(false) => Ok("pass"), _ => Err("sshd present or cannot be inspected") });
@@ -245,13 +266,43 @@ mod tests {
         assert!(check_akmods_attributes(1, 0, 0o1770, || Ok(None)).is_err());
         for mode in [0o1777, 0o0770] { assert!(check_akmods_attributes(0, 0, mode, || Ok(None)).is_err()); }
         assert!(check_akmods_attributes(0, 42, 0o1770, || Err(invalid("failure"))).is_err());
-        let group = d.path().join("group");
+        let group = d.path().join("etc/group");
+        fs::create_dir_all(group.parent().expect("parent")).expect("mkdir");
         fs::write(&group, "root:x:0:\nakmods:x:42:user\n").expect("group");
-        assert_eq!(akmods_gid(&group).expect("lookup"), Some(42));
+        assert_eq!(akmods_gid(d.path()).expect("lookup"), Some(42));
         fs::write(&group, "root:x:0:\n").expect("group");
-        assert_eq!(akmods_gid(&group).expect("lookup"), None);
+        assert_eq!(akmods_gid(d.path()).expect("lookup"), None);
         fs::write(&group, "akmods:x:nope:\n").expect("group");
-        assert!(akmods_gid(&group).is_err());
+        assert!(akmods_gid(d.path()).is_err());
+        fs::write(&group, vec![b'x'; LIMIT + 1]).expect("oversize");
+        assert!(akmods_gid(d.path()).is_err());
+        fs::remove_file(&group).expect("remove");
+        symlink("missing", &group).expect("symlink");
+        assert!(akmods_gid(d.path()).is_err());
+    }
+    #[test]
+    fn autoupdate_link_policy() {
+        let d = tempfile::tempdir().expect("temp");
+        let p = d.path().join("link");
+        assert_eq!(check_autoupdate_link(&p), Ok("pass"));
+        for target in ["/usr/share/avalonos/autoupdate/security.conf", "/usr/share/avalonos/autoupdate/all.conf"] {
+            symlink(target, &p).expect("link");
+            assert_eq!(check_autoupdate_attributes(0, 0, Path::new(target)), Ok("pass"));
+            if fs::symlink_metadata(&p).expect("metadata").uid() == 0 && fs::symlink_metadata(&p).expect("metadata").gid() == 0 { assert_eq!(check_autoupdate_link(&p), Ok("pass")); }
+            fs::remove_file(&p).expect("remove");
+        }
+        for target in ["/tmp/other", "security.conf", "/usr/share/avalonos/autoupdate/../autoupdate/all.conf"] {
+            symlink(target, &p).expect("link");
+            assert!(check_autoupdate_attributes(0, 0, &fs::read_link(&p).expect("target")).is_err());
+            assert!(check_autoupdate_link(&p).is_err());
+            fs::remove_file(&p).expect("remove");
+        }
+        fs::write(&p, b"").expect("file");
+        assert_eq!(check_autoupdate_link(&p), Err("autoupdate config is not a symlink"));
+        fs::remove_file(&p).expect("remove");
+        fs::create_dir(&p).expect("dir");
+        assert_eq!(check_autoupdate_link(&p), Err("autoupdate config is not a symlink"));
+        for (uid, gid) in [(1, 0), (0, 1)] { assert_eq!(check_autoupdate_attributes(uid, gid, Path::new("/usr/share/avalonos/autoupdate/all.conf")), Err("autoupdate link owner is not root")); }
     }
     #[test]
     fn rpm_uses_shared_classifier() {

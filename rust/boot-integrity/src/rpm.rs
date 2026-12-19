@@ -13,7 +13,7 @@ pub fn classify(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<&'sta
     let mut warning = false;
     for line in text.lines() {
         let bytes = line.as_bytes();
-        if bytes.len() < 12 || !bytes[..9].iter().all(|b| b".SM5DLUGTP?".contains(b)) || bytes[9] != b' ' {
+        if bytes.len() < 12 || !bytes[..9].iter().zip(b"SM5DLUGTP").all(|(b, expected)| *b == b'.' || b == expected) || bytes[..9].iter().all(|b| *b == b'.') || bytes[9] != b' ' {
             return Err("rpm reported a changed or missing file");
         }
         let rest = line[10..].trim_start();
@@ -38,10 +38,20 @@ mod tests {
             assert!(classify(Some(1), format!("S.5......  c {path}\n").as_bytes(), b"").is_err());
         }
         for path in ["/tmp/avalonos-boot-baseline.actions", "/etc/pam.d/avalonos-rebaseline.bak", "/etc/pam.d/../pam.d/avalonos-rebaseline", "/etc/example"] {
-            assert_eq!(classify(Some(1), format!("?.5......  c {path}\n").as_bytes(), b""), Ok("warn"));
+            assert_eq!(classify(Some(1), format!("S.5......  c {path}\n").as_bytes(), b""), Ok("warn"));
         }
         for line in ["missing     /file\n", "S.5......  g /file\n", "S.5......    /file\n", "bad\n", "S.5......  c \n"] {
             assert!(classify(Some(1), line.as_bytes(), b"").is_err());
+        }
+        for i in 0..9 {
+            let mut flags = *b".........";
+            flags[i] = b'?';
+            assert!(classify(Some(1), format!("{}  c /etc/example\n", std::str::from_utf8(&flags).expect("flags")).as_bytes(), b"").is_err());
+            flags[i] = b"SM5DLUGTP"[i];
+            assert_eq!(classify(Some(1), format!("{}  c /etc/example\n", std::str::from_utf8(&flags).expect("flags")).as_bytes(), b""), Ok("warn"));
+        }
+        for flags in ["SSSSSSSSS", "........."] {
+            assert!(classify(Some(1), format!("{flags}  c /etc/example\n").as_bytes(), b"").is_err());
         }
         assert!(classify(Some(0), &[255], b"").is_err());
         assert!(classify(Some(0), b"", b"error").is_err());

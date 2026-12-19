@@ -3,7 +3,7 @@ mod recovery;
 
 fn main() {
     if let Err(e) = recovery::run() {
-        eprintln!("hardening-recovery: {}", recovery::display_safe(&e.to_string()));
+        for line in recovery::bounded_display([format!("hardening-recovery: {e}").as_str()]) { eprintln!("{line}"); }
         std::process::exit(1);
     }
 }
