@@ -74,6 +74,7 @@ mod tests {
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -136,12 +137,14 @@ mod baseline {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        for line in super::bounded_display(display.iter().map(String::as_str)) { println!("{line}"); }
-        if offline {
-            if super::input("Type REBASELINE to accept: ", 64)? != "REBASELINE" { return Err(bad("acceptance cancelled")); }
-        } else {
-            if super::input("Accept the current boot files as the new baseline? [y/N] ", 16)? != "y" { return Err(bad("acceptance cancelled")); }
-        }
+        super::review_display(&display, |line| println!("{line}"), || {
+            if offline {
+                if super::input("Type REBASELINE to accept: ", 64)? != "REBASELINE" { return Err(bad("acceptance cancelled")); }
+            } else if super::input("Accept the current boot files as the new baseline? [y/N] ", 16)? != "y" {
+                return Err(bad("acceptance cancelled"));
+            }
+            Ok(())
+        })?;
         // Recheck the snapshot after authorization; never accept unseen changes.
         let current = snapshot(root)?;
         if encode(&current)? != encode(&now)? { return Err(bad("boot files changed during review; retry")); }
@@ -215,6 +218,25 @@ fn repair_migration_marker_at(dir: &std::fs::File, uid: u32, scan: impl FnOnce()
     dir.sync_all()
 }
 
+#[derive(Debug)]
+struct Permanent(&'static str);
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for Permanent {}
+fn permanent(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, Permanent(message)) }
+pub fn exit_code(error: &io::Error) -> i32 {
+    if error.get_ref().is_some_and(|e| e.is::<Permanent>()) { 78 } else { 1 }
+}
+fn review_display(display: &[String], mut emit: impl FnMut(&str), confirm: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let lines = bounded_display(display.iter().map(String::as_str));
+    for line in &lines { emit(line); }
+    if display.iter().flat_map(|line| line.split('\n')).count() > 40 ||
+        display.iter().any(|line| line.split('\n').any(|part| display_safe(part).chars().count() > 512)) {
+        return Err(permanent("boot baseline diff truncated; inspect and repair using offline ISO rescue media"));
+    }
+    confirm()
+}
 fn bad(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 fn input(prompt: &str, limit: usize) -> io::Result<String> {
     print!("{prompt}"); io::stdout().flush()?;
@@ -225,6 +247,10 @@ fn input(prompt: &str, limit: usize) -> io::Result<String> {
 }
 mod runner {
     include!("verify.rs");
+    #[cfg(test)]
+    pub fn autoupdate_policy(path: &std::path::Path) -> Result<&'static str, &'static str> {
+        check_autoupdate_link(path)
+    }
     pub fn execute(program: &str, args: &[&str]) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
         let out = SystemRunner.run(program, args)?;
         Ok((out.code, out.stdout, out.stderr))
@@ -342,6 +368,7 @@ fn emit_report(lines: &[String]) {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
     {
         if let Some(mut stdin) = child.stdin.take() {
@@ -353,7 +380,7 @@ fn emit_report(lines: &[String]) {
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if start.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(10)),
-                _ => { let _ = child.kill(); let _ = child.wait(); break; }
+                _ => { boot_integrity::kill_process_group(&mut child); break; }
             }
         }
     }
@@ -404,12 +431,6 @@ fn verify_and_start() -> io::Result<()> {
     command_ok("/usr/libexec/avalonos/hardening-verify", &[])?;
     command_ok("/usr/bin/systemctl", &["start", "systemd-user-sessions.service", "greetd.service"])
 }
-fn ready_attributes(is_file: bool, is_link: bool, uid: u32) -> bool {
-    is_file && !is_link && uid == 0
-}
-fn ready_marker(meta: &fs::Metadata) -> bool {
-    ready_attributes(meta.file_type().is_file(), meta.file_type().is_symlink(), meta.uid())
-}
 fn local_read(root: &Path, name: &str) -> io::Result<Vec<u8>> {
     let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(root.join(name))?;
     if !f.metadata()?.is_file() { return Err(bad("not a regular file")); }
@@ -417,33 +438,61 @@ fn local_read(root: &Path, name: &str) -> io::Result<Vec<u8>> {
     if data.len() > 1_048_576 { return Err(bad("file too large")); }
     Ok(data)
 }
-fn usable_admin(shadow: &[u8], group: &[u8]) -> bool {
-    let (Ok(shadow), Ok(group)) = (std::str::from_utf8(shadow), std::str::from_utf8(group)) else { return false; };
+fn usable_admin(shadow: &[u8], group: &[u8], passwd: &[u8]) -> bool {
+    let (Ok(shadow), Ok(group), Ok(passwd)) = (std::str::from_utf8(shadow), std::str::from_utf8(group), std::str::from_utf8(passwd)) else { return false; };
     let mut wheel = group.lines().filter_map(|line| line.strip_prefix("wheel:"));
-    let members = match (wheel.next(), wheel.next()) {
-        (Some(line), None) => { let fields: Vec<_> = line.split(':').collect(); if fields.len() != 3 { return false; } fields[2].split(',').collect::<Vec<_>>() },
-        (None, None) => Vec::new(),
+    let (gid, members) = match (wheel.next(), wheel.next()) {
+        (Some(line), None) => {
+            let fields: Vec<_> = line.split(':').collect();
+            if fields.len() != 3 { return false; }
+            let Ok(gid) = fields[1].parse::<u32>() else { return false; };
+            (Some(gid), fields[2].split(',').collect::<Vec<_>>())
+        },
+        (None, None) => (None, Vec::new()),
         _ => return false,
     };
+    let mut primary = std::collections::HashSet::new();
+    let mut users = std::collections::HashSet::new();
+    for line in passwd.lines() {
+        let fields: Vec<_> = line.split(':').collect();
+        if fields.len() != 7 || fields[0].is_empty() || !users.insert(fields[0]) { return false; }
+        let Ok(user_uid) = fields[2].parse::<u32>() else { return false; };
+        let Ok(user_gid) = fields[3].parse::<u32>() else { return false; };
+        if fields[0] == "root" && user_uid != 0 { return false; }
+        if gid == Some(user_gid) { primary.insert(fields[0]); }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut usable = false;
     for line in shadow.lines() {
         let Some((name, rest)) = line.split_once(':') else { return false; };
         let Some((password, _)) = rest.split_once(':') else { return false; };
         if !seen.insert(name) { return false; }
-        if (name == "root" || members.contains(&name)) && !password.is_empty() && !password.starts_with('!') && !password.starts_with('*') { usable = true; }
+        if users.contains(name) && (name == "root" || members.contains(&name) || primary.contains(name)) && !password.is_empty() && !password.starts_with('!') && !password.starts_with('*') { usable = true; }
     }
     usable
 }
-fn user_ready(root: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(root.join("var/lib/avalonos/user-ready")) else { return false; };
-    if !ready_marker(&meta) { return false; }
-    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(root.join("var/lib/avalonos/user-ready")) else { return false; };
-    if !file.metadata().is_ok_and(|opened| ready_marker(&opened) && opened.dev() == meta.dev() && opened.ino() == meta.ino()) { return false; }
-    match (local_read(root, "etc/shadow"), local_read(root, "etc/group")) {
-        (Ok(shadow), Ok(group)) => usable_admin(&shadow, &group),
-        _ => false,
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum UserState { PreUser, PostUser }
+fn user_ready(root: &Path) -> io::Result<UserState> {
+    user_ready_with_uid(root, 0)
+}
+fn user_ready_with_uid(root: &Path, uid: u32) -> io::Result<UserState> {
+    let path = root.join("var/lib/avalonos/user-ready");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(UserState::PreUser),
+        Err(_) => return Err(permanent("user-ready marker unreadable")),
+    };
+    let valid = |m: &fs::Metadata| m.file_type().is_file() && !m.file_type().is_symlink() && m.uid() == uid;
+    if !valid(&meta) { return Err(permanent("invalid user-ready marker")); }
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(&path)
+        .map_err(|_| permanent("user-ready marker unreadable"))?;
+    if !file.metadata().is_ok_and(|opened| valid(&opened) && opened.dev() == meta.dev() && opened.ino() == meta.ino()) { return Err(permanent("invalid user-ready marker")); }
+    let shadow = local_read(root, "etc/shadow").map_err(|_| permanent("local account files unreadable"))?;
+    let group = local_read(root, "etc/group").map_err(|_| permanent("local account files unreadable"))?;
+    let passwd = local_read(root, "etc/passwd").map_err(|_| permanent("local account files unreadable"))?;
+    if !usable_admin(&shadow, &group, &passwd) { return Err(permanent("no usable local administrator")); }
+    Ok(UserState::PostUser)
 }
 trait RecoveryActions {
     fn authenticate(&mut self) -> io::Result<()>;
@@ -465,8 +514,8 @@ fn post_user(reasons: &[String], actions: &mut impl RecoveryActions) -> io::Resu
     let known = reasons.iter().all(|r| r.starts_with("boot baseline") || matches!(r.as_str(),
         "dnf config scan failed" | "dnf.conf required settings missing or invalid" | "sshd present or cannot be inspected" |
         "root password field empty or unreadable" | "hardening marker missing or invalid" |
-        "akmods tmp group is not root or akmods" | "autoupdate link target is not allowed"));
-    if !known { return Err(bad("failure requires manual investigation")); }
+        "akmods tmp group is not root or akmods"));
+    if !known { return Err(permanent("failure requires manual investigation")); }
     actions.authenticate()?;
     if boot { actions.review()?; }
     else if reasons.iter().any(|r| r == "hardening marker missing or invalid") { actions.repair()?; }
@@ -478,22 +527,31 @@ pub fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     let offline = args.len() == 2 && args[1] == "rebaseline";
     if args.len() != 1 && !offline { return Err(bad("usage: hardening-recovery [rebaseline]")); }
-    let pre_user = !offline && !user_ready(Path::new("/"));
+    let pre_user = user_ready(Path::new("/"))? == UserState::PreUser;
     let result = verify_packages();
     let (code, stdout, stderr) = match result {
         Ok(output) => output,
         Err(_) => {
             emit_report(&diagnostic_report(None, b"", b"RPM verification could not run", reasons()));
             if !offline && pre_user { return pre_user_recovery(); }
-            return Err(bad("RPM verification could not run"));
+            return Err(permanent("RPM verification could not run"));
         }
     };
     let classification = boot_integrity::rpm::classify(code, &stdout, &stderr);
-    if (!offline && pre_user) || classification.is_err() {
+    if let Err(reason) = classification {
         emit_report(&diagnostic_report(code, &stdout, &stderr, reasons()));
+        if !offline && pre_user { return pre_user_recovery(); }
+        return Err(permanent(reason));
     }
-    if !offline && pre_user { return pre_user_recovery(); }
-    classification.map_err(bad)?;
+    if let Err(reason) = boot_integrity::rpm::check_autoupdate_link(Path::new("/etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf")) {
+        emit_report(&diagnostic_report(code, &stdout, &stderr, Ok(vec![reason.to_owned()])));
+        if !offline && pre_user { return pre_user_recovery(); }
+        return Err(permanent(reason));
+    }
+    if !offline && pre_user {
+        emit_report(&diagnostic_report(code, &stdout, &stderr, reasons()));
+        return pre_user_recovery();
+    }
     if offline { return baseline::review_and_accept(Path::new("/"), true); }
     let reasons = reasons()?;
     for line in bounded_display(reasons.iter().map(String::as_str)) { println!("{line}"); }
@@ -513,7 +571,7 @@ mod authorization_tests {
         fn start(&mut self) -> io::Result<()> { self.calls.push("start"); Ok(()) }
     }
     #[test] fn authentication_precedes_all_recovery_actions() {
-        for reason in ["dnf config scan failed", "dnf.conf required settings missing or invalid", "sshd present or cannot be inspected", "root password field empty or unreadable", "hardening marker missing or invalid", "akmods tmp group is not root or akmods", "autoupdate link target is not allowed"] {
+        for reason in ["dnf config scan failed", "dnf.conf required settings missing or invalid", "sshd present or cannot be inspected", "root password field empty or unreadable", "hardening marker missing or invalid", "akmods tmp group is not root or akmods"] {
             for boot in [false, true] {
                 let mut reasons = vec![reason.to_owned()];
                 if boot { reasons.push("boot baseline missing".to_owned()); }
@@ -536,21 +594,54 @@ mod authorization_tests {
         fs::create_dir_all(root.join("var/lib/avalonos")).expect("state");
         fs::create_dir_all(root.join("etc")).expect("etc");
         let marker = root.join("var/lib/avalonos/user-ready");
+        let uid = nix::unistd::getuid().as_raw();
+        assert_eq!(user_ready_with_uid(root, uid).expect("absent"), UserState::PreUser);
+        symlink("missing", &marker).expect("link");
+        assert_eq!(exit_code(&user_ready_with_uid(root, uid).unwrap_err()), 78);
+        fs::remove_file(&marker).expect("remove"); fs::write(&marker, b"").expect("marker");
+        assert_eq!(exit_code(&user_ready_with_uid(root, uid.checked_add(1).expect("uid")).unwrap_err()), 78);
         fs::write(root.join("etc/shadow"), b"root:!:1\nalice:$hash:1\n").expect("shadow");
-        fs::write(root.join("etc/group"), b"wheel:x:10:alice\n").expect("group");
-        assert!(!user_ready(root));
-        symlink("missing", &marker).expect("link"); assert!(!user_ready(root));
-        fs::remove_file(&marker).expect("remove"); fs::create_dir(&marker).expect("dir"); assert!(!user_ready(root));
-        fs::remove_dir(&marker).expect("remove"); fs::write(&marker, b"").expect("marker");
-        assert!(!ready_attributes(true, false, 1));
-        assert!(!ready_attributes(false, true, 0));
-        assert!(ready_attributes(true, false, 0));
-        fs::write(root.join("etc/group"), b"wheel:x:10:\n").expect("group"); assert!(!user_ready(root));
-        fs::write(root.join("etc/group"), b"wheel:x:10:alice\n").expect("group");
-        if fs::metadata(&marker).expect("metadata").uid() == 0 { assert!(user_ready(root)); } else { assert!(!user_ready(root)); }
-        assert!(!usable_admin(b"root:!:1\nalice:*:1\n", b"wheel:x:10:alice\n"));
-        assert!(usable_admin(b"root:hash:1\n", b"wheel:x:10:\n"));
-        assert!(usable_admin(b"root:!:1\nalice:hash:1\n", b"wheel:x:10:alice\n"));
+        fs::write(root.join("etc/group"), b"wheel:x:10:\n").expect("group");
+        fs::write(root.join("etc/passwd"), b"root:x:0:0:root:/root:/bin/sh\nalice:x:1000:10:Alice:/home/alice:/bin/sh\n").expect("passwd");
+        assert_eq!(user_ready_with_uid(root, uid).expect("primary wheel"), UserState::PostUser);
+        fs::write(root.join("etc/shadow"), b"root:!:1\nalice:*:1\n").expect("shadow");
+        assert_eq!(exit_code(&user_ready_with_uid(root, uid).unwrap_err()), 78);
+        fs::remove_file(root.join("etc/group")).expect("remove group");
+        assert_eq!(exit_code(&user_ready_with_uid(root, uid).unwrap_err()), 78);
+    }
+    #[test] fn verify_and_recovery_share_autoupdate_policy() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().expect("temp");
+        let path = d.path().join("autoupdate");
+        assert_eq!(runner::autoupdate_policy(&path), boot_integrity::rpm::check_autoupdate_link(&path));
+        symlink("/tmp/tampered", &path).expect("symlink");
+        assert!(runner::autoupdate_policy(&path).is_err());
+        assert_eq!(runner::autoupdate_policy(&path), boot_integrity::rpm::check_autoupdate_link(&path));
+        fs::remove_file(&path).expect("remove");
+        fs::write(&path, b"config").expect("file");
+        assert_eq!(runner::autoupdate_policy(&path), boot_integrity::rpm::check_autoupdate_link(&path));
+    }
+    #[test] fn unknown_and_autoupdate_failures_are_permanent() {
+        for reason in ["autoupdate link target is not allowed", "unknown"] {
+            let mut actions = FakeActions::default();
+            assert_eq!(exit_code(&post_user(&[reason.to_owned()], &mut actions).unwrap_err()), 78);
+            assert!(actions.calls.is_empty());
+        }
+        assert_eq!(exit_code(&bad("authentication cancelled")), 1);
+    }
+    #[test] fn review_rejects_truncation_before_confirmation() {
+        for input in [vec!["path".to_owned(); 45], vec!["x".repeat(513)]] {
+            let mut shown = Vec::new();
+            let result = review_display(&input, |line| shown.push(line.to_owned()), || panic!("must not prompt"));
+            assert_eq!(exit_code(&result.unwrap_err()), 78);
+            assert_eq!(shown.last().map(String::as_str), Some(TRUNCATED));
+        }
+        let input = vec!["x".repeat(512); 40];
+        let mut shown = Vec::new();
+        let mut prompted = false;
+        review_display(&input, |line| shown.push(line.to_owned()), || { prompted = true; Ok(()) }).expect("complete review");
+        assert!(prompted);
+        assert_eq!(shown, input);
     }
     #[test] fn recovery_displays_are_bounded() {
         let inputs = vec![format!("{}\u{202e}\x1b", "x".repeat(600)); 50];

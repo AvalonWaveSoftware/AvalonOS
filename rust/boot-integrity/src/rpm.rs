@@ -1,4 +1,8 @@
 //! Shared fail-closed RPM verification policy.
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
 pub const PACKAGES: &[&str] = &["-V", "avalonos-integrity", "avalonos-cis", "avalonos-scap-l2", "avalonos-hw", "avalonos-dnf-config", "avalonos", "avalonos-rs"];
 pub const CRITICAL_CONFIGS: &[&str] = &[
     "/etc/pam.d/avalonos-rebaseline",
@@ -60,4 +64,24 @@ mod tests {
         assert!(classify(Some(1), b"", b"").is_err());
         assert_eq!(classify(Some(0), b"", b""), Ok("pass"));
     }
+}
+
+pub fn check_autoupdate_attributes(uid: u32, gid: u32, target: &Path) -> Result<&'static str, &'static str> {
+    if uid != 0 || gid != 0 { return Err("autoupdate link owner is not root"); }
+    if target.as_os_str() != Path::new("/usr/share/avalonos/autoupdate/security.conf").as_os_str() &&
+        target.as_os_str() != Path::new("/usr/share/avalonos/autoupdate/all.conf").as_os_str() {
+        return Err("autoupdate link target is not allowed");
+    }
+    Ok("pass")
+}
+pub fn check_autoupdate_link(path: &Path) -> Result<&'static str, &'static str> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("pass"),
+        Err(_) => return Err("autoupdate link metadata unreadable"),
+    };
+    if !meta.file_type().is_symlink() { return Err("autoupdate config is not a symlink"); }
+    if meta.uid() != 0 || meta.gid() != 0 { return Err("autoupdate link owner is not root"); }
+    let target = fs::read_link(path).map_err(|_| "autoupdate link target is not allowed")?;
+    check_autoupdate_attributes(meta.uid(), meta.gid(), &target)
 }

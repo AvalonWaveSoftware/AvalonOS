@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -149,8 +150,8 @@ fn saved(root: &Path) -> io::Result<(String, String)> {
 struct Snapshot { record: Record, saved: String, next: String }
 fn grubby_output(program: &str, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
     let mut child = Command::new(program).args(args).env_clear().env("PATH", "/usr/sbin:/usr/bin")
-        .env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let Some(stdout) = child.stdout.take() else { let _ = child.kill(); let _ = child.wait(); return Err(bad("missing grubby output")); };
+        .env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn()?;
+    let Some(stdout) = child.stdout.take() else { boot_integrity::kill_process_group(&mut child); return Err(bad("missing grubby output")); };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut data = Vec::new();
@@ -173,7 +174,7 @@ fn grubby_output(program: &str, args: &[&str], timeout: Duration) -> io::Result<
         if start.elapsed() >= timeout { break Err(io::Error::new(io::ErrorKind::TimedOut, "grubby timeout")); }
         thread::sleep(Duration::from_millis(10));
     };
-    if result.is_err() { let _ = child.kill(); let _ = child.wait(); }
+    if result.is_err() { boot_integrity::kill_process_group(&mut child); }
     result
 }
 fn snapshot(root: &Path) -> io::Result<Snapshot> {

@@ -105,25 +105,9 @@ fn check_akmods_attributes(uid: u32, gid: u32, mode: u32, lookup: impl FnOnce() 
     }
     Ok("pass")
 }
-fn check_autoupdate_attributes(uid: u32, gid: u32, target: &Path) -> Result<&'static str, &'static str> {
-    if uid != 0 || gid != 0 { return Err("autoupdate link owner is not root"); }
-    if target.as_os_str() != Path::new("/usr/share/avalonos/autoupdate/security.conf").as_os_str() &&
-        target.as_os_str() != Path::new("/usr/share/avalonos/autoupdate/all.conf").as_os_str() {
-        return Err("autoupdate link target is not allowed");
-    }
-    Ok("pass")
-}
-fn check_autoupdate_link(path: &Path) -> Result<&'static str, &'static str> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("pass"),
-        Err(_) => return Err("autoupdate link metadata unreadable"),
-    };
-    if !meta.file_type().is_symlink() { return Err("autoupdate config is not a symlink"); }
-    if meta.uid() != 0 || meta.gid() != 0 { return Err("autoupdate link owner is not root"); }
-    let target = fs::read_link(path).map_err(|_| "autoupdate link target is not allowed")?;
-    check_autoupdate_attributes(meta.uid(), meta.gid(), &target)
-}
+use boot_integrity::rpm::check_autoupdate_link;
+#[cfg(test)]
+use boot_integrity::rpm::check_autoupdate_attributes;
 fn dnf_config(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else { return false };
     let mut main = false;

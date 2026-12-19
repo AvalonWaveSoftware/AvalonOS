@@ -258,3 +258,12 @@ mod tests {
         assert!(atomic_write_at(&dir, "../escape", b"x").is_err());
     }
 }
+
+/// Terminate a subprocess and its isolated process group, then reap its leader.
+pub fn kill_process_group(child: &mut std::process::Child) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    let signalled = i32::try_from(child.id()).ok().is_some_and(|pid| killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok());
+    if !signalled { let _ = child.kill(); }
+    let _ = child.wait();
+}
