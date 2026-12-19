@@ -8,7 +8,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LIMIT: usize = 1024 * 1024;
-const PACKAGES: &[&str] = &["-V", "avalonos-integrity", "avalonos-cis", "avalonos-scap-l2", "avalonos-hw", "avalonos-dnf-config", "avalonos"];
 
 pub(crate) struct Output { code: Option<i32>, stdout: Vec<u8>, stderr: Vec<u8> }
 pub(crate) trait Runner { fn run(&self, program: &str, args: &[&str]) -> io::Result<Output>; }
@@ -71,25 +70,39 @@ fn exists(root: &Path, name: &str) -> io::Result<bool> {
     }
 }
 fn rpm(runner: &impl Runner) -> Result<&'static str, &'static str> {
-    let out = runner.run("/usr/bin/rpm", PACKAGES).map_err(|_| "rpm verification could not run")?;
-    let text = std::str::from_utf8(&out.stdout).map_err(|_| "invalid rpm output")?;
-    if !out.stderr.is_empty() { return Err("rpm verification reported an error"); }
-    let mut warning = false;
-    for line in text.lines() {
-        // RPM emits nine verification attributes, then an optional file type marker.
-        let bytes = line.as_bytes();
-        if bytes.len() < 12 || !bytes[..9].iter().all(|b| b".SM5DLUGTP?".contains(b)) || bytes[9] != b' ' {
-            return Err("rpm reported a changed or missing file");
-        }
-        let rest = line[10..].trim_start();
-        if rest.starts_with("c ") && !rest[2..].trim().is_empty() { warning = true; }
-        else { return Err("rpm reported a changed or missing file"); }
+    let out = runner.run("/usr/bin/rpm", boot_integrity::rpm::PACKAGES).map_err(|_| "rpm verification could not run")?;
+    boot_integrity::rpm::classify(out.code, &out.stdout, &out.stderr)
+}
+fn akmods_gid(group_file: &Path) -> io::Result<Option<u32>> {
+    let data = fs::read_to_string(group_file)?;
+    let mut found = None;
+    for line in data.lines() {
+        let mut fields = line.split(':');
+        if fields.next() != Some("akmods") { continue; }
+        let _password = fields.next().ok_or_else(|| invalid("invalid akmods group"))?;
+        let gid = fields.next().ok_or_else(|| invalid("invalid akmods group"))?
+            .parse::<u32>().map_err(|_| invalid("invalid akmods group"))?;
+        if fields.next().is_none() || fields.next().is_some() || found.replace(gid).is_some() { return Err(invalid("invalid akmods group")); }
     }
-    match out.code {
-        Some(0) if !warning => Ok("pass"),
-        Some(1) if warning => Ok("warn"),
-        _ => Err("rpm verification failed"),
+    Ok(found)
+}
+fn check_akmods(path: &Path, lookup: impl FnOnce() -> io::Result<Option<u32>>) -> Result<&'static str, &'static str> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("pass"),
+        Err(_) => return Err("akmods tmp metadata unreadable"),
+    };
+    if meta.file_type().is_symlink() { return Err("akmods tmp is a symlink"); }
+    if !meta.file_type().is_dir() { return Err("akmods tmp is not a directory"); }
+    check_akmods_attributes(meta.uid(), meta.gid(), meta.mode(), lookup)
+}
+fn check_akmods_attributes(uid: u32, gid: u32, mode: u32, lookup: impl FnOnce() -> io::Result<Option<u32>>) -> Result<&'static str, &'static str> {
+    if uid != 0 { return Err("akmods tmp owner is not root"); }
+    if mode & 0o7777 != 0o1770 { return Err("akmods tmp mode is not 1770"); }
+    if gid != 0 && Some(gid) != lookup().map_err(|_| "akmods group lookup failed")? {
+        return Err("akmods tmp group is not root or akmods");
     }
+    Ok("pass")
 }
 fn dnf_config(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else { return false };
@@ -163,6 +176,7 @@ pub(crate) fn run(root: &Path, runner: &impl Runner) -> io::Result<()> {
         Ok(state) => checks.push(($name, state)), Err(reason) => { checks.push(($name, "fail")); reasons.push(reason); }
     } }; }
     check!("rpm", rpm(runner));
+    check!("akmods_tmp", check_akmods(&path(root, "/var/cache/akmods/tmp"), || akmods_gid(&path(root, "/etc/group"))));
     check!("dnf_scan", scan(runner));
     check!("dnf_config", if read_file(root, "/etc/dnf/dnf.conf").is_ok_and(|b| dnf_config(&b)) { Ok("pass") } else { Err("dnf.conf required settings missing or invalid") });
     check!("sshd", match exists(root, "/usr/sbin/sshd") { Ok(false) => Ok("pass"), _ => Err("sshd present or cannot be inspected") });
@@ -209,6 +223,41 @@ mod tests {
         let p = path(root, name);
         fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
         fs::write(p, data).expect("write");
+    }
+    #[test]
+    fn akmods_directory_and_attribute_policy() {
+        let d = tempfile::tempdir().expect("temp");
+        let p = d.path().join("tmp");
+        assert_eq!(check_akmods(&p, || panic!("absent")), Ok("pass"));
+        fs::create_dir(&p).expect("mkdir");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o1770)).expect("mode");
+        if fs::metadata(&p).expect("metadata").uid() == 0 && fs::metadata(&p).expect("metadata").gid() == 0 {
+            assert_eq!(check_akmods(&p, || panic!("root group")), Ok("pass"));
+        }
+        symlink(&p, d.path().join("link")).expect("link");
+        assert_eq!(check_akmods(&d.path().join("link"), || Ok(None)), Err("akmods tmp is a symlink"));
+        fs::write(d.path().join("file"), b"").expect("file");
+        assert_eq!(check_akmods(&d.path().join("file"), || Ok(None)), Err("akmods tmp is not a directory"));
+        assert_eq!(check_akmods_attributes(0, 0, 0o1770, || Ok(None)), Ok("pass"));
+        assert_eq!(check_akmods_attributes(0, 42, 0o1770, || Ok(Some(42))), Ok("pass"));
+        assert!(check_akmods_attributes(0, 42, 0o1770, || Ok(None)).is_err());
+        assert!(check_akmods_attributes(0, 43, 0o1770, || Ok(Some(42))).is_err());
+        assert!(check_akmods_attributes(1, 0, 0o1770, || Ok(None)).is_err());
+        for mode in [0o1777, 0o0770] { assert!(check_akmods_attributes(0, 0, mode, || Ok(None)).is_err()); }
+        assert!(check_akmods_attributes(0, 42, 0o1770, || Err(invalid("failure"))).is_err());
+        let group = d.path().join("group");
+        fs::write(&group, "root:x:0:\nakmods:x:42:user\n").expect("group");
+        assert_eq!(akmods_gid(&group).expect("lookup"), Some(42));
+        fs::write(&group, "root:x:0:\n").expect("group");
+        assert_eq!(akmods_gid(&group).expect("lookup"), None);
+        fs::write(&group, "akmods:x:nope:\n").expect("group");
+        assert!(akmods_gid(&group).is_err());
+    }
+    #[test]
+    fn rpm_uses_shared_classifier() {
+        for (code, text) in [(Some(0), ""), (Some(1), "S.5......  c /etc/example\n"), (Some(1), "S.5......  c /etc/pam.d/avalonos-rebaseline\n"), (Some(1), "missing /file\n")] {
+            assert_eq!(rpm(&fake(vec![output(code, text)])), boot_integrity::rpm::classify(code, text.as_bytes(), b""));
+        }
     }
     #[test]
     fn scan_classifies_exit_status() {

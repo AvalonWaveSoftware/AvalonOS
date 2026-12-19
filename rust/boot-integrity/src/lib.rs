@@ -3,6 +3,7 @@
 //! This library is not a complete boot integrity service. In particular, callers
 //! must establish a trusted inventory and serialize state changes under the lock.
 pub mod marker;
+pub mod rpm;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

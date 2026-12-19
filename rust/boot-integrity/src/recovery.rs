@@ -33,6 +33,36 @@ mod tests {
     }
 
     #[test]
+    fn controls_and_bidi_are_removed() {
+        let input = "a\x1b[31m\x00\x7f\u{0085}\r\n\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}z";
+        assert_eq!(display_safe(input), "a[31mz");
+    }
+    #[test]
+    fn diagnostics_are_bounded_and_sanitized() {
+        let stdout = format!("{}\n{}", "x".repeat(600), "bad\x1b\u{202e}\n".repeat(50));
+        let report = diagnostic_report(Some(1), stdout.as_bytes(), b"err\x1b\n", Ok(vec!["reason".into()]));
+        assert_eq!(report.len(), 40);
+        assert_eq!(report.last().map(String::as_str), Some(TRUNCATED));
+        assert!(report.iter().all(|line| line.chars().count() <= 512 && line.chars().all(|c| !c.is_control() && c != '\u{202e}')));
+        let short = diagnostic_report(Some(1), b"S.5......  c /file\n", b"error\r\n", Ok(vec!["failure".into()]));
+        assert!(short.iter().any(|line| line == "RPM stderr: error"));
+        assert!(short.iter().any(|line| line == "failure"));
+    }
+    #[test]
+    fn pre_user_only_offers_bounded_actions() {
+        use std::io::Cursor;
+        for (input, expected) in [("x\nr\n", PreUserAction::Reboot), ("p\n", PreUserAction::PowerOff), ("", PreUserAction::Exit), ("x\nx\nx\nr\n", PreUserAction::Exit), ("shell\n", PreUserAction::Exit), ("\u{3}\n", PreUserAction::Exit)] {
+            let mut out = Vec::new();
+            assert_eq!(pre_user_prompt(&mut Cursor::new(input), &mut out).expect("prompt"), expected);
+            let screen = String::from_utf8(out).expect("utf8");
+            assert!(screen.contains("No local administrator account"));
+            assert!(screen.contains("[r] Reboot / [p] Power off"));
+            assert!(!screen.contains("sulogin"));
+        }
+        let mut out = Vec::new();
+        assert_eq!(pre_user_prompt(&mut Cursor::new("x".repeat(100)), &mut out).expect("prompt"), PreUserAction::Exit);
+    }
+    #[test]
     fn formats_changes_and_missing_files_safely() {
         let old = Entry { digest: "a".repeat(64), size: 42 };
         let new = Entry { digest: "b".repeat(64), size: 99 };
@@ -259,29 +289,78 @@ fn authenticate() -> io::Result<()> {
     password.zeroize();
     result
 }
-fn verify_packages() -> io::Result<()> {
-    let (code, stdout, stderr) = command("/usr/bin/rpm", &["-V", "avalonos-integrity", "avalonos-cis", "avalonos-scap-l2", "avalonos-hw", "avalonos-dnf-config", "avalonos"])?;
-    let text = std::str::from_utf8(&stdout).map_err(|_| bad("invalid RPM output"))?;
-    let mut config = false;
-    for line in text.lines() {
-        let b = line.as_bytes();
-        if b.len() < 12 || !b[..9].iter().all(|c| b".SM5DLUGTP?".contains(c)) || b[9] != b' ' {
-            return Err(bad("recovery files may have changed; reinstall the integrity packages from trusted media"));
-        }
-        let rest = line[10..].trim_start();
-        let Some(path) = rest.strip_prefix("c ").map(str::trim) else {
-            return Err(bad("recovery files may have changed; reinstall the integrity packages from trusted media"));
-        };
-        if path.is_empty() || path == "/etc/pam.d/avalonos-rebaseline" || path.contains("hardening-recovery") || path.contains("hardening-verify") || path.contains("boot-baseline") {
-            return Err(bad("recovery files may have changed; reinstall the integrity packages from trusted media"));
-        }
-        config = true;
-    }
-    if !stderr.is_empty() || !(code == Some(0) && !config || code == Some(1) && config) {
-        return Err(bad("RPM verification failed; reinstall the integrity packages from trusted media"));
-    }
-    Ok(())
+fn verify_packages() -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    command("/usr/bin/rpm", boot_integrity::rpm::PACKAGES)
 }
+const TRUNCATED: &str = "[diagnostic report truncated]";
+fn diagnostic_report(code: Option<i32>, stdout: &[u8], stderr: &[u8], failure: io::Result<Vec<String>>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    let mut add = |line: &str| {
+        let safe = display_safe(line);
+        let mut chars = safe.chars();
+        let bounded: String = chars.by_ref().take(512).collect();
+        if chars.next().is_some() { truncated = true; }
+        if lines.len() < 40 { lines.push(bounded); } else { truncated = true; }
+    };
+    add(&format!("RPM verification exit status: {code:?}"));
+    let stdout_text = String::from_utf8_lossy(stdout);
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let reasons = failure.unwrap_or_else(|_| vec!["hardening failure report unavailable or invalid".to_owned()]);
+    let mut output_lines = stdout_text.lines();
+    let mut error_lines = stderr_text.lines();
+    let mut reason_lines = reasons.iter();
+    loop {
+        let output = output_lines.next();
+        let error = error_lines.next();
+        let reason = reason_lines.next();
+        if output.is_none() && error.is_none() && reason.is_none() { break; }
+        if let Some(line) = output { add(line); }
+        if let Some(line) = error { add(&format!("RPM stderr: {line}")); }
+        if let Some(line) = reason { add(line); }
+    }
+    if truncated {
+        if lines.len() == 40 { lines.pop(); }
+        lines.push(TRUNCATED.to_owned());
+    }
+    lines
+}
+fn emit_report(lines: &[String]) {
+    // stderr reaches the recovery console and the service journal; logging errors cannot change the decision.
+    let mut stderr = io::stderr().lock();
+    for line in lines { let _ = writeln!(stderr, "{line}"); }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum PreUserAction { Reboot, PowerOff, Exit }
+fn pre_user_prompt(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<PreUserAction> {
+    writeln!(writer, "No local administrator account exists yet.")?;
+    writeln!(writer, "Boot the AvalonOS install ISO and choose \"Rescue a Fedora system\".")?;
+    writeln!(writer, "Capture rpm -V output for the AvalonOS packages.")?;
+    writeln!(writer, "Restore or reinstall affected signed packages from the rescue environment against the mounted target; do not run the installed recovery binary.")?;
+    writeln!(writer, "Reboot after recovery.")?;
+    for _ in 0..3 {
+        write!(writer, "[r] Reboot / [p] Power off: ")?;
+        writer.flush()?;
+        let mut line = String::new();
+        let count = match reader.by_ref().take(65).read_line(&mut line) { Ok(n) => n, Err(_) => return Ok(PreUserAction::Exit) };
+        if count == 0 || count > 64 || !line.ends_with('\n') { return Ok(PreUserAction::Exit); }
+        match line.trim() {
+            "r" => return Ok(PreUserAction::Reboot),
+            "p" => return Ok(PreUserAction::PowerOff),
+            _ => writeln!(writer, "Invalid choice.")?,
+        }
+    }
+    Ok(PreUserAction::Exit)
+}
+fn pre_user_recovery() -> io::Result<()> {
+    let action = pre_user_prompt(&mut io::stdin().lock(), &mut io::stdout().lock())?;
+    match action {
+        PreUserAction::Reboot => command_ok("/usr/bin/systemctl", &["reboot"]),
+        PreUserAction::PowerOff => command_ok("/usr/bin/systemctl", &["poweroff"]),
+        PreUserAction::Exit => Ok(()),
+    }
+}
+
 fn reasons() -> io::Result<Vec<String>> {
     let dir = boot_integrity::private_dir(Path::new("/"), Path::new("run/avalonos"), 0)?;
     let f = boot_integrity::open_at(&dir, "hardening.failed", nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK, nix::sys::stat::Mode::empty())?;
@@ -302,7 +381,26 @@ pub fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     let offline = args.len() == 2 && args[1] == "rebaseline";
     if args.len() != 1 && !offline { return Err(bad("usage: hardening-recovery [rebaseline]")); }
-    verify_packages()?;
+    let pre_user = match std::fs::symlink_metadata("/var/lib/avalonos/user-ready") {
+        Ok(_) => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+    };
+    let result = verify_packages();
+    let (code, stdout, stderr) = match result {
+        Ok(output) => output,
+        Err(_) => {
+            emit_report(&diagnostic_report(None, b"", b"RPM verification could not run", reasons()));
+            if pre_user { return pre_user_recovery(); }
+            return Err(bad("RPM verification could not run"));
+        }
+    };
+    let classification = boot_integrity::rpm::classify(code, &stdout, &stderr);
+    if pre_user || classification.is_err() {
+        emit_report(&diagnostic_report(code, &stdout, &stderr, reasons()));
+    }
+    if pre_user { return pre_user_recovery(); }
+    classification.map_err(bad)?;
     if offline { return baseline::review_and_accept(Path::new("/"), true); }
     let reasons = reasons()?;
     for reason in &reasons { println!("{}", display_safe(reason)); }
