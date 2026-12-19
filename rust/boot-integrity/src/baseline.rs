@@ -174,7 +174,7 @@ fn grubby_output(program: &str, args: &[&str], timeout: Duration) -> io::Result<
         if start.elapsed() >= timeout { break Err(io::Error::new(io::ErrorKind::TimedOut, "grubby timeout")); }
         thread::sleep(Duration::from_millis(10));
     };
-    if result.is_err() { boot_integrity::kill_process_group(&mut child); }
+    if result.is_err() && status.is_none() { boot_integrity::kill_process_group(&mut child); }
     result
 }
 fn snapshot(root: &Path) -> io::Result<Snapshot> {
@@ -324,6 +324,7 @@ mod tests {
         assert!(grubby_output("/bin/sh", &["-c", "exit 1"], Duration::from_secs(2)).is_err());
         assert!(grubby_output("/bin/sh", &["-c", "yes x | head -c 4097"], Duration::from_secs(2)).is_err());
         assert!(grubby_output("/bin/sh", &["-c", "exec sleep 2"], Duration::from_millis(50)).is_err());
+        assert_eq!(grubby_output("/bin/sh", &["-c", "sleep 0.3 & exit 0"], Duration::from_millis(50)).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
     #[test] fn private_directory_creation_repair_and_refusals() {
         let d = tempfile::tempdir().expect("tempdir");
