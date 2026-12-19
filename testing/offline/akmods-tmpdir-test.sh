@@ -178,6 +178,7 @@ fi
 
 # The group verification exemption must be confined to the intended ghost entry.
 if awk '
+    /^%changelog([[:space:]]|$)/ { exit }
     /^[[:space:]]*[^#]/ && /%verify\([^)]*group/ {
         n++
         if ($0 != "%ghost %dir %attr(1770,root,root) %verify(not group) %{_localstatedir}/cache/akmods/tmp") bad=1

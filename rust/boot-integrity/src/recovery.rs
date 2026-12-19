@@ -76,6 +76,7 @@ mod tests {
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use nix::unistd::{Group, User};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -326,9 +327,31 @@ fn diagnostic_report(code: Option<i32>, stdout: &[u8], stderr: &[u8], failure: i
     lines
 }
 fn emit_report(lines: &[String]) {
-    // stderr reaches the recovery console and the service journal; logging errors cannot change the decision.
-    let mut stderr = io::stderr().lock();
-    for line in lines { let _ = writeln!(stderr, "{line}"); }
+    // Write to stderr (tty1) and best-effort forward the same bounded, sanitized lines
+    // to the systemd journal; logging errors cannot panic or change the decision.
+    {
+        let mut stderr = io::stderr().lock();
+        for line in lines { let _ = writeln!(stderr, "{line}"); }
+    }
+    if let Ok(mut child) = Command::new("/usr/bin/logger")
+        .args(["-t", "avalonos-hardening-recovery"])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin")
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            for line in lines {
+                if writeln!(stdin, "{line}").is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = child.wait();
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 enum PreUserAction { Reboot, PowerOff, Exit }
@@ -391,15 +414,15 @@ pub fn run() -> io::Result<()> {
         Ok(output) => output,
         Err(_) => {
             emit_report(&diagnostic_report(None, b"", b"RPM verification could not run", reasons()));
-            if pre_user { return pre_user_recovery(); }
+            if !offline && pre_user { return pre_user_recovery(); }
             return Err(bad("RPM verification could not run"));
         }
     };
     let classification = boot_integrity::rpm::classify(code, &stdout, &stderr);
-    if pre_user || classification.is_err() {
+    if (!offline && pre_user) || classification.is_err() {
         emit_report(&diagnostic_report(code, &stdout, &stderr, reasons()));
     }
-    if pre_user { return pre_user_recovery(); }
+    if !offline && pre_user { return pre_user_recovery(); }
     classification.map_err(bad)?;
     if offline { return baseline::review_and_accept(Path::new("/"), true); }
     let reasons = reasons()?;

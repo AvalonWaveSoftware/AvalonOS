@@ -707,7 +707,7 @@ fi
 %{_unitdir}/akmods-shutdown.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/akmods@.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/serial-getty@.service.d/20-avalonos-gate.conf
-%attr(0644,root,root) %{_unitdir}/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf
+%{_unitdir}/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf
 %{_unitdir}/avalonos-firstboot-user.service.d/20-avalonos-gate.conf
 %{_unitdir}/greetd.service.d/20-avalonos-gate.conf
 %{_unitdir}/getty@.service.d/20-avalonos-gate.conf
