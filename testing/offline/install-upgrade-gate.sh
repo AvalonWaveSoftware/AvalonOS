@@ -136,7 +136,7 @@ firstboot = ['avalonos-firstboot-timezone.service', 'avalonos-firstboot-user.ser
 required(recovery, 'Unit', 'Conflicts', firstboot)
 required(recovery, 'Unit', 'After', [hard, 'getty@tty1.service', 'plymouth-quit-wait.service'] + firstboot)
 def initrd_only(unit):
-    return unit.startswith(('dracut-', 'initrd', 'breakpoint-')) or '@.' in unit
+    return unit.startswith(('dracut-', 'initrd', 'breakpoint-'))
 
 unit_types = {'.service', '.socket', '.target', '.mount', '.automount',
               '.swap', '.timer', '.path', '.slice', '.scope', '.device'}
