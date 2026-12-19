@@ -17,7 +17,7 @@
 %global lspdir            %{_libexecdir}/avalonos/lsp
 
 Name:           avalonos-nvim-lsp
-Version:        0.4.5
+Version:        0.4.6
 Release:        1%{?dist}
 Summary:        Pinned language servers (lua-language-server, marksman) for AvalonOS Neovim
 License:        MIT
@@ -100,6 +100,9 @@ test -x %{buildroot}%{lspdir}/lua-language-server/bin/lua-language-server
 %{lspdir}/
 
 %changelog
+* Fri Dec 18 2026 AvalonOS <avalonos@localhost> - 0.4.6-1
+- Version follows the AvalonOS 0.4.6 hotfix suite; no binary changes.
+
 * Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
 - Software Center opt-in automatic updates: Off, Security only, or All;
   polkit auth_admin authorization and no automatic reboots.

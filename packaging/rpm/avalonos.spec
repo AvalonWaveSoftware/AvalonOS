@@ -21,7 +21,7 @@
 %global avalonos_repo_baseurl https://avalonwavesoftware.github.io/AvalonOS/repo
 
 Name:           avalonos
-Version:        0.4.5
+Version:        0.4.6
 Release:        1%{?dist}
 Summary:        Meta-package that installs the complete desktop
 License:        Apache-2.0
@@ -698,6 +698,7 @@ fi
 %dir %attr(0755,root,root) %{_unitdir}/akmods-shutdown.service.d
 %dir %attr(0755,root,root) %{_unitdir}/akmods@.service.d
 %dir %attr(0755,root,root) %{_unitdir}/serial-getty@.service.d
+%dir %attr(0755,root,root) %{_unitdir}/avalonos-firstboot-timezone.service.d
 %dir %attr(0755,root,root) %{_unitdir}/avalonos-firstboot-user.service.d
 %dir %attr(0755,root,root) %{_unitdir}/greetd.service.d
 %dir %attr(0755,root,root) %{_unitdir}/getty@.service.d
@@ -706,6 +707,7 @@ fi
 %{_unitdir}/akmods-shutdown.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/akmods@.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/serial-getty@.service.d/20-avalonos-gate.conf
+%attr(0644,root,root) %{_unitdir}/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf
 %{_unitdir}/avalonos-firstboot-user.service.d/20-avalonos-gate.conf
 %{_unitdir}/greetd.service.d/20-avalonos-gate.conf
 %{_unitdir}/getty@.service.d/20-avalonos-gate.conf
@@ -959,9 +961,11 @@ fi
 %{_unitdir}/akmods-shutdown.service.d/10-avalonos-tmpdir.conf
 %{_tmpfilesdir}/10-avalonos-akmods-tmpdir.conf
 # /var/cache/akmods is owned by akmods; only ghost the inner tmp dir
-# (akmods does not own it). A helper may later tighten it to group
-# "akmods" when that group exists; do not list that group here.
-%ghost %dir %attr(1770,root,root) %{_localstatedir}/cache/akmods/tmp
+# (akmods does not own it). %%verify(not group) prevents rpm -V false
+# positives when akmods-tmpdir-setup sets group "akmods", while mode
+# (1770) and owner (root) remain RPM-verified and hardening-verify
+# enforces that group is only root or akmods.
+%ghost %dir %attr(1770,root,root) %verify(not group) %{_localstatedir}/cache/akmods/tmp
 %{_udevrulesdir}/99-avalonos-nvidia-unused.rules
 
 %files docs
@@ -1010,6 +1014,16 @@ fi
 %endif
 
 %changelog
+* Fri Dec 18 2026 AvalonOS <avalonos@localhost> - 0.4.6-1
+- Exclude group verification (%%verify(not group)) on the /var/cache/akmods/tmp
+  ghost directory so rpm -V does not false-positive after akmods-tmpdir-setup
+  sets group akmods; mode (1770) and owner (root) remain RPM-verified.
+- Gate avalonos-firstboot-timezone.service on avalonos-hardening-verify.service
+  and /run/avalonos/hardening.verified.
+- Add avalonos-firstboot-timezone.service and avalonos-firstboot-user.service
+  to avalonos-hardening-recovery.service Conflicts= to avoid tty1 TTYVHangup
+  collisions.
+
 * Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
 - Software Center opt-in automatic updates: Off, Security only, or All;
   polkit auth_admin authorization and no automatic reboots.

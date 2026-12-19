@@ -1,6 +1,6 @@
 # Fedora 44 rust/cargo 1.100.0; use the packaged registry, never a vendor tree.
 Name:           avalonos-rs
-Version:        0.4.5
+Version:        0.4.6
 Release:        1%{?dist}
 Summary:        AvalonOS Rust desktop and first-boot programs
 URL:            https://github.com/AvalonWaveSoftware/AvalonOS
@@ -153,6 +153,11 @@ cd rust
 %ghost %{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
 
 %changelog
+* Fri Dec 18 2026 AvalonOS <avalonos@localhost> - 0.4.6-1
+- Hotfix 0.4.6: align suite version to 0.4.6 and enforce /var/cache/akmods/tmp
+  group checks (root or akmods) in hardening-verify alongside boot-integrity
+  fixes.
+
 * Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
 - Log failing automatic-update runner steps and bounded sanitized child
   output to the journal and standard error, and record the failing step in

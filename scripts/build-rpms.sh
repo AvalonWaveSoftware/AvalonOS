@@ -23,6 +23,10 @@ EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || 
 export SOURCE_DATE_EPOCH="$EPOCH"
 SPEC="$ROOT/packaging/rpm/avalonos.spec"
 VER="$(awk '/^Version:/ {print $2; exit}' "$SPEC")"
+[[ "$VER" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "build-rpms: invalid Version in $SPEC" >&2; exit 1; }
+RS_SPEC="$ROOT/packaging/rpm/avalonos-rs.spec"
+RS_VER="$(awk '/^Version:/ {print $2; exit}' "$RS_SPEC")"
+[[ "$RS_VER" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "build-rpms: invalid Version in $RS_SPEC" >&2; exit 1; }
 TEST_BUILD="${AVALONOS_TEST_BUILD:-0}"
 if [[ ${AVALONOS_TEST_REPO_BASEURL+x} ]]; then
     echo "build-rpms: AVALONOS_TEST_REPO_BASEURL is no longer supported" >&2; exit 2
@@ -59,22 +63,22 @@ tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 
 # Pin rust/cargo 1.100.0; install the generated SRPM's dependencies first
 # using scripts/rust-builddeps.sh. Run rpmbuild in a network-disabled build root.
 [ -f "$ROOT/rust/Cargo.lock" ] || { echo "build-rpms: Rust Cargo.lock missing" >&2; exit 1; }
-# Layout: avalonos-rs-0.4.5/rust/ (workspace) plus the read-only files its tests
+# Layout: avalonos-rs-$RS_VER/rust/ (workspace) plus the read-only files its tests
 # read via ../../ (fixtures, niri config, palette env/css, waybar style.css, Update Center
 # launcher, polkit rules, dnf drop-in, avalonos.spec).
-mkdir -p "$stage/avalonos-rs-0.4.5/rust"
-cp -a "$ROOT/rust/." "$stage/avalonos-rs-0.4.5/rust/"
-rm -rf "$stage/avalonos-rs-0.4.5/rust/target"
+mkdir -p "$stage/avalonos-rs-$RS_VER/rust"
+cp -a "$ROOT/rust/." "$stage/avalonos-rs-$RS_VER/rust/"
+rm -rf "$stage/avalonos-rs-$RS_VER/rust/target"
 (cd "$ROOT" && tar -cf - testing/offline/fixtures/rust-parity overlay/etc/niri/config.kdl \
     overlay/usr/share/AvalonOS/palette.env overlay/usr/share/AvalonOS/palette.css \
     overlay/etc/xdg/avalonos/waybar/style.css overlay/usr/bin/avalonos-update-center-launch \
     overlay/usr/share/polkit-1/rules.d \
     overlay/usr/share/dnf5/libdnf.conf.d/50-avalonos-update-center.conf packaging/rpm/avalonos.spec \
     installer/updates/etc/anaconda.repos.d/avalonos-rpmfusion.repo kickstart/AvalonOS.ks) \
-    | tar -C "$stage/avalonos-rs-0.4.5" -xf -
+    | tar -C "$stage/avalonos-rs-$RS_VER" -xf -
 tar -C "$stage" --sort=name --mtime="@$EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner \
-    --no-selinux --no-xattrs --no-acls --format=gnu -cf - avalonos-rs-0.4.5 \
-    | gzip -n -9 > "$TOP/SOURCES/avalonos-rs-0.4.5.tar.gz"
+    --no-selinux --no-xattrs --no-acls --format=gnu -cf - "avalonos-rs-$RS_VER" \
+    | gzip -n -9 > "$TOP/SOURCES/avalonos-rs-$RS_VER.tar.gz"
 
 # ---- pinned upstream sources (parsers, language servers) ---------------------
 # Each spec's sources are fetched once into the cache and must match the

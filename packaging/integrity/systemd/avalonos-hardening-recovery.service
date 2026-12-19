@@ -1,6 +1,6 @@
 [Unit]
 Description=AvalonOS hardening recovery
-Conflicts=getty@tty1.service plymouth-quit-wait.service
+Conflicts=getty@tty1.service plymouth-quit-wait.service avalonos-firstboot-timezone.service avalonos-firstboot-user.service
 ConditionPathExists=!/run/avalonos/hardening.verified
 StartLimitIntervalSec=0
 

@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "boot-integrity"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "crossterm",
  "hex",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "dnf-config-scan"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "libc",
  "serde_json",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "make-user"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "crossterm",
  "nix",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-layout"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "nix",
  "regex",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-menu"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "gtk4",
  "monitor-layout",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "net-menu"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "gtk4",
  "nix",
@@ -1210,7 +1210,7 @@ checksum = ""
 
 [[package]]
 name = "polkit-agent"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "crossterm",
  "nix",
@@ -1399,7 +1399,7 @@ checksum = ""
 
 [[package]]
 name = "sc-helper"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "libc",
  "nix",
@@ -1541,7 +1541,7 @@ checksum = ""
 
 [[package]]
 name = "software-center"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "crossterm",
  "nix",

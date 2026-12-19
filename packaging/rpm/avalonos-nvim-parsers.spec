@@ -17,7 +17,7 @@
 %global commit_vimdoc     23daa416c1ff5d15f59a1aa648f031d6e3ee15c5
 
 Name:           avalonos-nvim-parsers
-Version:        0.4.5
+Version:        0.4.6
 Release:        1%{?dist}
 Summary:        Tree-sitter parsers for the AvalonOS Neovim setup
 # bash, c, cpp, json, lua, markdown, markdown_inline, python, vim: MIT;
@@ -113,6 +113,9 @@ done
 %{_libdir}/avalonos/nvim-parsers/
 
 %changelog
+* Fri Dec 18 2026 AvalonOS <avalonos@localhost> - 0.4.6-1
+- Version follows the AvalonOS 0.4.6 hotfix suite; no grammar changes.
+
 * Sun Dec 13 2026 AvalonOS <avalonos@localhost> - 0.4.5-1
 - Software Center opt-in automatic updates: Off, Security only, or All;
   polkit auth_admin authorization and no automatic reboots.

@@ -1,5 +1,5 @@
 Name:           avalonos-scap-l2
-Version:        0.4.5
+Version:        0.4.6
 Release:        1%{?dist}
 Summary:        AvalonOS Workstation Level 2 SCAP content
 
@@ -46,6 +46,9 @@ install -Dpm 0644 %{SOURCE1} %{buildroot}%{_datadir}/xml/scap/ssg/avalonos-works
 %{_datadir}/xml/scap/ssg/avalonos-workstation-l2-tailoring.xml
 
 %changelog
+* Fri Dec 18 2026 AvalonWave Software - 0.4.6-1
+- Version follows the AvalonOS 0.4.6 hotfix suite; no content changes.
+
 * Sun Dec 13 2026 AvalonWave Software - 0.4.5-1
 - Software Center opt-in automatic updates: Off, Security only, or All;
   polkit auth_admin authorization and no automatic reboots.

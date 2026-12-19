@@ -6,7 +6,7 @@ resolver = "3"
 members = ["monitor-layout", "monitor-menu", "net-menu", "make-user", "software-center", "sc-helper", "polkit-agent", "dnf-config-scan", "boot-integrity"]
 
 [workspace.package]
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.94"
