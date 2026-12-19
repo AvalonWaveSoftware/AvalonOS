@@ -189,6 +189,19 @@ else
     nok "group verification exemption applies only to the akmods tmp ghost"
 fi
 
+# The Rust package permits only the autoupdate ghost's link-target exemption.
+if awk '
+    /^%changelog([[:space:]]|$)/ { exit }
+    /^[[:space:]]*[^#]/ && /%verify\(/ {
+        n++
+        if ($0 != "%ghost %verify(not link) %{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf") bad=1
+    }
+    END { exit !(n == 1 && !bad) }' "$ROOT/packaging/rpm/avalonos-rs.spec"; then
+    ok "link verification exemption applies only to the autoupdate ghost"
+else
+    nok "link verification exemption applies only to the autoupdate ghost"
+fi
+
 # Static smoke check only: behavioral validation belongs to the Rust verifier's
 # unit tests, since this shell harness cannot inject a root-owned fixture.
 if python3 - "$ROOT/rust/boot-integrity/src/verify.rs" <<'PY_CHECK'

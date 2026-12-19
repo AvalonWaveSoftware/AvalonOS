@@ -5,7 +5,7 @@ root=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
 unit="$root/packaging/integrity/systemd/avalonos-integrity-migrate.service"
 verify="$root/packaging/integrity/systemd/avalonos-hardening-verify.service"
 spec="$root/packaging/rpm/avalonos.spec"
-preset="$root/packaging/rpm/80-avalonos.preset"
+preset="$root/packaging/rpm/80-avalonos-integrity.preset"
 for line in \
     'Description=AvalonOS one-time 0.3.x upgrade integrity migration' \
     'DefaultDependencies=no' \

@@ -311,7 +311,7 @@ autoupdate_states() (
         return 1
     fi
     trap 'inside "$id" /usr/bin/rm -f -- "$config" || rc=1' EXIT
-    for state in off security all disallowed regular; do
+    for state in off security all disallowed regular nonroot; do
         if ! inside "$id" /usr/bin/bash -c '
             set -euo pipefail
             path=$1; state=$2
@@ -322,6 +322,10 @@ autoupdate_states() (
                 security|all) /usr/bin/ln -s "/usr/share/avalonos/autoupdate/$state.conf" "$path" ;;
                 disallowed) /usr/bin/ln -s /etc/passwd "$path" ;;
                 regular) : > "$path" ;;
+                nonroot)
+                    /usr/bin/ln -s /usr/share/avalonos/autoupdate/security.conf "$path"
+                    /usr/bin/chown -h 1:1 "$path"
+                    ;;
             esac
         ' bash "$config" "$state"; then rc=1; continue; fi
         case $state in
@@ -329,7 +333,18 @@ autoupdate_states() (
                 inside "$id" /usr/bin/rpm -V avalonos-rs || rc=1
                 verify_hardening "$id" || rc=1
                 ;;
-            *)
+            disallowed)
+                # %verify(not link) ignores the target; S_IFLNK and root:root
+                # still match, so RPM intentionally accepts this symlink.
+                inside "$id" /usr/bin/rpm -V avalonos-rs || rc=1
+                if verify_hardening "$id"; then
+                    printf 'hardening verification unexpectedly passed for %s\n' "$state" >&2; rc=1
+                fi
+                if ! inside "$id" /usr/bin/grep -Fq 'autoupdate link target is not allowed' /run/avalonos/hardening.failed; then
+                    printf 'missing disallowed autoupdate target failure report\n' >&2; rc=1
+                fi
+                ;;
+            regular|nonroot)
                 if inside "$id" /usr/bin/rpm -V avalonos-rs; then
                     printf 'rpm verification unexpectedly passed for %s\n' "$state" >&2; rc=1
                 fi

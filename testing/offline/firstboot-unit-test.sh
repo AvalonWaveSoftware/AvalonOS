@@ -80,7 +80,8 @@ for service in avalonos-hardening-verify.service getty@tty1.service plymouth-qui
         nok "recovery After=$service"
     fi
 done
-for directive in Restart=on-failure TTYReset=yes TTYVHangup=yes TTYVTDisallocate=no; do
+for directive in Restart=on-failure RestartPreventExitStatus=78 \
+    'ExecStartPre=-/usr/bin/plymouth quit --wait' TTYReset=yes TTYVHangup=yes TTYVTDisallocate=no; do
     if ini_has "$RECOVERY" Service "${directive%%=*}" "${directive#*=}"; then
         pass "recovery has $directive"
     else
