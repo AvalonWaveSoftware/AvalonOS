@@ -1,5 +1,6 @@
 //! Shared fail-closed RPM verification policy.
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
