@@ -2,7 +2,7 @@
 # Before: mason downloaded lua_ls and marksman unpinned on first Neovim start.
 # Now: exact upstream release artefacts, pinned by version here and by sha256
 # in packaging/rpm/nvim-lsp.sha256 (checked both by scripts/build-rpms.sh
-# before rpmbuild and in %prep below via Source3). bash-language-server comes
+# before rpmbuild and in %%prep below via Source3). bash-language-server comes
 # from Fedora (nodejs-bash-language-server).
 # Upstream ships these as prebuilt x86_64 binaries (marksman is a
 # self-contained .NET single-file executable), so nothing is compiled and the

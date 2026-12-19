@@ -88,7 +88,7 @@ install -Dpm 0644 rust/sc-helper/data/autoupdate/security.conf %{buildroot}%{_da
 install -Dpm 0644 rust/sc-helper/data/autoupdate/all.conf %{buildroot}%{_datadir}/avalonos/autoupdate/all.conf
 install -Dpm 0644 rust/sc-helper/data/autoupdate/50-avalonos.conf %{buildroot}%{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
 install -d %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d
-: > %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
+ln -s /usr/share/avalonos/autoupdate/security.conf %{buildroot}%{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
 install -d %{buildroot}%{_presetdir}
 cat > %{buildroot}%{_presetdir}/80-avalonos-autoupdate.preset <<'EOF'
 disable avalonos-autoupdate.timer
@@ -150,7 +150,10 @@ cd rust
 %{_datadir}/avalonos/autoupdate/security.conf
 %{_datadir}/avalonos/autoupdate/all.conf
 %{_datadir}/dnf5/dnf5-plugins/automatic.conf.d/50-avalonos.conf
-%ghost %{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
+# %%verify(not link) allows either valid symlink target (security.conf or
+# all.conf) while preserving RPM verification of S_IFLNK and root:root
+# ownership, paired with hardening-verify's compensating readlink check.
+%ghost %verify(not link) %{_sysconfdir}/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
 
 %changelog
 * Fri Dec 18 2026 AvalonOS <avalonos@localhost> - 0.4.6-1

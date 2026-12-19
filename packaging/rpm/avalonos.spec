@@ -414,6 +414,13 @@ install -Dpm 0755 packaging/integrity/autoupdate-guard %{buildroot}%{_libexecdir
 install -Dpm 0644 packaging/integrity/actions.d/00-avalonos-autoupdate-guard.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/00-avalonos-autoupdate-guard.actions
 install -Dpm 0644 packaging/integrity/actions.d/avalonos-boot-baseline.actions %{buildroot}%{_sysconfdir}/dnf/libdnf5-plugins/actions.d/avalonos-boot-baseline.actions
 install -Dpm 0644 packaging/integrity/avalonos-rebaseline.pam %{buildroot}%{_sysconfdir}/pam.d/avalonos-rebaseline
+install -d %{buildroot}%{_presetdir}
+cat > %{buildroot}%{_presetdir}/80-avalonos-integrity.preset <<'EOF'
+enable avalonos-hardening-verify.service
+enable avalonos-boot-baseline-init.service
+enable avalonos-integrity-migrate.service
+EOF
+chmod 0644 %{buildroot}%{_presetdir}/80-avalonos-integrity.preset
 for file in packaging/polkit-agent/*.service; do
     install -Dpm 0644 "$file" "%{buildroot}%{_userunitdir}/$(basename "$file")"
 done
@@ -694,6 +701,7 @@ fi
 %{_unitdir}/avalonos-integrity-migrate.service
 %{_unitdir}/avalonos-hardening-recovery.service
 %{_unitdir}/avalonos-boot-baseline-init.service
+%{_presetdir}/80-avalonos-integrity.preset
 %dir %attr(0755,root,root) %{_unitdir}/akmods.service.d
 %dir %attr(0755,root,root) %{_unitdir}/akmods-shutdown.service.d
 %dir %attr(0755,root,root) %{_unitdir}/akmods@.service.d

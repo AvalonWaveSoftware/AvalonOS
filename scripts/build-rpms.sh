@@ -100,8 +100,16 @@ fetch_pinned() {  # SPEC SHA256FILE
             url="$(rpmspec -P "$spec" 2>/dev/null | awk '/^Source[0-9]+:/ {print $2}' | grep -F -m1 "/${file%.tar.gz}" || true)"
             url="${url%%#*}"
             [ -n "$url" ] || { echo "build-rpms: no Source URL for $file in $1" >&2; exit 1; }
-            curl -fsSL --retry 3 -o "$CACHE/$file.part" "$url" && mv "$CACHE/$file.part" "$CACHE/$file"
-            echo "$sum  $CACHE/$file" | sha256sum -c --quiet || { echo "build-rpms: checksum mismatch: $file" >&2; exit 1; }
+            if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$CACHE/$file.part" "$url"; then
+                rm -f "$CACHE/$file.part"
+                exit 1
+            fi
+            if ! echo "$sum  $CACHE/$file.part" | sha256sum -c --quiet; then
+                rm -f "$CACHE/$file.part"
+                echo "build-rpms: checksum mismatch: $file" >&2
+                exit 1
+            fi
+            mv -f "$CACHE/$file.part" "$CACHE/$file"
         fi
         cp -p "$CACHE/$file" "$TOP/SOURCES/"
     done < "$sums"

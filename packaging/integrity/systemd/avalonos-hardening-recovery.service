@@ -1,14 +1,21 @@
 [Unit]
 Description=AvalonOS hardening recovery
+After=avalonos-hardening-verify.service getty@tty1.service plymouth-quit-wait.service avalonos-firstboot-timezone.service avalonos-firstboot-user.service
 Conflicts=getty@tty1.service plymouth-quit-wait.service avalonos-firstboot-timezone.service avalonos-firstboot-user.service
 ConditionPathExists=!/run/avalonos/hardening.verified
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+ExecStartPre=-/usr/bin/plymouth quit
 StandardInput=tty-force
 StandardOutput=tty
 StandardError=tty
 TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=no
 TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=3
 ExecStart=/usr/libexec/avalonos/hardening-recovery
