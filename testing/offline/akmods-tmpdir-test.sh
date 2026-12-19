@@ -106,7 +106,6 @@ done
 
 # P-I24: akmods overlay paths are in packaging/overlay.manifest
 MAN="$ROOT/packaging/overlay.manifest"
-man_ok=1
 for rel in \
     ./usr/lib/systemd/system/akmods.service.d/10-avalonos-tmpdir.conf \
     ./usr/lib/systemd/system/akmods@.service.d/10-avalonos-tmpdir.conf \
@@ -119,7 +118,7 @@ for rel in \
     if grep -Eq $'\t'"$rel"'$' "$MAN"; then
         ok "overlay.manifest lists $rel"
     else
-        nok "overlay.manifest lists $rel"; man_ok=0
+        nok "overlay.manifest lists $rel"
     fi
 done
 # exec bits on the helpers and this test
@@ -163,7 +162,7 @@ need=(
     '%{_libexecdir}/avalonos/akmods-run'
     '%{_unitdir}/avalonos-akmods-tmpdir.service'
     '%{_tmpfilesdir}/10-avalonos-akmods-tmpdir.conf'
-    '%ghost %dir %attr(1770,root,root) %{_localstatedir}/cache/akmods/tmp'
+    '%ghost %dir %attr(1770,root,root) %verify(not group) %{_localstatedir}/cache/akmods/tmp'
 )
 # Only look at the hw file list, not later packages.
 hw_files=$(awk '/%files hw/{p=1;next} /^%files/{p=0} p{print}' "$SPEC")
@@ -175,6 +174,42 @@ if grep -Fqx '%ghost %dir %attr(0755,root,root) %{_localstatedir}/cache/akmods' 
     nok "spec %files hw does not ghost /var/cache/akmods (owned by Fedora akmods)"
 else
     ok "spec %files hw does not ghost /var/cache/akmods (owned by Fedora akmods)"
+fi
+
+# The group verification exemption must be confined to the intended ghost entry.
+if awk '
+    /^[[:space:]]*[^#]/ && /%verify\([^)]*group/ {
+        n++
+        if ($0 != "%ghost %dir %attr(1770,root,root) %verify(not group) %{_localstatedir}/cache/akmods/tmp") bad=1
+    }
+    END { exit !(n == 1 && !bad) }' "$SPEC"; then
+    ok "group verification exemption applies only to the akmods tmp ghost"
+else
+    nok "group verification exemption applies only to the akmods tmp ghost"
+fi
+
+# Static smoke check only: behavioral validation belongs to the Rust verifier's
+# unit tests, since this shell harness cannot inject a root-owned fixture.
+if python3 - "$ROOT/rust/boot-integrity/src/verify.rs" <<'PY_CHECK'
+from pathlib import Path
+import re
+import sys
+
+source = Path(sys.argv[1]).read_text()
+checks = (
+    r'/var/cache/akmods/tmp',
+    r'(?:O_NOFOLLOW|symlink_metadata)',
+    r'\.uid\(\)',
+    r'\.gid\(\)',
+    r'(?:0o1770|0o1_770)',
+    r'akmods',
+)
+sys.exit(0 if all(re.search(pattern, source) for pattern in checks) else 1)
+PY_CHECK
+then
+    ok "integrity verifier static smoke check for akmods path and metadata primitives"
+else
+    nok "integrity verifier static smoke check for akmods path and metadata primitives"
 fi
 
 # %post hw must create the tmpfiles dirs (rpmlint post-without-tmpfile-creation).

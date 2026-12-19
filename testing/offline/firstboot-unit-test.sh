@@ -30,5 +30,39 @@ else
     nok 'setup stays on tty1 and greetd cannot start unfinished'
 fi
 
+# Check the packaged integrity drop-in and recovery conflict tokens.
+INTEGRITY="$ROOT/packaging/integrity/systemd"
+TZ_GATE="$INTEGRITY/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf"
+RECOVERY="$INTEGRITY/avalonos-hardening-recovery.service"
+for directive in \
+    'Requires=avalonos-hardening-verify.service' \
+    'After=avalonos-hardening-verify.service' \
+    'ConditionPathExists=/run/avalonos/hardening.verified'; do
+    if [ -f "$TZ_GATE" ] && grep -Fxq "$directive" "$TZ_GATE"; then
+        pass "timezone gate has $directive"
+    else
+        nok "timezone gate has $directive"
+    fi
+done
+for service in avalonos-firstboot-timezone.service avalonos-firstboot-user.service; do
+    if awk -v service="$service" '
+        /^Conflicts=/ { sub(/^Conflicts=/, ""); for (i=1; i<=NF; i++) if ($i == service) found=1 }
+        END { exit !found }' "$RECOVERY"; then
+        pass "recovery conflicts with $service"
+    else
+        nok "recovery conflicts with $service"
+    fi
+done
+integrity_files=$(awk '/^%files integrity([[:space:]]|$)/ {p=1; next} /^%files([[:space:]]|$)/ {p=0} p {print}' "$ROOT/packaging/rpm/avalonos.spec")
+for entry in \
+    '%dir %attr(0755,root,root) %{_unitdir}/avalonos-firstboot-timezone.service.d' \
+    '%{_unitdir}/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf'; do
+    if grep -Fxq "$entry" <<<"$integrity_files"; then
+        pass "spec integrity files include $entry"
+    else
+        nok "spec integrity files include $entry"
+    fi
+done
+
 echo "firstboot-unit-test: $ok passed, $fail failed"
 [ "$fail" -eq 0 ]

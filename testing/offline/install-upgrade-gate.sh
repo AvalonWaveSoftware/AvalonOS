@@ -111,6 +111,12 @@ def values(file, key):
             if line.startswith(key + '=') for v in line.split('=', 1)[1].split()}
 assert migrate in values(hard, 'After')
 assert {'systemd-user-sessions.service', 'greetd.service'} <= values(migrate, 'Before')
+timezone_dropin = 'avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf'
+assert hard in values(timezone_dropin, 'Requires')
+assert hard in values(timezone_dropin, 'After')
+assert '/run/avalonos/hardening.verified' in values(timezone_dropin, 'ConditionPathExists')
+assert {'avalonos-firstboot-timezone.service', 'avalonos-firstboot-user.service'} <= values(
+    'avalonos-hardening-recovery.service', 'Conflicts')
 seen = set(); todo = list(after[hard])
 while todo:
     x = todo.pop()
@@ -216,6 +222,24 @@ scan() {
     inside "$1" /usr/libexec/avalonos/dnf-config-scan || rc=$?
     (( rc == 0 || rc == 1 ))
 }
+allowed_hardening_failure='^boot identity or time unavailable$'
+# Exercise the same whole-line filter used in the container, including mixed reports.
+allowed_failure_filter_test() {
+    local report
+    printf '%s\n' 'boot identity or time unavailable' > "$work/allowed-report"
+    if grep -Ev "$allowed_hardening_failure" "$work/allowed-report" > /dev/null; then return 1; fi
+    for report in \
+        'rpm verification could not run' \
+        'rpm verification reported an error' \
+        'invalid rpm output' \
+        'rpm reported a changed or missing file' \
+        'rpm verification failed' \
+        'another hardening failure'; do
+        printf '%s\n%s\n' 'boot identity or time unavailable' "$report" > "$work/mixed-report"
+        grep -Ev "$allowed_hardening_failure" "$work/mixed-report" > /dev/null || return 1
+    done
+}
+record 'hardening failure filter rejects mixed reports' allowed_failure_filter_test
 verify_hardening() {
     local id=$1
     if inside "$id" /usr/libexec/avalonos/hardening-verify; then return 0; fi
@@ -228,11 +252,27 @@ verify_hardening() {
         /usr/bin/grep -Eiq "dnf config scan|hardening marker|boot baseline|insecure state directory" "$f" || rc=$?
         if (( rc == 0 )); then exit 1; fi
         if (( rc != 1 )); then printf "grep error (%s) checking forbidden hardening failures\n" "$rc" >&2; exit 1; fi
-        # Accept only known container limitations; unexpected failures fail closed.
+        # Containers may lack a usable boot identity or time. Every report line
+        # must match that limitation, so mixed reports still fail closed.
         rc=0
-        /usr/bin/grep -Ev "^(rpm verification could not run|rpm verification reported an error|invalid rpm output|rpm reported a changed or missing file|rpm verification failed|boot identity or time unavailable)$" "$f" || rc=$?
+        /usr/bin/grep -Ev "$1" "$f" || rc=$?
         if (( rc == 0 )); then exit 1; fi
         if (( rc != 1 )); then printf "grep error (%s) checking allowed hardening failures\n" "$rc" >&2; exit 1; fi
+    ' bash "$allowed_hardening_failure"
+}
+installed_ordering() {
+    inside "$1" /usr/bin/bash -c '
+        set -euo pipefail
+        gate=/usr/lib/systemd/system/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf
+        recovery=/usr/lib/systemd/system/avalonos-hardening-recovery.service
+        [[ -f $gate && ! -L $gate && -f $recovery && ! -L $recovery ]]
+        for item in Requires After; do
+            /usr/bin/awk -v key="$item" '\''index($0, key "=") == 1 { sub(/^[^=]*=/, ""); for (i=1; i<=NF; i++) if ($i == "avalonos-hardening-verify.service") found=1 } END { exit !found }'\'' "$gate"
+        done
+        /usr/bin/grep -Fxq "ConditionPathExists=/run/avalonos/hardening.verified" "$gate"
+        for service in avalonos-firstboot-timezone.service avalonos-firstboot-user.service; do
+            /usr/bin/awk -v service="$service" '\''/^Conflicts=/ { sub(/^Conflicts=/, ""); for (i=1; i<=NF; i++) if ($i == service) found=1 } END { exit !found }'\'' "$recovery"
+        done
     '
 }
 state_check() {
@@ -288,6 +328,7 @@ run_path() {
         if ! inside "$id" /usr/libexec/avalonos/boot-baseline init; then record "$path boot baseline init" false; return; fi
         record "$path boot baseline init" true
     fi
+    record "$path installed timezone gate and recovery conflicts" installed_ordering "$id"
     record "$path state and marker" state_check "$id"
     record "$path boot baseline verify" inside "$id" /usr/libexec/avalonos/boot-baseline verify
     record "$path hardening checks" verify_hardening "$id"
