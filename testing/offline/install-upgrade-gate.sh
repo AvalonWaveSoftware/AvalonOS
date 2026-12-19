@@ -89,41 +89,80 @@ extract_marker() {
         }' "$root/kickstart/AvalonOS.ks" > "$work/marker.tmp" || return 1
     mv -- "$work/marker.tmp" "$work/marker"
 }
-ordering() {
-    python3 - "$root/packaging/integrity/systemd" <<'PY'
-import pathlib, sys
+# Reuse the same section-aware graph check on source and installed units.
+cat > "$work/ordering.py" <<'PY_ORDER'
+import pathlib
+import sys
 from collections import defaultdict
-p = pathlib.Path(sys.argv[1]); after = defaultdict(set)
-for f in p.glob('*.service'):
-    lines = f.read_text().splitlines()
-    for dropin in sorted((p / (f.name + '.d')).glob('*.conf')):
-        lines.extend(dropin.read_text().splitlines())
-    for line in lines:
-        if line.startswith('After='):
-            after[f.name].update(line[6:].split())
-        elif line.startswith('Before='):
-            for other in line[7:].split(): after[other].add(f.name)
+
+roots = [pathlib.Path(arg) for arg in sys.argv[1:]]
+after = defaultdict(set)
+
+def values(path, section, key):
+    found = []
+    active = False
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith(('#', ';')):
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            active = line[1:-1] == section
+        elif active and '=' in line:
+            name, value = line.split('=', 1)
+            if name.strip() == key:
+                if not value.strip():
+                    found.clear()
+                else:
+                    found.extend(value.split())
+    return set(found)
+
+def required(relative, section, key, expected):
+    matches = [root / relative for root in roots if (root / relative).is_file()]
+    assert matches, f'missing {relative}'
+    assert any(set(expected) <= values(path, section, key) for path in matches), (relative, key, expected)
+
 hard = 'avalonos-hardening-verify.service'
 migrate = 'avalonos-integrity-migrate.service'
-# Required edges must appear in the specified unit directives themselves.
-def values(file, key):
-    return {v for line in (p / file).read_text().splitlines()
-            if line.startswith(key + '=') for v in line.split('=', 1)[1].split()}
-assert migrate in values(hard, 'After')
-assert {'systemd-user-sessions.service', 'greetd.service'} <= values(migrate, 'Before')
-timezone_dropin = 'avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf'
-assert hard in values(timezone_dropin, 'Requires')
-assert hard in values(timezone_dropin, 'After')
-assert '/run/avalonos/hardening.verified' in values(timezone_dropin, 'ConditionPathExists')
-assert {'avalonos-firstboot-timezone.service', 'avalonos-firstboot-user.service'} <= values(
-    'avalonos-hardening-recovery.service', 'Conflicts')
-seen = set(); todo = list(after[hard])
-while todo:
-    x = todo.pop()
-    if x in seen: continue
-    seen.add(x); todo.extend(after[x] - seen)
-assert not seen.intersection({'avalonos-firstboot-user.service', 'avalonos-boot-baseline-init.service', hard})
-PY
+required(hard, 'Unit', 'After', [migrate])
+required(migrate, 'Unit', 'Before', ['systemd-user-sessions.service', 'greetd.service'])
+for service in ('avalonos-firstboot-timezone.service', 'avalonos-firstboot-user.service',
+                'systemd-user-sessions.service'):
+    gate = service + '.d/20-avalonos-gate.conf'
+    required(gate, 'Unit', 'ConditionPathExists', ['/run/avalonos/hardening.verified'])
+required('avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf', 'Unit', 'Requires', [hard])
+required('avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf', 'Unit', 'After', [hard])
+recovery = 'avalonos-hardening-recovery.service'
+firstboot = ['avalonos-firstboot-timezone.service', 'avalonos-firstboot-user.service']
+required(recovery, 'Unit', 'Conflicts', firstboot)
+required(recovery, 'Unit', 'After', [hard, 'getty@tty1.service', 'plymouth-quit-wait.service'] + firstboot)
+for root in roots:
+    files = list(root.glob('*.service')) + list(root.glob('*.service.d/*.conf'))
+    for path in files:
+        unit = path.parent.name[:-2] if path.parent.name.endswith('.service.d') else path.name
+        after[unit].update(values(path, 'Unit', 'After'))
+        for other in values(path, 'Unit', 'Before'):
+            after[other].add(unit)
+
+# Iterative depth-first search checks every component, including external nodes.
+state = {}
+for start in list(after):
+    if state.get(start):
+        continue
+    stack = [(start, False)]
+    while stack:
+        node, exiting = stack.pop()
+        if exiting:
+            state[node] = 2
+        elif state.get(node) == 1:
+            raise AssertionError(f'ordering cycle at {node}')
+        elif not state.get(node):
+            state[node] = 1
+            stack.append((node, True))
+            stack.extend((neighbor, False) for neighbor in after.get(node, ()))
+PY_ORDER
+ordering() {
+    python3 "$work/ordering.py" "$root/packaging/integrity/systemd" \
+        "$root/overlay/usr/lib/systemd/system"
 }
 extract_unit() {
     awk '/^ExecStart=/ { print substr($0, 11); n++ } END { if (!n) exit 1 }' \
@@ -261,20 +300,50 @@ verify_hardening() {
     ' bash "$allowed_hardening_failure"
 }
 installed_ordering() {
-    inside "$1" /usr/bin/bash -c '
-        set -euo pipefail
-        gate=/usr/lib/systemd/system/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf
-        recovery=/usr/lib/systemd/system/avalonos-hardening-recovery.service
-        [[ -f $gate && ! -L $gate && -f $recovery && ! -L $recovery ]]
-        for item in Requires After; do
-            /usr/bin/awk -v key="$item" '\''index($0, key "=") == 1 { sub(/^[^=]*=/, ""); for (i=1; i<=NF; i++) if ($i == "avalonos-hardening-verify.service") found=1 } END { exit !found }'\'' "$gate"
-        done
-        /usr/bin/grep -Fxq "ConditionPathExists=/run/avalonos/hardening.verified" "$gate"
-        for service in avalonos-firstboot-timezone.service avalonos-firstboot-user.service; do
-            /usr/bin/awk -v service="$service" '\''/^Conflicts=/ { sub(/^Conflicts=/, ""); for (i=1; i<=NF; i++) if ($i == service) found=1 } END { exit !found }'\'' "$recovery"
-        done
-    '
+    inside "$1" /usr/bin/python3 /gate-input/ordering.py /usr/lib/systemd/system
 }
+# Each state is checked independently, and cleanup always restores Off.
+autoupdate_states() (
+    local id=$1 state rc=0
+    local config=/etc/dnf/automatic.conf.d/50-avalonos-autoupdate.conf
+    if ! inside "$id" /usr/bin/bash -c '[[ ! -e $1 && ! -L $1 ]]' bash "$config"; then
+        printf 'automatic update path must initially be absent\n' >&2
+        return 1
+    fi
+    trap 'inside "$id" /usr/bin/rm -f -- "$config" || rc=1' EXIT
+    for state in off security all disallowed regular; do
+        if ! inside "$id" /usr/bin/bash -c '
+            set -euo pipefail
+            path=$1; state=$2
+            /usr/bin/install -d -m 0755 "${path%/*}"
+            /usr/bin/rm -f -- "$path"
+            case $state in
+                off) ;;
+                security|all) /usr/bin/ln -s "/usr/share/avalonos/autoupdate/$state.conf" "$path" ;;
+                disallowed) /usr/bin/ln -s /etc/passwd "$path" ;;
+                regular) : > "$path" ;;
+            esac
+        ' bash "$config" "$state"; then rc=1; continue; fi
+        case $state in
+            off|security|all)
+                inside "$id" /usr/bin/rpm -V avalonos-rs || rc=1
+                verify_hardening "$id" || rc=1
+                ;;
+            *)
+                if inside "$id" /usr/bin/rpm -V avalonos-rs; then
+                    printf 'rpm verification unexpectedly passed for %s\n' "$state" >&2; rc=1
+                fi
+                if verify_hardening "$id"; then
+                    printf 'hardening verification unexpectedly passed for %s\n' "$state" >&2; rc=1
+                fi
+                ;;
+        esac
+    done
+    # Explicit cleanup permits a cleanup failure to affect the function status.
+    inside "$id" /usr/bin/rm -f -- "$config" || rc=1
+    trap - EXIT
+    return "$rc"
+)
 state_check() {
     inside "$1" /usr/bin/bash -c '
         set -euo pipefail
@@ -332,6 +401,7 @@ run_path() {
     record "$path state and marker" state_check "$id"
     record "$path boot baseline verify" inside "$id" /usr/libexec/avalonos/boot-baseline verify
     record "$path hardening checks" verify_hardening "$id"
+    record "$path automatic update states" autoupdate_states "$id"
 }
 run_path fresh
 run_path upgrade

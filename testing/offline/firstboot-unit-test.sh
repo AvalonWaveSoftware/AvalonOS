@@ -8,6 +8,22 @@ ok=0 fail=0
 pass() { echo "ok    $1"; ok=$((ok+1)); }
 nok()  { echo "FAIL  $1"; fail=$((fail+1)); }
 
+# Match exact values or whitespace-separated unit tokens in the named section.
+ini_has() {
+    local file=$1 section=$2 key=$3 value=$4 mode=${5:-exact}
+    [ -f "$file" ] && awk -v section="$section" -v key="$key" -v value="$value" -v mode="$mode" '
+        /^[[:space:]]*[#;]/ { next }
+        /^[[:space:]]*\[/ { line=$0; sub(/^[[:space:]]*\[/, "", line); sub(/\].*$/, "", line); active=(line == section); next }
+        active && index($0, "=") { line=$0; name=line; sub(/=.*/, "", name); gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+            if (name != key) next
+            sub(/^[^=]*=/, "", line); gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            if (line == "") { found=0; next }
+            if (mode == "exact" && line == value) found=1
+            if (mode == "token") { n=split(line, parts, /[[:space:]]+/); for (i=1; i<=n; i++) if (parts[i] == value) found=1 }
+        }
+        END { exit !found }' "$file"
+}
+
 grep -q 'Before=greetd.service' "$UNIT" && pass 'firstboot Before=greetd.service' || nok 'firstboot Before=greetd.service'
 grep -q 'StartLimitIntervalSec=0' "$UNIT" && pass 'firstboot StartLimitIntervalSec=0 (setup never gives up tty1)' || nok 'firstboot StartLimitIntervalSec=0'
 if grep -qE 'StartLimitBurst=' "$UNIT"; then
@@ -16,14 +32,14 @@ else
     pass 'firstboot has no StartLimitBurst that can stop setup'
 fi
 grep -q 'Restart=on-failure' "$UNIT" && pass 'firstboot Restart=on-failure' || nok 'firstboot Restart=on-failure'
-grep -q 'ConditionPathExists=/var/lib/avalonos/user-ready' "$DROPIN" \
+ini_has "$DROPIN" Unit ConditionPathExists /var/lib/avalonos/user-ready \
     && pass 'greetd is gated on the completion marker' \
     || nok 'greetd is gated on the completion marker'
-grep -q 'After=avalonos-firstboot-user.service' "$DROPIN" \
+ini_has "$DROPIN" Unit After avalonos-firstboot-user.service token \
     && pass 'greetd After=avalonos-firstboot-user.service' \
     || nok 'greetd After=avalonos-firstboot-user.service'
 # A start-limit burst on greetd is fine; the condition is what blocks it.
-if grep -q 'ConditionPathExists=/var/lib/avalonos/user-ready' "$DROPIN" \
+if ini_has "$DROPIN" Unit ConditionPathExists /var/lib/avalonos/user-ready \
         && grep -q 'StartLimitIntervalSec=0' "$UNIT"; then
     pass 'setup stays on tty1 and greetd cannot start unfinished'
 else
@@ -34,23 +50,41 @@ fi
 INTEGRITY="$ROOT/packaging/integrity/systemd"
 TZ_GATE="$INTEGRITY/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf"
 RECOVERY="$INTEGRITY/avalonos-hardening-recovery.service"
-for directive in \
-    'Requires=avalonos-hardening-verify.service' \
-    'After=avalonos-hardening-verify.service' \
-    'ConditionPathExists=/run/avalonos/hardening.verified'; do
-    if [ -f "$TZ_GATE" ] && grep -Fxq "$directive" "$TZ_GATE"; then
-        pass "timezone gate has $directive"
+for key in Requires After; do
+    if ini_has "$TZ_GATE" Unit "$key" avalonos-hardening-verify.service token; then
+        pass "timezone gate has $key=avalonos-hardening-verify.service"
     else
-        nok "timezone gate has $directive"
+        nok "timezone gate has $key=avalonos-hardening-verify.service"
+    fi
+done
+for service in avalonos-firstboot-timezone.service avalonos-firstboot-user.service systemd-user-sessions.service; do
+    gate="$INTEGRITY/$service.d/20-avalonos-gate.conf"
+    if ini_has "$gate" Unit ConditionPathExists /run/avalonos/hardening.verified; then
+        pass "$service gate has hardening condition"
+    else
+        nok "$service gate has hardening condition"
     fi
 done
 for service in avalonos-firstboot-timezone.service avalonos-firstboot-user.service; do
-    if awk -v service="$service" '
-        /^Conflicts=/ { sub(/^Conflicts=/, ""); for (i=1; i<=NF; i++) if ($i == service) found=1 }
-        END { exit !found }' "$RECOVERY"; then
+    if ini_has "$RECOVERY" Unit Conflicts "$service" token; then
         pass "recovery conflicts with $service"
     else
         nok "recovery conflicts with $service"
+    fi
+done
+for service in avalonos-hardening-verify.service getty@tty1.service plymouth-quit-wait.service \
+    avalonos-firstboot-timezone.service avalonos-firstboot-user.service; do
+    if ini_has "$RECOVERY" Unit After "$service" token; then
+        pass "recovery After=$service"
+    else
+        nok "recovery After=$service"
+    fi
+done
+for directive in Restart=on-failure TTYReset=yes TTYVHangup=yes TTYVTDisallocate=no; do
+    if ini_has "$RECOVERY" Service "${directive%%=*}" "${directive#*=}"; then
+        pass "recovery has $directive"
+    else
+        nok "recovery has $directive"
     fi
 done
 integrity_files=$(awk '/^%files integrity([[:space:]]|$)/ {p=1; next} /^%files([[:space:]]|$)/ {p=0} p {print}' "$ROOT/packaging/rpm/avalonos.spec")

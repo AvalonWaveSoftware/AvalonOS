@@ -176,10 +176,10 @@ else
     ok "spec %files hw does not ghost /var/cache/akmods (owned by Fedora akmods)"
 fi
 
-# The group verification exemption must be confined to the intended ghost entry.
+# All verification exemptions must be confined to the intended ghost entry.
 if awk '
     /^%changelog([[:space:]]|$)/ { exit }
-    /^[[:space:]]*[^#]/ && /%verify\([^)]*group/ {
+    /^[[:space:]]*[^#]/ && /%verify\(/ {
         n++
         if ($0 != "%ghost %dir %attr(1770,root,root) %verify(not group) %{_localstatedir}/cache/akmods/tmp") bad=1
     }

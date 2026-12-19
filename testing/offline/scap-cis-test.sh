@@ -60,7 +60,7 @@ done
 grep -q 'Storage=none' "$ROOT/overlay/etc/systemd/coredump.conf.d/50-avalonos-cis.conf" \
     && grep -q 'ProcessSizeMax=0' "$ROOT/overlay/etc/systemd/coredump.conf.d/50-avalonos-cis.conf" \
     && ok "D11 coredump drop-in" || nok "D11 coredump drop-in"
-grep -q '* hard core 0' "$ROOT/overlay/etc/security/limits.d/50-avalonos-cis.conf" \
+grep -Fq -- '* hard core 0' "$ROOT/overlay/etc/security/limits.d/50-avalonos-cis.conf" \
     && ok "D11 limits core 0" || nok "D11 limits core 0"
 
 grep -Eq '^typeset -xr TMOUT=900$' "$ROOT/overlay/etc/profile.d/avalonos-tmout.sh" \
