@@ -98,7 +98,7 @@ from collections import defaultdict
 roots = [pathlib.Path(arg) for arg in sys.argv[1:]]
 after = defaultdict(set)
 
-def values(path, section, key):
+def values(path, section, key, honor_reset=True):
     found = []
     active = False
     for raw in path.read_text().splitlines():
@@ -110,9 +110,9 @@ def values(path, section, key):
         elif active and '=' in line:
             name, value = line.split('=', 1)
             if name.strip() == key:
-                if not value.strip():
+                if not value.strip() and honor_reset:
                     found.clear()
-                else:
+                elif value.strip():
                     found.extend(value.split())
     return set(found)
 
@@ -136,22 +136,33 @@ firstboot = ['avalonos-firstboot-timezone.service', 'avalonos-firstboot-user.ser
 required(recovery, 'Unit', 'Conflicts', firstboot)
 required(recovery, 'Unit', 'After', [hard, 'getty@tty1.service', 'plymouth-quit-wait.service'] + firstboot)
 def initrd_only(unit):
-    return unit.startswith(('dracut-', 'initrd'))
+    return unit.startswith(('dracut-', 'initrd', 'breakpoint-')) or '@.' in unit
 
 unit_types = {'.service', '.socket', '.target', '.mount', '.automount',
               '.swap', '.timer', '.path', '.slice', '.scope', '.device'}
+unit_files = []
 for root in roots:
     files = [path for path in root.iterdir() if path.is_file() and path.suffix in unit_types]
     files += [path for path in root.glob('*.d/*.conf')
               if pathlib.Path(path.parent.name[:-2]).suffix in unit_types]
     for path in files:
         unit = path.parent.name[:-2] if path.parent.name.endswith('.d') else path.name
-        if initrd_only(unit):
-            continue
-        after[unit].update(other for other in values(path, 'Unit', 'After') if not initrd_only(other))
-        for other in values(path, 'Unit', 'Before'):
-            if not initrd_only(other):
-                after[other].add(unit)
+        unit_files.append((unit, path))
+
+excluded = {unit for unit, path in unit_files
+            if initrd_only(unit) or '/etc/initrd-release' in values(
+                path, 'Unit', 'ConditionPathExists', honor_reset=False)}
+
+def excluded_unit(unit):
+    return initrd_only(unit) or unit in excluded
+
+for unit, path in unit_files:
+    if excluded_unit(unit):
+        continue
+    after[unit].update(other for other in values(path, 'Unit', 'After') if not excluded_unit(other))
+    for other in values(path, 'Unit', 'Before'):
+        if not excluded_unit(other):
+            after[other].add(unit)
 
 # Iterative depth-first search checks every component, including external nodes.
 state = {}
