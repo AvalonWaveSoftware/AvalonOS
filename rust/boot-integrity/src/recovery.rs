@@ -97,6 +97,24 @@ mod baseline {
         Ok(lines)
     }
 
+    fn changed_listing(old: &Snapshot, now: &Snapshot, mut owner: impl FnMut(&str) -> io::Result<String>) -> io::Result<(Vec<String>, Vec<String>)> {
+        let paths = old.record.changed_paths(&now.record);
+        let mut display = Vec::new();
+        for path in &paths {
+            display.push(super::format_diff(path, old.record.files.get(path), now.record.files.get(path), &owner(path)?));
+        }
+        if old.record.default != now.record.default {
+            display.push(format!("Default kernel: {} -> {}", old.record.default, now.record.default));
+        }
+        if old.saved != now.saved {
+            display.push(format!("GRUB saved entry: {} -> {}", old.saved, now.saved));
+        }
+        if old.next != now.next {
+            display.push(format!("GRUB next entry: {} -> {}", old.next, now.next));
+        }
+        Ok((display, paths))
+    }
+
     pub fn repair_marker(root: &Path) -> io::Result<()> {
         let dir = at(root, "/var/lib/avalonos");
         let runtime = at(root, "/run/avalonos");
@@ -112,23 +130,10 @@ mod baseline {
         let _guard = lock(&runtime)?;
         let old = load(&dir)?;
         let now = snapshot(root)?;
-        let mut display = Vec::new();
-        let paths = if let Some(old) = &old {
-            let paths = old.record.changed_paths(&now.record);
-            for path in &paths {
-                let owner = super::owner(path)?;
-                display.push(super::format_diff(path, old.record.files.get(path), now.record.files.get(path), &owner));
-            }
-            if old.record.default != now.record.default {
-                display.push(format!("Default kernel: {} -> {}", old.record.default, now.record.default));
-            }
-            if old.saved != now.saved {
-                display.push(format!("GRUB saved entry: {} -> {}", old.saved, now.saved));
-            }
-            paths
+        let (mut display, paths) = if let Some(old) = &old {
+            changed_listing(old, &now, super::owner)?
         } else {
-            display.extend(missing_listing(&now, super::owner)?);
-            now.record.files.keys().cloned().collect()
+            (missing_listing(&now, super::owner)?, now.record.files.keys().cloned().collect())
         };
         match open_state(&dir, "boot-baseline.log", 4 * 1024 * 1024) {
             Ok(data) => if let Some(line) = String::from_utf8_lossy(&data).lines().last() {
@@ -137,7 +142,7 @@ mod baseline {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        super::review_display(&display, |line| println!("{line}"), || {
+        super::review_display(&display, |line| println!("{line}"), |prompt| super::input(prompt, 64), || {
             if offline {
                 if super::input("Type REBASELINE to accept: ", 64)? != "REBASELINE" { return Err(bad("acceptance cancelled")); }
             } else if super::input("Accept the current boot files as the new baseline? [y/N] ", 16)? != "y" {
@@ -164,6 +169,21 @@ mod baseline {
     #[cfg(test)]
     mod recovery_listing_tests {
         use super::*;
+        #[test]
+        fn next_entry_only_is_reviewed_safely() {
+            let d = tempfile::tempdir().expect("tempdir");
+            fs::create_dir_all(d.path().join("boot")).expect("boot");
+            fs::write(d.path().join("boot/vmlinuz-1"), b"kernel").expect("kernel");
+            let mut old = snapshot(d.path()).expect("snapshot");
+            let mut now = snapshot(d.path()).expect("snapshot");
+            old.next = "old\u{202e}entry".into();
+            now.next = "new\x1bentry".into();
+            let (lines, paths) = changed_listing(&old, &now, |_| panic!("no file changes")).expect("listing");
+            assert!(paths.is_empty());
+            let mut shown = Vec::new();
+            super::super::review_display(&lines, |line| shown.push(line.to_owned()), |_| panic!("one page"), || Ok(())).expect("review");
+            assert_eq!(shown, ["GRUB next entry: oldentry -> newentry"]);
+        }
         #[test]
         fn missing_baseline_lists_every_snapshot_path() {
             let d = tempfile::tempdir().expect("tempdir");
@@ -228,12 +248,19 @@ fn permanent(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind:
 pub fn exit_code(error: &io::Error) -> i32 {
     if error.get_ref().is_some_and(|e| e.is::<Permanent>()) { 78 } else { 1 }
 }
-fn review_display(display: &[String], mut emit: impl FnMut(&str), confirm: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let lines = bounded_display(display.iter().map(String::as_str));
-    for line in &lines { emit(line); }
-    if display.iter().flat_map(|line| line.split('\n')).count() > 40 ||
-        display.iter().any(|line| line.split('\n').any(|part| display_safe(part).chars().count() > 512)) {
-        return Err(permanent("boot baseline diff truncated; inspect and repair using offline ISO rescue media"));
+fn review_display(display: &[String], mut emit: impl FnMut(&str), mut next_page: impl FnMut(&str) -> io::Result<String>, confirm: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let lines: Vec<String> = display.iter().flat_map(|line| line.split('\n')).map(display_safe).collect();
+    if lines.iter().any(|line| line.chars().count() > 512) {
+        return Err(permanent("boot baseline diff line too long; inspect using offline rescue media"));
+    }
+    let pages = lines.len().div_ceil(40);
+    for (index, page) in lines.chunks(40).enumerate() {
+        if pages > 1 { emit(&format!("Page {}/{}", index + 1, pages)); }
+        for line in page { emit(line); }
+        if index + 1 < pages {
+            let prompt = format!("Page {}/{} — press Enter to view next page (or 'q' to abort): ", index + 1, pages);
+            if !next_page(&prompt)?.is_empty() { return Err(bad("review cancelled")); }
+        }
     }
     confirm()
 }
@@ -409,23 +436,31 @@ fn pre_user_prompt(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Re
 }
 fn pre_user_recovery() -> io::Result<()> {
     let action = pre_user_prompt(&mut io::stdin().lock(), &mut io::stdout().lock())?;
+    dispatch_pre_user(action, command_ok)
+}
+fn dispatch_pre_user(action: PreUserAction, mut run: impl FnMut(&str, &[&str]) -> io::Result<()>) -> io::Result<()> {
     match action {
-        PreUserAction::Reboot => command_ok("/usr/bin/systemctl", &["reboot"]),
-        PreUserAction::PowerOff => command_ok("/usr/bin/systemctl", &["poweroff"]),
-        PreUserAction::Exit => Ok(()),
+        PreUserAction::Reboot => run("/usr/bin/systemctl", &["reboot"]),
+        PreUserAction::PowerOff => run("/usr/bin/systemctl", &["poweroff"]),
+        PreUserAction::Exit => Err(io::Error::other("pre-user prompt timed out or invalid input; retrying")),
     }
 }
 
 fn reasons() -> io::Result<Vec<String>> {
-    let dir = boot_integrity::private_dir(Path::new("/"), Path::new("run/avalonos"), 0)?;
-    let f = boot_integrity::open_at(&dir, "hardening.failed", nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK, nix::sys::stat::Mode::empty())?;
-    if !f.metadata()?.is_file() { return Err(bad("invalid failure report")); }
-    let mut data = Vec::new(); f.take(65537).read_to_end(&mut data)?;
-    if data.len() > 65536 { return Err(bad("failure report too large")); }
-    let text = std::str::from_utf8(&data).map_err(|_| bad("invalid failure report"))?;
-    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if lines.is_empty() { return Err(bad("empty failure report")); }
-    Ok(lines)
+    reasons_at(Path::new("/"), 0)
+}
+fn reasons_at(root: &Path, uid: u32) -> io::Result<Vec<String>> {
+    (|| -> io::Result<Vec<String>> {
+        let dir = boot_integrity::private_dir(root, Path::new("run/avalonos"), uid)?;
+        let f = boot_integrity::open_at(&dir, "hardening.failed", nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK, nix::sys::stat::Mode::empty())?;
+        if !f.metadata()?.is_file() { return Err(bad("invalid failure report")); }
+        let mut data = Vec::new(); f.take(65537).read_to_end(&mut data)?;
+        if data.len() > 65536 { return Err(bad("failure report too large")); }
+        let text = std::str::from_utf8(&data).map_err(|_| bad("invalid failure report"))?;
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if !text.ends_with('\n') || lines.is_empty() || lines.iter().any(|line| line.trim().is_empty() || line.chars().any(char::is_control)) { return Err(bad("invalid failure report")); }
+        Ok(lines)
+    })().map_err(|_| permanent("hardening failure report unavailable or invalid"))
 }
 fn verify_and_start() -> io::Result<()> {
     command_ok("/usr/libexec/avalonos/hardening-verify", &[])?;
@@ -522,12 +557,15 @@ fn post_user(reasons: &[String], actions: &mut impl RecoveryActions) -> io::Resu
     if reasons.iter().any(|r| !r.starts_with("boot baseline")) { actions.apply()?; }
     actions.start()
 }
+fn pre_user_for_mode(offline: bool, ready: impl FnOnce() -> io::Result<UserState>) -> io::Result<bool> {
+    if offline { Ok(false) } else { Ok(ready()? == UserState::PreUser) }
+}
 pub fn run() -> io::Result<()> {
     if !nix::unistd::Uid::effective().is_root() { return Err(bad("recovery must run as root")); }
     let args: Vec<_> = std::env::args_os().collect();
     let offline = args.len() == 2 && args[1] == "rebaseline";
     if args.len() != 1 && !offline { return Err(bad("usage: hardening-recovery [rebaseline]")); }
-    let pre_user = user_ready(Path::new("/"))? == UserState::PreUser;
+    let pre_user = pre_user_for_mode(offline, || user_ready(Path::new("/")))?;
     let result = verify_packages();
     let (code, stdout, stderr) = match result {
         Ok(output) => output,
@@ -629,19 +667,84 @@ mod authorization_tests {
         }
         assert_eq!(exit_code(&bad("authentication cancelled")), 1);
     }
-    #[test] fn review_rejects_truncation_before_confirmation() {
-        for input in [vec!["path".to_owned(); 45], vec!["x".repeat(513)]] {
-            let mut shown = Vec::new();
-            let result = review_display(&input, |line| shown.push(line.to_owned()), || panic!("must not prompt"));
-            assert_eq!(exit_code(&result.unwrap_err()), 78);
-            assert_eq!(shown.last().map(String::as_str), Some(TRUNCATED));
+    #[test] fn review_paginates_before_acceptance() {
+        use std::cell::RefCell;
+        for offline in [false, true] {
+            let lines: Vec<_> = (0..45).map(|n| format!("/boot/file-{n}")).collect();
+            let events = RefCell::new(Vec::new());
+            review_display(&lines, |line| events.borrow_mut().push(line.to_owned()), |prompt| {
+                events.borrow_mut().push(prompt.to_owned()); Ok(String::new())
+            }, || { events.borrow_mut().push(if offline { "REBASELINE" } else { "y" }.into()); Ok(()) }).expect("review");
+            let events = events.into_inner();
+            for line in &lines { assert!(events.contains(line)); }
+            assert!(events.iter().position(|x| x == "/boot/file-44").unwrap() < events.len() - 1);
+            assert!(events.iter().any(|x| x == "Page 2/2"));
         }
-        let input = vec!["x".repeat(512); 40];
-        let mut shown = Vec::new();
-        let mut prompted = false;
-        review_display(&input, |line| shown.push(line.to_owned()), || { prompted = true; Ok(()) }).expect("complete review");
-        assert!(prompted);
-        assert_eq!(shown, input);
+    }
+    #[test] fn review_abort_and_long_lines_never_confirm_or_write() {
+        for response in [Some("q"), None] {
+            let d = tempfile::tempdir().expect("temp");
+            let baseline = d.path().join("boot-baseline.v1");
+            let lines: Vec<_> = (0..45).map(|n| format!("/boot/file-{n}")).collect();
+            let mut shown = Vec::new();
+            let result = review_display(&lines, |line| shown.push(line.to_owned()), |_| match response {
+                Some(value) => Ok(value.into()), None => Err(bad("EOF")),
+            }, || { fs::write(&baseline, b"accepted")?; Ok(()) });
+            assert!(result.is_err());
+            assert!(!shown.iter().any(|line| line == "Page 2/2"));
+            assert!(!baseline.exists());
+        }
+        let d = tempfile::tempdir().expect("temp");
+        let baseline = d.path().join("boot-baseline.v1");
+        let result = review_display(&["x".repeat(513)], |_| panic!("must not display partial line"), |_| panic!("must not page"), || fs::write(&baseline, b"accepted"));
+        assert_eq!(exit_code(&result.unwrap_err()), 78);
+        assert!(!baseline.exists());
+    }
+    #[test] fn offline_skips_account_readiness() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().expect("temp");
+        let root = d.path();
+        fs::create_dir_all(root.join("var/lib/avalonos")).expect("state");
+        let marker = root.join("var/lib/avalonos/user-ready");
+        let uid = nix::unistd::getuid().as_raw();
+        assert!(!pre_user_for_mode(true, || user_ready_with_uid(root, uid)).expect("offline without marker"));
+        for tampered in [false, true] {
+            if tampered { symlink("missing", &marker).expect("symlink"); } else { fs::write(&marker, b"").expect("marker"); }
+            assert!(!pre_user_for_mode(true, || user_ready_with_uid(root, uid)).expect("offline"));
+            assert_eq!(exit_code(&pre_user_for_mode(false, || user_ready_with_uid(root, uid)).unwrap_err()), 78);
+            fs::remove_file(&marker).expect("remove");
+        }
+    }
+    #[test] fn invalid_failure_reports_are_permanent() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().expect("temp");
+        fs::create_dir_all(d.path().join("run/avalonos")).expect("runtime");
+        let path = d.path().join("run/avalonos/hardening.failed");
+        let uid = nix::unistd::getuid().as_raw();
+        assert_eq!(exit_code(&reasons_at(d.path(), uid).unwrap_err()), 78);
+        for contents in [Vec::new(), vec![0xff], b"\n".to_vec(), vec![b'x'; 65537]] {
+            fs::write(&path, contents).expect("report");
+            assert_eq!(exit_code(&reasons_at(d.path(), uid).unwrap_err()), 78);
+        }
+        fs::remove_file(&path).expect("remove");
+        symlink("missing", &path).expect("link");
+        assert_eq!(exit_code(&reasons_at(d.path(), uid).unwrap_err()), 78);
+        fs::remove_file(&path).expect("remove link");
+        fs::create_dir(&path).expect("directory");
+        assert_eq!(exit_code(&reasons_at(d.path(), uid).unwrap_err()), 78);
+    }
+    #[test] fn pre_user_dispatch_retries_and_only_runs_power_actions() {
+        use std::io::Cursor;
+        for (input, expected) in [("r\n", Some("reboot")), ("p\n", Some("poweroff")), ("", None), ("x\nx\nx\n", None)] {
+            let mut screen = Vec::new();
+            let action = pre_user_prompt(&mut Cursor::new(input), &mut screen).expect("prompt");
+            let mut calls = Vec::new();
+            let result = dispatch_pre_user(action, |program, args| { calls.push((program.to_owned(), args[0].to_owned())); Ok(()) });
+            if let Some(expected) = expected { assert!(result.is_ok()); assert_eq!(calls, [("/usr/bin/systemctl".into(), expected.into())]); }
+            else { assert_eq!(exit_code(&result.unwrap_err()), 1); assert!(calls.is_empty()); }
+            let screen = String::from_utf8(screen).expect("utf8");
+            assert!(!screen.contains("sulogin") && !screen.contains("[s]"));
+        }
     }
     #[test] fn recovery_displays_are_bounded() {
         let inputs = vec![format!("{}\u{202e}\x1b", "x".repeat(600)); 50];
