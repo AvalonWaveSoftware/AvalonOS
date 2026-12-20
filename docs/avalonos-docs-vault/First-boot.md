@@ -1,6 +1,6 @@
 # First boot
 
-The ISO and kickstart ship no credential. On first boot, a text screen on tty1 appears before the greeter. One window asks for everything:
+The ISO and kickstart ship no credential. On first boot, hardening verification runs first. The first-boot time zone prompt waits until hardening verification passes, and if verification fails, hardening recovery stays active on tty1 and cannot be interrupted by the time zone or user-setup screens (see [Boot-integrity-recovery](Boot-integrity-recovery.md) and [Night-light-and-time](Night-light-and-time.md)). Once verification passes and you confirm the time zone, a text screen on tty1 appears before the greeter. One window asks for everything:
 
 - daily username, password and confirmation
 - root password and confirmation (optional: leave both empty to keep root locked)
@@ -21,4 +21,4 @@ During installation AvalonOS attempts to install current updates before its sing
 
 When a network route is up, first boot installs Obsidian and the default browser Zen from Flathub. Login works offline, but there is no browser until the network is up and Zen installs. Links wait for Zen.
 
-greetd is gated on the completion marker, so the greeter cannot start with setup unfinished. First-boot setup has no start limit, so failures return to tty1 instead of leaving it idle. If the required `python3-pwquality` binding is missing, setup displays a fixed error and stops restarting; repair the installation from another TTY and restart `avalonos-firstboot-user.service`.
+greetd is gated on the completion marker, so the greeter cannot start with setup unfinished. First-boot setup has no start limit, so failures return to tty1 instead of leaving it idle. If the required `python3-pwquality` binding is missing, setup displays a fixed error and stops restarting; repair the installation from another TTY and restart `avalonos-firstboot-user.service`. (By contrast, during hardening recovery on tty1, no unauthenticated shell is offered on another TTY and `tty2` stays blank; see [Boot-integrity-recovery](Boot-integrity-recovery.md).)

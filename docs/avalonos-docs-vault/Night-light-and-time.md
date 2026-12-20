@@ -14,7 +14,7 @@ Turn the night light off and on again to apply the change. Legacy `SUNRISE`, `SU
 
 ## Time zone
 
-First boot asks for your time zone before it creates your user. It suggests a zone detected from your public IP address through `https://ipinfo.io`. That is one request, with no account or token. If you are offline, or detection takes longer than about 4 seconds, it suggests America/Chicago. Press Enter to accept, or `c` to choose another zone. To change the zone later: `sudo timedatectl set-timezone Area/City`.
+On first boot, the time zone prompt waits until hardening verification passes (and cannot interrupt hardening recovery), and then asks for your time zone before user creation (see [First-boot](First-boot.md) and [Boot-integrity-recovery](Boot-integrity-recovery.md)). It suggests a zone detected from your public IP address through `https://ipinfo.io`. That is one request, with no account or token. If you are offline, or detection takes longer than about 4 seconds, it suggests America/Chicago. Press Enter to accept, or `c` to choose another zone. To change the zone later: `sudo timedatectl set-timezone Area/City`.
 
 ## Time servers
 

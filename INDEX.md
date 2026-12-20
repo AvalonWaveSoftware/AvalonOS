@@ -14,14 +14,14 @@ AvalonOS source repository for the daily user.
 | `docs/iso.md` | netinst remaster, install-time signature checks, kickstart, QA test builds |
 | `docs/dnf-repo.md` | GitHub Pages DNF repo layout, baseurl, signing (no publish) |
 | `docs/avalonos-docs-vault/` | Admin Reference Manual (Obsidian vault) packaged at `/usr/share/avalonos/docs` |
-| `docs/RELEASE-NOTES.md` | source notes for v0.2.0 (do not use to edit published v0.1.1, v0.1.0-7 or v0.1.0-8 notes; 0.1.1 and 0.1.0-9 are kept as history) |
+| `docs/RELEASE-NOTES.md` | release notes through v0.4.6, with earlier releases kept as history |
 | `kickstart/AvalonOS.ks` | kickstart **template** (placeholders, no credentials) |
 | `kickstart/packages.inc` | ISO package list |
 | `packaging/README.md` | golden tarball |
 
 Install ISO from GitHub Releases of the AvalonOS repository
 (`AvalonOS-netinst-x86_64.iso` + `.sha256`). The current release is
-[v0.4.5](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5).
+[v0.4.6](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.6).
 Installed systems update from the signed DNF repository at
 https://avalonwavesoftware.github.io/AvalonOS/ (see `docs/dnf-repo.md`).
 

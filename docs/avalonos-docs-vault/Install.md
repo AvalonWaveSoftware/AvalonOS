@@ -22,8 +22,17 @@ This note is the AvalonOS install guide shipped with the system.
 
 ## 1. Get the ISO
 
-Download `AvalonOS-netinst-x86_64.iso` and `AvalonOS-netinst-x86_64.iso.sha256`
-from the GitHub Release, then:
+Current release: [v0.4.6](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.6).
+Download [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.6/AvalonOS-netinst-x86_64.iso)
+(`1,246,298,112` bytes) and
+[AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.6/AvalonOS-netinst-x86_64.iso.sha256)
+from the GitHub Release. Expected ISO SHA-256:
+
+```text
+29782fa6b22f284610008850febf9a97db5df034cad429bcd926ee36c439e070
+```
+
+Verify the download:
 
 ```bash
 sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
@@ -103,10 +112,20 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 
 ## 5. First login
 
-On the first boot a text screen on tty1 asks for a **username and password**
-for the daily account, then a root password and a GRUB password (no default
-account exists; admin via `sudo` still works). See [First-boot](First-boot.md) for what
-happens if a prompt is skipped or fails. During installation AvalonOS attempts to install current updates before its single reboot. If the update is deferred, a notice appears at login; retry with `sudo dnf upgrade --refresh` (the 0.4.0 Software Center 'Update all' issue was fixed in 0.4.5; see [Updates](Updates.md)). The Software Center's launcher entry is still named "Update Center". See [Updates](Updates.md).
+On the first boot, hardening verification runs first. The first-boot time zone
+prompt waits until hardening verification passes, and hardening recovery cannot
+be interrupted by the time zone or user-setup screens. Once verification passes
+and you confirm the time zone, a text screen on tty1 asks for a **username and
+password** for the daily account, then a root password and a GRUB password (no
+default account exists; admin via `sudo` still works). See
+[First-boot](First-boot.md) for what happens if a prompt is skipped or fails,
+and [Boot-integrity-recovery](Boot-integrity-recovery.md) if hardening
+verification fails. During installation AvalonOS attempts to install current
+updates before its single reboot. If the update is deferred, a notice appears
+at login; retry with `sudo dnf upgrade --refresh` (the 0.4.0 Software Center
+'Update all' issue was fixed in 0.4.5; see [Updates](Updates.md)). The Software
+Center's launcher entry is still named "Update Center". See
+[Updates](Updates.md).
 
 The installer image includes the Fedora `flatpak` package only. When a
 network route is up, first boot adds Flathub and installs Obsidian
@@ -122,18 +141,20 @@ Obsidian to read the install guide, network, monitor, updates, GPU,
 and hardening notes.
 
 Machines with an NVIDIA GPU build `akmod-nvidia` during install (Secure Boot
-off; see step 3); the first boot may take a little longer.
+off; see step 3); the first boot may take a little longer. AvalonOS 0.4.6 fixes
+the 0.4.5 first-boot lockout caused by a `/var/cache/akmods/tmp` group
+verification mismatch (`1770 root:akmods` or `root:root`). Fresh installs and
+upgrades for 0.4.6 were verified in UEFI and BIOS virtual machines only;
+confirmation on physical NVIDIA hardware is pending a user install.
 
 
-## Upgrading from 0.4.0 to 0.4.5
+## Upgrading from 0.4.5 to 0.4.6
 
-The current tested upgrade path is 0.4.0 to 0.4.5 (tested on UEFI and BIOS). Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain **Off** by default on upgrade. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed. See [Updates](Updates.md), [Automatic-Updates](Automatic-Updates.md), and [Boot-integrity-recovery](Boot-integrity-recovery.md).
+The current tested upgrade path is 0.4.5 to 0.4.6, verified in UEFI and BIOS virtual machines using a local copy of the signed 0.4.6 repository with `gpgcheck=1` and `repo_gpgcheck=1` (`dnf5 upgrade -y`, then reboot). For manual command-line upgrades from the published repository, run `sudo dnf upgrade --refresh`, then reboot (carried over from 0.4.5 so DNF refreshes repository metadata). Upgrading from the published GitHub release repository, upgrading through the Software Center, and `sudo dnf upgrade --refresh` were not separately tested for 0.4.6. Automatic updates remain **Off** by default on upgrade. Direct upgrades from versions other than 0.4.5 directly to 0.4.6 were not tested. A repair path for a machine already locked out on 0.4.5 was not tested. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed. See [Updates](Updates.md), [Automatic-Updates](Automatic-Updates.md), and [Boot-integrity-recovery](Boot-integrity-recovery.md).
 
-### Earlier upgrade: 0.3.2 to 0.4.0
+### Earlier upgrades: 0.4.0 to 0.4.5 and 0.3.2 to 0.4.0
 
-For historical reference, the earlier tested path was 0.3.2 to 0.4.0 (a direct 0.3.2 to 0.4.5 upgrade was not tested). On 0.3.2, if root had put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600` before upgrading to 0.4.0. A wrong-mode marker can lock you out, and online recovery does not repair it on that path. ISO rescue is another workaround, but the ISO-rescue recovery route is untested.
-
-Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. The greeter appears after `hardening-verify` and `boot-baseline verify` succeed. See [Updates](Updates.md) and [Boot-integrity-recovery](Boot-integrity-recovery.md).
+For historical reference, earlier tested upgrade paths were 0.4.0 to 0.4.5 (tested on UEFI and BIOS) and 0.3.2 to 0.4.0. Direct upgrades from versions other than 0.4.5 (such as 0.4.0 or 0.3.2) directly to 0.4.6 were not tested. On 0.3.2, if root had put `/var/lib/avalonos/hardening.ok` in a mode other than `0600`, remove it or change its mode to `0600` before upgrading to 0.4.0. A wrong-mode marker can lock you out, and online recovery does not repair it on that path. ISO rescue is another workaround, but the pre-user-account / ISO-rescue recovery route was not directly demonstrated and remains untested.
 
 ## Monitors
 
@@ -207,7 +228,12 @@ The command requires effective root privileges, verifies the RPM packages and
 requires an existing baseline. Review the displayed differences and type
 `REBASELINE` only if you trust the current files. This command-line path does
 not invoke PAM; sudo may require authentication. Rebaselining re-trusts current
-boot files; it does not restore a known-good image. The interactive recovery
-unit instead asks for a root or wheel account and password through PAM after
-review. For offline rescue, see the boot integrity recovery guide; its ISO
-rescue chroot route is untested end to end and QA must test it once.
+boot files; it does not restore a known-good image. On tty1, the interactive
+recovery unit shows a bounded, sanitized report of what failed and offers no
+unauthenticated shell (`tty2` stays blank); once an administrator account
+exists, it requires a `root` or `wheel` account and password through PAM
+**before** showing changed-file details or offering to accept the current boot
+files as the new baseline (default answer **No**). For offline rescue, see
+[Boot-integrity-recovery](Boot-integrity-recovery.md); the pre-user-account
+recovery path and ISO-rescue chroot route were not directly demonstrated and
+remain untested end to end.

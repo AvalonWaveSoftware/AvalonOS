@@ -1,3 +1,75 @@
+# AvalonOS 0.4.6
+
+AvalonOS is a minimal desktop based on Fedora 44 with a Wayland desktop built around niri. The installer is a remaster of the Fedora 44 Everything netinst image and needs a network connection while it installs. AvalonOS 0.4.6 is a hotfix release that resolves the v0.4.5 first-boot lockout on NVIDIA systems, strengthens hardening verification, and hardens the release build's key-isolation check.
+
+## What changed since 0.4.5
+
+- **First-boot lockout on NVIDIA systems:** Fixes the `/var/cache/akmods/tmp` group verification mismatch that could cause the first-boot hardening check to fail. Verification accepts only owner `root`, mode `1770`, and group `root` or `akmods`. The first-boot timezone prompt now waits for hardening verification and cannot interrupt hardening recovery; the user-setup screen cannot interrupt it either.
+- **Hardening verification:** The hardening check now includes `rpm -V avalonos-rs`, and changes to security-critical configuration files fail verification. Recovery shows a bounded, sanitized report. Once an administrator account exists, recovery requires administrator authentication before showing details or offering to accept a new baseline (default No); no unauthenticated shell is offered. Automatic-update settings, including symlinks, are checked more strictly, and disallowed links are refused.
+- **Release build check:** The key-isolation check now safely inspects compressed ELF `.gnu_debugdata` sections while preserving strict fail-closed blocking of embedded disk images. This build-time check does not change installed-system behavior.
+
+## Known limitations and untested areas
+
+- Fresh installs and upgrades were verified in UEFI and BIOS virtual machines only. Confirmation on physical NVIDIA systems is pending a user install.
+- The recovery path before any user account exists was not directly demonstrated.
+- A repair path for a machine already locked out on 0.4.5 was not tested.
+
+Carried over from v0.4.5 (not re-tested for 0.4.6):
+
+- Manual command-line upgrades need `sudo dnf upgrade --refresh` to refresh repository metadata.
+- Running `pkexec sc-autoupdate autoupdate-set` as root through `sudo` is refused by design.
+- Independent RPM rebuilds across different environments are not reproducible in `avalonos-rs` payloads because `avalonos-monitor-menu` embeds a build path. Same-environment ISO builds are byte-identical.
+
+## Verify the ISO
+
+`AvalonOS-netinst-x86_64.iso` is 1,246,298,112 bytes. Its SHA-256 is:
+
+```text
+29782fa6b22f284610008850febf9a97db5df034cad429bcd926ee36c439e070
+```
+
+Verify the ISO checksum directly:
+
+```sh
+sha256sum AvalonOS-netinst-x86_64.iso
+```
+
+Verify the checksum with either checksum file:
+
+```sh
+sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
+sha256sum -c SHA256SUMS
+```
+
+Import `RPM-GPG-KEY-avalonos` and check that its fingerprint is `F0AA82E5FEB779364658A18D96508B1357FDAB48`, then verify the signatures:
+
+```sh
+gpg --import RPM-GPG-KEY-avalonos
+gpg --fingerprint F0AA82E5FEB779364658A18D96508B1357FDAB48
+gpg --verify SHA256SUMS.asc SHA256SUMS
+gpg --verify AvalonOS-netinst-x86_64.iso.asc AvalonOS-netinst-x86_64.iso
+```
+
+The signed 21-RPM repository tarball is `avalonos-0.4.6-signed-repo.tar`. Its SHA-256 is:
+
+```text
+a54cfc6d5456cda73d04fb1ca7f1343d0a281a486ea8d82cea3e1bda50808f7e
+```
+
+All 21 AvalonOS packages are `0.4.6-1.fc44`, signed with the AvalonOS GPG key. Same-environment ISO builds are byte-identical. The source commit is `d99cf117d645673fe2e1e34b45f0ede107e351a8`.
+
+## Upgrading from 0.4.5
+
+Upgrading from 0.4.5 to 0.4.6 was verified in UEFI and BIOS virtual machines using a local copy of the signed 0.4.6 repository with `gpgcheck=1` and `repo_gpgcheck=1`, running:
+
+```sh
+dnf5 upgrade -y
+```
+
+Reboot after the upgrade completes.
+
+Upgrades from versions other than 0.4.5 directly to 0.4.6 were not tested. Upgrading from the published GitHub release repository, upgrading through Software Center, and running `sudo dnf upgrade --refresh` (documented for earlier releases) were not separately tested for 0.4.6.
+
 # AvalonOS 0.4.5
 
 - **Automatic updates (opt-in, off by default)** (Master Chief, Dec 12, 2026):

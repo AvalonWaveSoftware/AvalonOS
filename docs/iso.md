@@ -87,6 +87,8 @@ verify against this kind's key alone; `build-iso.sh` runs it on the payload and
 `verify-iso.sh` on the whole ISO, ESP and `updates.img` (negative tests:
 `testing/offline/key-isolation-test.sh`).
 
+The v0.4.6 release build key-isolation check safely inspects compressed ELF `.gnu_debugdata` sections while preserving strict fail-closed blocking of embedded disk images. This build-time check does not change installed-system behavior.
+
 **Hidden keys (P-L12, decision 2026-11-14 17:43 CT: "Fix it before
 release").** The check also finds the other kind's key when it is hidden on
 purpose: base64 without armor (any alignment, wrapped, quoted, URL-safe,
@@ -282,7 +284,9 @@ Everything else is the unmodified upstream file.
   closed** (nouveau stays unless `nvidia.ko` built for every kernel); log
   `/var/log/avalonos-hw.log`. Akmod builds run with `/tmp` bound to
   `/var/cache/akmods/tmp` (`/tmp` and `/var/tmp` are noexec; `/var` is
-  not). Fedora 44 `akmods` 0.6.2-14 hardcodes `mktemp -d -p /tmp` and
+  not). When the `akmods` group exists, `/var/cache/akmods/tmp` is set to
+  `1770 root:akmods`. Hardening verification accepts only owner `root`, mode
+  `1770`, and group `root` or `akmods`. Fedora 44 `akmods` 0.6.2-14 hardcodes `mktemp -d -p /tmp` and
   unsets `TMPDIR`, so a systemd `Environment=TMPDIR=` is not enough:
   drop-ins on `akmods.service`, `akmods@.service` (kernel updates) and
   `akmods-shutdown.service` use `BindPaths=`, and `hw-setup` calls
@@ -301,7 +305,9 @@ Everything else is the unmodified upstream file.
   (`/proc/keys`); otherwise the NVIDIA step fails closed (packages removed,
   nouveau kept, reason in `/var/log/avalonos-hw.log` and the journal, tag
   `avalonos-hw`). AvalonOS does no MOK enrollment (P-M4).
-- first boot: `avalonos-firstboot-user.service` creates the user on tty1,
+- first boot: hardening verification runs first; the timezone prompt waits
+  until it passes, and timezone and user-setup screens cannot interrupt
+  hardening recovery. `avalonos-firstboot-user.service` creates the user on tty1,
   then greetd starts (`ConditionPathExists=/var/lib/avalonos/user-ready`).
   Ctrl-C, Ctrl-D, Ctrl-\ and Ctrl-Z are ignored on that screen (and during
   the first `dnf upgrade`); if the program still fails, the unit restarts

@@ -1,9 +1,9 @@
 # Automatic Updates
 
-AvalonOS 0.4.5 restores an automatic patching option **only as an explicit user
-opt-in, off by default** on both fresh installs and upgrades from 0.4.0. The
-old automatic security-patching service was removed in 0.3.2; nothing runs in
-the background unless you turn it on.
+AvalonOS provides an automatic patching option (introduced in 0.4.5) **only as
+an explicit user opt-in, off by default** on both fresh installs and upgrades.
+The old automatic security-patching service was removed in 0.3.2; nothing runs
+in the background unless you turn it on.
 
 ## Choosing a mode
 
@@ -60,7 +60,9 @@ and `Persistent=true`) and `avalonos-autoupdate.service`, which runs
   exclusively to `/usr/share/avalonos/autoupdate/security.conf` or
   `/usr/share/avalonos/autoupdate/all.conf` and refuses to run if local DNF
   automatic configs override `reboot`, `reboot_command`, `upgrade_type`, or
-  `emit_via`.
+  `emit_via`. Automatic-update settings are also checked more strictly during
+  hardening verification, including symlinks, and disallowed automatic-update
+  links are refused.
 - **Boot baseline and logging:** package changes run through the normal
   `libdnf5` actions hook (`boot-baseline pre/post`) and are verified afterward
   with `/usr/libexec/avalonos/boot-baseline verify`. Every run logs a
@@ -89,10 +91,14 @@ Because `dnf history undo` runs through the normal DNF update path, the boot
 baseline re-records automatically through the existing `boot-baseline` actions
 hook.
 
-If the boot-integrity login gate appears on the next boot, review the reported
-changes and use `hardening-recovery` (either the interactive tty1 recovery
-prompt or `sudo /usr/libexec/avalonos/hardening-recovery rebaseline`). See
-[Boot-integrity-recovery](Boot-integrity-recovery.md) for the full recovery procedure.
+If the boot-integrity login gate appears on the next boot, the interactive
+tty1 recovery screen shows a bounded, sanitized report of what failed and,
+once an administrator account exists, asks the administrator to authenticate
+**before** showing detailed changes or offering to accept the current boot
+files as the new baseline (default answer **No**). From a running system, you
+can also run `sudo /usr/libexec/avalonos/hardening-recovery rebaseline`. See
+[Boot-integrity-recovery](Boot-integrity-recovery.md) for the full recovery
+procedure.
 
 The privileged helper checks both stock timer names directly. If the compatibility
 name is an alias, it accepts only a strictly validated target of

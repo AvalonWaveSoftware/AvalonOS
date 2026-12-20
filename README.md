@@ -73,7 +73,7 @@ move, and numbered workspaces, plus i3-style tabbed stacking.
   press Ctrl+1, and AvalonOS types it for you. It only works for you,
   in your own active, unlocked desktop session.
 - **A time zone that suggests itself.** First boot suggests a zone from
-  your public IP address. You confirm it or pick another.
+  your public IP address after hardening verification passes. You confirm it or pick another.
 - **A hardening report on day one.** About two minutes after your first
   login, AvalonOS runs one read-only scan against its tailored CIS
   Workstation Level 2 profile and leaves the report in your home folder.
@@ -174,41 +174,38 @@ full list.
   <sub>Night light on. The moon button in the top bar is green.</sub>
 </p>
 
-## What's new in 0.4.5
+## What's new in 0.4.6
 
-- Automatic updates are opt-in and Off by default. In **Software Center > More > Settings**, choose **Off**, **Security updates only**, or **All updates**, then press `a`. AvalonOS never restarts automatically; a notice appears when a restart is needed.
-- Software Center separates update listing (`sc-update-list`, `auth_admin_keep`) from update execution (`sc-update-all`, `auth_admin`, bound to a `plan_id`), and listing and selected-update planning fail closed when a repository is disabled or broken.
-- Repository handling fails closed for verified update paths, and the 21 release RPMs are signed with the AvalonOS GPG key.
-- Software Center repairs DNF state permissions on upgrade while retaining its own restrictive file permissions.
-- Software Center Settings loads documentation and automatic-update status together, stages changes, and redraws after authentication.
-- The release was verified with `hardening.ok` recovery and includes kernel `7.3.9-200.fc44`.
+- The NVIDIA first-boot lockout fix corrects the `/var/cache/akmods/tmp` group verification mismatch. Verification accepts only owner `root`, mode `1770`, and group `root` or `akmods`. The timezone prompt waits for hardening verification, and timezone and user-setup screens cannot interrupt recovery. Fresh installs were verified in UEFI and BIOS VMs; confirmation on physical NVIDIA systems is pending a user install.
+- Hardening verification now includes `rpm -V avalonos-rs` and fails on changes to security-critical configuration files. Recovery shows a bounded, sanitized report; once an administrator account exists, authentication is required before details or baseline acceptance are offered (default No). No unauthenticated shell is offered. Automatic-update settings, including symlinks, are checked more strictly, and disallowed links are refused.
+- The release build's key-isolation check safely inspects compressed ELF `.gnu_debugdata` while preserving strict fail-closed blocking of embedded disk images. This build-time check does not change installed-system behavior.
 
-See the [0.4.5 release notes](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5) for details.
+See the [0.4.6 release notes](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.6) for details.
 
 ## Known issues
 
-Software Center 'Update all' had an issue on stock 0.4.0 installs; the fix shipped in 0.4.5.
+Fresh installs and upgrades were verified in UEFI and BIOS virtual machines only. Confirmation on physical NVIDIA systems is pending a user install. The recovery path before any user account exists, including ISO rescue, was not directly demonstrated. A repair path for a machine already locked out on 0.4.5 was not tested. Direct upgrades from versions other than 0.4.5 to 0.4.6 were not tested; upgrades from the published GitHub release repository and through Software Center were not separately tested for 0.4.6.
+
+Carried over from v0.4.5 (not re-tested for 0.4.6):
 
 - Manual command-line upgrades need `sudo dnf upgrade --refresh` to refresh repository metadata.
-- Running `pkexec sc-autoupdate autoupdate-set` as root through `sudo` is refused by design. Use Software Center Settings or invoke `pkexec` directly as a `wheel` user.
+- Running `pkexec sc-autoupdate autoupdate-set` as root through `sudo` is refused by design.
 - Independent RPM rebuilds across different environments are not reproducible in `avalonos-rs` payloads because `avalonos-monitor-menu` embeds a build path. Same-environment ISO builds are byte-identical.
-- The carried limitation P-H3 remains open.
-- The legacy `sc-update-all update-all-plan` returns an empty list when a repository is disabled or broken. `avalonos-autoupdate.service` exits successfully when `avalonos.repo` has `enabled=0`; it fails closed when the repository is enabled but unreachable. Both edge cases are tracked for the next batch.
 
-See the [full known-issues list](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5).
+See the [release notes](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.6) for details.
 
 ## Get it
 
 > [!WARNING]
 > **Internet connection required.** The AvalonOS ISO is a net install: it downloads packages from Fedora and RPM Fusion mirrors while it installs, so you need a working internet connection during installation. A wired Ethernet connection is the most reliable option.
 
-The current release is **[v0.4.5](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.5)**.
+The current release is **[v0.4.6](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.6)**.
 
 Download these two files into the same directory:
 
-- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.5/AvalonOS-netinst-x86_64.iso)
-  (about **1.2** GB)
-- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.5/AvalonOS-netinst-x86_64.iso.sha256)
+- [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.6/AvalonOS-netinst-x86_64.iso)
+  (1,246,298,112 bytes; about **1.2** GB)
+- [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.6/AvalonOS-netinst-x86_64.iso.sha256)
 
 Then verify the ISO:
 
@@ -219,7 +216,7 @@ sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
 The expected SHA-256 is:
 
 ```text
-53202b9eb753db52ac2e08666902342046dbc3f78e3944d87fb8da10e02e8e02
+29782fa6b22f284610008850febf9a97db5df034cad429bcd926ee36c439e070
 ```
 
 A checksum downloaded with the ISO detects corruption. It does not by
@@ -245,9 +242,15 @@ AvalonOS tries to install current updates before its single reboot. There
 are optional automatic updates, Off by default. AvalonOS never restarts
 automatically; the Software Center restart banner is a notification only.
 
-### Upgrading from 0.4.0
+### Upgrading from 0.4.5 to 0.4.6
 
-Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain Off by default on upgrade. QA tested the 0.4.0 to 0.4.5 upgrade on UEFI and BIOS.
+Upgrading from 0.4.5 to 0.4.6 was verified in UEFI and BIOS virtual machines using a local copy of the signed 0.4.6 repository with `gpgcheck=1` and `repo_gpgcheck=1`, running `dnf5 upgrade -y` and rebooting.
+
+For manual command-line upgrades from the remote repository, use `sudo dnf upgrade --refresh`, then reboot. That command, upgrades from the published GitHub release repository, and upgrades through Software Center were not separately tested for 0.4.6. Direct upgrades from versions other than 0.4.5 to 0.4.6 were not tested. A repair path for a machine already locked out on 0.4.5 was not tested.
+
+### Upgrading from 0.4.0 to 0.4.5 (history)
+
+This historical path was tested on UEFI and BIOS. Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain Off by default on upgrade.
 
 ### Upgrading from 0.3.2 to 0.4.0 (history)
 
@@ -295,8 +298,8 @@ If root has already put `/var/lib/avalonos/hardening.ok` in a mode other than `0
 
 **Hardening**
 
-- The standard is CIS Red Hat Enterprise Linux 10 Benchmark v1.0.1,
-  Level 2 Workstation, tailored for AvalonOS. It is not endorsed by CIS.
+- The hardening baseline uses a tailored CIS Red Hat Enterprise Linux 10
+  Benchmark v1.0.1, Level 2 Workstation profile. It is not endorsed by CIS.
 - Four rules are waived and the login banner rules are excluded. The
   list is in [Hardening.md](docs/avalonos-docs-vault/Hardening.md) and
   [Waivers.md](docs/avalonos-docs-vault/Waivers.md).
@@ -311,9 +314,9 @@ If root has already put `/var/lib/avalonos/hardening.ok` in a mode other than `0
 
 **Integrity**
 
-- `hardening-verify` requires a root-owned, mode `0600`, non-empty `/var/lib/avalonos/hardening.ok`, a clean `rpm -V`, a repository scan result of 0 or 1, and a successful `boot-baseline verify`.
+- `hardening-verify` requires a root-owned, mode `0600`, non-empty `/var/lib/avalonos/hardening.ok`, a clean `rpm -V` including `rpm -V avalonos-rs`, a repository scan result of 0 or 1, and a successful `boot-baseline verify`. Changes to security-critical configuration files fail verification. It checks `/var/cache/akmods/tmp` for owner `root`, mode `1770`, and group `root` or `akmods`, and checks automatic-update settings more strictly, including symlinks; disallowed links are refused.
 - No GRUB rescue entry ships.
-- `hardening-recovery rebaseline` asks for an administrator. The ISO-rescue recovery route is untested. See
+- Once an administrator account exists, interactive recovery requires administrator authentication before showing details or offering baseline acceptance (default No); it offers no unauthenticated shell. The pre-user-account and ISO-rescue recovery path was not directly demonstrated. See
   [Boot-integrity-recovery.md](docs/avalonos-docs-vault/Boot-integrity-recovery.md).
 - The DNF repository policy check rejects unlisted repositories and repository settings that do not match the policy.
 

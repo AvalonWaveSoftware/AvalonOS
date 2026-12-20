@@ -1,6 +1,6 @@
 # How to install AvalonOS
 
-Current release: v0.4.5. Expected ISO SHA-256: `53202b9eb753db52ac2e08666902342046dbc3f78e3944d87fb8da10e02e8e02`.
+Current release: [v0.4.6](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.6). ISO size: 1,246,298,112 bytes (about 1.2 GB). Expected ISO SHA-256: `29782fa6b22f284610008850febf9a97db5df034cad429bcd926ee36c439e070`.
 
 > Rewritten in October 2026 from `docs/iso.md`; the original page was not
 > on the ISO.
@@ -28,8 +28,7 @@ Current release: v0.4.5. Expected ISO SHA-256: `53202b9eb753db52ac2e086669023420
 
 ## 1. Get the ISO
 
-Download `AvalonOS-netinst-x86_64.iso` and `AvalonOS-netinst-x86_64.iso.sha256`
-from the GitHub Release, then:
+Download [AvalonOS-netinst-x86_64.iso](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.6/AvalonOS-netinst-x86_64.iso) and [AvalonOS-netinst-x86_64.iso.sha256](https://github.com/AvalonWaveSoftware/AvalonOS/releases/download/v0.4.6/AvalonOS-netinst-x86_64.iso.sha256) into the same directory, then:
 
 ```bash
 sha256sum -c AvalonOS-netinst-x86_64.iso.sha256
@@ -97,6 +96,8 @@ plain `sudo akmods --force` will fail. Use the setup script above, or:
 sudo /usr/libexec/avalonos/akmods-run --force
 ```
 
+Hardening verification accepts `/var/cache/akmods/tmp` only with owner `root`, mode `1770`, and group `root` or `akmods`.
+
 Machines without an NVIDIA GPU can keep Secure Boot on.
 
 Plug in wired Ethernet before you start; you need an internet connection to install AvalonOS.
@@ -118,7 +119,9 @@ The installer then runs on its own and reboots when done. Remove the USB stick.
 
 ## 5. First login
 
-On the first boot a text screen on tty1 asks for a **username and password**
+On first boot, hardening verification runs first. The timezone prompt waits until verification passes, and the timezone and user-setup screens cannot interrupt hardening recovery. The timezone prompt precedes user creation.
+
+A text screen on tty1 asks for a **username and password**
 (no default account exists), then for a **root password** and a **GRUB
 password**. This replaces the earlier "root stays locked" outcome when those
 prompts succeed (Master Chief, 2026-11-29). Admin via `sudo` still works.
@@ -140,12 +143,18 @@ Obsidian to read the install guide, network, monitor, updates, and GPU
 notes.
 
 Machines with an NVIDIA GPU build `akmod-nvidia` during install (Secure Boot
-off; see step 3); the first boot may take a little longer.
+off; see step 3); the first boot may take a little longer. Version 0.4.6 fixes the v0.4.5 first-boot lockout caused by an akmods temporary-directory group verification mismatch. Fresh installs were verified in UEFI and BIOS VMs only; confirmation on physical NVIDIA systems is pending a user install.
 
 
-## Upgrading from 0.4.0 to 0.4.5
+## Upgrading from 0.4.5 to 0.4.6
 
-Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain Off by default on upgrade. QA tested this path on UEFI and BIOS.
+Upgrading from 0.4.5 to 0.4.6 was verified in UEFI and BIOS virtual machines using a local copy of the signed 0.4.6 repository with `gpgcheck=1` and `repo_gpgcheck=1`, running `dnf5 upgrade -y` and rebooting.
+
+For manual command-line upgrades from the remote repository, use `sudo dnf upgrade --refresh`, then reboot. That command, upgrades from the published GitHub release repository, and upgrades through Software Center were not separately tested for 0.4.6. Direct upgrades from versions other than 0.4.5 to 0.4.6 were not tested. A repair path for a machine already locked out on 0.4.5 was not tested.
+
+## Upgrading from 0.4.0 to 0.4.5 (history)
+
+This historical path was tested on UEFI and BIOS. Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboot. Automatic updates remain Off by default on upgrade.
 
 ## Upgrading from 0.3.2 to 0.4.0 (history)
 
@@ -157,13 +166,15 @@ Run `sudo dnf upgrade --refresh` from the signed AvalonOS repository, then reboo
 
 ## Known issues
 
-Software Center 'Update all' had an issue on stock 0.4.0 installs; the fix shipped in 0.4.5.
+Fresh installs and upgrades were verified in UEFI and BIOS virtual machines only. Confirmation on physical NVIDIA systems is pending a user install. The recovery path before any user account exists, including ISO rescue, was not directly demonstrated. A repair path for a machine already locked out on 0.4.5 was not tested. Direct upgrades from versions other than 0.4.5 to 0.4.6 were not tested; upgrades from the published GitHub release repository and through Software Center were not separately tested for 0.4.6.
+
+Carried over from v0.4.5 (not re-tested for 0.4.6):
 
 - Manual command-line upgrades need `sudo dnf upgrade --refresh` to refresh repository metadata.
-- Running `pkexec sc-autoupdate autoupdate-set` as root through `sudo` is refused by design. Use Software Center Settings or invoke `pkexec` directly as a `wheel` user.
+- Running `pkexec sc-autoupdate autoupdate-set` as root through `sudo` is refused by design.
 - Independent RPM rebuilds across different environments are not reproducible in `avalonos-rs` payloads because `avalonos-monitor-menu` embeds a build path. Same-environment ISO builds are byte-identical.
-- The carried limitation P-H3 remains open.
-- The legacy `sc-update-all update-all-plan` returns an empty list when a repository is disabled or broken. `avalonos-autoupdate.service` exits successfully when `avalonos.repo` has `enabled=0`; it fails closed when the repository is enabled but unreachable. Both edge cases are tracked for the next batch.
+
+See the [0.4.6 release notes](https://github.com/AvalonWaveSoftware/AvalonOS/releases/tag/v0.4.6) for details.
 
 ## Monitors
 
@@ -183,7 +194,7 @@ Changes are temporary until saved. Do not also enable Fedora's
 
 ## Troubleshooting
 
-- If the login screen does not appear and tty1 lists integrity reasons, see the [boot integrity recovery guide](docs/avalonos-docs-vault/Boot-integrity-recovery.md). If recovery wrote a boot baseline and the repository scan then failed, run `sudo /usr/libexec/avalonos/hardening-recovery rebaseline`.
+- If the login screen does not appear, recovery on tty1 shows a bounded, sanitized report of what failed. Once an administrator account exists, authenticate before recovery shows details or offers baseline acceptance (default No). See the [boot integrity recovery guide](docs/avalonos-docs-vault/Boot-integrity-recovery.md). If recovery wrote a boot baseline and the repository scan then failed, run `sudo /usr/libexec/avalonos/hardening-recovery rebaseline`.
 
 - The install cannot download packages, or Anaconda stops because there
   is no network: you need an internet connection to install AvalonOS.
@@ -239,7 +250,4 @@ The command requires effective root privileges, verifies the RPM packages and
 requires an existing baseline. Review the displayed differences and type
 `REBASELINE` only if you trust the current files. This command-line path does
 not invoke PAM; sudo may require authentication. Rebaselining re-trusts current
-boot files; it does not restore a known-good image. The interactive recovery
-unit instead asks for a root or wheel account and password through PAM after
-review. For offline rescue, see the boot integrity recovery guide; its ISO
-rescue chroot route is untested end to end and QA must test it once.
+boot files; it does not restore a known-good image. Once an administrator account exists, the interactive recovery unit requires administrator authentication before showing changed-file details or offering to accept current boot files as the new baseline (default No). It offers no unauthenticated shell. The pre-user-account and ISO-rescue recovery path was not directly demonstrated; see the boot integrity recovery guide.
