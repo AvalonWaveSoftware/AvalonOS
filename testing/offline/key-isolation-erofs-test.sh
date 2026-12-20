@@ -65,7 +65,7 @@ allow_case() {
     local desc="$1" build="$2"
     shift 2
     local kind="release"
-    if [[ $build == 1 ]]; then kind="test"; fi
+    if [[ ${build:-0} != 0 ]]; then kind="test"; fi
     local rc=0
     AVALONOS_TEST_BUILD="$build" "$KI" "$@" >"$T/out" 2>"$T/err" || rc=$?
     if [[ $rc -ne 0 ]]; then
@@ -87,6 +87,10 @@ allow_case() {
 #   erofs            - every FAIL line has an EROFS uninspectable reason
 #                      ("erofs data at offset" or "erofs data (not an
 #                      inspectable format") AND "cannot be inspected".
+#   erofs_offsets    - every FAIL line has an embedded-EROFS offset reason
+#                      ("erofs data at offset <N>" AND "cannot be inspected")
+#                      and the ordered list of reported offsets matches the
+#                      comma-separated expected offsets exactly.
 #   erofs_debugdata  - at least one FAIL line has an EROFS uninspectable reason
 #                      AND references a gnu_debugdata layer/reason.
 #   debugdata        - at least one FAIL line references .gnu_debugdata /
@@ -94,13 +98,16 @@ allow_case() {
 #   debugdata_or_erofs - at least one FAIL line matches erofs OR debugdata.
 #   elf              - at least one FAIL line mentions ELF in its reason.
 #   elf_or_debugdata - at least one FAIL line mentions ELF or gnu_debugdata.
-#   rpm_trailing     - at least one FAIL line rejects trailing RPM payload data,
-#                      signature failure, or uninspectable EROFS data.
+#   rpm_appended     - honest classification for signed RPM + appended bytes:
+#                      accepts RPM signature verification failure ONLY as
+#                      "rejected (signature verification)" (without claiming
+#                      the trailing-bytes check ran) or an actual trailing-
+#                      payload rejection as "rejected (trailing-bytes check)".
 _reject_case() {
-    local desc="$1" build="$2" mode="$3" require_layer="$4"
-    shift 4
+    local desc="$1" build="$2" mode="$3" require_layer="$4" require_offsets="$5"
+    shift 5
     local kind="release"
-    if [[ $build == 1 ]]; then kind="test"; fi
+    if [[ ${build:-0} != 0 ]]; then kind="test"; fi
     local rc=0
     AVALONOS_TEST_BUILD="$build" "$KI" "$@" >"$T/out" 2>"$T/err" || rc=$?
     if [[ $rc -eq 0 ]]; then
@@ -111,12 +118,12 @@ _reject_case() {
         sed -n '1,6s/^/      /p' "$T/out" "$T/err"
     else
         local reason pyrc=0
-        reason="$(python3 - "$T/out" "$T/err" "$kind" "$T" "$mode" "$require_layer" <<'PY'
+        reason="$(python3 - "$T/out" "$T/err" "$kind" "$T" "$mode" "$require_layer" "$require_offsets" <<'PY'
 import os
 import re
 import sys
 
-out_path, err_path, kind, tmpdir, mode, req_layer = sys.argv[1:7]
+out_path, err_path, kind, tmpdir, mode, req_layer, req_offsets = sys.argv[1:8]
 with open(out_path, "r", encoding="utf-8", errors="replace") as f:
     out_txt = f.read()
 with open(err_path, "r", encoding="utf-8", errors="replace") as f:
@@ -134,6 +141,11 @@ if not fail_lines:
     sys.exit(1)
 
 UNREADABLE_RE = re.compile(r"cannot read|\bunreadable\b", re.I)
+EROFS_OFF_RE = re.compile(r"erofs data at offset (\d+)\b", re.I)
+RPM_SIG_RE = re.compile(r"\brpm signatures\b.*\bnot all ok\b", re.I)
+RPM_TRAIL_RE = re.compile(
+    r"trailing\b.*\bpayload|payload has data after the cpio", re.I
+)
 
 def is_erofs_msg(msg_low: str) -> bool:
     return (
@@ -147,6 +159,11 @@ def layer_annotations(arg_field: str, layer_field: str) -> str:
     if base and layer_field.startswith(base):
         return layer_field[len(base):]
     return layer_field
+
+want_offsets = [int(x) for x in req_offsets.split(",") if x] if req_offsets else []
+got_offsets = []
+rpm_sig_summaries = []
+rpm_trail_summaries = []
 
 matched_mode = False
 matched_layer = not bool(req_layer)
@@ -167,7 +184,7 @@ for line in fail_lines:
     if UNREADABLE_RE.search(msg_low):
         sys.exit(5)
 
-    summary = body.replace("<T>/", "")[:120]
+    summary = body.replace("<T>/", "")[:140]
     if first_summary is None:
         first_summary = summary
 
@@ -175,6 +192,12 @@ for line in fail_lines:
     if mode == "erofs":
         if not is_erofs_msg(msg_low):
             sys.exit(1)
+        line_ok = True
+    elif mode == "erofs_offsets":
+        m = EROFS_OFF_RE.search(msg_low)
+        if not (m and "cannot be inspected" in msg_low):
+            sys.exit(1)
+        got_offsets.append(int(m.group(1)))
         line_ok = True
     elif mode == "erofs_debugdata":
         if is_erofs_msg(msg_low) and ("gnu_debugdata" in ann_low or "gnu_debugdata" in msg_low):
@@ -191,10 +214,12 @@ for line in fail_lines:
     elif mode == "elf_or_debugdata":
         if re.search(r"\belf\b|gnu_debugdata", msg_low) or "gnu_debugdata" in ann_low:
             line_ok = True
-    elif mode == "rpm_trailing":
-        if is_erofs_msg(msg_low) or re.search(
-            r"trailing|after|payload|rpm|signature|eof|extra", msg_low
-        ):
+    elif mode == "rpm_appended":
+        if RPM_TRAIL_RE.search(msg_low):
+            rpm_trail_summaries.append(summary)
+            line_ok = True
+        elif RPM_SIG_RE.search(msg_low):
+            rpm_sig_summaries.append(summary)
             line_ok = True
     else:
         sys.exit(6)
@@ -216,7 +241,25 @@ if not matched_mode:
 if not matched_layer:
     sys.exit(2)
 
-print(preferred_summary or first_summary)
+if mode == "erofs_offsets":
+    if not want_offsets or got_offsets != want_offsets:
+        sys.exit(7)
+    if len(got_offsets) > 1:
+        print(f"offsets={got_offsets}; {preferred_summary or first_summary}")
+    else:
+        print(preferred_summary or first_summary)
+elif mode == "rpm_appended":
+    if rpm_trail_summaries:
+        print(f"rejected (trailing-bytes check) -- ({kind}): FAIL {rpm_trail_summaries[0]}")
+    elif rpm_sig_summaries:
+        print(
+            f"rejected (signature verification; trailing-bytes check not reached)"
+            f" -- ({kind}): FAIL {rpm_sig_summaries[0]}"
+        )
+    else:
+        sys.exit(1)
+else:
+    print(preferred_summary or first_summary)
 PY
 )" || pyrc=$?
         if [[ $pyrc -eq 2 ]]; then
@@ -231,9 +274,14 @@ PY
         elif [[ $pyrc -eq 5 ]]; then
             nok "$desc (exit 1 with forbidden cannot-read/unreadable reason)"
             sed -n '1,6s/^/      /p' "$T/out" "$T/err"
+        elif [[ $pyrc -eq 7 ]]; then
+            nok "$desc (exit 1 with EROFS offset mismatch; expected [$require_offsets])"
+            sed -n '1,8s/^/      /p' "$T/out" "$T/err"
         elif [[ $pyrc -ne 0 ]]; then
             nok "$desc (exit 1 without expected '$mode' reason)"
             sed -n '1,8s/^/      /p' "$T/out" "$T/err"
+        elif [[ $mode == rpm_appended ]]; then
+            ok "$desc -- $reason"
         else
             ok "$desc -- (${kind}): FAIL $reason"
         fi
@@ -243,53 +291,31 @@ PY
 reject_erofs() {
     local desc="$1" build="$2"
     shift 2
-    _reject_case "$desc" "$build" "erofs" "" "$@"
+    _reject_case "$desc" "$build" "erofs" "" "" "$@"
+}
+
+reject_erofs_offsets() {
+    local desc="$1" build="$2" require_offsets="$3"
+    shift 3
+    _reject_case "$desc" "$build" "erofs_offsets" "" "$require_offsets" "$@"
 }
 
 reject_erofs_member() {
     local desc="$1" build="$2" require_layer="$3"
     shift 3
-    _reject_case "$desc" "$build" "erofs" "$require_layer" "$@"
+    _reject_case "$desc" "$build" "erofs" "$require_layer" "" "$@"
 }
 
 reject_reason() {
     local desc="$1" build="$2" mode="$3"
     shift 3
-    _reject_case "$desc" "$build" "$mode" "" "$@"
+    _reject_case "$desc" "$build" "$mode" "" "" "$@"
 }
 
-# Safe handling check for big-endian ELF64 (A13): must not crash/traceback;
-# either ALLOWED with valid OK banner (if big-endian supported) or REJECTED
-# fail-closed (rc=1 with ELF/debugdata/EROFS reason, never unreadable).
-check_big_endian_elf() {
+reject_signed_rpm_appended() {
     local desc="$1" build="$2"
     shift 2
-    local kind="release"
-    if [[ $build == 1 ]]; then kind="test"; fi
-    local rc=0
-    AVALONOS_TEST_BUILD="$build" "$KI" "$@" >"$T/out" 2>"$T/err" || rc=$?
-    if grep -Fq "Traceback (most recent call last):" "$T/out" "$T/err"; then
-        nok "$desc (Python traceback detected)"
-        sed -n '1,10s/^/      /p' "$T/out" "$T/err"
-    elif [[ $rc -eq 0 ]]; then
-        if grep -Fq "check-key-isolation (${kind}): OK" "$T/out"; then
-            ok "$desc (ALLOWED: script supports big-endian ELF64)"
-        else
-            nok "$desc (exit 0 without stdout OK banner)"
-            sed -n '1,6s/^/      /p' "$T/out" "$T/err"
-        fi
-    elif [[ $rc -eq 1 ]]; then
-        if grep -Fq "check-key-isolation (${kind}): FAIL " "$T/err" "$T/out" \
-            && ! grep -Eiq "cannot read|(^|[^[:alnum:]_])unreadable([^[:alnum:]_]|$)" "$T/err" "$T/out"; then
-            ok "$desc (REJECTED fail-closed: big-endian ELF64)"
-        else
-            nok "$desc (exit 1 without valid fail-closed FAIL banner)"
-            sed -n '1,6s/^/      /p' "$T/out" "$T/err"
-        fi
-    else
-        nok "$desc (unexpected exit $rc, expected 0 or 1)"
-        sed -n '1,6s/^/      /p' "$T/out" "$T/err"
-    fi
+    _reject_case "$desc" "$build" "rpm_appended" "" "" "$@"
 }
 
 # Build all deterministic fixtures in $T and verify the embedded real EROFS
@@ -1242,6 +1268,25 @@ assert_clean_except(
 )
 write_bytes("a07b-trailing-erofs.elf", bytes(elf_a7b))
 
+# A7c: two concatenated valid xz streams inside .gnu_debugdata (xz_clean64 + xz_clean64)
+a7c_data = xz_clean64 + xz_clean64
+assert_clean_except(a7c_data, set(), allowed_xz={0, len(xz_clean64)})
+elf_a7c, meta_a7c = build_elf(
+    [
+        (".rodata", SHT_PROGBITS, SHF_ALLOC, rodata_clean),
+        (".gnu_debugdata", SHT_PROGBITS, 0, a7c_data),
+    ],
+    is64=True,
+    start_offset=256,
+)
+a7c_sec_off, _ = meta_a7c[".gnu_debugdata"]
+assert_clean_except(
+    bytes(elf_a7c),
+    set(),
+    allowed_xz={a7c_sec_off, a7c_sec_off + len(xz_clean64)},
+)
+write_bytes("a07c-concat-xz.elf", bytes(elf_a7c))
+
 # A8a: valid .gnu_debugdata (with coincidental magic) + real EROFS in .rodata (also multi-hit!)
 rodata_with_erofs = (b"\x90\x00" * 1024) + real_img + (b"\x90\x00" * 512)
 elf_a8a, meta_a8a = build_elf(
@@ -1291,11 +1336,63 @@ assert_clean_except(
 )
 write_bytes("a08c-magic-after-sht.elf", bytes(elf_a8c))
 
-# A8d: EROFS magic straddling .gnu_debugdata START boundary (2 bytes in .rodata, 2 in .gnu_debugdata)
+# A8d: valid .gnu_debugdata (with coincidental magic so clear=(sec_off, sec_end)
+# is active) + full 4-byte EROFS magic immediately adjacent BEFORE section start
+# (offset sec_off-4..sec_off). Proves the range check does not clear adjacent hits.
+rodata_adj_before = bytearray(rodata_clean)
+rodata_adj_before[-4:] = EROFS_MAGIC
+elf_a8d, meta_a8d = build_elf(
+    [
+        (".rodata", SHT_PROGBITS, SHF_ALLOC, bytes(rodata_adj_before)),
+        (".gnu_debugdata", SHT_PROGBITS, 0, xz_coinc64),
+    ],
+    is64=True,
+    start_offset=256,
+)
+a8d_dd_off, _ = meta_a8d[".gnu_debugdata"]
+assert a8d_dd_off == 4096
+assert elf_a8d[a8d_dd_off - 4:a8d_dd_off] == EROFS_MAGIC
+assert elf_a8d[a8d_dd_off:a8d_dd_off + len(XZ_MAGIC)] == XZ_MAGIC
+assert_clean_except(
+    bytes(elf_a8d),
+    {a8d_dd_off - 4, a8d_dd_off + magic_in_xz64},
+    allowed_xz={a8d_dd_off},
+)
+write_bytes("a08d-magic-adj-before.elf", bytes(elf_a8d))
+write_bytes("a08d.off", f"{a8d_dd_off - 4}\n".encode("ascii"))
+
+# A8e: valid .gnu_debugdata (with coincidental magic so clear=(sec_off, sec_end)
+# is active) + full 4-byte EROFS magic immediately adjacent AFTER section end
+# (offset sec_off+sec_sz..sec_off+sec_sz+4).
+trailer_adj_after = EROFS_MAGIC + (b"\x90\x00" * 32)
+elf_a8e, meta_a8e = build_elf(
+    [
+        (".rodata", SHT_PROGBITS, SHF_ALLOC, rodata_clean),
+        (".gnu_debugdata", SHT_PROGBITS, 0, xz_coinc64),
+        (".note.pad", SHT_PROGBITS, 0, trailer_adj_after),
+    ],
+    is64=True,
+    start_offset=256,
+)
+a8e_dd_off, a8e_dd_sz = meta_a8e[".gnu_debugdata"]
+a8e_end = a8e_dd_off + a8e_dd_sz
+assert elf_a8e[a8e_dd_off:a8e_dd_off + len(XZ_MAGIC)] == XZ_MAGIC
+assert elf_a8e[a8e_end:a8e_end + 4] == EROFS_MAGIC
+assert_clean_except(
+    bytes(elf_a8e),
+    {a8e_dd_off + magic_in_xz64, a8e_end},
+    allowed_xz={a8e_dd_off},
+)
+write_bytes("a08e-magic-adj-after.elf", bytes(elf_a8e))
+write_bytes("a08e.off", f"{a8e_end}\n".encode("ascii"))
+
+# A8g / A8h: corrupt-xz boundary straddle fail-closed cases (2 bytes outside
+# .gnu_debugdata, 2 bytes corrupting xz start or trailing after xz end, so
+# check_elf fails decompression with clear=None).
 rodata_straddle_start = bytearray(rodata_clean)
 rodata_straddle_start[-2:] = EROFS_MAGIC[:2]
 dd_straddle_start = EROFS_MAGIC[2:] + xz_clean64[2:]
-elf_a8d, meta_a8d = build_elf(
+elf_a8g, meta_a8g = build_elf(
     [
         (".rodata", SHT_PROGBITS, SHF_ALLOC, bytes(rodata_straddle_start)),
         (".gnu_debugdata", SHT_PROGBITS, 0, dd_straddle_start),
@@ -1303,14 +1400,13 @@ elf_a8d, meta_a8d = build_elf(
     is64=True,
     start_offset=256,
 )
-a8d_dd_off, _ = meta_a8d[".gnu_debugdata"]
-assert elf_a8d[a8d_dd_off - 2:a8d_dd_off + 2] == EROFS_MAGIC
-write_bytes("a08d-magic-straddle-start.elf", bytes(elf_a8d))
+a8g_dd_off, _ = meta_a8g[".gnu_debugdata"]
+assert elf_a8g[a8g_dd_off - 2:a8g_dd_off + 2] == EROFS_MAGIC
+write_bytes("a08g-corrupt-straddle-start.elf", bytes(elf_a8g))
 
-# A8e: EROFS magic straddling .gnu_debugdata END boundary (2 bytes at end of .gnu_debugdata, 2 after)
 dd_straddle_end = xz_clean64 + EROFS_MAGIC[:2]
 trailer_straddle_end = EROFS_MAGIC[2:] + (b"\x90\x00" * 32)
-elf_a8e, meta_a8e = build_elf(
+elf_a8h, meta_a8h = build_elf(
     [
         (".rodata", SHT_PROGBITS, SHF_ALLOC, rodata_clean),
         (".gnu_debugdata", SHT_PROGBITS, 0, dd_straddle_end),
@@ -1319,10 +1415,10 @@ elf_a8e, meta_a8e = build_elf(
     is64=True,
     start_offset=256,
 )
-a8e_dd_off, a8e_dd_sz = meta_a8e[".gnu_debugdata"]
-a8e_end = a8e_dd_off + a8e_dd_sz
-assert elf_a8e[a8e_end - 2:a8e_end + 2] == EROFS_MAGIC
-write_bytes("a08e-magic-straddle-end.elf", bytes(elf_a8e))
+a8h_dd_off, a8h_dd_sz = meta_a8h[".gnu_debugdata"]
+a8h_end = a8h_dd_off + a8h_dd_sz
+assert elf_a8h[a8h_end - 2:a8h_end + 2] == EROFS_MAGIC
+write_bytes("a08h-corrupt-straddle-end.elf", bytes(elf_a8h))
 
 # A8f (P-L103 boundary): top-level ELF whose .gnu_debugdata is completely valid
 # (with coincidental magic at >= 4096) AND has EROFS magic at canonical offset 1024.
@@ -1544,8 +1640,8 @@ reject_erofs "D8  real EROFS (+3000 B) with legal blkszbits=12 and dirblkbits=3"
 reject_erofs "D9  real EROFS top-level file with blkszbits=92 (canonical offset 1024 detect())"                            0 "$T/d09-top-level-blkszbits-92.img"
 
 echo "== M. P-L103 multi-hit non-ELF cases"
-reject_erofs "M1  non-ELF with accidental magic (+3000 B) AND real embedded EROFS (+20000 B)" 0 "$T/m01-accidental-and-real.bin"
-reject_erofs "M2  non-ELF with three real embedded EROFS images (+3000, +12000, +24000 B)"    0 "$T/m02-multi-real-erofs.bin"
+reject_erofs_offsets "M1  non-ELF with accidental magic (+3000 B) AND real embedded EROFS (+20000 B)" 0 "3000,21024"       "$T/m01-accidental-and-real.bin"
+reject_erofs_offsets "M2  non-ELF with three real embedded EROFS images (+3000, +12000, +24000 B)"    0 "4024,13024,25024" "$T/m02-multi-real-erofs.bin"
 
 echo "== P. positive ELF .gnu_debugdata tests (P-I128 OK banner verified)"
 allow_case "P1  synthetic ELF64 (LE) with genuine xz .gnu_debugdata containing coincidental magic (release)" 0 "$T/p01-elf64-coincidental.elf"
@@ -1563,12 +1659,17 @@ reject_reason "A5   xz bomb in .gnu_debugdata (>1 GiB decompressed, no EROFS mag
 reject_reason "A6   non-xz content in .gnu_debugdata (no EROFS magic)"                          0 "debugdata"          "$T/a06-non-xz.elf"
 reject_reason "A7a  trailing garbage after xz inside .gnu_debugdata (no EROFS magic)"           0 "debugdata"          "$T/a07a-trailing-garbage.elf"
 reject_reason "A7b  real EROFS image appended after xz inside .gnu_debugdata"                   0 "debugdata_or_erofs" "$T/a07b-trailing-erofs.elf"
+reject_reason "A7c  two concatenated valid xz streams inside .gnu_debugdata (no EROFS magic)"   0 "debugdata"          "$T/a07c-concat-xz.elf"
 reject_erofs  "A8a  valid .gnu_debugdata (coincidental magic) + real EROFS in .rodata"          0 "$T/a08a-erofs-outside-rodata.elf"
 reject_erofs  "A8b  valid .gnu_debugdata (coincidental magic) + bare EROFS magic in .rodata"    0 "$T/a08b-magic-outside-rodata.elf"
 reject_erofs  "A8c  valid .gnu_debugdata (coincidental magic) + EROFS magic after section tbl"  0 "$T/a08c-magic-after-sht.elf"
-reject_reason "A8d  EROFS magic straddling .gnu_debugdata start boundary"                       0 "debugdata_or_erofs" "$T/a08d-magic-straddle-start.elf"
-reject_reason "A8e  EROFS magic straddling .gnu_debugdata end boundary"                         0 "debugdata_or_erofs" "$T/a08e-magic-straddle-end.elf"
-reject_erofs  "A8f  valid .gnu_debugdata (coincidental magic) + EROFS magic at offset 1024"     0 "$T/a08f-magic-at-1024.elf"
+a8d_off="$(<"$T/a08d.off")"
+a8e_off="$(<"$T/a08e.off")"
+reject_erofs_offsets "A8d  valid .gnu_debugdata (coincidental magic) + EROFS magic adjacent before start (sec_off-4..sec_off)" 0 "$a8d_off" "$T/a08d-magic-adj-before.elf"
+reject_erofs_offsets "A8e  valid .gnu_debugdata (coincidental magic) + EROFS magic adjacent after end (sec_off+sec_sz)"        0 "$a8e_off" "$T/a08e-magic-adj-after.elf"
+reject_erofs         "A8f  valid .gnu_debugdata (coincidental magic) + EROFS magic at offset 1024"                             0 "$T/a08f-magic-at-1024.elf"
+reject_reason        "A8g  corrupt-xz boundary straddle at .gnu_debugdata start (fail closed: xz corrupt + EROFS)"             0 "debugdata_or_erofs" "$T/a08g-corrupt-straddle-start.elf"
+reject_reason        "A8h  corrupt-xz boundary straddle at .gnu_debugdata end (fail closed: trailing bytes + EROFS)"           0 "debugdata_or_erofs" "$T/a08h-corrupt-straddle-end.elf"
 reject_reason "A9a  overlapping section headers (.rodata overlaps .gnu_debugdata, no magic)"    0 "elf"                "$T/a09a-overlap-clean.elf"
 reject_reason "A9b  overlapping section headers (.rodata overlaps .gnu_debugdata, with magic)"  0 "elf"                "$T/a09b-overlap-magic.elf"
 reject_reason "A10a malformed ELF: e_shoff beyond EOF (no EROFS magic)"                         0 "elf"                "$T/a10a-shoff-past-eof.elf"
@@ -1580,7 +1681,7 @@ reject_reason "A11a two .gnu_debugdata sections (both clean xz)"                
 reject_reason "A11b two .gnu_debugdata sections (one with coincidental magic)"                  0 "elf_or_debugdata"   "$T/a11b-two-sections-magic.elf"
 reject_erofs  "A12a standalone .gnu_debugdata holding raw P1 xz bytes (coincidental magic)"     0 "$T/a12a-standalone-p1/.gnu_debugdata"
 reject_erofs  "A12b standalone .gnu_debugdata holding real EROFS image (no filename exemption)" 0 "$T/c13-dot-debugdata/.gnu_debugdata"
-check_big_endian_elf "A13  big-endian ELF64 with .gnu_debugdata containing coincidental magic"  0 "$T/a13-big-endian.elf"
+allow_case    "A13  big-endian ELF64 with .gnu_debugdata containing coincidental magic"         0 "$T/a13-big-endian.elf"
 
 # Helper: verify that a real target file actually contains raw EROFS magic so
 # an ALLOWED verdict proves the clearing path was exercised (P-I128).
@@ -1608,7 +1709,11 @@ PY
     fi
 }
 
-# Helper: run signed-RPM positive + adversarial trailing-data tests.
+# Helper: run signed-RPM positive + adversarial appended-data tests.
+# Note: appending bytes to a signed RPM invalidates its RPM signature so
+# rpmkeys -Kv rejects rpm-2/rpm-3 before the trailing-payload check runs;
+# reject_signed_rpm_appended enforces rc=1 and reports the actual rejection
+# stage honestly without claiming it proved the trailing-bytes check.
 run_signed_rpm_tests() {
     local rpm_path="$1" rpm_build="$2" label="$3"
     verify_raw_magic "rpm-0  real signed RPM contains raw coincidental EROFS magic ($label)" "$rpm_path"
@@ -1627,8 +1732,8 @@ assert b"\xe2\xe1\xf5\xe0" not in trail and b"\x00" not in trail
 with open(sys.argv[4], "wb") as f:
     f.write(rpm_bytes + trail)
 PY
-    reject_reason "rpm-2  real signed RPM with EROFS image appended after payload"         "$rpm_build" "rpm_trailing" "$T/rpm-trailing-erofs.rpm"
-    reject_reason "rpm-3  real signed RPM with random nonzero trailing bytes after payload" "$rpm_build" "rpm_trailing" "$T/rpm-trailing-bytes.rpm"
+    reject_signed_rpm_appended "rpm-2  real signed RPM with EROFS image appended after payload"          "$rpm_build" "$T/rpm-trailing-erofs.rpm"
+    reject_signed_rpm_appended "rpm-3  real signed RPM with random nonzero trailing bytes after payload" "$rpm_build" "$T/rpm-trailing-bytes.rpm"
 }
 
 echo "== optional: real sc-update-list binary or signed RPM"
@@ -1695,7 +1800,7 @@ else
 fi
 
 if [[ $rpm_tested -eq 0 ]]; then
-    echo "SKIP: signed RPM payload-clearing & trailing-bytes adversarial tests (unsigned RPMs cannot pass rpmkeys -K; pass a real signed RPM or AVALONOS_RELEASE_REPO)"
+    echo "SKIP: signed RPM payload-clearing & appended-data adversarial tests (unsigned RPMs cannot pass rpmkeys -K; pass a real signed RPM or AVALONOS_RELEASE_REPO)"
 fi
 
 echo "key-isolation-erofs-test: $pass passed, $fails failed"
