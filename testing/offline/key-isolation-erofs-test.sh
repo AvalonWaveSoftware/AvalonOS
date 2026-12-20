@@ -60,10 +60,13 @@ allow_case() {
 # candidate (exit 1, FAIL banner for expected build kind, and every FAIL line's
 # rejection reason itself -- not just the file path or TMPDIR -- mentions erofs
 # and "cannot be inspected"). Rejects exit 2 (missing tool/usage), crashes, or
-# rejections for unrelated reasons.
-reject_erofs() {
-    local desc="$1" build="$2"
-    shift 2
+# rejections for unrelated reasons. When require_layer is non-empty, also
+# requires at least one FAIL line's layer field to contain require_layer
+# (proving archive member unpacking/decompression actually inspected that
+# member rather than only hitting raw container bytes).
+_reject_erofs() {
+    local desc="$1" build="$2" require_layer="$3"
+    shift 3
     local kind="release"
     if [[ $build == 1 ]]; then kind="test"; fi
     local rc=0
@@ -74,11 +77,11 @@ reject_erofs() {
         nok "$desc (exit $rc, expected 1)"
         sed -n '1,6s/^/      /p' "$T/out"
     else
-        local reason
-        if ! reason="$(python3 - "$T/out" "$kind" "$T" <<'PY'
+        local reason pyrc=0
+        reason="$(python3 - "$T/out" "$kind" "$T" "$require_layer" <<'PY'
 import re, sys
 
-out_path, kind, tmpdir = sys.argv[1], sys.argv[2], sys.argv[3]
+out_path, kind, tmpdir, req_layer = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 prefix = f"check-key-isolation ({kind}): FAIL "
 with open(out_path, "r", encoding="utf-8", errors="replace") as f:
     fail_lines = [l.rstrip("\r\n") for l in f if l.startswith(prefix)]
@@ -86,25 +89,49 @@ if not fail_lines:
     sys.exit(1)
 
 first_summary = None
+matched_summary = None
 for line in fail_lines:
     body = line[len(prefix):].replace(tmpdir, "<T>")
     # Format from check-key-isolation.sh: "<arg>: <rel_or_layer>: <reason>"
     parts = body.split(": ", 2)
+    layer = parts[1] if len(parts) == 3 else ""
     msg = parts[2] if len(parts) == 3 else parts[-1]
     if not (re.search(r"erofs", msg, re.I) and "cannot be inspected" in msg):
         sys.exit(1)
+    summary = body.replace("<T>/", "")[:110]
     if first_summary is None:
-        first_summary = body.replace("<T>/", "")[:110]
+        first_summary = summary
+    if req_layer and req_layer in layer and matched_summary is None:
+        matched_summary = summary
 
-print(first_summary)
+if req_layer and matched_summary is None:
+    sys.exit(2)
+
+print(matched_summary or first_summary)
 PY
-)"; then
+)" || pyrc=$?
+        if [[ $pyrc -eq 2 ]]; then
+            nok "$desc (exit 1 without expected member layer '$require_layer')"
+            sed -n '1,8s/^/      /p' "$T/out"
+        elif [[ $pyrc -ne 0 ]]; then
             nok "$desc (exit 1 without expected erofs/cannot-be-inspected reason)"
             sed -n '1,6s/^/      /p' "$T/out"
         else
             ok "$desc -- (${kind}): FAIL $reason"
         fi
     fi
+}
+
+reject_erofs() {
+    local desc="$1" build="$2"
+    shift 2
+    _reject_erofs "$desc" "$build" "" "$@"
+}
+
+reject_erofs_member() {
+    local desc="$1" build="$2" require_layer="$3"
+    shift 3
+    _reject_erofs "$desc" "$build" "$require_layer" "$@"
 }
 
 # Build all deterministic fixtures in $T and verify the embedded real EROFS
@@ -119,6 +146,7 @@ import os
 import struct
 import sys
 import tarfile
+from typing import Optional
 
 T = sys.argv[1]
 
@@ -291,6 +319,7 @@ def plant_impossible_candidate(
     blkszbits: int = 92,
     sb_extslots: int = 69,
     blocks_lo: int = 3104409884,
+    dirblkbits: Optional[int] = None,
 ) -> None:
     """Plant 4-byte EROFS magic with structurally impossible superblock fields."""
     assert magic_off >= EROFS_SUPER_OFFSET, "need room for 1024-byte preamble"
@@ -300,6 +329,8 @@ def plant_impossible_candidate(
     buf[magic_off + 12] = blkszbits
     buf[magic_off + 13] = sb_extslots
     struct.pack_into("<I", buf, magic_off + 36, blocks_lo)
+    if dirblkbits is not None:
+        buf[magic_off + 90] = dirblkbits
 
 
 def write_tar(relpath: str, members: list[tuple[str, bytes]]) -> None:
@@ -348,10 +379,20 @@ write_bytes("c02-embed-100000.bin", pre_100k + real_img + post_4096)
 # ---- Case 3: real EROFS inside unpacked containers (tar, gzip, xz, tar.xz) -
 write_tar("c03-real.tar", [("payload/rootfs.bin", real_img)])
 write_bytes("c03-real.gz", gzip.compress(real_img, compresslevel=6, mtime=0))
-write_bytes("c03-real.xz", lzma.compress(real_img, format=lzma.FORMAT_XZ))
+xz_real = lzma.compress(real_img, format=lzma.FORMAT_XZ)
+write_bytes("c03-real.xz", xz_real)
 with open(os.path.join(T, "c03-real.tar"), "rb") as f:
     tar_bytes = f.read()
 write_bytes("c03-real.tar.xz", lzma.compress(tar_bytes, format=lzma.FORMAT_XZ))
+# 3e: tar archive whose member is xz-compressed EROFS so raw tar bytes contain
+# no EROFS magic (proves tar member inspection + xz decompression).
+write_tar("c03-real-member-xz.tar", [("payload/rootfs.bin.xz", xz_real)])
+with open(os.path.join(T, "c03-real-member-xz.tar"), "rb") as f:
+    raw_tar_3e = f.read()
+for m in FORBIDDEN_MAGICS:
+    if m == b"\xfd7zXZ\x00":
+        continue
+    assert m not in raw_tar_3e, f"raw 3e tar unexpectedly contains {m!r}"
 
 # ---- Case 4: truncated EROFS candidates ------------------------------------
 write_bytes("c04-trunc-after-magic.img", real_img[:EROFS_SUPER_OFFSET + 4])
@@ -547,6 +588,83 @@ for m in FORBIDDEN_MAGICS:
         continue
     assert m not in c13_xz_acc, f"raw 13f xz unexpectedly contains {m!r}"
 write_bytes("c13-xz-debugdata-acc/.gnu_debugdata", c13_xz_acc)
+
+# 13g: tar member named .gnu_debugdata containing xz-compressed real EROFS so
+# raw tar bytes do not contain the EROFS magic (proves tar member inspection
+# and no filename exemption on decoded member content).
+write_tar("c13-names-xz.tar", [(".gnu_debugdata", xz_real)])
+with open(os.path.join(T, "c13-names-xz.tar"), "rb") as f:
+    raw_tar_13g = f.read()
+for m in FORBIDDEN_MAGICS:
+    if m == b"\xfd7zXZ\x00":
+        continue
+    assert m not in raw_tar_13g, f"raw 13g tar unexpectedly contains {m!r}"
+
+# ---- Case D (QA-046D-H1 hardening regressions): blkszbits outside 9..16 ----
+# Embedded at +3000 B (except D9 top-level at offset 1024) so top-level
+# detect() at offset 1024 cannot mask the embedded validator.
+# Superblock layout from magic (+0): +8 feature_compat, +12 blkszbits,
+# +13 sb_extslots, +86 le16 extra_devices, +90 dirblkbits.
+def make_erofs_variant(
+    blkszbits: Optional[int] = None,
+    sb_extslots: Optional[int] = None,
+    dirblkbits: Optional[int] = None,
+) -> bytes:
+    img = bytearray(real_img)
+    if blkszbits is not None:
+        img[EROFS_SUPER_OFFSET + 12] = blkszbits
+    if sb_extslots is not None:
+        img[EROFS_SUPER_OFFSET + 13] = sb_extslots
+    if dirblkbits is not None:
+        img[EROFS_SUPER_OFFSET + 90] = dirblkbits
+    recompute_erofs_csum(img)
+    return bytes(img)
+
+# D1-D5: real EROFS image with only blkszbits changed outside 9..16
+# (sb_extslots=0, dirblkbits=0), embedded at +3000 B -> REJECTED as ambiguous.
+for tag, bsz in [("d01", 0), ("d02", 8), ("d03", 17), ("d04", 92), ("d05", 255)]:
+    v_img = make_erofs_variant(blkszbits=bsz)
+    v_blob = pre_3000 + v_img + post_2048
+    assert_clean_except_erofs(v_blob, {len(pre_3000) + EROFS_SUPER_OFFSET})
+    write_bytes(f"{tag}-blkszbits-{bsz}.bin", v_blob)
+
+# D6: real EROFS image with blkszbits=92 AND dirblkbits=60 AND sb_extslots=225
+# (deliberately made to look accidental), embedded at +3000 B.
+# Documented residual risk: expected ALLOWED under the hardened rule (a 3-field
+# simultaneous spoof matches the accidental-collision profile); asserted
+# explicitly below so any future tightening is noticed.
+img_d6 = make_erofs_variant(blkszbits=92, sb_extslots=225, dirblkbits=60)
+blob_d6 = pre_3000 + img_d6 + post_2048
+assert_clean_except_erofs(blob_d6, {len(pre_3000) + EROFS_SUPER_OFFSET})
+write_bytes("d06-residual-risk-spoof.bin", blob_d6)
+
+# D7: accidental collision mimic with the exact real sc-update-list superblock
+# field values (blkszbits=124, sb_extslots=225, dirblkbits=60) embedded at
+# +3000 B -> ALLOWED.
+c_d7 = make_filler(b"d07-sc-update-list-real-fields", 16384)
+plant_impossible_candidate(
+    c_d7,
+    3000,
+    blkszbits=124,
+    sb_extslots=225,
+    blocks_lo=3104409884,
+    dirblkbits=60,
+)
+assert_clean_except_erofs(bytes(c_d7), {3000})
+write_bytes("d07-sc-real-fields.bin", bytes(c_d7))
+
+# D8: real EROFS image with legal blkszbits=12 unchanged and dirblkbits=3,
+# embedded at +3000 B -> REJECTED (blkszbits legal in 9..16).
+img_d8 = make_erofs_variant(dirblkbits=3)
+blob_d8 = pre_3000 + img_d8 + post_2048
+assert_clean_except_erofs(blob_d8, {len(pre_3000) + EROFS_SUPER_OFFSET})
+write_bytes("d08-legal-blkszbits-dirblkbits-3.bin", blob_d8)
+
+# D9: real EROFS image saved as a top-level file with blkszbits=92 -> REJECTED
+# via canonical offset 1024 detect().
+img_d9 = make_erofs_variant(blkszbits=92)
+assert_clean_except_erofs(img_d9, {EROFS_SUPER_OFFSET})
+write_bytes("d09-top-level-blkszbits-92.img", img_d9)
 PY
 then
     ok "0   embedded real mkfs.erofs 1.9.4 fixture verified (4096 B, sha256 bfec3cae...)"
@@ -566,10 +684,11 @@ reject_erofs "2b  real EROFS embedded at +100000 B (release)" 0 "$T/c02-embed-10
 reject_erofs "2c  real EROFS embedded at +3000 B (test)"      1 "$T/c02-embed-3000.bin"
 
 echo "== 3. real EROFS inside unpacked containers (tar, gzip, xz, tar.xz)"
-reject_erofs "3a  real EROFS inside tar archive"       0 "$T/c03-real.tar"
-reject_erofs "3b  real EROFS gzip-compressed"          0 "$T/c03-real.gz"
-reject_erofs "3c  real EROFS xz-compressed"            0 "$T/c03-real.xz"
-reject_erofs "3d  real EROFS inside tar.xz (2 layers)" 0 "$T/c03-real.tar.xz"
+reject_erofs_member "3a  real EROFS inside tar archive (member inspected)"                  0 "!payload/rootfs.bin"        "$T/c03-real.tar"
+reject_erofs        "3b  real EROFS gzip-compressed"                                     0 "$T/c03-real.gz"
+reject_erofs        "3c  real EROFS xz-compressed"                                       0 "$T/c03-real.xz"
+reject_erofs        "3d  real EROFS inside tar.xz (2 layers)"                            0 "$T/c03-real.tar.xz"
+reject_erofs_member "3e  xz-compressed real EROFS inside tar (no raw EROFS magic in tar)" 0 "!payload/rootfs.bin.xz[xz]" "$T/c03-real-member-xz.tar"
 
 echo "== 4. truncated EROFS candidates (fail closed)"
 reject_erofs "4a  truncated immediately after 4-byte magic (1028 B)" 0 "$T/c04-trunc-after-magic.img"
@@ -617,12 +736,28 @@ allow_case   "11c --gaps accidental sequence (release)"     0 --gaps "$T/c11-gap
 allow_case   "11d --gaps accidental sequence (test)"        1 --gaps "$T/c11-gaps-accidental"
 
 echo "== 13. no filename / path exemptions"
-reject_erofs "13a valid EROFS saved as .gnu_debugdata"                         0 "$T/c13-dot-debugdata"
-reject_erofs "13b valid EROFS saved as usr/libexec/avalonos/sc-update-list"    0 "$T/c13-sc-top"
-reject_erofs "13c embedded valid EROFS in usr/libexec/avalonos/sc-update-list" 0 "$T/c13-sc-embed"
-reject_erofs "13d valid EROFS tar member named .gnu_debugdata"                 0 "$T/c13-names.tar"
-reject_erofs "13e xz filler+real EROFS (+3000 B)+filler saved as .gnu_debugdata"            0 "$T/c13-xz-debugdata-real/.gnu_debugdata"
-allow_case   "13f xz filler+accidental collision mimic (+3000 B)+filler saved as .gnu_debugdata" 0 "$T/c13-xz-debugdata-acc/.gnu_debugdata"
+reject_erofs        "13a valid EROFS saved as .gnu_debugdata"                                      0 "$T/c13-dot-debugdata"
+reject_erofs        "13b valid EROFS saved as usr/libexec/avalonos/sc-update-list"                 0 "$T/c13-sc-top"
+reject_erofs        "13c embedded valid EROFS in usr/libexec/avalonos/sc-update-list"              0 "$T/c13-sc-embed"
+reject_erofs_member "13d valid EROFS tar member named .gnu_debugdata (member inspected)"           0 "!.gnu_debugdata"     "$T/c13-names.tar"
+reject_erofs        "13e xz filler+real EROFS (+3000 B)+filler saved as .gnu_debugdata"            0 "$T/c13-xz-debugdata-real/.gnu_debugdata"
+allow_case          "13f xz filler+accidental collision mimic (+3000 B)+filler saved as .gnu_debugdata" 0 "$T/c13-xz-debugdata-acc/.gnu_debugdata"
+reject_erofs_member "13g xz-compressed real EROFS tar member .gnu_debugdata (no raw EROFS magic)"  0 "!.gnu_debugdata[xz]" "$T/c13-names-xz.tar"
+
+echo "== D. QA-046D-H1 blkszbits hardening regressions (embedded at +3000 B unless noted)"
+reject_erofs "D1  real EROFS (+3000 B) with blkszbits=0 (sb_extslots=0, dirblkbits=0)"   0 "$T/d01-blkszbits-0.bin"
+reject_erofs "D2  real EROFS (+3000 B) with blkszbits=8 (sb_extslots=0, dirblkbits=0)"   0 "$T/d02-blkszbits-8.bin"
+reject_erofs "D3  real EROFS (+3000 B) with blkszbits=17 (sb_extslots=0, dirblkbits=0)"  0 "$T/d03-blkszbits-17.bin"
+reject_erofs "D4  real EROFS (+3000 B) with blkszbits=92 (sb_extslots=0, dirblkbits=0)"  0 "$T/d04-blkszbits-92.bin"
+reject_erofs "D5  real EROFS (+3000 B) with blkszbits=255 (sb_extslots=0, dirblkbits=0)" 0 "$T/d05-blkszbits-255.bin"
+# Documented residual risk: a real EROFS image with 3 fields mutated simultaneously
+# (blkszbits=92, sb_extslots=225, dirblkbits=60) mimics an accidental collision and
+# is expected ALLOWED under the hardened rule. Asserted explicitly with allow_case
+# so any future change in this documented behaviour is caught immediately.
+allow_case   "D6  real EROFS (+3000 B) spoofed as accidental (blkszbits=92, sb_extslots=225, dirblkbits=60; documented residual risk, asserted ALLOWED)" 0 "$T/d06-residual-risk-spoof.bin"
+allow_case   "D7  accidental collision mimic with real sc-update-list fields (blkszbits=124, sb_extslots=225, dirblkbits=60) at +3000 B" 0 "$T/d07-sc-real-fields.bin"
+reject_erofs "D8  real EROFS (+3000 B) with legal blkszbits=12 and dirblkbits=3"         0 "$T/d08-legal-blkszbits-dirblkbits-3.bin"
+reject_erofs "D9  real EROFS top-level file with blkszbits=92 (canonical offset 1024 detect())" 0 "$T/d09-top-level-blkszbits-92.img"
 
 echo "== optional: real sc-update-list binary or RPM"
 if [[ -n $SC_TARGET ]]; then
