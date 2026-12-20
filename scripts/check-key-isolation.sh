@@ -66,7 +66,7 @@ AV_FOREIGN_KEY="$ROOT/keys/$( [ "$KIND" = release ] && echo "$AV_TEST_NAME" || e
 AV_FOREIGN_NAME="$( [ "$KIND" = release ] && echo "$AV_TEST_NAME" || echo "$AV_PROD_NAME" )" \
 AV_FOREIGN_NAME_RE="$AV_OTHER_NAME_RE" AV_FOREIGN_PIN="$AV_OTHER_PIN" AV_FOREIGN_ID="$AV_OTHER_ID" \
     exec python3 - "$@" <<'PY'
-import base64, bz2, hashlib, lzma, os, re, shutil, stat, subprocess, sys, tarfile, tempfile, threading, zipfile, zlib
+import base64, bz2, hashlib, lzma, os, re, shutil, stat, struct, subprocess, sys, tarfile, tempfile, threading, zipfile, zlib
 E = os.environ
 KIND, OWN_PIN, OWN_ID = E["AV_KIND"], E["AV_OWN_PIN"].lower(), E["AV_OWN_ID"].lower()
 F_NAME, F_PIN, F_ID = E["AV_FOREIGN_NAME"], E["AV_FOREIGN_PIN"].lower(), E["AV_FOREIGN_ID"].lower()
@@ -230,24 +230,6 @@ def detect(h):
     if is_zlib(h): return "zlib"
     if h[:1] in (b"\xa0", b"\xa1", b"\xa2", b"\xa3", b"\xc8"): return "pgpz"   # OpenPGP compressed-data packet?
     return None
-
-def possible_erofs(path, off):
-    """Reject incomplete or ambiguous superblocks; filter unlikely collisions."""
-    # A magic before 1024 could be a truncated image or layer, so fail closed.
-    if off < 1024: return True
-    try:
-        with open(path, "rb") as f:
-            f.seek(off)
-            sb = f.read(128)
-            if len(sb) < 128 or sb[:4] != EROFS_MAGIC: return True
-            if len(f.read(sb[13] * 16)) < sb[13] * 16: return True
-    except OSError as e: raise Over(f"cannot read EROFS candidate ({e})")
-    # Ignore an impossible block size only with further inconsistency: the
-    # current maximum is one extension slot (144 bytes), and the kernel rejects
-    # nonzero dirblkbits. Allow one slot as a margin over the 128-byte base.
-    # An attacker who flips blkszbits AND either sb_extslots or dirblkbits of
-    # an embedded EROFS image can still make it look like an accidental match.
-    return 9 <= sb[12] <= 16 or (sb[13] <= 1 and sb[90] == 0)
 
 def file_chunks(path, off=0):
     with open(path, "rb") as f:
@@ -424,7 +406,7 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
                             if off > erofs_last:   # overlap may repeat the preceding match
                                 erofs_last = off; erofs_count += 1
                                 if erofs_count > MAXCARVE: raise Over(f"more than {MAXCARVE} EROFS candidates")
-                                if possible_erofs(path, off): embed_bad.add((off, "erofs"))
+                                embed_bad.add((off, "erofs"))
                         elif mg in EMBED_BAD: embed_bad.add((off, EMBED_BAD[mg]))
                         elif off > 0 or mg == CARVE["zip-local"]: carves.add(off)
                         i = buf.find(mg, i + 1)
@@ -451,6 +433,8 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
         start = int(gm.group(1)) if gm else None
         embed_bad = {(o, n) for o, n in embed_bad
                      if not (n == "ISO9660" and start is not None and (start + o) in vd_ok)}
+    erofs_hits = {o for o, n in embed_bad if n == "erofs"}
+    embed_bad = {(o, n) for o, n in embed_bad if n != "erofs"}
     for off, name in sorted(embed_bad)[:1]:
         bad(f"{label}: {name} data at offset {off} (not inspectable, not a pinned upstream file); cannot be inspected")
     kind = detect(head)
@@ -458,8 +442,11 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
     def fmt_err(msg):
         if fatal: bad(f"{label}: {msg}; cannot be inspected")
     try:
+        clear = None
+        if head.startswith(b"\x7fELF") and not (GAPS and depth == 0):
+            clear = check_elf(path, label, text_ok, depth)
         if kind == "rpm":
-            check_rpm(path, label, depth)
+            clear = check_rpm(path, label, depth)
         elif kind in ("gzip", "xz", "zstd", "bzip2"):
             decode_stream(file_chunks(path), kind, label, text_ok, depth, fatal)
         elif kind in ("lzma", "zlib"):               # no real magic: speculative until it decodes
@@ -480,7 +467,7 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
                 try: members(path, "zip", label + "[appended zip]", text_ok, depth, False, payload_rel)
                 except Broken: pass
         if len(carves) > MAXCARVE:
-            bad(f"{label}: more than {MAXCARVE} embedded streams; cannot be inspected"); return
+            raise Over(f"more than {MAXCARVE} embedded streams")
         skip = rpm_payload_offset(path) if kind == "rpm" else None   # inspected by check_rpm (with its doc rules)
         for off in sorted(carves):
             if off != skip: carve(path, off, label, text_ok, depth)
@@ -517,7 +504,7 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
                         zoffs.append(abs_off)
                         zseen.add(abs_off)
                     if len(zoffs) > MAXCARVE:
-                        bad(f"{label}: more than {MAXCARVE} embedded zlib streams; cannot be inspected"); return
+                        raise Over(f"more than {MAXCARVE} embedded zlib streams")
                 if zpos + len(zdata) >= size:
                     break
                 zpos += zwin - zoverlap
@@ -526,6 +513,167 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
                     decode_stream(file_chunks(path, off), "zlib", f"{label}@{off}", text_ok, depth, False)
     except Over as e:
         bad(f"{label}: {e}; cannot be inspected")
+    for off in sorted(erofs_hits):
+        if not clear or not (clear[0] <= off and off + 4 <= clear[1]):
+            bad(f"{label}: erofs data at offset {off} (not inspectable, not a pinned upstream file); cannot be inspected")
+
+
+def check_elf(path, label, text_ok, depth):
+    """Validate section layout and inspect the single compressed mini debug ELF."""
+    size = os.path.getsize(path)
+    try:
+        with open(path, "rb") as f:
+            ident = f.read(16)
+            if len(ident) != 16 or ident[4] not in (1, 2) or ident[5] not in (1, 2) or ident[6] != 1:
+                raise Broken("invalid ELF identification")
+            bits = ident[4]; endian = "<" if ident[5] == 1 else ">"
+            hf = endian + ("HHIQQQIHHHHHH" if bits == 2 else "HHIIIIIHHHHHH")
+            sf = endian + ("IIQQQQIIQQ" if bits == 2 else "IIIIIIIIII")
+            hsize, ssize = (64, 64) if bits == 2 else (52, 40)
+            data = f.read(hsize - 16)
+            if len(data) != hsize - 16: raise Broken("short ELF header")
+            h = struct.unpack(hf, data)
+            shoff, ehsize, entsize, count, names = h[5], h[7], h[10], h[11], h[12]
+            if ehsize != hsize: raise Broken("invalid ELF header size")
+            if shoff == 0: return None
+            if entsize != ssize or shoff < hsize or shoff > size - ssize:
+                raise Broken("invalid section table")
+            f.seek(shoff); zero = struct.unpack(sf, f.read(ssize))
+            if zero[1] != 0: raise Broken("invalid section zero")
+            if count == 0: count = zero[5]
+            if names == 0xffff: names = zero[6]
+            if count == 0 or count > (size - shoff) // ssize or count > MAXMEMBERS or names >= count:
+                raise Broken("invalid section count or name table")
+            end = shoff + count * ssize
+            sections = []
+            f.seek(shoff)
+            for _ in range(count): sections.append(struct.unpack(sf, f.read(ssize)))
+            if names:
+                ns = sections[names]
+                if ns[1] != 3 or ns[4] > size or ns[5] > size - ns[4] or ns[5] > 64 << 20:
+                    raise Broken("invalid section name table")
+                f.seek(ns[4]); strings = f.read(ns[5])
+                if len(strings) != ns[5] or not strings or strings[0] != 0:
+                    raise Broken("invalid section names")
+            else:
+                strings = b"\x00"     # SHN_UNDEF: all sections must be unnamed
+            ranges = [(0, hsize), (shoff, end)]
+            debug = []
+            for section in sections:
+                name, typ, off, length = section[0], section[1], section[4], section[5]
+                if name >= len(strings): raise Broken("invalid section name offset")
+                stop = strings.find(b"\x00", name)
+                if stop < 0: raise Broken("unterminated section name")
+                if strings[name:stop] == b".gnu_debugdata": debug.append(section)
+                if typ not in (0, 8) and length:
+                    if off > size or length > size - off: raise Broken("section outside file")
+                    ranges.append((off, off + length))
+                elif typ not in (0, 8) and off > size:
+                    raise Broken("section outside file")
+            ranges.sort()
+            if any(a[1] > b[0] for a, b in zip(ranges, ranges[1:])):
+                raise Broken("overlapping sections or headers")
+            if len(debug) > 1: raise Broken("multiple .gnu_debugdata sections")
+            if not debug: return None
+            sec = debug[0]; off, length = sec[4], sec[5]
+            if sec[1] in (0, 8) or length == 0: raise Broken("invalid .gnu_debugdata section")
+            f.seek(off)
+            out, target = spill("debug.")
+            before = len(fails)
+            try:
+                with out:
+                    d = lzma.LZMADecompressor(lzma.FORMAT_XZ, memlimit=LIMIT)
+                    left, total = length, 0
+                    while left and not d.eof:
+                        chunk = f.read(min(CHUNK, left))
+                        if not chunk: raise Broken("truncated section")
+                        left -= len(chunk)
+                        data = d.decompress(chunk, CHUNK)
+                        while True:
+                            total += len(data); budget(len(data))
+                            if total > LIMIT: raise Over("output exceeds size limit")
+                            out.write(data)
+                            if d.eof or d.needs_input: break
+                            data = d.decompress(b"", CHUNK)
+                    if not d.eof: raise Broken("truncated xz stream")
+                    if left or d.unused_data: raise Broken("trailing bytes after xz stream")
+                scan_file(target, label + "[.gnu_debugdata]", text_ok, depth + 1, True)
+                if len(fails) == before: return (off, off + length)
+            except (lzma.LZMAError, EOFError, ValueError, MemoryError, Over, Broken) as e:
+                bad(f"{label}: .gnu_debugdata section cannot be decompressed completely ({e}); cannot be inspected")
+            finally:
+                os.unlink(target)
+    except (Broken, struct.error, OSError, MemoryError) as e:
+        bad(f"{label}: malformed ELF section headers ({e}); cannot be inspected")
+    return None
+
+def rpm_stream_end(path, start):
+    """Find the end of a compressed RPM payload; None means unrecognised/invalid."""
+    size = os.path.getsize(path)
+    if start is None or start >= size: return None
+    with open(path, "rb") as f:
+        f.seek(start); head = f.read(16); f.seek(start)
+        kind = next ( (k for k, magic in COMPRESS.items() if head.startswith(magic)), None)
+        if kind is None and 0x184d2a50 <= int.from_bytes(head[:4], "little") <= 0x184d2a5f:
+            kind = "zstd"
+        if kind is None and is_lzma_alone(head): kind = "lzma"
+        if kind == "zstd":
+            # Walk complete zstd and skippable frames using their block lengths.
+            pos = start; frames = 0; compressed = False; completed = None
+            while pos + 4 <= size:
+                f.seek(pos); magic = int.from_bytes(f.read(4), "little")
+                if 0x184d2a50 <= magic <= 0x184d2a5f:
+                    b = f.read(4)
+                    if len(b) != 4: return completed
+                    pos += 8 + int.from_bytes(b, "little")
+                    if pos > size: return completed
+                    frames += 1; completed = pos if compressed else None; continue
+                if magic != 0xfd2fb528: break
+                desc = f.read(1)
+                if not desc: return completed
+                d = desc[0]
+                if d & 0x18: return completed
+                single = bool(d & 0x20); flag = d >> 6
+                extra = (0 if single else 1) + (0, 1, 2, 4)[d & 3] + (1 if single else 0, 2, 4, 8)[flag]
+                pos += 5 + extra
+                if pos > size: return completed
+                while True:
+                    f.seek(pos); b = f.read(3)
+                    if len(b) != 3: return completed
+                    block = int.from_bytes(b, "little"); typ = (block >> 1) & 3; n = block >> 3
+                    if typ == 3 or n > 131072: return completed
+                    pos += 3 + (1 if typ == 1 else n)
+                    if pos > size: return completed
+                    if block & 1: break
+                if d & 4: pos += 4
+                if pos > size: return completed
+                frames += 1; compressed = True; completed = pos
+            return pos if frames and compressed else None
+        if kind not in ("xz", "gzip", "bzip2", "lzma"): return None
+        # Decode bounded output to find exact stream boundaries, including concatenation.
+        pos = start; total = 0; completed = None
+        while pos < size:
+            f.seek(pos); prefix = f.read(16)
+            if pos != start and (kind == "lzma" or not prefix.startswith(COMPRESS[kind])): break
+            d = _decomp(kind); f.seek(pos)
+            try:
+                while not d.eof:
+                    chunk = f.read(CHUNK)
+                    if not chunk: return completed
+                    data = d.decompress(chunk, CHUNK)
+                    while True:
+                        total += len(data); budget(len(data))
+                        if total > LIMIT: raise Over("RPM payload expands beyond size limit")
+                        if d.eof: break
+                        if kind == "gzip":
+                            if not d.unconsumed_tail: break
+                            data = d.decompress(d.unconsumed_tail, CHUNK)
+                        else:
+                            if d.needs_input: break
+                            data = d.decompress(b"", CHUNK)
+                pos = f.tell() - len(d.unused_data); completed = pos
+            except (lzma.LZMAError, zlib.error, OSError, EOFError, ValueError, MemoryError): return completed
+        return pos
 
 def rpm_payload_offset(path):
     """Byte offset of the payload of an RPM (lead, signature header, padding, header)."""
@@ -718,6 +866,7 @@ RPM_TEXT_QF = "".join(f"[%{{{t}}}\\n]" for t in TAGS)
 
 def check_rpm(path, label, depth):
     global nrpm; nrpm += 1
+    before = len(fails)
     p = run(["rpmkeys", "--dbpath", rpmdb, "-Kv", "--", path], text=True)
     sigs = [l.strip() for l in p.stdout.splitlines() if "signature" in l.lower()]
     # rpm >= 6 prints the fingerprint / 16-hex key ID, rpm 4 an 8-hex key ID (Code Security P-I8)
@@ -728,6 +877,10 @@ def check_rpm(path, label, depth):
         bad(f"{label}: RPM signatures [{who}] not all OK by {OWN_ID} only ({KIND} key)"
             + (" -- signed by the foreign key" if any(F_PIN.endswith(i) for i in ids) else ""))
         return                       # never unpack a package that failed
+    start = rpm_payload_offset(path)
+    end = rpm_stream_end(path, start)
+    if end is not None and end != os.path.getsize(path):
+        bad(f"{label}: trailing bytes after compressed RPM payload; cannot be inspected")
     fo, tp = spill("rpmtext.")
     with fo:
         for args in (["--scripts", "--triggers", "--filetriggers"], ["--qf", RPM_TEXT_QF]):
@@ -761,6 +914,8 @@ def check_rpm(path, label, depth):
     if r.returncode != 0: bad(f"{label}: payload unreadable")
     else: scan(x, label + " payload", payload=True, depth=depth + 1)
     shutil.rmtree(x, ignore_errors=True)
+    if end is not None and end == os.path.getsize(path) and len(fails) == before:
+        return (start, end)
 
 def check_sig(path, rel, label):
     target = path.rsplit(".", 1)[0]
