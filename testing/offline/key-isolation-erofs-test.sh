@@ -57,8 +57,10 @@ allow_case() {
 }
 
 # Assert check-key-isolation.sh rejects specifically as an uninspectable EROFS
-# candidate (exit 1, FAIL banner for expected build kind, mentions erofs and
-# "cannot be inspected"). Rejects exit 2 (missing tool/usage) or crashes.
+# candidate (exit 1, FAIL banner for expected build kind, and every FAIL line's
+# rejection reason itself -- not just the file path or TMPDIR -- mentions erofs
+# and "cannot be inspected"). Rejects exit 2 (missing tool/usage), crashes, or
+# rejections for unrelated reasons.
 reject_erofs() {
     local desc="$1" build="$2"
     shift 2
@@ -71,17 +73,37 @@ reject_erofs() {
     elif [[ $rc -ne 1 ]]; then
         nok "$desc (exit $rc, expected 1)"
         sed -n '1,6s/^/      /p' "$T/out"
-    elif ! grep -qE "^check-key-isolation \(${kind}\): FAIL " "$T/out" \
-      || ! grep -qi 'erofs' "$T/out" \
-      || ! grep -q 'cannot be inspected' "$T/out"; then
-        nok "$desc (exit 1 without expected erofs/cannot-be-inspected reason)"
-        sed -n '1,6s/^/      /p' "$T/out"
     else
         local reason
-        reason="$(grep -m1 -E "^check-key-isolation \(${kind}\): FAIL " "$T/out")"
-        reason="${reason#check-key-isolation }"
-        reason="$(python3 -c 'import sys; print(sys.argv[1].replace(sys.argv[2], "")[:110])' "$reason" "$T/")"
-        ok "$desc -- $reason"
+        if ! reason="$(python3 - "$T/out" "$kind" "$T" <<'PY'
+import re, sys
+
+out_path, kind, tmpdir = sys.argv[1], sys.argv[2], sys.argv[3]
+prefix = f"check-key-isolation ({kind}): FAIL "
+with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+    fail_lines = [l.rstrip("\r\n") for l in f if l.startswith(prefix)]
+if not fail_lines:
+    sys.exit(1)
+
+first_summary = None
+for line in fail_lines:
+    body = line[len(prefix):].replace(tmpdir, "<T>")
+    # Format from check-key-isolation.sh: "<arg>: <rel_or_layer>: <reason>"
+    parts = body.split(": ", 2)
+    msg = parts[2] if len(parts) == 3 else parts[-1]
+    if not (re.search(r"erofs", msg, re.I) and "cannot be inspected" in msg):
+        sys.exit(1)
+    if first_summary is None:
+        first_summary = body.replace("<T>/", "")[:110]
+
+print(first_summary)
+PY
+)"; then
+            nok "$desc (exit 1 without expected erofs/cannot-be-inspected reason)"
+            sed -n '1,6s/^/      /p' "$T/out"
+        else
+            ok "$desc -- (${kind}): FAIL $reason"
+        fi
     fi
 }
 
@@ -336,6 +358,16 @@ write_bytes("c04-trunc-after-magic.img", real_img[:EROFS_SUPER_OFFSET + 4])
 write_bytes("c04-trunc-mid-sb.img", real_img[:EROFS_SUPER_OFFSET + 64])
 write_bytes("c04-trunc-after-sb.img", real_img[:EROFS_SUPER_OFFSET + 128])
 write_bytes("c04-embed-trunc-mid-sb.bin", pre_3000 + real_img[:EROFS_SUPER_OFFSET + 32])
+# 4e: embedded (+3000 B) candidate with full 128 B superblock and valid
+# blkszbits=12 (in 9..16), but sb_extslots=4 (64 B extension area) runs 32 B
+# past EOF (truncated at +128+32 B) -> must fail closed (REJECTED).
+img_ext_eof = bytearray(real_img)
+img_ext_eof[EROFS_SUPER_OFFSET + 13] = 4
+recompute_erofs_csum(img_ext_eof)
+write_bytes(
+    "c04-embed-extslots-eof.bin",
+    pre_3000 + bytes(img_ext_eof[:EROFS_SUPER_OFFSET + 128 + 32]),
+)
 
 # ---- Case 5: ambiguous/unsupported candidates (embedded at +3000 so top-level
 # detect() at offset 1024 cannot mask bugs in the embedded validator) --------
@@ -414,6 +446,10 @@ write_bytes("c08-off-1023.bin", real_img[EROFS_SUPER_OFFSET - 1023:])
 write_bytes("c08-off-0-magic-only.bin", EROFS_MAGIC)
 
 # ---- Case 9: boundary magic at exact offset 1024 ---------------------------
+# Fail-closed policy (never weaken pre-existing top-level format detection):
+# UNINSPECTABLE ("erofs", 1024, magic) in detect() classifies any top-level
+# file carrying the EROFS magic at canonical offset 1024 as uninspectable
+# EROFS regardless of other superblock fields, so BOTH 9a and 9b stay REJECTED.
 c09_imp = make_filler(b"c09-off-1024-impossible", 8192)
 plant_impossible_candidate(c09_imp, EROFS_SUPER_OFFSET, blkszbits=92, sb_extslots=69, blocks_lo=3104409884)
 assert_clean_except_erofs(bytes(c09_imp), {EROFS_SUPER_OFFSET})
@@ -472,6 +508,45 @@ write_bytes(
     pre_3000 + real_img + post_2048,
 )
 write_tar("c13-names.tar", [(".gnu_debugdata", real_img)])
+
+# 13e/13f: xz-compressed blobs saved as .gnu_debugdata (MiniDebugInfo name).
+# Use compressible ELF-like filler so LZMA2 genuinely compresses the payload
+# (no raw uncompressed chunk fallback) and e2 e1 f5 e0 appears only after xz
+# decompression, exercising decoded-layer validation.
+c13_pre_3000 = (b"\x7fELF\x02\x01\x01\x00" + (b"\x90\x90\x48\x89\xe5\xc3\x00\x01" * 400))[:3000]
+c13_post_2048 = (b"\x48\x83\xec\x18\x48\x83\xc4\x18" * 256)[:2048]
+
+# 13e: xz stream decompressing to filler (+3000 B) + real EROFS (4096 B) +
+# filler (2048 B), saved as .gnu_debugdata -> REJECTED.
+c13_xz_real_inner = c13_pre_3000 + real_img + c13_post_2048
+c13_xz_real = lzma.compress(c13_xz_real_inner, format=lzma.FORMAT_XZ)
+for m in FORBIDDEN_MAGICS:
+    if m == b"\xfd7zXZ\x00":
+        continue
+    assert m not in c13_xz_real, f"raw 13e xz unexpectedly contains {m!r}"
+write_bytes("c13-xz-debugdata-real/.gnu_debugdata", c13_xz_real)
+
+# 13f: analogous xz stream (same 9144 B layout, accidental collision mimic at
+# offset 3000 + 1024 = 4024), saved as .gnu_debugdata -> ALLOWED.
+c13_acc_mid = bytearray((b"\x55\x48\x89\xe5\x5d\xc3\x90\x90" * 512)[:len(real_img)])
+c13_acc_mid[EROFS_SUPER_OFFSET - 128:EROFS_SUPER_OFFSET + 256] = make_filler(
+    b"c13-xz-debugdata-acc", 384
+)
+c13_xz_acc_inner = bytearray(c13_pre_3000) + c13_acc_mid + bytearray(c13_post_2048)
+plant_impossible_candidate(
+    c13_xz_acc_inner,
+    len(c13_pre_3000) + EROFS_SUPER_OFFSET,
+    blkszbits=92,
+    sb_extslots=69,
+    blocks_lo=3104409884,
+)
+assert_clean_except_erofs(bytes(c13_xz_acc_inner), {len(c13_pre_3000) + EROFS_SUPER_OFFSET})
+c13_xz_acc = lzma.compress(bytes(c13_xz_acc_inner), format=lzma.FORMAT_XZ)
+for m in FORBIDDEN_MAGICS:
+    if m == b"\xfd7zXZ\x00":
+        continue
+    assert m not in c13_xz_acc, f"raw 13f xz unexpectedly contains {m!r}"
+write_bytes("c13-xz-debugdata-acc/.gnu_debugdata", c13_xz_acc)
 PY
 then
     ok "0   embedded real mkfs.erofs 1.9.4 fixture verified (4096 B, sha256 bfec3cae...)"
@@ -501,6 +576,7 @@ reject_erofs "4a  truncated immediately after 4-byte magic (1028 B)" 0 "$T/c04-t
 reject_erofs "4b  truncated mid-superblock (1088 B, 64 B of sb)"     0 "$T/c04-trunc-mid-sb.img"
 reject_erofs "4c  truncated right after 128 B superblock (1152 B)"   0 "$T/c04-trunc-after-sb.img"
 reject_erofs "4d  embedded (+3000 B) truncated mid-superblock"       0 "$T/c04-embed-trunc-mid-sb.bin"
+reject_erofs "4e  embedded (+3000 B) full 128 B sb, blkszbits=12, sb_extslots=4 runs past EOF" 0 "$T/c04-embed-extslots-eof.bin"
 
 echo "== 5. ambiguous / unsupported candidates (embedded at +3000 B, fail closed)"
 reject_erofs "5a  unknown feature_incompat bit 0x80000000 (valid CRC32C)" 0 "$T/c05-incompat.bin"
@@ -523,9 +599,9 @@ reject_erofs "8b  head-trimmed real EROFS superblock at offset 100"  0 "$T/c08-o
 reject_erofs "8c  head-trimmed real EROFS superblock at offset 1023" 0 "$T/c08-off-1023.bin"
 reject_erofs "8d  4-byte magic-only truncated file at offset 0"      0 "$T/c08-off-0-magic-only.bin"
 
-echo "== 9. boundary: magic at exact offset 1024"
-allow_case   "9a  magic at offset 1024 with structurally impossible superblock" 0 "$T/c09-off-1024-impossible.bin"
-reject_erofs "9b  magic at offset 1024 with valid superblock"                   0 "$T/c09-off-1024-valid.img"
+echo "== 9. boundary: top-level magic at exact offset 1024 (pre-existing detect() stays REJECTED)"
+reject_erofs "9a  top-level magic at canonical offset 1024 (impossible sb still REJECTED by detect())" 0 "$T/c09-off-1024-impossible.bin"
+reject_erofs "9b  top-level magic at canonical offset 1024 with valid superblock"                      0 "$T/c09-off-1024-valid.img"
 
 echo "== 10. chunk boundary (~9 MiB, CHUNK=8 MiB, OVERLAP=256 KiB)"
 reject_erofs "10a valid embedded EROFS: 4-byte magic straddles 8 MiB (8388606)"  0 "$T/c10-chunk-straddle-magic.bin"
@@ -545,14 +621,23 @@ reject_erofs "13a valid EROFS saved as .gnu_debugdata"                         0
 reject_erofs "13b valid EROFS saved as usr/libexec/avalonos/sc-update-list"    0 "$T/c13-sc-top"
 reject_erofs "13c embedded valid EROFS in usr/libexec/avalonos/sc-update-list" 0 "$T/c13-sc-embed"
 reject_erofs "13d valid EROFS tar member named .gnu_debugdata"                 0 "$T/c13-names.tar"
+reject_erofs "13e xz filler+real EROFS (+3000 B)+filler saved as .gnu_debugdata"            0 "$T/c13-xz-debugdata-real/.gnu_debugdata"
+allow_case   "13f xz filler+accidental collision mimic (+3000 B)+filler saved as .gnu_debugdata" 0 "$T/c13-xz-debugdata-acc/.gnu_debugdata"
 
 echo "== optional: real sc-update-list binary or RPM"
 if [[ -n $SC_TARGET ]]; then
-    if [[ ! -f $SC_TARGET ]]; then
-        nok "opt sc-update-list target is not a regular file: $SC_TARGET"
+    sc_real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$SC_TARGET")"
+    if [[ ! -f $sc_real || ! -r $sc_real ]]; then
+        nok "opt sc-update-list target is not a readable regular file: $SC_TARGET"
     else
-        sc_build="${AVALONOS_TEST_BUILD:-0}"
-        allow_case "opt real sc-update-list target allowed (AVALONOS_TEST_BUILD=$sc_build): $SC_TARGET" "$sc_build" "$SC_TARGET"
+        sc_is_rpm="$(python3 -c 'import sys; h = open(sys.argv[1], "rb").read(4); print(1 if h == b"\xed\xab\xee\xdb" else 0)' "$sc_real")"
+        if [[ $sc_is_rpm == 1 || -n ${AVALONOS_TEST_BUILD:-} ]]; then
+            sc_build="${AVALONOS_TEST_BUILD:-0}"
+            allow_case "opt real sc-update-list target allowed (AVALONOS_TEST_BUILD=$sc_build): $SC_TARGET" "$sc_build" "$sc_real"
+        else
+            allow_case "opt real sc-update-list binary allowed (release): $SC_TARGET" 0 "$sc_real"
+            allow_case "opt real sc-update-list binary allowed (test): $SC_TARGET"    1 "$sc_real"
+        fi
     fi
 else
     echo "SKIP: real sc-update-list check (pass PATH arg or set AVALONOS_SC_UPDATE_LIST)"
