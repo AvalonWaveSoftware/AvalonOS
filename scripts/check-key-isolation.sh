@@ -210,6 +210,7 @@ EMBED_BAD.update({
 })
 if GAPS:   # unowned ISO bytes are no file format: any uninspectable format's magic in them fails
     EMBED_BAD.update({m: n for n, off, m in UNINSPECTABLE if len(m) >= 4})
+EROFS_MAGIC = b"\xe2\xe1\xf5\xe0"
 CARVE = dict(COMPRESS); CARVE["zip-local"] = b"PK\x03\x04"
 def detect(h):
     if h[:4] == b"\xed\xab\xee\xdb": return "rpm"
@@ -229,6 +230,21 @@ def detect(h):
     if is_zlib(h): return "zlib"
     if h[:1] in (b"\xa0", b"\xa1", b"\xa2", b"\xa3", b"\xc8"): return "pgpz"   # OpenPGP compressed-data packet?
     return None
+
+def possible_erofs(path, off):
+    """Reject incomplete or ambiguous superblocks; ignore only impossible block sizes."""
+    # A magic before 1024 could be a truncated image or layer, so fail closed.
+    if off < 1024: return True
+    try:
+        with open(path, "rb") as f:
+            f.seek(off)
+            sb = f.read(128)
+            if len(sb) < 128 or sb[:4] != EROFS_MAGIC: return True
+            if len(f.read(sb[13] * 16)) < sb[13] * 16: return True
+    except OSError as e: raise Over(f"cannot read EROFS candidate ({e})")
+    # Do not screen feature flags, extension slots, checksum or other fields:
+    # damaged and newer images remain ambiguous even when those fields are odd.
+    return 9 <= sb[12] <= 16
 
 def file_chunks(path, off=0):
     with open(path, "rb") as f:
@@ -378,6 +394,7 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
         bad(f"{label}: encoding nest exceeds depth {DEPTH}; cannot be inspected")
         return
     sha = hashlib.sha256(); head = b""; prev = b""; base = 0; carves = set(); embed_bad = set()
+    erofs_count = 0; erofs_last = -1
     runs = [Runs("base64", B64RUN_CH), Runs("hex", HEXRUN_CH)]
     utf16 = None
     try:
@@ -400,7 +417,12 @@ def scan_file(path, label, text_ok, depth=0, fatal=True, payload_rel=None):
                     i = buf.find(mg, lo)
                     while i >= 0 and len(carves) <= MAXCARVE:
                         off = base - len(prev) + i
-                        if mg in EMBED_BAD: embed_bad.add((off, EMBED_BAD[mg]))
+                        if mg == EROFS_MAGIC:
+                            if off > erofs_last:   # overlap may repeat the preceding match
+                                erofs_last = off; erofs_count += 1
+                                if erofs_count > MAXCARVE: raise Over(f"more than {MAXCARVE} EROFS candidates")
+                                if possible_erofs(path, off): embed_bad.add((off, "erofs"))
+                        elif mg in EMBED_BAD: embed_bad.add((off, EMBED_BAD[mg]))
                         elif off > 0 or mg == CARVE["zip-local"]: carves.add(off)
                         i = buf.find(mg, i + 1)
             base += len(c)
