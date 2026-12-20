@@ -232,7 +232,7 @@ def detect(h):
     return None
 
 def possible_erofs(path, off):
-    """Reject incomplete or ambiguous superblocks; ignore only impossible block sizes."""
+    """Reject incomplete or ambiguous superblocks; filter unlikely collisions."""
     # A magic before 1024 could be a truncated image or layer, so fail closed.
     if off < 1024: return True
     try:
@@ -242,9 +242,12 @@ def possible_erofs(path, off):
             if len(sb) < 128 or sb[:4] != EROFS_MAGIC: return True
             if len(f.read(sb[13] * 16)) < sb[13] * 16: return True
     except OSError as e: raise Over(f"cannot read EROFS candidate ({e})")
-    # Do not screen feature flags, extension slots, checksum or other fields:
-    # damaged and newer images remain ambiguous even when those fields are odd.
-    return 9 <= sb[12] <= 16
+    # Ignore an impossible block size only with further inconsistency: the
+    # current maximum is one extension slot (144 bytes), and the kernel rejects
+    # nonzero dirblkbits. Allow one slot as a margin over the 128-byte base.
+    # An attacker who flips blkszbits AND either sb_extslots or dirblkbits of
+    # an embedded EROFS image can still make it look like an accidental match.
+    return 9 <= sb[12] <= 16 or (sb[13] <= 1 and sb[90] == 0)
 
 def file_chunks(path, off=0):
     with open(path, "rb") as f:
