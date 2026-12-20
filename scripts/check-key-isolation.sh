@@ -268,7 +268,10 @@ def inflate(chunks, kind, out):
         except Over:
             p.kill(); raise
         t.join(TIMEOUT)
-        if p.wait(TIMEOUT) != 0: raise Broken("zstd: bad or truncated data")
+        try: rc = p.wait(TIMEOUT)
+        except subprocess.TimeoutExpired:
+            p.kill(); p.wait(); raise Over("zstd timed out")
+        if rc != 0: raise Broken("zstd: bad or truncated data")
         return
     magic, d, pending, it = COMPRESS.get(kind), _decomp(kind), b"", iter(chunks)
     try:
@@ -632,6 +635,7 @@ def rpm_stream_end(path, start):
                 pos += 5 + extra
                 if pos > size: return completed
                 while True:
+                    budget(members=1)
                     f.seek(pos); b = f.read(3)
                     if len(b) != 3: return completed
                     block = int.from_bytes(b, "little"); typ = (block >> 1) & 3; n = block >> 3
@@ -816,14 +820,14 @@ def cpio_entries(path):
                 if len(hd) < 104: raise Broken("truncated cpio header")
                 try: fsz, nsz, mode = int(hd[48:56], 16), int(hd[88:96], 16), int(hd[8:16], 16)
                 except ValueError: raise Broken("bad cpio header")
-                name = f.read(nsz).rstrip(b"\x00").decode("utf-8", "replace")
+                name = f.read(nsz).rstrip(b"\x00").decode("utf-8", "surrogateescape")
                 f.seek((-(110 + nsz)) % 4, 1); pad = (-fsz) % 4
             elif h == b"070707":
                 hd = f.read(70)
                 if len(hd) < 70: raise Broken("truncated cpio header")
                 try: mode, nsz, fsz = int(hd[12:18], 8), int(hd[53:59], 8), int(hd[59:70], 8)
                 except ValueError: raise Broken("bad cpio header")
-                name = f.read(nsz).rstrip(b"\x00").decode("utf-8", "replace"); pad = 0
+                name = f.read(nsz).rstrip(b"\x00").decode("utf-8", "surrogateescape"); pad = 0
             else:
                 fo, p = spill("seg.")
                 with fo:
@@ -945,36 +949,48 @@ def check_rpm(path, label, depth):
     kind = next((k for k, magic in COMPRESS.items() if head.startswith(magic)), "lzma")
     fo, full = spill("rpmfull.")
     try:
-        with fo: inflate(file_chunks(path, start), kind, fo)
-        check_rpm_cpio(full)
-    except Broken as e:
+        try:
+            with fo: inflate(file_chunks(path, start), kind, fo)
+            check_rpm_cpio(full)
+        except Broken as e:
+            if str(e) == "data after the cpio archive":
+                bad(f"{label}: RPM payload has data after the cpio archive; cannot be inspected")
+            else: bad(f"{label}: RPM payload unreadable ({e}); cannot be inspected")
+            return
+        fo, tp = spill("rpmtext.")
+        with fo:
+            for args in (["--scripts", "--triggers", "--filetriggers"], ["--qf", RPM_TEXT_QF]):
+                q = run(["rpm", "-qp", "--nosignature", "--nodigest", *args, "--", path])
+                if q.returncode != 0: bad(f"{label}: RPM header unreadable"); os.unlink(tp); return
+                fo.write(q.stdout)
+        scan_file(tp, f"{label} (scriptlets/triggers/header)", False, depth + 1)
+        os.unlink(tp)
+        # Payload: rpm2cpio into a file, names checked, then unpacked with cpio.
+        fo, cp = spill("payload.")
+        with fo:
+            try: q = subprocess.run(["rpm2cpio", path], stdout=fo, stderr=subprocess.DEVNULL, timeout=TIMEOUT)
+            except subprocess.TimeoutExpired: raise Over("rpm2cpio timed out")
+        budget(os.path.getsize(cp))
+        matches = q.returncode == 0 and same_cpio(full, cp)
+    finally:
         os.unlink(full)
-        if str(e) == "data after the cpio archive":
-            bad(f"{label}: RPM payload has data after the cpio archive; cannot be inspected")
-        else: bad(f"{label}: RPM payload unreadable ({e}); cannot be inspected")
-        return
-    fo, tp = spill("rpmtext.")
-    with fo:
-        for args in (["--scripts", "--triggers", "--filetriggers"], ["--qf", RPM_TEXT_QF]):
-            q = run(["rpm", "-qp", "--nosignature", "--nodigest", *args, "--", path])
-            if q.returncode != 0: bad(f"{label}: RPM header unreadable"); os.unlink(full); os.unlink(tp); return
-            fo.write(q.stdout)
-    scan_file(tp, f"{label} (scriptlets/triggers/header)", False, depth + 1)
-    os.unlink(tp)
-    # Payload: rpm2cpio into a file, names checked, then unpacked with cpio.
-    fo, cp = spill("payload.")
-    with fo:
-        try: q = subprocess.run(["rpm2cpio", path], stdout=fo, stderr=subprocess.DEVNULL, timeout=TIMEOUT)
-        except subprocess.TimeoutExpired: raise Over("rpm2cpio timed out")
-    budget(os.path.getsize(cp))
-    matches = q.returncode == 0 and same_cpio(full, cp)
-    os.unlink(full)
     if not matches: bad(f"{label}: payload unreadable or differs from decompressed archive"); os.unlink(cp); return
     try:
         names = []
         for name, mode, mp, pos in cpio_entries(cp):
             if mp is None: os.unlink(pos); bad(f"{label}: payload has data after the cpio archive"); continue
-            os.unlink(mp); names.append(name)
+            try:
+                names.append(name)
+                member_name(name, label, False)
+                nb = os.fsencode(name)
+                for magic, kind in EMBED_BAD.items():
+                    if magic in nb:
+                        bad(f"{label}: {name}: {kind} data in cpio member name; cannot be inspected")
+                rel = os.path.normpath(name)
+                text_ok = stat.S_ISREG(mode) and rel.startswith("usr/share/doc/") and not mode & 0o111
+                scan_file(mp, f"{label} payload: {name}", text_ok, depth + 1, payload_rel=rel)
+            finally:
+                os.unlink(mp)
     except Broken as e:
         bad(f"{label}: payload unreadable ({e})"); os.unlink(cp); return
     badn = [n for n in names if n.startswith("/") or ".." in n.split("/")]
