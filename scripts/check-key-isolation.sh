@@ -553,7 +553,7 @@ def check_elf(path, label, text_ok, depth):
                 if ns[1] != 3 or ns[4] > size or ns[5] > size - ns[4] or ns[5] > 64 << 20:
                     raise Broken("invalid section name table")
                 f.seek(ns[4]); strings = f.read(ns[5])
-                if len(strings) != ns[5] or not strings or strings[0] != 0:
+                if len(strings) != ns[5] or not strings or strings[0] != 0 or strings[-1] != 0:
                     raise Broken("invalid section names")
             else:
                 strings = b"\x00"     # SHN_UNDEF: all sections must be unnamed
@@ -562,9 +562,7 @@ def check_elf(path, label, text_ok, depth):
             for section in sections:
                 name, typ, off, length = section[0], section[1], section[4], section[5]
                 if name >= len(strings): raise Broken("invalid section name offset")
-                stop = strings.find(b"\x00", name)
-                if stop < 0: raise Broken("unterminated section name")
-                if strings[name:stop] == b".gnu_debugdata": debug.append(section)
+                if strings.startswith(b".gnu_debugdata\x00", name): debug.append(section)
                 if typ not in (0, 8) and length:
                     if off > size or length > size - off: raise Broken("section outside file")
                     ranges.append((off, off + length))
@@ -619,15 +617,11 @@ def rpm_stream_end(path, start):
         if kind is None and is_lzma_alone(head): kind = "lzma"
         if kind == "zstd":
             # Walk complete zstd and skippable frames using their block lengths.
-            pos = start; frames = 0; compressed = False; completed = None
+            pos = start; frames = 0; compressed = False; completed = None; first = None
             while pos + 4 <= size:
                 f.seek(pos); magic = int.from_bytes(f.read(4), "little")
                 if 0x184d2a50 <= magic <= 0x184d2a5f:
-                    b = f.read(4)
-                    if len(b) != 4: return completed
-                    pos += 8 + int.from_bytes(b, "little")
-                    if pos > size: return completed
-                    frames += 1; completed = pos if compressed else None; continue
+                    raise Broken("RPM payload contains a zstd skippable frame")
                 if magic != 0xfd2fb528: break
                 desc = f.read(1)
                 if not desc: return completed
@@ -648,13 +642,16 @@ def rpm_stream_end(path, start):
                 if d & 4: pos += 4
                 if pos > size: return completed
                 frames += 1; compressed = True; completed = pos
-            return pos if frames and compressed else None
+                if first is None: first = pos
+            return first if frames and compressed else None
         if kind not in ("xz", "gzip", "bzip2", "lzma"): return None
-        # Decode bounded output to find exact stream boundaries, including concatenation.
+        # Decode bounded output to find the end of the first stream.
         pos = start; total = 0; completed = None
         while pos < size:
             f.seek(pos); prefix = f.read(16)
             if pos != start and (kind == "lzma" or not prefix.startswith(COMPRESS[kind])): break
+            if kind == "gzip" and len(prefix) >= 4 and prefix[3] & 0x1c:
+                raise Broken("RPM gzip payload has extra, name or comment fields")
             d = _decomp(kind); f.seek(pos)
             try:
                 while not d.eof:
@@ -672,6 +669,7 @@ def rpm_stream_end(path, start):
                             if d.needs_input: break
                             data = d.decompress(b"", CHUNK)
                 pos = f.tell() - len(d.unused_data); completed = pos
+                return pos
             except (lzma.LZMAError, zlib.error, OSError, EOFError, ValueError, MemoryError): return completed
         return pos
 
@@ -850,6 +848,62 @@ def cpio_entries(path):
             f.seek(pad, 1)
             yield name, mode, p, pos
 
+def check_rpm_cpio(path):
+    """Require one complete cpio archive followed only by zero padding."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        while True:
+            budget(members=1)
+            h = f.read(6)
+            if h in (b"070701", b"070702"):
+                hd = f.read(104)
+                if len(hd) != 104: raise Broken("truncated cpio header")
+                if not re.fullmatch(rb"[0-9a-fA-F]{104}", hd): raise Broken("bad cpio header")
+                try: fields = [int(hd[i:i+8], 16) for i in range(0, 104, 8)]
+                except ValueError: raise Broken("bad cpio header")
+                fsz, nsz = fields[6], fields[11]
+                align = 4
+            elif h == b"070707":
+                hd = f.read(70)
+                if len(hd) != 70: raise Broken("truncated cpio header")
+                if not re.fullmatch(rb"[0-7]{70}", hd): raise Broken("bad cpio header")
+                try:
+                    for a, b in ((0, 6), (6, 12), (12, 18), (18, 24), (24, 30),
+                                 (30, 36), (36, 42), (42, 53), (53, 59), (59, 70)):
+                        int(hd[a:b], 8)
+                    nsz, fsz = int(hd[53:59], 8), int(hd[59:70], 8)
+                except ValueError: raise Broken("bad cpio header")
+                align = 1
+            else: raise Broken("missing or invalid cpio trailer")
+            if not nsz or nsz > 1 << 20 or nsz > size - f.tell(): raise Broken("invalid cpio name")
+            name = f.read(nsz)
+            if name[-1:] != b"\x00": raise Broken("invalid cpio name")
+            name = name.rstrip(b"\x00")
+            if not name or b"\x00" in name: raise Broken("invalid cpio name")
+            header_pad = (-(len(h) + len(hd) + nsz)) % align
+            if header_pad > size - f.tell(): raise Broken("truncated cpio header padding")
+            f.seek(header_pad, 1)
+            data_pad = (-fsz) % align
+            if fsz > size - f.tell() or data_pad > size - f.tell() - fsz:
+                raise Broken("truncated cpio member")
+            if name == b"TRAILER!!!":
+                if fsz: raise Broken("invalid cpio trailer")
+                while b := f.read(CHUNK):
+                    if b.strip(b"\x00"): raise Broken("data after the cpio archive")
+                return
+            f.seek(fsz + data_pad, 1)
+
+
+def same_cpio(a, b):
+    """rpm2cpio may add or omit zero block padding after the archive."""
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        while True:
+            x, y = fa.read(CHUNK), fb.read(CHUNK)
+            n = min(len(x), len(y))
+            if x[:n] != y[:n] or x[n:].strip(b"\x00") or y[n:].strip(b"\x00"): return False
+            if not x and not y: return True
+
+
 def run(cmd, **kw):
     try: return subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, **kw)
     except subprocess.TimeoutExpired: raise Over(f"{cmd[0]} timed out")
@@ -878,14 +932,32 @@ def check_rpm(path, label, depth):
             + (" -- signed by the foreign key" if any(F_PIN.endswith(i) for i in ids) else ""))
         return                       # never unpack a package that failed
     start = rpm_payload_offset(path)
-    end = rpm_stream_end(path, start)
+    try: end = rpm_stream_end(path, start)
+    except Broken as e:
+        bad(f"{label}: {e}; cannot be inspected"); return
     if end is not None and end != os.path.getsize(path):
         bad(f"{label}: trailing bytes after compressed RPM payload; cannot be inspected")
+    if end is None or end != os.path.getsize(path):
+        if end is None: bad(f"{label}: compressed RPM payload unreadable; cannot be inspected")
+        return
+    with open(path, "rb") as f:
+        f.seek(start); head = f.read(16)
+    kind = next((k for k, magic in COMPRESS.items() if head.startswith(magic)), "lzma")
+    fo, full = spill("rpmfull.")
+    try:
+        with fo: inflate(file_chunks(path, start), kind, fo)
+        check_rpm_cpio(full)
+    except Broken as e:
+        os.unlink(full)
+        if str(e) == "data after the cpio archive":
+            bad(f"{label}: RPM payload has data after the cpio archive; cannot be inspected")
+        else: bad(f"{label}: RPM payload unreadable ({e}); cannot be inspected")
+        return
     fo, tp = spill("rpmtext.")
     with fo:
         for args in (["--scripts", "--triggers", "--filetriggers"], ["--qf", RPM_TEXT_QF]):
             q = run(["rpm", "-qp", "--nosignature", "--nodigest", *args, "--", path])
-            if q.returncode != 0: bad(f"{label}: RPM header unreadable"); return
+            if q.returncode != 0: bad(f"{label}: RPM header unreadable"); os.unlink(full); os.unlink(tp); return
             fo.write(q.stdout)
     scan_file(tp, f"{label} (scriptlets/triggers/header)", False, depth + 1)
     os.unlink(tp)
@@ -895,7 +967,9 @@ def check_rpm(path, label, depth):
         try: q = subprocess.run(["rpm2cpio", path], stdout=fo, stderr=subprocess.DEVNULL, timeout=TIMEOUT)
         except subprocess.TimeoutExpired: raise Over("rpm2cpio timed out")
     budget(os.path.getsize(cp))
-    if q.returncode != 0: bad(f"{label}: payload unreadable"); os.unlink(cp); return
+    matches = q.returncode == 0 and same_cpio(full, cp)
+    os.unlink(full)
+    if not matches: bad(f"{label}: payload unreadable or differs from decompressed archive"); os.unlink(cp); return
     try:
         names = []
         for name, mode, mp, pos in cpio_entries(cp):
