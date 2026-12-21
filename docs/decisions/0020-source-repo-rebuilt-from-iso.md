@@ -9,8 +9,19 @@
 The original `/root/AvalonOS` git tree was lost. This repository was
 rebuilt from `AvalonOS-netinst-x86_64.iso` (1,238,040,576 bytes, sha256
 `4205f5d6220a2a58cf36b96f0e15651cedbaa8ee8b6a991b24a0c57a08db30f3`,
-built 2026-09-12). It is the source of truth from now on. ISOs are built by
-`.github/workflows/release.yml` on `v*` tags and attached to GitHub Releases.
+built 2026-09-12). It is the source of truth from now on. ISOs were
+originally built by `.github/workflows/release.yml` on `v*` tags and
+attached to GitHub Releases. Superseded 2026-12-20: at `a509f7cb`, the
+workflow is a read-only reproducible-ISO verifier, with top-level
+`permissions: {}` and job-level `contents: read`. It runs on published
+release events (skipping drafts and prereleases) or manual
+`workflow_dispatch` with a required `tag`, not on `v*` tag pushes. It
+verifies the published release's GPG-signed `SHA256SUMS` against
+`keys/RPM-GPG-KEY-avalonos` using a trusted verifier from the default
+branch, and checks byte-identical parity between the rebuilt and published
+ISO. It does not attach assets to GitHub Releases; it uploads the rebuilt
+ISO and its `.sha256` only as the `avalonos-iso` workflow artifact, with a
+retention of 3 days.
 
 ## What was recovered exactly
 
