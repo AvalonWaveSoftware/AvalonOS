@@ -72,16 +72,28 @@ jobs:
       - name: Prepare trusted verifier checkout
         run: rm -rf -- .verifier
 
-      - name: Checkout trusted verifier from workflow ref
+      - name: Checkout trusted verifier from default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ format('refs/heads/{0}', github.event.repository.default_branch) }}
           path: .verifier
           sparse-checkout: |
             scripts/ci-verify-release.py
             keys/RPM-GPG-KEY-avalonos
           sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      - name: Check trusted verifier files
+        run: |
+          set -euo pipefail
+          if [ ! -f .verifier/scripts/ci-verify-release.py ] || [ -L .verifier/scripts/ci-verify-release.py ]; then
+            echo '::error::trusted verifier is missing or is a symlink' >&2
+            exit 1
+          fi
+          if [ ! -f .verifier/keys/RPM-GPG-KEY-avalonos ] || [ -L .verifier/keys/RPM-GPG-KEY-avalonos ]; then
+            echo '::error::trusted verification key is missing or is a symlink' >&2
+            exit 1
+          fi
 
       - name: Read upstream.env
         id: up

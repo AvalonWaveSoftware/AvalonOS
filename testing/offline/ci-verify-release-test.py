@@ -145,6 +145,7 @@ class EphemeralGpgFixture:
         signer_fpr: str,
         digest_algo: str | None = None,
         textmode: bool = False,
+        armor: bool = True,
     ) -> None:
         args = [
             "--batch",
@@ -158,9 +159,10 @@ class EphemeralGpgFixture:
             args.extend(["--digest-algo", digest_algo])
         if textmode:
             args.append("--textmode")
+        if armor:
+            args.append("--armor")
         args.extend(
             [
-                "--armor",
                 "--detach-sign",
                 "--local-user",
                 signer_fpr,
@@ -902,6 +904,123 @@ class TestVerifyManifest(VerifierTestCase):
         self.assert_rejected(
             proc,
             r"multiple|exactly\s+one|more\s+than\s+one|single\s+(?:pgp\s+)?(?:armor|block)|armor",
+        )
+
+    def test_binary_concatenated_multi_signature_rejected_n4(self) -> None:
+        gpg = get_gpg_fixture()
+        case_dir = self.tmp / "binary_multi_sig"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        h1 = sha256_bytes(b"iso-content")
+        manifest = case_dir / "SHA256SUMS"
+        manifest.write_text(f"{h1}  AvalonOS-netinst-x86_64.iso\n", encoding="utf-8")
+
+        sig1 = case_dir / "SHA256SUMS.sig1.bin"
+        sig2 = case_dir / "SHA256SUMS.sig2.bin"
+        gpg.detach_sign(
+            manifest,
+            sig1,
+            signer_fpr=gpg.prod_fpr,
+            digest_algo="SHA256",
+            armor=False,
+        )
+        gpg.detach_sign(
+            manifest,
+            sig2,
+            signer_fpr=gpg.prod_fpr,
+            digest_algo="SHA256",
+            armor=False,
+        )
+
+        raw1 = sig1.read_bytes()
+        raw2 = sig2.read_bytes()
+        self.assertTrue(raw1, "first binary detached signature must be non-empty")
+        self.assertTrue(raw2, "second binary detached signature must be non-empty")
+        self.assertNotIn(b"-----BEGIN PGP ", raw1, "expected raw binary signature, not ASCII armor")
+        self.assertNotIn(b"-----BEGIN PGP ", raw2, "expected raw binary signature, not ASCII armor")
+
+        # Sanity-check: a single raw binary detached signature verifies cleanly.
+        proc_single = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(sig1),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assertEqual(
+            proc_single.returncode,
+            0,
+            f"single binary detached signature should pass; stderr={proc_single.stderr!r}",
+        )
+
+        # Concatenate both raw binary signatures so gpgv emits two VALIDSIG records.
+        combined = case_dir / "SHA256SUMS.multi.bin"
+        combined_bytes = raw1 + raw2
+        self.assertNotIn(b"-----BEGIN PGP ", combined_bytes)
+        self.assertNotIn(b"-----END PGP ", combined_bytes)
+        combined.write_bytes(combined_bytes)
+
+        gpgv_home = case_dir / "gpgv_check"
+        gpgv_home.mkdir(mode=0o700)
+        os.chmod(gpgv_home, 0o700)
+        gpgv_proc = subprocess.run(
+            [
+                "gpgv",
+                "--homedir",
+                str(gpgv_home),
+                "--status-fd",
+                "1",
+                "--keyring",
+                str(gpg.prod_pub_gpg),
+                "--",
+                str(combined),
+                str(manifest),
+            ],
+            env={"PATH": os.environ.get("PATH", ""), "GNUPGHOME": str(gpgv_home)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        validsig_lines = [
+            ln for ln in gpgv_proc.stdout.splitlines() if ln.startswith("[GNUPG:] VALIDSIG ")
+        ]
+        self.assertEqual(
+            len(validsig_lines),
+            2,
+            f"expected gpgv to emit 2 VALIDSIG records for concatenated binary sigs, "
+            f"got {len(validsig_lines)}: {gpgv_proc.stdout!r}",
+        )
+
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(combined),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assert_rejected(
+            proc,
+            r"exactly\s+one\s+valid\s+signature|validsig|multiple\s+signature|more\s+than\s+one",
+            msg="concatenated binary multi-signature must trigger validsig_count == 1 rejection",
+        )
+        self.assertNotIn(
+            "armor",
+            proc.stderr.lower(),
+            f"binary multi-signature must be rejected by validsig_count check, not armor check; "
+            f"stderr={proc.stderr!r}",
         )
 
     def test_pgp_message_armor_header_bypass_rejected(self) -> None:
@@ -1788,6 +1907,7 @@ class TestVerifyIsoParity(VerifierTestCase):
         fx: dict[str, Path | str],
         *,
         include_published_asc: bool = True,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         gpg = get_gpg_fixture()
         args = [
@@ -1813,7 +1933,7 @@ class TestVerifyIsoParity(VerifierTestCase):
         ]
         if include_published_asc:
             args.extend(["--published-asc", str(fx["published_asc"])])
-        return run_verifier(args)
+        return run_verifier(args, timeout=timeout)
 
     def test_positive_all_five_digests_and_signatures_match(self) -> None:
         fx = self._prepare_iso_fixture("parity_ok")
@@ -2019,6 +2139,62 @@ class TestVerifyIsoParity(VerifierTestCase):
             case_fx["published_iso"] = iso_link
             proc = self._run_parity(case_fx)
             self.assert_rejected(proc, symlink_err_pat, msg="symlink --published-iso")
+
+    def test_fifo_input_rejected_without_hanging_n4(self) -> None:
+        gpg = get_gpg_fixture()
+
+        with self.subTest(input_arg="--manifest"):
+            h1 = sha256_bytes(b"iso-content")
+            manifest, sig = self.write_signed_manifest(
+                f"{h1}  {self.ISO_NAME}\n",
+                subdir="fifo_manifest",
+            )
+            manifest_fifo = manifest.parent / "SHA256SUMS.fifo"
+            os.mkfifo(manifest_fifo)
+            self.assertTrue(stat.S_ISFIFO(manifest_fifo.stat().st_mode))
+            try:
+                proc = run_verifier(
+                    [
+                        "verify-manifest",
+                        "--manifest",
+                        str(manifest_fifo),
+                        "--sig",
+                        str(sig),
+                        "--key",
+                        str(gpg.prod_pub),
+                        "--fingerprint",
+                        gpg.prod_fpr,
+                    ],
+                    timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                self.fail("verify-manifest hung on FIFO --manifest input (missing O_NONBLOCK?)")
+            self.assert_rejected(
+                proc,
+                r"regular\s+file",
+                msg="FIFO --manifest must fail closed immediately without hanging",
+            )
+
+        with self.subTest(input_arg="--published-iso"):
+            fx = self._prepare_iso_fixture("fifo_published_iso")
+            pub_iso = fx["published_iso"]
+            assert isinstance(pub_iso, Path)
+            iso_fifo = pub_iso.parent / "published.iso.fifo"
+            os.mkfifo(iso_fifo)
+            self.assertTrue(stat.S_ISFIFO(iso_fifo.stat().st_mode))
+            case_fx = dict(fx)
+            case_fx["published_iso"] = iso_fifo
+            try:
+                proc = self._run_parity(case_fx, timeout=5)
+            except subprocess.TimeoutExpired:
+                self.fail(
+                    "verify-iso-parity hung on FIFO --published-iso input (missing O_NONBLOCK?)"
+                )
+            self.assert_rejected(
+                proc,
+                r"regular\s+file",
+                msg="FIFO --published-iso must fail closed immediately without hanging",
+            )
 
     def test_same_inode_hardlink_iso_rejected_m1(self) -> None:
         fx = self._prepare_iso_fixture("same_inode_iso")
@@ -2678,10 +2854,29 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
             "false",
             "`.verifier` checkout must set `sparse-checkout-cone-mode: false`",
         )
-        self.assertRegex(
-            ver_with.get("ref", ""),
+        ver_ref = ver_with.get("ref", "").strip()
+        self.assertNotRegex(
+            ver_ref,
             r"^\$\{\{\s*github\.sha\s*\}\}$",
-            f"`.verifier` checkout must pin `ref` to `${{{{ github.sha }}}}`, got {ver_with.get('ref')!r}",
+            f"`.verifier` checkout must NOT pin `ref` to `${{{{ github.sha }}}}`, got {ver_ref!r}",
+        )
+        self.assertNotIn(
+            "github.sha",
+            ver_ref,
+            f"`.verifier` checkout must NOT reference `github.sha`, got {ver_ref!r}",
+        )
+        self.assertNotIn(
+            "steps.tag.outputs.tag",
+            ver_ref,
+            f"`.verifier` checkout must NOT reference `steps.tag.outputs.tag`, got {ver_ref!r}",
+        )
+        self.assertRegex(
+            ver_ref,
+            r"^(?:\$\{\{\s*format\(\s*'refs/heads/\{0\}'\s*,\s*"
+            r"github\.event\.repository\.default_branch\s*\)\s*\}\}|refs/heads/main)$",
+            "`.verifier` checkout must pin `ref` to the protected default branch "
+            "`${{ format('refs/heads/{0}', github.event.repository.default_branch) }}` "
+            f"or `refs/heads/main`, got {ver_ref!r}",
         )
         sparse_entries = [
             entry.strip().removeprefix("./").strip("/")
@@ -2706,58 +2901,74 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
         verifier_path_re = re.compile(
             r"^(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier/scripts/ci-verify-release\.py$"
         )
+        python_verifier_inv_re = re.compile(
+            r"""\bpython3(?:\s+-\S+)*\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier/scripts/ci-verify-release\.py['"]?(?:\s|$)"""
+        )
+        pure_log_cmd_re = re.compile(r"^(?:echo|printf)\s+")
+        file_test_cmd_re = re.compile(r"^(?:for\s+|if\s+|elif\s+|test\s+|\[\s|\[\[\s)")
         trusted_key_arg_re = re.compile(
             r"""--key(?:\s+|=)['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier/keys/RPM-GPG-KEY-avalonos['"]?(?:\s|\)|$|;|&&|\|\|)"""
         )
         keyed_subcommands = {"verify-manifest", "verify-and-extract-repo", "verify-iso-parity"}
         seen_keyed_subcommands: set[str] = set()
         invocation_count = 0
+        first_python_inv: tuple[int, int] | None = None
+        step_cmd_lines: dict[int, list[str]] = {}
 
         for step_idx, step in enumerate(self.steps):
+            cmd_lines: list[str] = []
             for _, _, body in _extract_run_blocks(step):
                 joined = re.sub(r"\\\n[ \t]*", " ", body)
                 for cmd_line in joined.splitlines():
                     stripped = cmd_line.strip()
-                    if not stripped or stripped.startswith("#"):
-                        continue
-                    if "ci-verify-release.py" not in stripped:
-                        continue
-                    self.assertGreater(
-                        step_idx,
-                        ver_idx,
-                        f"ci-verify-release.py invoked at step {step_idx} before `.verifier` "
-                        f"checkout at step {ver_idx}: {stripped!r}",
+                    if stripped and not stripped.startswith("#"):
+                        cmd_lines.append(stripped)
+            step_cmd_lines[step_idx] = cmd_lines
+
+            for line_idx, stripped in enumerate(cmd_lines):
+                if "ci-verify-release.py" not in stripped:
+                    continue
+                if pure_log_cmd_re.match(stripped) and "$(" not in stripped and "`" not in stripped:
+                    continue
+                self.assertGreater(
+                    step_idx,
+                    ver_idx,
+                    f"ci-verify-release.py referenced at step {step_idx} before `.verifier` "
+                    f"checkout at step {ver_idx}: {stripped!r}",
+                )
+                tokens = re.findall(r"""[^\s"'`();&|]*ci-verify-release\.py""", stripped)
+                self.assertTrue(
+                    tokens,
+                    f"could not parse ci-verify-release.py path in step {step_idx}: {stripped!r}",
+                )
+                for tok in tokens:
+                    self.assertRegex(
+                        tok,
+                        verifier_path_re,
+                        f"ci-verify-release.py invocation must use "
+                        f"`.verifier/scripts/ci-verify-release.py`, got {tok!r}",
                     )
-                    tokens = re.findall(r"""[^\s"'`();&|]*ci-verify-release\.py""", stripped)
-                    self.assertTrue(
-                        tokens,
-                        f"could not parse ci-verify-release.py path in step {step_idx}: {stripped!r}",
-                    )
-                    for tok in tokens:
-                        invocation_count += 1
-                        self.assertRegex(
-                            tok,
-                            verifier_path_re,
-                            f"ci-verify-release.py invocation must use "
-                            f"`.verifier/scripts/ci-verify-release.py`, got {tok!r}",
-                        )
-                    sub_match = re.search(
-                        r"\b(validate-tag|select-repo-asset|verify-manifest|"
-                        r"verify-and-extract-repo|verify-iso-parity)\b",
+                if python_verifier_inv_re.search(stripped) and first_python_inv is None:
+                    first_python_inv = (step_idx, line_idx)
+                if not file_test_cmd_re.match(stripped):
+                    invocation_count += len(tokens)
+                sub_match = re.search(
+                    r"\b(validate-tag|select-repo-asset|verify-manifest|"
+                    r"verify-and-extract-repo|verify-iso-parity)\b",
+                    stripped,
+                )
+                subcommand = sub_match.group(1) if sub_match else None
+                if subcommand in keyed_subcommands:
+                    seen_keyed_subcommands.add(subcommand)
+                if subcommand in keyed_subcommands or re.search(
+                    r"(?:^|\s)--key(?:\s|=)", stripped
+                ):
+                    self.assertRegex(
                         stripped,
+                        trusted_key_arg_re,
+                        f"ci-verify-release.py invocation ({subcommand}) must pass "
+                        f"`--key .verifier/keys/RPM-GPG-KEY-avalonos`: {stripped!r}",
                     )
-                    subcommand = sub_match.group(1) if sub_match else None
-                    if subcommand in keyed_subcommands:
-                        seen_keyed_subcommands.add(subcommand)
-                    if subcommand in keyed_subcommands or re.search(
-                        r"(?:^|\s)--key(?:\s|=)", stripped
-                    ):
-                        self.assertRegex(
-                            stripped,
-                            trusted_key_arg_re,
-                            f"ci-verify-release.py invocation ({subcommand}) must pass "
-                            f"`--key .verifier/keys/RPM-GPG-KEY-avalonos`: {stripped!r}",
-                        )
 
         self.assertGreaterEqual(
             invocation_count,
@@ -2770,6 +2981,179 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
             f"expected all keyed verifier subcommands {sorted(keyed_subcommands)}, "
             f"found {sorted(seen_keyed_subcommands)}",
         )
+        self.assertIsNotNone(
+            first_python_inv,
+            "expected at least one `python3 .verifier/scripts/ci-verify-release.py` invocation",
+        )
+        assert first_python_inv is not None
+        first_inv_step_idx, first_inv_line_idx = first_python_inv
+        self.assertGreater(
+            first_inv_step_idx,
+            ver_idx,
+            "first `python3 .verifier/scripts/ci-verify-release.py` invocation must occur after "
+            "`.verifier` checkout",
+        )
+
+        # Fail-closed existence (-f) and non-symlink (! -L) check for BOTH
+        # `.verifier/scripts/ci-verify-release.py` and `.verifier/keys/RPM-GPG-KEY-avalonos`
+        # must appear AFTER the `.verifier` checkout and BEFORE the first
+        # `python3 .verifier/scripts/ci-verify-release.py` invocation.
+        pre_inv_segments: list[list[str]] = []
+        for step_idx in range(ver_idx + 1, first_inv_step_idx):
+            lines_for_step = step_cmd_lines.get(step_idx, [])
+            if lines_for_step:
+                pre_inv_segments.append(lines_for_step)
+        pre_lines_in_inv_step = step_cmd_lines.get(first_inv_step_idx, [])[:first_inv_line_idx]
+        if pre_lines_in_inv_step:
+            pre_inv_segments.append(pre_lines_in_inv_step)
+
+        def _extract_if_blocks(lines: list[str]) -> list[tuple[str, str, str]]:
+            blocks: list[tuple[str, str, str]] = []
+            state: str | None = None
+            cond_parts: list[str] = []
+            then_parts: list[str] = []
+            else_parts: list[str] = []
+            single_line_if_re = re.compile(
+                r"^\s*(?P<cond>if\b.+?);\s*then\s+(?P<rest>.+?);?\s*\bfi\b;?\s*$"
+            )
+            for ln in lines:
+                s = ln.strip()
+                if state is None:
+                    sm = single_line_if_re.match(s)
+                    if sm:
+                        rest = sm.group("rest")
+                        if re.search(r"(?:^|;)\s*else\b", rest):
+                            t_part, e_part = re.split(r"(?:^|;)\s*else\b", rest, maxsplit=1)
+                            blocks.append((sm.group("cond"), t_part, e_part))
+                        else:
+                            blocks.append((sm.group("cond"), rest, ""))
+                        continue
+                    if re.match(r"^if\b", s):
+                        if re.search(r";\s*then(?:\s|$)", s):
+                            c_part, t_part = re.split(r";\s*then(?:\s|$)", s, maxsplit=1)
+                            cond_parts = [c_part]
+                            then_parts = [t_part] if t_part.strip() else []
+                            else_parts = []
+                            state = "then"
+                        else:
+                            cond_parts = [s]
+                            then_parts = []
+                            else_parts = []
+                            state = "cond"
+                elif state == "cond":
+                    if re.match(r"^then(?:\s|$)", s):
+                        after = re.sub(r"^then\s*", "", s)
+                        if after:
+                            then_parts.append(after)
+                        state = "then"
+                    else:
+                        cond_parts.append(s)
+                elif state == "then":
+                    if s == "fi" or re.match(r"^fi(?:\s|;|$)", s):
+                        blocks.append(("\n".join(cond_parts), "\n".join(then_parts), ""))
+                        state = None
+                    elif re.match(r"^else(?:\s|$)", s):
+                        after = re.sub(r"^else\s*", "", s)
+                        if after:
+                            else_parts.append(after)
+                        state = "else"
+                    else:
+                        then_parts.append(s)
+                elif state == "else":
+                    if s == "fi" or re.match(r"^fi(?:\s|;|$)", s):
+                        blocks.append(
+                            ("\n".join(cond_parts), "\n".join(then_parts), "\n".join(else_parts))
+                        )
+                        state = None
+                    else:
+                        else_parts.append(s)
+            return blocks
+
+        def _scope_checks_expr_fail_closed(scope_lines: list[str], expr_pat: str) -> bool:
+            neg_f_re = re.compile(rf"!\s*(?:test\s+|\[\s*|\[\[\s*)?-f\s+{expr_pat}(?=[\s\]);&|]|$)")
+            any_f_re = re.compile(rf"(?:^|[\s(\[!&|;])-f\s+{expr_pat}(?=[\s\]);&|]|$)")
+            neg_l_re = re.compile(rf"!\s*(?:test\s+|\[\s*|\[\[\s*)?-L\s+{expr_pat}(?=[\s\]);&|]|$)")
+            any_l_re = re.compile(rf"(?:^|[\s(\[!&|;])-L\s+{expr_pat}(?=[\s\]);&|]|$)")
+            swallow_re = re.compile(r"\|\|\s*(?:true|:)(?:\s|$|;)")
+            exit_nonzero_re = re.compile(r"\bexit\s+[1-9][0-9]*\b")
+
+            has_f = False
+            has_not_l = False
+            for ln in scope_lines:
+                if re.match(r"^(?:if|elif|while)\b", ln) or swallow_re.search(ln):
+                    continue
+                if any_f_re.search(ln) and not neg_f_re.search(ln):
+                    has_f = True
+                if neg_l_re.search(ln):
+                    has_not_l = True
+
+            for cond, then_body, else_body in _extract_if_blocks(scope_lines):
+                negated_group = bool(re.search(r"(?:^if\s+!|\[\[\s*!\s*\(|!\s*\()", cond))
+                if exit_nonzero_re.search(then_body):
+                    if neg_f_re.search(cond):
+                        has_f = True
+                    if any_l_re.search(cond) and not neg_l_re.search(cond):
+                        has_not_l = True
+                    if negated_group:
+                        if any_f_re.search(cond) and not neg_f_re.search(cond):
+                            has_f = True
+                        if neg_l_re.search(cond):
+                            has_not_l = True
+                if exit_nonzero_re.search(else_body):
+                    if any_f_re.search(cond) and not neg_f_re.search(cond):
+                        has_f = True
+                    if neg_l_re.search(cond):
+                        has_not_l = True
+            return has_f and has_not_l
+
+        def _segment_checks_target_fail_closed(seg_lines: list[str], target_path: str) -> bool:
+            path_pat = (
+                r"""['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?"""
+                + re.escape(target_path)
+                + r"""['"]?"""
+            )
+            if _scope_checks_expr_fail_closed(seg_lines, path_pat):
+                return True
+            assign_re = re.compile(
+                rf"^(?:local\s+|readonly\s+)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)={path_pat}(?:\s|$|;)"
+            )
+            for ln in seg_lines:
+                am = assign_re.match(ln)
+                if am:
+                    var = am.group("var")
+                    var_pat = rf"""['"]?\$(?:\{{{re.escape(var)}\}}|{re.escape(var)})['"]?"""
+                    if _scope_checks_expr_fail_closed(seg_lines, var_pat):
+                        return True
+            seg_text = "\n".join(seg_lines)
+            for_loop_re = re.compile(
+                r"\bfor\s+(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s+in\s+(?P<items>[^\n;]+)"
+                r"(?:;|\n)\s*do\b(?P<body>.*?)\bdone\b",
+                re.DOTALL,
+            )
+            for lm in for_loop_re.finditer(seg_text):
+                if re.search(path_pat, lm.group("items")):
+                    var = lm.group("var")
+                    var_pat = rf"""['"]?\$(?:\{{{re.escape(var)}\}}|{re.escape(var)})['"]?"""
+                    body_lines = [
+                        bl.strip() for bl in lm.group("body").splitlines() if bl.strip()
+                    ]
+                    if _scope_checks_expr_fail_closed(body_lines, var_pat):
+                        return True
+            return False
+
+        for required_verifier_file in (
+            ".verifier/scripts/ci-verify-release.py",
+            ".verifier/keys/RPM-GPG-KEY-avalonos",
+        ):
+            self.assertTrue(
+                any(
+                    _segment_checks_target_fail_closed(seg, required_verifier_file)
+                    for seg in pre_inv_segments
+                ),
+                f"expected a fail-closed regular-file (`-f`) and non-symlink (`! -L`) check for "
+                f"`{required_verifier_file}` after the `.verifier` checkout and before the first "
+                "`python3 .verifier/scripts/ci-verify-release.py` invocation",
+            )
 
         # The rpmlint step must import the trusted `.verifier/keys/RPM-GPG-KEY-avalonos` key.
         rpmlint_cmd_re = re.compile(r"(?:^|[;&|]\s*)rpmlint(?:\s|$)")

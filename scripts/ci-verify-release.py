@@ -115,12 +115,13 @@ def verify_signature(data_path, sig, key, fingerprint):
                                     check=False, timeout=60)
         except subprocess.TimeoutExpired as exc:
             raise VerificationError("gpgv signature verification timed out") from exc
-        statuses = result.stdout.decode("utf-8", "replace").splitlines()
+        statuses = result.stdout.decode("utf-8", "replace").split("\n")
         rejected = {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY",
                     "KEYEXPIRED", "SIGEXPIRED", "KEYREVOKED", "NODATA", "BADARMOR"}
         validsig_count = 0
         goodsig_count = 0
-        for line in statuses:
+        for raw_line in statuses:
+            line = raw_line.rstrip("\r")
             parts = line.split()
             if len(parts) >= 2 and parts[0] == "[GNUPG:]":
                 if parts[1] == "ERRSIG" and len(parts) > 4:
