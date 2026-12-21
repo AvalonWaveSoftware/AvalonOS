@@ -13,6 +13,7 @@ name: Build and release ISO
 
 permissions: {}
 
+# GitHub preserves the active run and retains one pending run per tag.
 concurrency:
   group: release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
@@ -68,6 +69,20 @@ jobs:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
           persist-credentials: false
 
+      - name: Prepare trusted verifier checkout
+        run: rm -rf -- .verifier
+
+      - name: Checkout trusted verifier from workflow ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .verifier
+          sparse-checkout: |
+            scripts/ci-verify-release.py
+            keys/RPM-GPG-KEY-avalonos
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Read upstream.env
         id: up
         run: |
@@ -93,7 +108,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          python3 scripts/ci-verify-release.py validate-tag -- "$TAG"
+          python3 .verifier/scripts/ci-verify-release.py validate-tag -- "$TAG"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           OBJECT=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
           read -r OBJ_TYPE OBJ_SHA <<< "$OBJECT"
@@ -133,14 +148,14 @@ jobs:
             exit 1
           fi
           gh release download "$TAG" -p SHA256SUMS -p SHA256SUMS.asc -D build-in
-          python3 scripts/ci-verify-release.py verify-manifest --manifest build-in/SHA256SUMS \
-            --sig build-in/SHA256SUMS.asc --key keys/RPM-GPG-KEY-avalonos
-          ASSET_NAME=$(python3 scripts/ci-verify-release.py select-repo-asset \
+          python3 .verifier/scripts/ci-verify-release.py verify-manifest --manifest build-in/SHA256SUMS \
+            --sig build-in/SHA256SUMS.asc --key .verifier/keys/RPM-GPG-KEY-avalonos
+          ASSET_NAME=$(python3 .verifier/scripts/ci-verify-release.py select-repo-asset \
             --tag "$TAG" --assets-file build-in/assets.txt)
           gh release download "$TAG" -p "$ASSET_NAME" -D build-in
-          NORM_DIR=$(python3 scripts/ci-verify-release.py verify-and-extract-repo \
+          NORM_DIR=$(python3 .verifier/scripts/ci-verify-release.py verify-and-extract-repo \
             --tarball "build-in/$ASSET_NAME" --asset-name "$ASSET_NAME" --manifest build-in/SHA256SUMS \
-            --sig build-in/SHA256SUMS.asc --key keys/RPM-GPG-KEY-avalonos \
+            --sig build-in/SHA256SUMS.asc --key .verifier/keys/RPM-GPG-KEY-avalonos \
             --dest "$GITHUB_WORKSPACE/build-in/signed-repo")
           printf 'AVALONOS_SIGNED_REPO=%s\n' "$NORM_DIR" >> "$GITHUB_ENV"
           printf 'asset_name=%s\n' "$ASSET_NAME" >> "$GITHUB_OUTPUT"
@@ -161,7 +176,7 @@ jobs:
       - name: rpmlint AvalonOS RPMs
         run: |
           set -euo pipefail
-          rpmkeys --import keys/RPM-GPG-KEY-avalonos
+          rpmkeys --import .verifier/keys/RPM-GPG-KEY-avalonos
           rpmlint -r packaging/rpm/avalonos.rpmlintrc build/payload/avalonos/repo/*.rpm packaging/rpm/*.spec
 
       - name: Compare rebuilt ISO against published signed ISO
@@ -179,10 +194,10 @@ jobs:
             gh release download "$TAG" -p "$ISO.asc" -D build-in/published
             ASC_ARGS=(--published-asc "build-in/published/$ISO.asc")
           fi
-          ISO_SHA=$(python3 scripts/ci-verify-release.py verify-iso-parity --iso-name "$ISO" \
+          ISO_SHA=$(python3 .verifier/scripts/ci-verify-release.py verify-iso-parity --iso-name "$ISO" \
             --published-iso "build-in/published/$ISO" --published-sha256 "build-in/published/$ISO.sha256" \
             --rebuilt-iso "out/$ISO" --rebuilt-sha256 "out/$ISO.sha256" --manifest build-in/SHA256SUMS \
-            --sig build-in/SHA256SUMS.asc --key keys/RPM-GPG-KEY-avalonos "${ASC_ARGS[@]}")
+            --sig build-in/SHA256SUMS.asc --key .verifier/keys/RPM-GPG-KEY-avalonos "${ASC_ARGS[@]}")
           {
             printf '%s\n\n' '### Verified release'
             printf -- "- Tag: \`%s\`\n- Signed repository: \`%s\`\n- ISO SHA-256: \`%s\`\n" \

@@ -35,6 +35,10 @@ def require(condition, message):
         raise VerificationError(message)
 
 
+def stat_identity(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def tag(value):
     require(len(value) <= 32 and ".." not in value and TAG_RE.fullmatch(value) is not None,
             f"invalid release tag: {ascii(value)}")
@@ -47,11 +51,19 @@ def safe_name(value):
     return value
 
 
+def open_regular_readonly(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), f"not a regular file: {ascii(path)}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def bounded_read(path, limit):
     require(limit > 0, "size limit must be positive")
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
-        require(stat.S_ISREG(os.fstat(source.fileno()).st_mode), f"not a regular file: {ascii(path)}")
+    with os.fdopen(open_regular_readonly(path), "rb") as source:
         data = source.read(limit + 1)
     require(len(data) <= limit, f"file exceeds size limit: {ascii(path)}")
     return data
@@ -64,6 +76,18 @@ def verify_signature(data_path, sig, key, fingerprint):
     key_data = bounded_read(key, DEFAULT_MAX_MANIFEST_BYTES)
     sig_data = bounded_read(sig, DEFAULT_MAX_MANIFEST_BYTES)
     require(key_data and sig_data, "signature or verification key is empty")
+    header = b"-----BEGIN PGP SIGNATURE-----"
+    footer = b"-----END PGP SIGNATURE-----"
+    if b"-----BEGIN PGP " in sig_data or b"-----END PGP " in sig_data:
+        require(sig_data.isascii(), "armored signature must contain only ASCII bytes")
+        require(sig_data.count(b"-----BEGIN PGP ") == 1 and sig_data.count(b"-----END PGP ") == 1
+                and sig_data.count(header) == 1 and sig_data.count(footer) == 1,
+                "armored signature must contain exactly one PGP SIGNATURE armor block")
+        before, remainder = sig_data.split(header)
+        require(footer in remainder, "malformed armored signature block")
+        _, after = remainder.split(footer)
+        require(not before.strip(b"\r\n \t"), "unexpected data before armored signature")
+        require(not after.strip(b"\r\n \t"), "trailing unsigned data after armored signature")
     with tempfile.TemporaryDirectory() as tmp:
         os.chmod(tmp, 0o700)
         keyring = os.path.join(tmp, "keyring.gpg")
@@ -71,35 +95,58 @@ def verify_signature(data_path, sig, key, fingerprint):
         env = {"PATH": os.environ.get("PATH", ""), "GNUPGHOME": tmp}
         with open(keyring, "xb") as output:
             if b"-----BEGIN PGP " in key_data:
-                result = subprocess.run(["gpg", "--batch", "--homedir", tmp, "--dearmor"],
-                                        input=key_data, stdout=output, stderr=subprocess.PIPE,
-                                        env=env, check=False)
+                try:
+                    result = subprocess.run(["gpg", "--batch", "--homedir", tmp, "--dearmor"],
+                                            input=key_data, stdout=output, stderr=subprocess.PIPE,
+                                            env=env, check=False, timeout=60)
+                except subprocess.TimeoutExpired as exc:
+                    raise VerificationError("gpg key import timed out") from exc
                 require(result.returncode == 0, "failed to import verification key")
             else:
                 output.write(key_data)
         with open(signature, "xb") as output:
             output.write(sig_data)
-        result = subprocess.run(["gpgv", "--homedir", tmp, "--status-fd", "1", "--keyring", keyring,
-                                 "--", signature, data_path], stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=env, check=False)
+        try:
+            result = subprocess.run(["gpgv", "--homedir", tmp, "--status-fd", "1", "--keyring", keyring,
+                                     "--weak-digest", "SHA1", "--weak-digest", "RIPEMD160",
+                                     "--weak-digest", "MD5", "--", os.path.abspath(signature),
+                                     os.path.abspath(data_path)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                                    check=False, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            raise VerificationError("gpgv signature verification timed out") from exc
         statuses = result.stdout.decode("utf-8", "replace").splitlines()
         rejected = {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY",
                     "KEYEXPIRED", "SIGEXPIRED", "KEYREVOKED", "NODATA", "BADARMOR"}
-        valid = False
+        validsig_count = 0
+        goodsig_count = 0
         for line in statuses:
             parts = line.split()
             if len(parts) >= 2 and parts[0] == "[GNUPG:]":
+                if parts[1] == "ERRSIG" and len(parts) > 4:
+                    require(parts[4] in {"8", "9", "10"}, "weak or unsupported signature hash algorithm")
                 require(parts[1] not in rejected, f"signature rejected: {ascii(parts[1])}")
+                if parts[1] == "GOODSIG":
+                    goodsig_count += 1
                 if parts[1] == "VALIDSIG":
-                    require(len(parts) > 11 and hmac.compare_digest(parts[11].upper(), fingerprint.upper()),
+                    validsig_count += 1
+                    require(len(parts) > 11, "incomplete VALIDSIG status")
+                    require(parts[9] in {"8", "9", "10"}, "weak or unsupported signature hash algorithm")
+                    require(parts[10] == "00", "unsupported signature class; text-mode signatures are rejected")
+                    require(hmac.compare_digest(parts[11].upper(), fingerprint.upper()),
                             "signature primary fingerprint failed")
-                    valid = True
-        require(result.returncode == 0 and valid, "signature verification or primary fingerprint failed")
+        require(result.returncode == 0 and validsig_count == 1 and goodsig_count == 1,
+                "signature verification requires exactly one valid signature and one good signature")
 
 
 def manifest(args, limit=DEFAULT_MAX_MANIFEST_BYTES):
-    require(args.sig and os.path.isfile(args.sig) and os.path.getsize(args.sig) > 0,
-            "release has no signed SHA256SUMS.asc")
+    require(args.sig, "release has no signed SHA256SUMS.asc")
+    try:
+        st = os.lstat(args.sig)
+    except FileNotFoundError as exc:
+        raise VerificationError("release has no signed SHA256SUMS.asc") from exc
+    require(not stat.S_ISLNK(st.st_mode), "signature file must not be a symlink")
+    require(stat.S_ISREG(st.st_mode) and st.st_size > 0, "release has no signed SHA256SUMS.asc")
     data = bounded_read(args.manifest, limit)
     require(data, "manifest is empty")
     with tempfile.TemporaryDirectory() as tmp:
@@ -123,12 +170,16 @@ def manifest(args, limit=DEFAULT_MAX_MANIFEST_BYTES):
     return entries
 
 
-def digest(path):
+def digest_stream(source):
     result = hashlib.sha256()
-    with open(path, "rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            result.update(block)
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        result.update(block)
     return result.hexdigest()
+
+
+def digest(path):
+    with os.fdopen(open_regular_readonly(path), "rb") as source:
+        return digest_stream(source)
 
 
 def extract(args):
@@ -143,8 +194,7 @@ def extract(args):
     require(not os.path.lexists(dest), f"destination already exists: {ascii(args.dest)}")
     created = False
     try:
-        with open(args.tarball, "rb") as tf:
-            require(stat.S_ISREG(os.fstat(tf.fileno()).st_mode), "tarball is not a regular file")
+        with os.fdopen(open_regular_readonly(args.tarball), "rb") as tf:
             hasher = hashlib.sha256()
             for block in iter(lambda: tf.read(1024 * 1024), b""):
                 hasher.update(block)
@@ -167,7 +217,9 @@ def extract(args):
                     require(normalized not in seen and (normalized != "." or member.isdir()),
                             f"duplicate or empty archive path: {ascii(path)}")
                     seen.add(normalized)
-                    require(member.isfile() or member.isdir(), f"unsupported archive member: {ascii(path)}")
+                    require(not member.issparse(), f"sparse archive member rejected: {ascii(path)}")
+                    require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE),
+                            f"unsupported archive member: {ascii(path)}")
                     require(member.size >= 0 and not member.mode & 0o7000, f"unsafe archive metadata: {ascii(path)}")
                     if member.isfile():
                         total += member.size
@@ -191,12 +243,15 @@ def extract(args):
                                     break
                                 count += len(block)
                                 written += len(block)
-                                require(count <= member.size and written <= args.max_bytes, "archive file exceeds declared size")
+                                require(count <= member.size and written <= args.max_bytes,
+                                        "archive file exceeds declared size")
                                 output.write(block)
                             require(count == member.size, "archive file is truncated")
                 root = os.path.abspath(dest)
                 direct = os.path.join(root, "repodata", "repomd.xml")
                 nested = os.path.join(root, "repo", "repodata", "repomd.xml")
+                require(not (os.path.exists(direct) and os.path.exists(nested)),
+                        "ambiguous repository layout: both flat and repo/ layouts present")
                 if os.path.isfile(direct):
                     result = root
                 elif os.listdir(root) == ["repo"] and os.path.isfile(nested):
@@ -221,15 +276,27 @@ def parity(args):
     entries = manifest(args)
     name = safe_name(args.iso_name)
     require(name in entries, f"ISO missing from signed manifest: {ascii(name)}")
-    values = {"signed manifest": entries[name], "published ISO": digest(args.published_iso),
-              "published checksum": checksum_file(args.published_sha256, name),
-              "rebuilt ISO": digest(args.rebuilt_iso),
-              "rebuilt checksum": checksum_file(args.rebuilt_sha256, name)}
-    expected = values["signed manifest"]
-    require(all(hmac.compare_digest(expected, value) for value in values.values()),
-            "ISO digest mismatch: " + ", ".join(f"{label}={value}" for label, value in values.items()))
-    if args.published_asc is not None:
-        verify_signature(args.published_iso, args.published_asc, args.key, args.fingerprint)
+    with os.fdopen(open_regular_readonly(args.published_iso), "rb") as published:
+        with os.fdopen(open_regular_readonly(args.rebuilt_iso), "rb") as rebuilt:
+            st_pub = os.fstat(published.fileno())
+            st_reb = os.fstat(rebuilt.fileno())
+            require(not os.path.samestat(st_pub, st_reb), "published and rebuilt ISO are the same file or hardlink")
+            require(st_pub.st_size == st_reb.st_size, "published and rebuilt ISO size mismatch")
+            values = {"signed manifest": entries[name], "published ISO": digest_stream(published),
+                      "published checksum": checksum_file(args.published_sha256, name),
+                      "rebuilt ISO": digest_stream(rebuilt),
+                      "rebuilt checksum": checksum_file(args.rebuilt_sha256, name)}
+            expected = values["signed manifest"]
+            require(all(hmac.compare_digest(expected, value) for value in values.values()),
+                    "ISO digest mismatch: " + ", ".join(f"{label}={value}" for label, value in values.items()))
+            if args.published_asc is not None:
+                published_path = os.path.abspath(args.published_iso)
+                require(stat_identity(os.stat(published_path, follow_symlinks=False)) == stat_identity(st_pub),
+                        "published ISO changed before signature verification")
+                verify_signature(published_path, args.published_asc, args.key, args.fingerprint)
+                require(stat_identity(os.stat(published_path, follow_symlinks=False)) == stat_identity(st_pub)
+                        and stat_identity(os.fstat(published.fileno())) == stat_identity(st_pub),
+                        "published ISO changed during signature verification")
     print(expected)
 
 
@@ -263,7 +330,9 @@ def main():
     elif args.command == "select-repo-asset":
         version = tag(args.tag)[1:]
         candidates = {f"avalonos-{version}-signed-repo.tar", "avalonos-signed-repo.tar"}
-        lines = bounded_read(args.assets_file, DEFAULT_MAX_MANIFEST_BYTES).decode("utf-8").splitlines()
+        lines = bounded_read(args.assets_file, DEFAULT_MAX_MANIFEST_BYTES).decode("utf-8").split("\n")
+        require(not any(ord(ch) < 32 or ord(ch) == 127 for line in lines for ch in line),
+                "asset list contains an ASCII control character")
         matches = [line for line in lines if line in candidates]
         require(len(matches) == 1, "signed repository asset missing, duplicated, or ambiguous")
         print(matches[0])

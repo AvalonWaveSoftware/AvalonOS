@@ -12,6 +12,7 @@ Governing standards: NIST SSDF PW.4-PW.6, SP 800-53 SA-11/SI-10/SI-11.
 
 from __future__ import annotations
 
+import ast
 import atexit
 import hashlib
 import io
@@ -29,9 +30,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VERIFIER = ROOT / "scripts" / "ci-verify-release.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+PROD_KEY = ROOT / "keys" / "RPM-GPG-KEY-avalonos"
 
+EXPECTED_CHECKOUT_REF = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 EXPECTED_ACTION_REFS = (
-    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    EXPECTED_CHECKOUT_REF,
     "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
 )
@@ -134,15 +137,29 @@ class EphemeralGpgFixture:
             raise RuntimeError(f"empty exported public key for {fpr}")
         dest.write_bytes(proc.stdout)
 
-    def detach_sign(self, data_path: Path, sig_path: Path, *, signer_fpr: str) -> None:
-        self._run_gpg(
+    def detach_sign(
+        self,
+        data_path: Path,
+        sig_path: Path,
+        *,
+        signer_fpr: str,
+        digest_algo: str | None = None,
+        textmode: bool = False,
+    ) -> None:
+        args = [
+            "--batch",
+            "--yes",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+        ]
+        if digest_algo is not None:
+            args.extend(["--digest-algo", digest_algo])
+        if textmode:
+            args.append("--textmode")
+        args.extend(
             [
-                "--batch",
-                "--yes",
-                "--pinentry-mode",
-                "loopback",
-                "--passphrase",
-                "",
                 "--armor",
                 "--detach-sign",
                 "--local-user",
@@ -152,6 +169,7 @@ class EphemeralGpgFixture:
                 str(data_path),
             ]
         )
+        self._run_gpg(args)
 
     def close(self) -> None:
         if self._closed:
@@ -188,7 +206,13 @@ def tearDownModule() -> None:
         _GPG_FIXTURE = None
 
 
-def run_verifier(args: list[str]) -> subprocess.CompletedProcess[str]:
+def run_verifier(
+    args: list[str],
+    *,
+    cwd: Path | str | None = None,
+    input_data: str | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Invoke scripts/ci-verify-release.py via subprocess with isolated GNUPGHOME."""
     if not VERIFIER.is_file():
         raise AssertionError(f"missing verifier script: {VERIFIER}")
@@ -197,6 +221,9 @@ def run_verifier(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(VERIFIER), *args],
         env=env,
+        cwd=str(cwd) if cwd is not None else None,
+        input=input_data,
+        timeout=timeout,
         capture_output=True,
         text=True,
         check=False,
@@ -238,12 +265,54 @@ class VerifierTestCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
 
+    def assert_rejected(
+        self,
+        proc: subprocess.CompletedProcess[str],
+        expected_pattern: str,
+        *,
+        expect_empty_stdout: bool = True,
+        msg: str = "",
+    ) -> None:
+        """Assert non-zero exit with a domain-specific error and no usage/traceback crash."""
+        context = f" ({msg})" if msg else ""
+        self.assertNotEqual(
+            proc.returncode,
+            0,
+            f"expected non-zero exit code{context}; stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+        if expect_empty_stdout:
+            self.assertEqual(
+                proc.stdout,
+                "",
+                f"expected empty stdout on failure{context}; "
+                f"stdout={proc.stdout!r} stderr={proc.stderr!r}",
+            )
+        stderr_lower = proc.stderr.lower()
+        self.assertNotIn(
+            "usage:",
+            stderr_lower,
+            f"unexpected argparse usage output{context}; stderr={proc.stderr!r}",
+        )
+        self.assertNotIn(
+            "traceback",
+            stderr_lower,
+            f"unexpected Python traceback{context}; stderr={proc.stderr!r}",
+        )
+        self.assertRegex(
+            proc.stderr,
+            re.compile(expected_pattern, re.IGNORECASE),
+            f"stderr did not match expected error pattern {expected_pattern!r}{context}; "
+            f"stderr={proc.stderr!r}",
+        )
+
     def write_signed_manifest(
         self,
         content: str | bytes,
         *,
         signer_fpr: str | None = None,
         subdir: str = "",
+        digest_algo: str | None = None,
+        textmode: bool = False,
     ) -> tuple[Path, Path]:
         gpg = get_gpg_fixture()
         target_dir = self.tmp / subdir if subdir else self.tmp
@@ -254,7 +323,13 @@ class VerifierTestCase(unittest.TestCase):
             manifest.write_text(content, encoding="utf-8")
         else:
             manifest.write_bytes(content)
-        gpg.detach_sign(manifest, sig, signer_fpr=signer_fpr or gpg.prod_fpr)
+        gpg.detach_sign(
+            manifest,
+            sig,
+            signer_fpr=signer_fpr or gpg.prod_fpr,
+            digest_algo=digest_algo,
+            textmode=textmode,
+        )
         return manifest, sig
 
 
@@ -302,13 +377,11 @@ class TestValidateTag(VerifierTestCase):
                 # Use `--` when tag starts with `-` so argparse passes it as the positional tag.
                 argv = ["validate-tag", "--", tag] if tag.startswith("-") else ["validate-tag", tag]
                 proc = run_verifier(argv)
-                self.assertNotEqual(
-                    proc.returncode,
-                    0,
-                    f"expected invalid tag {tag!r} to fail closed, stdout={proc.stdout!r}",
+                self.assert_rejected(
+                    proc,
+                    r"invalid\s+(?:release\s+)?tag",
+                    msg=f"tag={tag!r}",
                 )
-                self.assertEqual(proc.stdout, "")
-                self.assertTrue(proc.stderr.strip(), f"expected error on stderr for {tag!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -358,9 +431,7 @@ class TestSelectRepoAsset(VerifierTestCase):
             ]
         )
         proc = run_verifier(["select-repo-asset", "--tag", "v0.4.6", "--assets-file", str(assets)])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"missing|not\s+found|no\s+matching|expected\s+1")
 
     def test_rejects_ambiguous_both_repo_assets_n2(self) -> None:
         assets = self._write_assets(
@@ -372,9 +443,7 @@ class TestSelectRepoAsset(VerifierTestCase):
             ]
         )
         proc = run_verifier(["select-repo-asset", "--tag", "v0.4.6", "--assets-file", str(assets)])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"ambiguous|multiple|both|more\s+than\s+one")
 
     def test_rejects_wrong_version_repo_asset_n2(self) -> None:
         assets = self._write_assets(
@@ -385,9 +454,7 @@ class TestSelectRepoAsset(VerifierTestCase):
             ]
         )
         proc = run_verifier(["select-repo-asset", "--tag", "v0.4.6", "--assets-file", str(assets)])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"missing|not\s+found|no\s+matching|mismatch|version")
 
     def test_rejects_duplicate_matching_asset_line(self) -> None:
         for asset in ("avalonos-0.4.6-signed-repo.tar", "avalonos-signed-repo.tar"):
@@ -396,15 +463,38 @@ class TestSelectRepoAsset(VerifierTestCase):
                 proc = run_verifier(
                     ["select-repo-asset", "--tag", "v0.4.6", "--assets-file", str(assets)]
                 )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertEqual(proc.stdout, "")
-                self.assertTrue(proc.stderr.strip())
+                self.assert_rejected(
+                    proc,
+                    r"duplicat|multiple|more\s+than\s+one|ambiguous",
+                    msg=f"asset={asset}",
+                )
 
     def test_rejects_invalid_tag_in_selector(self) -> None:
         assets = self._write_assets(["avalonos-signed-repo.tar"])
         proc = run_verifier(["select-repo-asset", "--tag", "main", "--assets-file", str(assets)])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
+        self.assert_rejected(proc, r"invalid\s+(?:release\s+)?tag")
+
+    def test_select_repo_asset_rejects_cr_and_control_chars_l1(self) -> None:
+        cases = {
+            "crlf_cr": b"AvalonOS-netinst-x86_64.iso\r\navalonos-0.4.6-signed-repo.tar\r\n",
+            "bare_cr": b"AvalonOS-netinst-x86_64.iso\ravalonos-0.4.6-signed-repo.tar\n",
+            "vertical_tab_x0b": b"AvalonOS-netinst-x86_64.iso\x0bavalonos-0.4.6-signed-repo.tar\n",
+            "form_feed_x0c": b"AvalonOS-netinst-x86_64.iso\x0cavalonos-0.4.6-signed-repo.tar\n",
+            "escape_x1b": b"AvalonOS-netinst-x86_64.iso\x1b[31m\navalonos-0.4.6-signed-repo.tar\n",
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                assets = self.tmp / f"assets_{label}.txt"
+                assets.write_bytes(payload)
+                proc = run_verifier(
+                    ["select-repo-asset", "--tag", "v0.4.6", "--assets-file", str(assets)]
+                )
+                self.assert_rejected(
+                    proc,
+                    r"control|invalid\s+(?:asset|char|line|assets|byte)|unsafe|non-?printable|"
+                    r"carriage|line\s+ending|forbidden",
+                    msg=label,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -487,8 +577,11 @@ class TestVerifyManifest(VerifierTestCase):
                         gpg.prod_fpr,
                     ]
                 )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("release has no signed SHA256SUMS.asc", proc.stderr)
+                self.assert_rejected(
+                    proc,
+                    r"release has no signed SHA256SUMS\.asc",
+                    msg=label,
+                )
 
     def test_tampered_manifest_bad_signature_n4(self) -> None:
         gpg = get_gpg_fixture()
@@ -511,8 +604,7 @@ class TestVerifyManifest(VerifierTestCase):
                 gpg.prod_fpr,
             ]
         )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"signature|badsig|validsig|verif")
 
     def test_rogue_key_signature_rejected_n4(self) -> None:
         gpg = get_gpg_fixture()
@@ -523,7 +615,11 @@ class TestVerifyManifest(VerifierTestCase):
         )
         # Verify against prod pubkey + prod fingerprint (key not in keyring)
         # AND against rogue pubkey + prod fingerprint (fingerprint pin check).
-        for label, key_path in (("prod_key", gpg.prod_pub), ("rogue_key_wrong_fpr", gpg.rogue_pub)):
+        cases = (
+            ("prod_key", gpg.prod_pub, r"no_pubkey|signature|pubkey|unknown\s+key|verif"),
+            ("rogue_key_wrong_fpr", gpg.rogue_pub, r"fingerprint|validsig|signer|key\s+pin"),
+        )
+        for label, key_path, pattern in cases:
             with self.subTest(case=label):
                 proc = run_verifier(
                     [
@@ -538,8 +634,7 @@ class TestVerifyManifest(VerifierTestCase):
                         gpg.prod_fpr,
                     ]
                 )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertTrue(proc.stderr.strip())
+                self.assert_rejected(proc, pattern, msg=label)
 
     def test_duplicate_filename_in_manifest_rejected(self) -> None:
         gpg = get_gpg_fixture()
@@ -561,8 +656,7 @@ class TestVerifyManifest(VerifierTestCase):
                 gpg.prod_fpr,
             ]
         )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"duplicate")
 
     def test_path_traversal_and_subdir_entries_rejected(self) -> None:
         gpg = get_gpg_fixture()
@@ -586,8 +680,12 @@ class TestVerifyManifest(VerifierTestCase):
                         gpg.prod_fpr,
                     ]
                 )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertTrue(proc.stderr.strip())
+                self.assert_rejected(
+                    proc,
+                    r"invalid\s+manifest\s+line|invalid\s+asset\s+name|invalid\s+filename|"
+                    r"traversal|path",
+                    msg=f"bad_name={bad_name!r}",
+                )
 
     def test_oversized_manifest_exceeding_max_bytes_rejected(self) -> None:
         gpg = get_gpg_fixture()
@@ -613,22 +711,39 @@ class TestVerifyManifest(VerifierTestCase):
                 "100",
             ]
         )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"exceeds\s+size\s+limit|size\s+limit|too\s+large|max.?bytes")
 
     def test_malformed_hex_and_single_space_separator_rejected(self) -> None:
         gpg = get_gpg_fixture()
         good_hex = sha256_bytes(b"ok")
         bad_manifests = {
-            "uppercase_hex": f"{good_hex.upper()}  AvalonOS-netinst-x86_64.iso\n",
-            "short_hex": f"{good_hex[:-1]}  AvalonOS-netinst-x86_64.iso\n",
-            "non_hex": f"{'g' * 64}  AvalonOS-netinst-x86_64.iso\n",
-            "single_space": f"{good_hex} AvalonOS-netinst-x86_64.iso\n",
-            "three_spaces": f"{good_hex}   AvalonOS-netinst-x86_64.iso\n",
-            "binary_star_mode": f"{good_hex} *AvalonOS-netinst-x86_64.iso\n",
-            "empty_manifest": "",
+            "uppercase_hex": (
+                f"{good_hex.upper()}  AvalonOS-netinst-x86_64.iso\n",
+                r"invalid\s+manifest\s+line|malformed|syntax|format|hex",
+            ),
+            "short_hex": (
+                f"{good_hex[:-1]}  AvalonOS-netinst-x86_64.iso\n",
+                r"invalid\s+manifest\s+line|malformed|syntax|format|hex",
+            ),
+            "non_hex": (
+                f"{'g' * 64}  AvalonOS-netinst-x86_64.iso\n",
+                r"invalid\s+manifest\s+line|malformed|syntax|format|hex",
+            ),
+            "single_space": (
+                f"{good_hex} AvalonOS-netinst-x86_64.iso\n",
+                r"invalid\s+manifest\s+line|malformed|syntax|format|separator",
+            ),
+            "three_spaces": (
+                f"{good_hex}   AvalonOS-netinst-x86_64.iso\n",
+                r"invalid\s+manifest\s+line|malformed|syntax|format|separator",
+            ),
+            "binary_star_mode": (
+                f"{good_hex} *AvalonOS-netinst-x86_64.iso\n",
+                r"invalid\s+manifest\s+line|malformed|syntax|format|binary",
+            ),
+            "empty_manifest": ("", r"empty"),
         }
-        for label, content in bad_manifests.items():
+        for label, (content, pattern) in bad_manifests.items():
             with self.subTest(case=label):
                 manifest, sig = self.write_signed_manifest(content, subdir=label)
                 proc = run_verifier(
@@ -644,8 +759,564 @@ class TestVerifyManifest(VerifierTestCase):
                         gpg.prod_fpr,
                     ]
                 )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertTrue(proc.stderr.strip())
+                self.assert_rejected(proc, pattern, msg=label)
+
+    def test_sha1_weak_digest_signature_rejected(self) -> None:
+        gpg = get_gpg_fixture()
+        h1 = sha256_bytes(b"iso-content")
+        manifest, sig = self.write_signed_manifest(
+            f"{h1}  AvalonOS-netinst-x86_64.iso\n",
+            subdir="sha1_sig",
+            digest_algo="SHA1",
+        )
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(sig),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assert_rejected(proc, r"weak|digest|hash|sha-?1|algo(?:rithm)?|validsig")
+
+    def test_textmode_signature_rejected(self) -> None:
+        gpg = get_gpg_fixture()
+        h1 = sha256_bytes(b"iso-content")
+        manifest, sig = self.write_signed_manifest(
+            f"{h1}  AvalonOS-netinst-x86_64.iso\n",
+            subdir="textmode_sig",
+            digest_algo="SHA256",
+            textmode=True,
+        )
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(sig),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assert_rejected(
+            proc,
+            r"text|binary|class|\b00\b|\b01\b",
+        )
+
+    def test_trailing_unsigned_garbage_after_armor_rejected(self) -> None:
+        gpg = get_gpg_fixture()
+        h1 = sha256_bytes(b"iso-content")
+        manifest, sig = self.write_signed_manifest(
+            f"{h1}  AvalonOS-netinst-x86_64.iso\n",
+            subdir="trailing_garbage",
+        )
+        sig_text = sig.read_text(encoding="utf-8")
+        self.assertIn("-----END PGP SIGNATURE-----", sig_text)
+        sig.write_text(
+            sig_text.rstrip("\r\n") + "\nARBITRARY UNSIGNED TRAILING GARBAGE\n",
+            encoding="utf-8",
+        )
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(sig),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assert_rejected(
+            proc,
+            r"trailing|after\s+(?:armor|end\s+pgp|block)|must\s+end\s+with",
+        )
+
+    def test_leading_unsigned_garbage_before_armor_rejected(self) -> None:
+        gpg = get_gpg_fixture()
+        h1 = sha256_bytes(b"iso-content")
+        manifest, sig = self.write_signed_manifest(
+            f"{h1}  AvalonOS-netinst-x86_64.iso\n",
+            subdir="leading_garbage",
+        )
+        sig_text = sig.read_text(encoding="utf-8")
+        self.assertTrue(sig_text.startswith("-----BEGIN PGP SIGNATURE-----"))
+        sig.write_text("LEADING GARBAGE\n" + sig_text, encoding="utf-8")
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(sig),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assert_rejected(
+            proc,
+            r"before|leading|must\s+start\s+with",
+        )
+
+    def test_multiple_armor_blocks_rejected(self) -> None:
+        gpg = get_gpg_fixture()
+        h1 = sha256_bytes(b"iso-content")
+        manifest, sig = self.write_signed_manifest(
+            f"{h1}  AvalonOS-netinst-x86_64.iso\n",
+            subdir="multi_armor",
+        )
+        sig2 = sig.parent / "SHA256SUMS.sig2.asc"
+        gpg.detach_sign(manifest, sig2, signer_fpr=gpg.prod_fpr)
+        combined = sig.read_text(encoding="utf-8").rstrip("\r\n") + "\n" + sig2.read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(combined.count("-----BEGIN PGP SIGNATURE-----"), 2)
+        self.assertEqual(combined.count("-----END PGP SIGNATURE-----"), 2)
+        sig.write_text(combined, encoding="utf-8")
+
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(sig),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assert_rejected(
+            proc,
+            r"multiple|exactly\s+one|more\s+than\s+one|single\s+(?:pgp\s+)?(?:armor|block)|armor",
+        )
+
+    def test_pgp_message_armor_header_bypass_rejected(self) -> None:
+        gpg = get_gpg_fixture()
+        h1 = sha256_bytes(b"iso-content")
+        manifest, sig = self.write_signed_manifest(
+            f"{h1}  AvalonOS-netinst-x86_64.iso\n",
+            subdir="pgp_message_armor",
+        )
+        sig_text = sig.read_text(encoding="utf-8")
+        self.assertIn("-----BEGIN PGP SIGNATURE-----", sig_text)
+        self.assertIn("-----END PGP SIGNATURE-----", sig_text)
+        mutated = (
+            sig_text.replace("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", 1)
+            .replace("-----END PGP SIGNATURE-----", "-----END PGP MESSAGE-----", 1)
+            .rstrip("\r\n")
+            + "\nARBITRARY UNSIGNED TRAILING GARBAGE\n"
+        )
+        self.assertIn("-----BEGIN PGP MESSAGE-----", mutated)
+        self.assertIn("-----END PGP MESSAGE-----", mutated)
+        sig.write_text(mutated, encoding="utf-8")
+
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                str(manifest),
+                "--sig",
+                str(sig),
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ]
+        )
+        self.assert_rejected(
+            proc,
+            r"armor|badarmor|begin\s+pgp\s+signature|end\s+pgp\s+signature|"
+            r"pgp\s+signature\s+block|trailing",
+        )
+
+    def test_gpg_subprocess_hardening_contract_m2(self) -> None:
+        self.assertTrue(VERIFIER.is_file(), f"missing verifier script: {VERIFIER}")
+        tree = ast.parse(VERIFIER.read_text(encoding="utf-8"), filename=str(VERIFIER))
+
+        module_ints: dict[str, int] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                if (
+                    isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, int)
+                    and not isinstance(stmt.value.value, bool)
+                ):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            module_ints[target.id] = stmt.value.value
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, int)
+                and not isinstance(stmt.value.value, bool)
+            ):
+                module_ints[stmt.target.id] = stmt.value.value
+
+        parent_map: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[child] = parent
+
+        def _enclosing_scope(node: ast.AST) -> ast.AST:
+            cur = parent_map.get(node)
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                    return cur
+                cur = parent_map.get(cur)
+            return tree
+
+        def _kwarg_value(call: ast.Call, name: str) -> ast.AST | None:
+            for kw in call.keywords:
+                if kw.arg == name:
+                    return kw.value
+            return None
+
+        def _is_subprocess_run(node: ast.Call) -> bool:
+            func = node.func
+            return (
+                isinstance(func, ast.Attribute)
+                and func.attr == "run"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "subprocess"
+            )
+
+        def _is_abspath_call(node: ast.AST) -> bool:
+            if not isinstance(node, ast.Call):
+                return False
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "abspath":
+                return True
+            return (
+                isinstance(func, ast.Attribute)
+                and func.attr == "abspath"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "path"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "os"
+            )
+
+        def _resolve_cmd_elts(call: ast.Call, scope: ast.AST) -> list[ast.expr] | None:
+            cmd_arg = call.args[0] if call.args else _kwarg_value(call, "args")
+            if isinstance(cmd_arg, (ast.List, ast.Tuple)):
+                return list(cmd_arg.elts)
+            if isinstance(cmd_arg, ast.Name):
+                resolved: list[ast.expr] | None = None
+                for node in ast.walk(scope):
+                    if (
+                        isinstance(node, ast.Assign)
+                        and node.lineno < call.lineno
+                        and isinstance(node.value, (ast.List, ast.Tuple))
+                        and any(
+                            isinstance(t, ast.Name) and t.id == cmd_arg.id for t in node.targets
+                        )
+                    ):
+                        resolved = list(node.value.elts)
+                    elif (
+                        isinstance(node, ast.AnnAssign)
+                        and node.lineno < call.lineno
+                        and isinstance(node.target, ast.Name)
+                        and node.target.id == cmd_arg.id
+                        and isinstance(node.value, (ast.List, ast.Tuple))
+                    ):
+                        resolved = list(node.value.elts)
+                return resolved
+            return None
+
+        run_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and _is_subprocess_run(node)
+        ]
+        self.assertGreaterEqual(
+            len(run_calls),
+            2,
+            f"expected at least 2 subprocess.run calls in {VERIFIER.name}, found {len(run_calls)}",
+        )
+
+        gpg_calls: list[ast.Call] = []
+        gpgv_calls: list[tuple[ast.Call, ast.AST, list[ast.expr]]] = []
+
+        for call in run_calls:
+            timeout_node = _kwarg_value(call, "timeout")
+            self.assertIsNotNone(
+                timeout_node,
+                f"subprocess.run at line {call.lineno} must pass timeout=60",
+            )
+            assert timeout_node is not None
+            timeout_val: int | None = None
+            if (
+                isinstance(timeout_node, ast.Constant)
+                and isinstance(timeout_node.value, int)
+                and not isinstance(timeout_node.value, bool)
+            ):
+                timeout_val = timeout_node.value
+            elif isinstance(timeout_node, ast.Name) and timeout_node.id in module_ints:
+                timeout_val = module_ints[timeout_node.id]
+            self.assertEqual(
+                timeout_val,
+                60,
+                f"subprocess.run at line {call.lineno} must pass timeout=60, got {timeout_val!r}",
+            )
+
+            scope = _enclosing_scope(call)
+            elts = _resolve_cmd_elts(call, scope)
+            if elts and isinstance(elts[0], ast.Constant) and isinstance(elts[0].value, str):
+                if elts[0].value == "gpg":
+                    gpg_calls.append(call)
+                elif elts[0].value == "gpgv":
+                    gpgv_calls.append((call, scope, elts))
+
+        self.assertEqual(
+            len(gpg_calls),
+            1,
+            f"expected 1 gpg subprocess.run call in {VERIFIER.name}, found {len(gpg_calls)}",
+        )
+        self.assertEqual(
+            len(gpgv_calls),
+            1,
+            f"expected 1 gpgv subprocess.run call in {VERIFIER.name}, found {len(gpgv_calls)}",
+        )
+
+        def _catches_timeout_expired(exc_type: ast.AST | None) -> bool:
+            if exc_type is None:
+                return False
+            if isinstance(exc_type, ast.Tuple):
+                return any(_catches_timeout_expired(elt) for elt in exc_type.elts)
+            if isinstance(exc_type, ast.Name) and exc_type.id == "TimeoutExpired":
+                return True
+            return (
+                isinstance(exc_type, ast.Attribute)
+                and exc_type.attr == "TimeoutExpired"
+                and isinstance(exc_type.value, ast.Name)
+                and exc_type.value.id == "subprocess"
+            )
+
+        self.assertTrue(
+            any(
+                isinstance(node, ast.ExceptHandler) and _catches_timeout_expired(node.type)
+                for node in ast.walk(tree)
+            ),
+            f"{VERIFIER.name} must explicitly catch subprocess.TimeoutExpired",
+        )
+
+        gpgv_call, gpgv_scope, gpgv_elts = gpgv_calls[0]
+        stdin_node = _kwarg_value(gpgv_call, "stdin")
+        is_devnull = (
+            isinstance(stdin_node, ast.Attribute)
+            and stdin_node.attr == "DEVNULL"
+            and isinstance(stdin_node.value, ast.Name)
+            and stdin_node.value.id == "subprocess"
+        ) or (isinstance(stdin_node, ast.Name) and stdin_node.id == "DEVNULL")
+        self.assertTrue(
+            is_devnull,
+            f"gpgv subprocess.run at line {gpgv_call.lineno} must pass stdin=subprocess.DEVNULL",
+        )
+
+        abspath_vars: set[str] = set()
+        for node in ast.walk(gpgv_scope):
+            if (
+                isinstance(node, ast.Assign)
+                and node.lineno < gpgv_call.lineno
+                and _is_abspath_call(node.value)
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        abspath_vars.add(target.id)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and node.lineno < gpgv_call.lineno
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+                and _is_abspath_call(node.value)
+            ):
+                abspath_vars.add(node.target.id)
+
+        dash_idx = next(
+            (
+                idx
+                for idx, elt in enumerate(gpgv_elts)
+                if isinstance(elt, ast.Constant) and elt.value == "--"
+            ),
+            None,
+        )
+        self.assertIsNotNone(
+            dash_idx,
+            f"gpgv command at line {gpgv_call.lineno} must include '--' option terminator",
+        )
+        assert dash_idx is not None
+        file_path_elts = gpgv_elts[dash_idx + 1 :]
+        self.assertEqual(
+            len(file_path_elts),
+            2,
+            f"expected 2 gpgv file path arguments after '--', found {len(file_path_elts)}",
+        )
+        for pos, elt in enumerate(file_path_elts, start=1):
+            uses_abspath = _is_abspath_call(elt) or (
+                isinstance(elt, ast.Name) and elt.id in abspath_vars
+            )
+            self.assertTrue(
+                uses_abspath,
+                f"gpgv file path argument #{pos} at line {gpgv_call.lineno} must be wrapped "
+                f"with os.path.abspath(...)",
+            )
+
+    def test_manifest_named_dash_verified_without_reading_stdin_m2(self) -> None:
+        gpg = get_gpg_fixture()
+        dash_dir = self.tmp / "dash_manifest"
+        dash_dir.mkdir(parents=True, exist_ok=True)
+        h1 = sha256_bytes(b"iso-content")
+        valid_content = f"{h1}  AvalonOS-netinst-x86_64.iso\n"
+
+        manifest = dash_dir / "-"
+        sig = dash_dir / "SHA256SUMS.asc"
+        manifest.write_text(valid_content, encoding="utf-8")
+        self.assertEqual(manifest.name, "-")
+        gpg.detach_sign(manifest, sig, signer_fpr=gpg.prod_fpr)
+
+        # Positive: verify-manifest on literal "-" verifies ./- without reading poisoned stdin.
+        proc = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                "-",
+                "--sig",
+                "SHA256SUMS.asc",
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ],
+            cwd=dash_dir,
+            input_data="UNSIGNED STDIN POISON\n",
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"verify-manifest should verify ./- without reading stdin; stderr={proc.stderr!r}",
+        )
+
+        # Negative: tampering ./- must be rejected even when valid signed manifest is on stdin.
+        tampered = f"{sha256_bytes(b'tampered-iso')}  AvalonOS-netinst-x86_64.iso\n"
+        manifest.write_text(tampered, encoding="utf-8")
+        proc_tampered = run_verifier(
+            [
+                "verify-manifest",
+                "--manifest",
+                "-",
+                "--sig",
+                "SHA256SUMS.asc",
+                "--key",
+                str(gpg.prod_pub),
+                "--fingerprint",
+                gpg.prod_fpr,
+            ],
+            cwd=dash_dir,
+            input_data=valid_content,
+            timeout=15,
+        )
+        self.assert_rejected(
+            proc_tampered,
+            r"signature|badsig|validsig|verif",
+            msg="tampered ./- with valid manifest on stdin must be rejected",
+        )
+
+    def test_av_prod_pin_matches_repo_gpg_key_i1(self) -> None:
+        self.assertTrue(VERIFIER.is_file(), f"missing verifier script: {VERIFIER}")
+        self.assertTrue(PROD_KEY.is_file(), f"missing repo signing key: {PROD_KEY}")
+
+        tree = ast.parse(VERIFIER.read_text(encoding="utf-8"), filename=str(VERIFIER))
+        pinned: str | None = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == "AV_PROD_PIN"
+                        and isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)
+                    ):
+                        pinned = node.value.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "AV_PROD_PIN"
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                pinned = node.value.value
+
+        self.assertIsNotNone(pinned, "AV_PROD_PIN constant not found in scripts/ci-verify-release.py")
+        assert pinned is not None
+        self.assertRegex(pinned, r"^[0-9A-F]{40}$")
+
+        gpg_home = self.tmp / "pin_check_gnupg"
+        gpg_home.mkdir(mode=0o700)
+        os.chmod(gpg_home, 0o700)
+        env = {"PATH": os.environ.get("PATH", ""), "GNUPGHOME": str(gpg_home)}
+        proc = subprocess.run(
+            [
+                "gpg",
+                "--batch",
+                "--homedir",
+                str(gpg_home),
+                "--show-keys",
+                "--with-colons",
+                str(PROD_KEY),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"gpg --show-keys failed ({proc.returncode}): {proc.stderr!r}",
+        )
+
+        primary_fprs: list[str] = []
+        in_pub = False
+        for line in proc.stdout.splitlines():
+            parts = line.split(":")
+            if not parts:
+                continue
+            if parts[0] == "pub":
+                in_pub = True
+            elif parts[0] == "fpr" and in_pub and len(parts) > 9:
+                fpr = parts[9].strip().upper()
+                if re.fullmatch(r"[0-9A-F]{40}", fpr):
+                    primary_fprs.append(fpr)
+                in_pub = False
+            elif parts[0] == "sub":
+                in_pub = False
+
+        self.assertEqual(
+            len(primary_fprs),
+            1,
+            f"expected exactly 1 primary key in {PROD_KEY.name}, got {primary_fprs!r}",
+        )
+        self.assertEqual(
+            pinned.upper(),
+            primary_fprs[0],
+            f"AV_PROD_PIN ({pinned}) does not match primary fingerprint of {PROD_KEY.name} "
+            f"({primary_fprs[0]})",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -772,9 +1443,8 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
         tar_path.write_bytes(bytes(raw))
 
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"digest|mismatch|sha-?256|checksum")
         self.assertFalse(dest.exists(), "--dest must not be created when tarball SHA-256 mismatches")
-        self.assertTrue(proc.stderr.strip())
 
     def test_path_traversal_member_rejected_and_dest_cleaned_n5(self) -> None:
         tar_path, manifest, sig, dest = self._prepare_signed_tar(
@@ -786,7 +1456,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="traversal",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"unsafe\s+archive\s+path|traversal|\.\.")
         self.assertFalse(dest.exists(), "--dest must be cleaned up on traversal rejection")
         self.assertFalse((dest.parent / "escape").exists())
 
@@ -800,7 +1470,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="abspath",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"unsafe\s+archive\s+path|absolute|/tmp/evil")
         self.assertFalse(dest.exists())
 
     def test_symlink_member_rejected_n5(self) -> None:
@@ -816,7 +1486,10 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="symlink",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(
+            proc,
+            r"unsupported\s+archive\s+member|symlink|regular|member\s+type|forbidden.*type",
+        )
         self.assertFalse(dest.exists())
 
     def test_hardlink_member_rejected_n5(self) -> None:
@@ -832,7 +1505,10 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="hardlink",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(
+            proc,
+            r"unsupported\s+archive\s+member|hardlink|link|regular|member\s+type|forbidden.*type",
+        )
         self.assertFalse(dest.exists())
 
     def test_fifo_member_rejected_n5(self) -> None:
@@ -848,7 +1524,10 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="fifo",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(
+            proc,
+            r"unsupported\s+archive\s+member|fifo|special|regular|member\s+type|forbidden.*type",
+        )
         self.assertFalse(dest.exists())
 
     def test_control_char_in_filename_rejected_n5(self) -> None:
@@ -861,7 +1540,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="ctrlchar",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"unsafe\s+archive\s+path|control|non-?printable|\\x07")
         self.assertFalse(dest.exists())
 
     def test_duplicate_tar_member_rejected_n5(self) -> None:
@@ -875,7 +1554,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="dup",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"duplicate")
         self.assertFalse(dest.exists())
 
     def test_extra_top_level_dir_alongside_repo_rejected_n5(self) -> None:
@@ -891,7 +1570,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="extra_top",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"layout|unexpected\s+top-?level|ambiguous|invalid\s+repository")
         self.assertFalse(dest.exists())
 
     def test_missing_repomd_xml_rejected(self) -> None:
@@ -902,7 +1581,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="no_repomd",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"layout|repomd\.xml|invalid\s+repository|missing")
         self.assertFalse(dest.exists())
 
     def test_member_count_exceeding_max_members_rejected(self) -> None:
@@ -912,7 +1591,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
         tar_path, manifest, sig, dest = self._prepare_signed_tar(specs, subdir="max_members")
 
         proc = self._run_extract(tar_path, manifest, sig, dest, extra_args=["--max-members", "5"])
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"too\s+many.*member|member.*limit|max.?members|exceeds.*member")
         self.assertFalse(dest.exists())
 
     def test_total_bytes_exceeding_max_bytes_rejected(self) -> None:
@@ -924,7 +1603,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="max_bytes",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest, extra_args=["--max-bytes", "1024"])
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(proc, r"size\s+limit|exceeds.*(?:size|byte|limit)|max.?bytes|too\s+large")
         self.assertFalse(dest.exists())
 
     def test_existing_dest_directory_rejected(self) -> None:
@@ -937,8 +1616,7 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
         )
         dest.mkdir(mode=0o700)
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"already\s+exists|exists|destination")
 
     def test_trailing_slash_dangling_symlink_dest_rejected(self) -> None:
         tar_path, manifest, sig, _ = self._prepare_signed_tar(
@@ -956,12 +1634,11 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
         self.assertFalse(target.exists())
 
         proc = self._run_extract(tar_path, manifest, sig, f"{link}/")
-        self.assertNotEqual(
-            proc.returncode,
-            0,
-            f"expected trailing-slash dangling symlink --dest to fail closed, stdout={proc.stdout!r}",
+        self.assert_rejected(
+            proc,
+            r"already\s+exists|symlink|exists|destination",
+            msg="trailing-slash dangling symlink --dest",
         )
-        self.assertTrue(proc.stderr.strip())
         self.assertFalse(
             target.exists(),
             "dangling symlink target must not be created when --dest has a trailing slash",
@@ -977,7 +1654,10 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="suid",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(
+            proc,
+            r"unsafe\s+archive\s+metadata|setuid|special\s+mode|mode\s+bits|permission|suid",
+        )
         self.assertFalse(dest.exists())
 
     def test_setgid_mode_member_rejected(self) -> None:
@@ -990,9 +1670,11 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="sgid",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(
+            proc,
+            r"unsafe\s+archive\s+metadata|setgid|special\s+mode|mode\s+bits|permission|sgid",
+        )
         self.assertFalse(dest.exists())
-        self.assertTrue(proc.stderr.strip())
 
     def test_sticky_mode_member_rejected(self) -> None:
         tar_path, manifest, sig, dest = self._prepare_signed_tar(
@@ -1004,9 +1686,57 @@ class TestVerifyAndExtractRepo(VerifierTestCase):
             subdir="sticky",
         )
         proc = self._run_extract(tar_path, manifest, sig, dest)
-        self.assertNotEqual(proc.returncode, 0)
+        self.assert_rejected(
+            proc,
+            r"unsafe\s+archive\s+metadata|sticky|special\s+mode|mode\s+bits|permission",
+        )
         self.assertFalse(dest.exists())
-        self.assertTrue(proc.stderr.strip())
+
+    def test_dual_flat_and_repo_layout_rejected_m3(self) -> None:
+        tar_path, manifest, sig, dest = self._prepare_signed_tar(
+            [
+                dir_member("repodata"),
+                file_member("repodata/repomd.xml", b"<repomd>flat</repomd>\n"),
+                file_member("pkg-flat.rpm", b"flat-rpm"),
+                dir_member("repo"),
+                dir_member("repo/repodata"),
+                file_member("repo/repodata/repomd.xml", b"<repomd>nested</repomd>\n"),
+                file_member("repo/pkg-nested.rpm", b"nested-rpm"),
+            ],
+            subdir="dual_layout",
+        )
+        proc = self._run_extract(tar_path, manifest, sig, dest)
+        self.assert_rejected(proc, r"ambiguous|layout|both|dual|invalid\s+repository")
+        self.assertFalse(dest.exists(), "--dest must be cleaned up on ambiguous layout rejection")
+
+    def test_sparse_or_conttype_tar_member_rejected_m3(self) -> None:
+        cases = (
+            ("CONTTYPE", tarfile.CONTTYPE),
+            ("GNUTYPE_SPARSE", tarfile.GNUTYPE_SPARSE),
+        )
+        for label, member_type in cases:
+            with self.subTest(member_type=label):
+                special = tarfile.TarInfo("special.rpm")
+                special.type = member_type
+                special.mode = 0o644
+                payload = b"special-member-payload"
+                special.size = len(payload)
+                tar_path, manifest, sig, dest = self._prepare_signed_tar(
+                    [
+                        dir_member("repodata"),
+                        file_member("repodata/repomd.xml", b"<repomd/>"),
+                        (special, payload),
+                    ],
+                    subdir=f"special_{label.lower()}",
+                )
+                proc = self._run_extract(tar_path, manifest, sig, dest)
+                self.assert_rejected(
+                    proc,
+                    r"sparse|conttype|contiguous|unsupported\s+archive\s+member|"
+                    r"member\s+type|regular|not\s+a\s+regular",
+                    msg=label,
+                )
+                self.assertFalse(dest.exists(), f"--dest must be cleaned up for {label}")
 
 
 # ---------------------------------------------------------------------------
@@ -1091,6 +1821,28 @@ class TestVerifyIsoParity(VerifierTestCase):
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
         self.assertEqual(proc.stdout.strip(), fx["digest"])
 
+    def test_published_iso_atime_invariance_with_asc(self) -> None:
+        fx = self._prepare_iso_fixture("parity_atime_invariance")
+        pub_iso = fx["published_iso"]
+        assert isinstance(pub_iso, Path)
+
+        st_before = pub_iso.stat()
+        new_atime_ns = max(0, st_before.st_mtime_ns - 2 * 86_400 * 1_000_000_000)
+        os.utime(pub_iso, ns=(new_atime_ns, st_before.st_mtime_ns))
+
+        st_after = pub_iso.stat()
+        self.assertEqual(st_after.st_mtime_ns, st_before.st_mtime_ns)
+        self.assertNotEqual(st_after.st_atime_ns, st_before.st_atime_ns)
+
+        proc = self._run_parity(fx, include_published_asc=True)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"verify-iso-parity must succeed when only published_iso st_atime changes; "
+            f"stderr={proc.stderr!r}",
+        )
+        self.assertEqual(proc.stdout.strip(), fx["digest"])
+
     def test_positive_omitted_published_asc_succeeds(self) -> None:
         fx = self._prepare_iso_fixture("parity_no_asc")
         pub_asc = fx["published_asc"]
@@ -1109,17 +1861,16 @@ class TestVerifyIsoParity(VerifierTestCase):
         empty_asc = pub_asc.parent / "empty.iso.asc"
         empty_asc.write_bytes(b"")
 
-        for label, asc_path in (("nonexistent", missing_asc), ("empty", empty_asc)):
+        cases = (
+            ("nonexistent", missing_asc, r"no\s+such\s+file|not\s+found|missing|signature|does\s+not\s+exist"),
+            ("empty", empty_asc, r"empty|signature|missing|no\s+signed"),
+        )
+        for label, asc_path, pattern in cases:
             with self.subTest(case=label):
                 case_fx = dict(fx)
                 case_fx["published_asc"] = asc_path
                 proc = self._run_parity(case_fx, include_published_asc=True)
-                self.assertNotEqual(
-                    proc.returncode,
-                    0,
-                    f"expected {label} --published-asc to fail closed, stdout={proc.stdout!r}",
-                )
-                self.assertTrue(proc.stderr.strip())
+                self.assert_rejected(proc, pattern, msg=f"{label} --published-asc")
 
     def test_rebuilt_iso_differs_by_one_byte_fails_with_digests_n8(self) -> None:
         for sync_rebuilt_sha in (True, False):
@@ -1139,7 +1890,11 @@ class TestVerifyIsoParity(VerifierTestCase):
                     )
 
                 proc = self._run_parity(fx)
-                self.assertNotEqual(proc.returncode, 0)
+                self.assert_rejected(
+                    proc,
+                    r"mismatch|digest",
+                    msg=f"sync_rebuilt_sha={sync_rebuilt_sha}",
+                )
                 self.assertIn(str(fx["digest"]), proc.stderr)
                 self.assertIn(actual_rebuilt, proc.stderr)
 
@@ -1152,8 +1907,7 @@ class TestVerifyIsoParity(VerifierTestCase):
         pub_iso.write_bytes(bytes(data))
 
         proc = self._run_parity(fx)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"mismatch|digest")
 
     def test_published_sha256_disagrees_rejected(self) -> None:
         fx = self._prepare_iso_fixture("pub_sha_bad")
@@ -1162,8 +1916,7 @@ class TestVerifyIsoParity(VerifierTestCase):
         pub_sha.write_text(f"{'0' * 64}  {self.ISO_NAME}\n", encoding="utf-8")
 
         proc = self._run_parity(fx)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"mismatch|digest")
 
     def test_rebuilt_sha256_disagrees_rejected(self) -> None:
         fx = self._prepare_iso_fixture("rebuilt_sha_bad")
@@ -1172,8 +1925,7 @@ class TestVerifyIsoParity(VerifierTestCase):
         rebuilt_sha.write_text(f"{'f' * 64}  {self.ISO_NAME}\n", encoding="utf-8")
 
         proc = self._run_parity(fx)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"mismatch|digest")
 
     def test_iso_asc_signed_by_rogue_key_rejected(self) -> None:
         gpg = get_gpg_fixture()
@@ -1184,8 +1936,104 @@ class TestVerifyIsoParity(VerifierTestCase):
         gpg.detach_sign(pub_iso, pub_asc, signer_fpr=gpg.rogue_fpr)
 
         proc = self._run_parity(fx)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+        self.assert_rejected(proc, r"signature|no_pubkey|fingerprint|validsig|verif")
+
+    def test_symlink_input_rejected_m1(self) -> None:
+        gpg = get_gpg_fixture()
+        symlink_err_pat = (
+            r"symlink|symbolic\s+link|eloop|nofollow|not\s+a\s+regular|regular\s+file"
+        )
+
+        with self.subTest(input_arg="--manifest"):
+            h1 = sha256_bytes(b"iso-content")
+            manifest, sig = self.write_signed_manifest(
+                f"{h1}  {self.ISO_NAME}\n",
+                subdir="symlink_manifest",
+            )
+            manifest_link = manifest.parent / "SHA256SUMS.symlink"
+            manifest_link.symlink_to(manifest)
+            proc = run_verifier(
+                [
+                    "verify-manifest",
+                    "--manifest",
+                    str(manifest_link),
+                    "--sig",
+                    str(sig),
+                    "--key",
+                    str(gpg.prod_pub),
+                    "--fingerprint",
+                    gpg.prod_fpr,
+                ]
+            )
+            self.assert_rejected(proc, symlink_err_pat, msg="symlink --manifest")
+
+        with self.subTest(input_arg="--tarball"):
+            case_dir = self.tmp / "symlink_tarball"
+            case_dir.mkdir(parents=True, exist_ok=True)
+            asset_name = "avalonos-0.4.6-signed-repo.tar"
+            tar_path = case_dir / asset_name
+            digest = build_tar(
+                tar_path,
+                [
+                    dir_member("repodata"),
+                    file_member("repodata/repomd.xml", b"<repomd/>"),
+                    file_member("pkg.rpm", b"rpm"),
+                ],
+            )
+            manifest, sig = self.write_signed_manifest(
+                f"{digest}  {asset_name}\n",
+                subdir="symlink_tarball",
+            )
+            tar_link = case_dir / "repo.tar.symlink"
+            tar_link.symlink_to(tar_path)
+            dest = case_dir / "extracted"
+            proc = run_verifier(
+                [
+                    "verify-and-extract-repo",
+                    "--tarball",
+                    str(tar_link),
+                    "--asset-name",
+                    asset_name,
+                    "--manifest",
+                    str(manifest),
+                    "--sig",
+                    str(sig),
+                    "--key",
+                    str(gpg.prod_pub),
+                    "--fingerprint",
+                    gpg.prod_fpr,
+                    "--dest",
+                    str(dest),
+                ]
+            )
+            self.assert_rejected(proc, symlink_err_pat, msg="symlink --tarball")
+            self.assertFalse(dest.exists(), "--dest must not be created for symlink --tarball")
+
+        with self.subTest(input_arg="--published-iso"):
+            fx = self._prepare_iso_fixture("symlink_published_iso")
+            pub_iso = fx["published_iso"]
+            assert isinstance(pub_iso, Path)
+            iso_link = pub_iso.parent / "published.iso.symlink"
+            iso_link.symlink_to(pub_iso)
+            case_fx = dict(fx)
+            case_fx["published_iso"] = iso_link
+            proc = self._run_parity(case_fx)
+            self.assert_rejected(proc, symlink_err_pat, msg="symlink --published-iso")
+
+    def test_same_inode_hardlink_iso_rejected_m1(self) -> None:
+        fx = self._prepare_iso_fixture("same_inode_iso")
+        pub_iso = fx["published_iso"]
+        rebuilt_iso = fx["rebuilt_iso"]
+        assert isinstance(pub_iso, Path) and isinstance(rebuilt_iso, Path)
+        rebuilt_iso.unlink()
+        os.link(pub_iso, rebuilt_iso)
+        self.assertTrue(os.path.samefile(pub_iso, rebuilt_iso))
+
+        proc = self._run_parity(fx)
+        self.assert_rejected(
+            proc,
+            r"same\s+file|same.?inode|inode|hardlink|identical\s+file|distinct",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1280,6 +2128,68 @@ def _extract_run_blocks(lines: list[str]) -> list[tuple[int, int, str]]:
         # Empty `rest` (e.g. `defaults:\n  run:\n    shell: bash`) is a mapping, not a script.
         i += 1
     return blocks
+
+
+def _extract_yaml_scalar(
+    lines: list[str],
+    idx: int,
+    rest: str,
+    key_indent: int,
+) -> str:
+    """Extract an inline or block-scalar YAML value starting at lines[idx]."""
+    rest = rest.strip()
+    if re.fullmatch(r"[|>][+-]?[0-9]*", rest):
+        block = _extract_yaml_block(lines, idx, key_indent)
+        cleaned = [ln.strip() for ln in block if ln.strip()]
+        sep = " " if rest.startswith(">") else "\n"
+        return sep.join(cleaned)
+    return rest.strip("\"'")
+
+
+def _extract_step_uses(step: list[str]) -> str | None:
+    """Return the stripped `uses:` value for a step block, if any."""
+    for raw in step:
+        code = _strip_yaml_comment(raw)
+        m = re.match(r"^\s*(?:-\s+)?uses\s*:\s*(?P<ref>.+?)\s*$", code)
+        if m:
+            return m.group("ref").strip().strip("\"'")
+    return None
+
+
+def _parse_step_with(step: list[str]) -> dict[str, str]:
+    """Parse a step's `with:` mapping into {key: value}, handling block scalars."""
+    result: dict[str, str] = {}
+    for idx, raw in enumerate(step):
+        code = _strip_yaml_comment(raw)
+        m = re.match(r"^(?P<prefix>\s*(?:-\s+)?)with\s*:\s*$", code)
+        if not m:
+            continue
+        with_indent = len(m.group("prefix"))
+        block = _extract_yaml_block(step, idx, with_indent)
+        i = 0
+        while i < len(block):
+            b_code = _strip_yaml_comment(block[i])
+            km = re.match(
+                r"^(?P<indent>\s+)(?P<key>[A-Za-z0-9_.-]+)\s*:\s*(?P<rest>.*)$",
+                b_code,
+            )
+            if not km:
+                i += 1
+                continue
+            key_indent = len(km.group("indent"))
+            key = km.group("key")
+            rest = km.group("rest").strip()
+            if re.fullmatch(r"[|>][+-]?[0-9]*", rest):
+                sub = _extract_yaml_block(block, i, key_indent)
+                cleaned = [ln.strip() for ln in sub if ln.strip()]
+                sep = " " if rest.startswith(">") else "\n"
+                result[key] = sep.join(cleaned)
+                i += 1 + len(sub)
+            else:
+                result[key] = rest.strip("\"'")
+                i += 1
+        break
+    return result
 
 
 def _extract_steps(lines: list[str]) -> list[list[str]]:
@@ -1382,12 +2292,17 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
             "expected job-level permissions with `contents: read`",
         )
 
-        # NO `contents: write` anywhere in the workflow (outside comments).
+        # NO `: write` or `write-all` permission anywhere in the workflow (outside comments).
         for lineno, ln in enumerate(self.stripped_lines, start=1):
             self.assertNotRegex(
                 ln,
-                r"\bcontents\s*:\s*['\"]?write['\"]?\b",
-                f"forbidden `contents: write` found on line {lineno}: {ln!r}",
+                re.compile(r":\s*['\"]?write(?:-all)?['\"]?(?:\s|,|\}|$)", re.IGNORECASE),
+                f"forbidden write permission found on line {lineno}: {ln!r}",
+            )
+            self.assertNotRegex(
+                ln,
+                re.compile(r"\bwrite-all\b", re.IGNORECASE),
+                f"forbidden `write-all` permission found on line {lineno}: {ln!r}",
             )
 
     def test_triggers_no_push_has_release_published_and_required_dispatch(self) -> None:
@@ -1599,6 +2514,301 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
                 body,
                 f"forbidden `${{{{` interpolation inside `run:` block starting at line {start_line}",
             )
+
+    def test_container_image_pinned_by_sha256_digest(self) -> None:
+        _, _, jobs_block = self._top_level_block("jobs")
+        images: list[str] = []
+        for idx, raw in enumerate(jobs_block):
+            code = _strip_yaml_comment(raw)
+            m = re.match(r"^(?P<indent>\s+)container\s*:\s*(?P<rest>.*)$", code)
+            if not m:
+                continue
+            rest = m.group("rest").strip()
+            if rest:
+                images.append(rest.strip("\"'"))
+                continue
+            c_block = _extract_yaml_block(jobs_block, idx, len(m.group("indent")))
+            for c_idx, c_raw in enumerate(c_block):
+                c_code = _strip_yaml_comment(c_raw)
+                im = re.match(r"^(?P<indent>\s+)image\s*:\s*(?P<rest>.*)$", c_code)
+                if im:
+                    img = _extract_yaml_scalar(
+                        c_block,
+                        c_idx,
+                        im.group("rest"),
+                        len(im.group("indent")),
+                    )
+                    images.append(img)
+
+        self.assertTrue(images, "expected at least one container image in release.yml")
+        for img in images:
+            self.assertRegex(
+                img,
+                r"^\S+@sha256:[0-9a-f]{64}$",
+                f"container image must be pinned with @sha256:<64-hex>, got {img!r}",
+            )
+
+    def test_job_if_gates_out_draft_and_prerelease(self) -> None:
+        _, _, jobs_block = self._top_level_block("jobs")
+        job_indents = [
+            _indent_of(raw)
+            for raw in jobs_block
+            if _strip_yaml_comment(raw).strip()
+        ]
+        self.assertTrue(job_indents, "expected at least one job under `jobs:`")
+        job_level_indent = min(job_indents)
+
+        jobs_found = 0
+        for idx, raw in enumerate(jobs_block):
+            code = _strip_yaml_comment(raw)
+            if not code.strip() or _indent_of(raw) != job_level_indent:
+                continue
+            jm = re.match(r"^\s+(?P<name>[A-Za-z0-9_-]+)\s*:\s*$", code)
+            if not jm:
+                continue
+            jobs_found += 1
+            job_name = jm.group("name")
+            j_block = _extract_yaml_block(jobs_block, idx, job_level_indent)
+            prop_indents = [
+                _indent_of(ln) for ln in j_block if _strip_yaml_comment(ln).strip()
+            ]
+            self.assertTrue(prop_indents, f"job {job_name!r} has no properties")
+            prop_indent = min(prop_indents)
+
+            job_if: str | None = None
+            for p_idx, p_raw in enumerate(j_block):
+                p_code = _strip_yaml_comment(p_raw)
+                if not p_code.strip() or _indent_of(p_raw) != prop_indent:
+                    continue
+                im = re.match(r"^\s+if\s*:\s*(?P<rest>.*)$", p_code)
+                if im:
+                    job_if = _extract_yaml_scalar(
+                        j_block,
+                        p_idx,
+                        im.group("rest"),
+                        prop_indent,
+                    )
+                    break
+
+            self.assertIsNotNone(
+                job_if,
+                f"job {job_name!r} must define a job-level `if:` guard",
+            )
+            assert job_if is not None
+            self.assertRegex(
+                job_if,
+                r"!\s*github\.event\.release\.draft\b|\bgithub\.event\.release\.draft\s*==\s*false\b",
+                f"job {job_name!r} `if:` must gate out `github.event.release.draft`, got {job_if!r}",
+            )
+            self.assertRegex(
+                job_if,
+                r"!\s*github\.event\.release\.prerelease\b|\bgithub\.event\.release\.prerelease\s*==\s*false\b",
+                f"job {job_name!r} `if:` must gate out `github.event.release.prerelease`, got {job_if!r}",
+            )
+
+        self.assertGreaterEqual(jobs_found, 1, "expected at least one job in release.yml")
+
+    def test_trusted_verifier_sparse_checkout_and_invocations_h1(self) -> None:
+        tag_checkouts: list[tuple[int, str, dict[str, str]]] = []
+        verifier_checkouts: list[tuple[int, str, dict[str, str]]] = []
+
+        for idx, step in enumerate(self.steps):
+            uses = _extract_step_uses(step)
+            if not uses or not uses.startswith("actions/checkout@"):
+                continue
+            with_map = _parse_step_with(step)
+            if with_map.get("path") == ".verifier":
+                verifier_checkouts.append((idx, uses, with_map))
+            elif "refs/tags/" in with_map.get("ref", "") or "steps.tag.outputs.tag" in with_map.get(
+                "ref", ""
+            ):
+                tag_checkouts.append((idx, uses, with_map))
+
+        self.assertEqual(
+            len(tag_checkouts),
+            1,
+            f"expected exactly 1 tag checkout step, found {len(tag_checkouts)}",
+        )
+        self.assertEqual(
+            len(verifier_checkouts),
+            1,
+            "expected exactly 1 trusted `.verifier` sparse-checkout step",
+        )
+        tag_idx, _, _ = tag_checkouts[0]
+        ver_idx, ver_uses, ver_with = verifier_checkouts[0]
+
+        self.assertGreater(
+            ver_idx,
+            tag_idx,
+            "`.verifier` checkout must occur AFTER the release tag checkout so it is not wiped",
+        )
+
+        # `rm -rf -- .verifier` must run between the tag checkout and the `.verifier` checkout.
+        rm_verifier_re = re.compile(
+            r"""(?:^|[;&|]\s*)rm\s+-rf\s+--\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+        has_rm_verifier = False
+        for step in self.steps[tag_idx + 1 : ver_idx]:
+            for _, _, body in _extract_run_blocks(step):
+                joined = re.sub(r"\\\n[ \t]*", " ", body)
+                for cmd_line in joined.splitlines():
+                    stripped = cmd_line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if rm_verifier_re.search(stripped):
+                        has_rm_verifier = True
+                        break
+        self.assertTrue(
+            has_rm_verifier,
+            "expected `rm -rf -- .verifier` to run between tag checkout and `.verifier` checkout",
+        )
+
+        self.assertEqual(
+            ver_uses,
+            EXPECTED_CHECKOUT_REF,
+            f"`.verifier` checkout must use exact pinned `{EXPECTED_CHECKOUT_REF}`, got {ver_uses!r}",
+        )
+        self.assertEqual(
+            ver_with.get("persist-credentials"),
+            "false",
+            "`.verifier` checkout must set `persist-credentials: false`",
+        )
+        self.assertEqual(
+            ver_with.get("sparse-checkout-cone-mode"),
+            "false",
+            "`.verifier` checkout must set `sparse-checkout-cone-mode: false`",
+        )
+        self.assertRegex(
+            ver_with.get("ref", ""),
+            r"^\$\{\{\s*github\.sha\s*\}\}$",
+            f"`.verifier` checkout must pin `ref` to `${{{{ github.sha }}}}`, got {ver_with.get('ref')!r}",
+        )
+        sparse_entries = [
+            entry.strip().removeprefix("./").strip("/")
+            for entry in re.split(r"[\s,]+", ver_with.get("sparse-checkout", ""))
+            if entry.strip()
+        ]
+        self.assertTrue(
+            sparse_entries,
+            "`.verifier` checkout must configure `sparse-checkout:`",
+        )
+        self.assertTrue(
+            any(e in ("scripts", "scripts/ci-verify-release.py") for e in sparse_entries),
+            f"`.verifier` sparse-checkout must include verifier script, got {sparse_entries!r}",
+        )
+        self.assertTrue(
+            any(e in ("keys", "keys/RPM-GPG-KEY-avalonos") for e in sparse_entries),
+            f"`.verifier` sparse-checkout must include signing key, got {sparse_entries!r}",
+        )
+
+        # Every ci-verify-release.py invocation across all run blocks must use
+        # `.verifier/scripts/ci-verify-release.py` and `--key .verifier/keys/RPM-GPG-KEY-avalonos`.
+        verifier_path_re = re.compile(
+            r"^(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier/scripts/ci-verify-release\.py$"
+        )
+        trusted_key_arg_re = re.compile(
+            r"""--key(?:\s+|=)['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier/keys/RPM-GPG-KEY-avalonos['"]?(?:\s|\)|$|;|&&|\|\|)"""
+        )
+        keyed_subcommands = {"verify-manifest", "verify-and-extract-repo", "verify-iso-parity"}
+        seen_keyed_subcommands: set[str] = set()
+        invocation_count = 0
+
+        for step_idx, step in enumerate(self.steps):
+            for _, _, body in _extract_run_blocks(step):
+                joined = re.sub(r"\\\n[ \t]*", " ", body)
+                for cmd_line in joined.splitlines():
+                    stripped = cmd_line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if "ci-verify-release.py" not in stripped:
+                        continue
+                    self.assertGreater(
+                        step_idx,
+                        ver_idx,
+                        f"ci-verify-release.py invoked at step {step_idx} before `.verifier` "
+                        f"checkout at step {ver_idx}: {stripped!r}",
+                    )
+                    tokens = re.findall(r"""[^\s"'`();&|]*ci-verify-release\.py""", stripped)
+                    self.assertTrue(
+                        tokens,
+                        f"could not parse ci-verify-release.py path in step {step_idx}: {stripped!r}",
+                    )
+                    for tok in tokens:
+                        invocation_count += 1
+                        self.assertRegex(
+                            tok,
+                            verifier_path_re,
+                            f"ci-verify-release.py invocation must use "
+                            f"`.verifier/scripts/ci-verify-release.py`, got {tok!r}",
+                        )
+                    sub_match = re.search(
+                        r"\b(validate-tag|select-repo-asset|verify-manifest|"
+                        r"verify-and-extract-repo|verify-iso-parity)\b",
+                        stripped,
+                    )
+                    subcommand = sub_match.group(1) if sub_match else None
+                    if subcommand in keyed_subcommands:
+                        seen_keyed_subcommands.add(subcommand)
+                    if subcommand in keyed_subcommands or re.search(
+                        r"(?:^|\s)--key(?:\s|=)", stripped
+                    ):
+                        self.assertRegex(
+                            stripped,
+                            trusted_key_arg_re,
+                            f"ci-verify-release.py invocation ({subcommand}) must pass "
+                            f"`--key .verifier/keys/RPM-GPG-KEY-avalonos`: {stripped!r}",
+                        )
+
+        self.assertGreaterEqual(
+            invocation_count,
+            4,
+            f"expected at least 4 ci-verify-release.py invocations, found {invocation_count}",
+        )
+        self.assertEqual(
+            seen_keyed_subcommands,
+            keyed_subcommands,
+            f"expected all keyed verifier subcommands {sorted(keyed_subcommands)}, "
+            f"found {sorted(seen_keyed_subcommands)}",
+        )
+
+        # The rpmlint step must import the trusted `.verifier/keys/RPM-GPG-KEY-avalonos` key.
+        rpmlint_cmd_re = re.compile(r"(?:^|[;&|]\s*)rpmlint(?:\s|$)")
+        rpmkeys_trusted_import_re = re.compile(
+            r"""\brpmkeys\s+--import\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier/keys/RPM-GPG-KEY-avalonos['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+        rpmlint_steps_found = 0
+        for step_idx, step in enumerate(self.steps):
+            run_lines: list[str] = []
+            for _, _, body in _extract_run_blocks(step):
+                joined = re.sub(r"\\\n[ \t]*", " ", body)
+                for cmd_line in joined.splitlines():
+                    stripped = cmd_line.strip()
+                    if stripped and not stripped.startswith("#"):
+                        run_lines.append(stripped)
+            if not any(rpmlint_cmd_re.search(ln) for ln in run_lines):
+                continue
+            rpmlint_steps_found += 1
+            self.assertGreater(
+                step_idx,
+                ver_idx,
+                f"rpmlint step at index {step_idx} must run after `.verifier` checkout at {ver_idx}",
+            )
+            import_lines = [ln for ln in run_lines if re.search(r"\brpmkeys\s+--import\b", ln)]
+            self.assertTrue(
+                import_lines,
+                "rpmlint step must invoke `rpmkeys --import .verifier/keys/RPM-GPG-KEY-avalonos`",
+            )
+            for ln in import_lines:
+                self.assertRegex(
+                    ln,
+                    rpmkeys_trusted_import_re,
+                    f"rpmlint step must import `.verifier/keys/RPM-GPG-KEY-avalonos`, got {ln!r}",
+                )
+        self.assertGreaterEqual(
+            rpmlint_steps_found,
+            1,
+            "expected at least one rpmlint step in release.yml",
+        )
 
 
 if __name__ == "__main__":
