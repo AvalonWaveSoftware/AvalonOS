@@ -28,6 +28,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = ROOT
 VERIFIER = ROOT / "scripts" / "ci-verify-release.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 PROD_KEY = ROOT / "keys" / "RPM-GPG-KEY-avalonos"
@@ -1246,24 +1247,79 @@ class TestVerifyManifest(VerifierTestCase):
             f"gpgv subprocess.run at line {gpgv_call.lineno} must pass stdin=subprocess.DEVNULL",
         )
 
-        abspath_vars: set[str] = set()
-        for node in ast.walk(gpgv_scope):
+        def _is_proc_fd_expr(node: ast.AST) -> bool:
+            if isinstance(node, ast.JoinedStr) and node.values:
+                first = node.values[0]
+                return (
+                    isinstance(first, ast.Constant)
+                    and isinstance(first.value, str)
+                    and first.value.startswith("/proc/self/fd/")
+                )
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+                return (
+                    isinstance(node.left, ast.Constant)
+                    and isinstance(node.left.value, str)
+                    and node.left.value.startswith("/proc/self/fd/")
+                )
             if (
-                isinstance(node, ast.Assign)
-                and node.lineno < gpgv_call.lineno
-                and _is_abspath_call(node.value)
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "format"
+                and isinstance(node.func.value, ast.Constant)
+                and isinstance(node.func.value.value, str)
+                and node.func.value.value.startswith("/proc/self/fd/")
             ):
+                return True
+            return False
+
+        def _is_safe_gpgv_path_expr(node: ast.AST) -> bool:
+            if _is_abspath_call(node) or _is_proc_fd_expr(node):
+                return True
+            if isinstance(node, ast.IfExp):
+                return _is_safe_gpgv_path_expr(node.body) and _is_safe_gpgv_path_expr(node.orelse)
+            return False
+
+        # QA-CI-L2: verify /proc/self/fd/ and pass_fds FD-passing hardening is present in code.
+        has_proc_self_fd = any(
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and "/proc/self/fd/" in node.value
+            for node in ast.walk(tree)
+        )
+        self.assertTrue(
+            has_proc_self_fd,
+            f"{VERIFIER.name} must pass opened file descriptors via `/proc/self/fd/` (QA-CI-L2)",
+        )
+        has_pass_fds = any(
+            (isinstance(node, ast.keyword) and node.arg == "pass_fds")
+            or (isinstance(node, ast.Constant) and node.value == "pass_fds")
+            for node in ast.walk(tree)
+        )
+        self.assertTrue(
+            has_pass_fds,
+            f"{VERIFIER.name} must use `pass_fds` when passing file descriptors to subprocesses "
+            "(QA-CI-L2)",
+        )
+
+        safe_path_var_assignments: dict[str, list[bool]] = {}
+        for node in ast.walk(gpgv_scope):
+            if isinstance(node, ast.Assign) and node.lineno < gpgv_call.lineno:
+                is_safe = _is_safe_gpgv_path_expr(node.value)
                 for target in node.targets:
                     if isinstance(target, ast.Name):
-                        abspath_vars.add(target.id)
+                        safe_path_var_assignments.setdefault(target.id, []).append(is_safe)
             elif (
                 isinstance(node, ast.AnnAssign)
                 and node.lineno < gpgv_call.lineno
                 and isinstance(node.target, ast.Name)
                 and node.value is not None
-                and _is_abspath_call(node.value)
             ):
-                abspath_vars.add(node.target.id)
+                safe_path_var_assignments.setdefault(node.target.id, []).append(
+                    _is_safe_gpgv_path_expr(node.value)
+                )
+        safe_path_vars = {
+            var for var, checks in safe_path_var_assignments.items() if checks and all(checks)
+        }
 
         dash_idx = next(
             (
@@ -1285,13 +1341,13 @@ class TestVerifyManifest(VerifierTestCase):
             f"expected 2 gpgv file path arguments after '--', found {len(file_path_elts)}",
         )
         for pos, elt in enumerate(file_path_elts, start=1):
-            uses_abspath = _is_abspath_call(elt) or (
-                isinstance(elt, ast.Name) and elt.id in abspath_vars
+            uses_safe_path = _is_safe_gpgv_path_expr(elt) or (
+                isinstance(elt, ast.Name) and elt.id in safe_path_vars
             )
             self.assertTrue(
-                uses_abspath,
+                uses_safe_path,
                 f"gpgv file path argument #{pos} at line {gpgv_call.lineno} must be wrapped "
-                f"with os.path.abspath(...)",
+                f"with os.path.abspath(...) or `/proc/self/fd/...`",
             )
 
     def test_manifest_named_dash_verified_without_reading_stdin_m2(self) -> None:
@@ -2213,7 +2269,272 @@ class TestVerifyIsoParity(VerifierTestCase):
 
 
 # ---------------------------------------------------------------------------
-# 6. Static security contract checks on .github/workflows/release.yml
+# 6. Safe upstream.env parsing (parse-upstream-env, QA-CI-H1) & CLI hardening (QA-CI-L1)
+# ---------------------------------------------------------------------------
+class TestParseUpstreamEnv(VerifierTestCase):
+    VALID_ISO = "Fedora-Everything-netinst-x86_64-44-1.7.iso"
+    VALID_SHA256 = "bd285201494dd0ba09b54d05ac707de1401668b8512a573edb5922dcf9d7067e"
+
+    def _write_env(self, content: str | bytes, name: str = "upstream.env") -> Path:
+        path = self.tmp / name
+        if isinstance(content, str):
+            path.write_text(content, encoding="utf-8")
+        else:
+            path.write_bytes(content)
+        return path
+
+    def test_real_repo_upstream_env_parses_cleanly(self) -> None:
+        repo_env = REPO_ROOT / "upstream.env"
+        self.assertTrue(repo_env.is_file(), f"missing repository upstream.env: {repo_env}")
+        proc = run_verifier(["parse-upstream-env", "--path", str(repo_env)])
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+        self.assertEqual(
+            proc.stdout,
+            "iso=Fedora-Everything-netinst-x86_64-44-1.7.iso\n"
+            "sha256=bd285201494dd0ba09b54d05ac707de1401668b8512a573edb5922dcf9d7067e\n",
+        )
+
+    def test_minimal_valid_upstream_env_passes(self) -> None:
+        env_file = self._write_env(
+            "# Minimal upstream.env fixture\n"
+            "\n"
+            f"UPSTREAM_ISO={self.VALID_ISO}\n"
+            "# Digest of upstream ISO\n"
+            f"UPSTREAM_SHA256={self.VALID_SHA256}\n"
+            "\n"
+        )
+        proc = run_verifier(["parse-upstream-env", "--path", str(env_file)])
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+        self.assertEqual(
+            proc.stdout,
+            f"iso={self.VALID_ISO}\nsha256={self.VALID_SHA256}\n",
+        )
+
+    def test_shell_injection_rejected(self) -> None:
+        cases = {
+            "command_substitution": (
+                f"UPSTREAM_ISO=$(id).iso\nUPSTREAM_SHA256={self.VALID_SHA256}\n"
+            ),
+            "backticks": (
+                f"UPSTREAM_ISO=`id`.iso\nUPSTREAM_SHA256={self.VALID_SHA256}\n"
+            ),
+            "semicolon_injection": (
+                f"UPSTREAM_ISO=a.iso; id\nUPSTREAM_SHA256={self.VALID_SHA256}\n"
+            ),
+            "pipe_injection": (
+                f"UPSTREAM_ISO=a.iso | id\nUPSTREAM_SHA256={self.VALID_SHA256}\n"
+            ),
+            "urls_and_command_injection": (
+                f"UPSTREAM_ISO={self.VALID_ISO}\n"
+                f"UPSTREAM_SHA256={self.VALID_SHA256}\n"
+                'UPSTREAM_URLS="https://x.test" && id\n'
+            ),
+        }
+        pattern = (
+            r"invalid\s+(?:upstream(?:\.env)?\s+line|line|value|iso|asset\s+name|filename|"
+            r"file\s+name|url|urls|upstream_iso|upstream_urls|assignment|syntax|char)|"
+            r"malformed|shell|metachar|substitut|forbidden|unsafe|unexpected|unquoted|quote"
+        )
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                env_file = self._write_env(payload, name=f"inject_{label}.env")
+                proc = run_verifier(["parse-upstream-env", "--path", str(env_file)])
+                self.assert_rejected(proc, pattern, msg=label)
+
+    def test_cr_nul_and_control_chars_rejected(self) -> None:
+        sha_b = self.VALID_SHA256.encode("ascii")
+        iso_b = self.VALID_ISO.encode("ascii")
+        cases = {
+            "crlf": b"UPSTREAM_ISO=" + iso_b + b"\r\nUPSTREAM_SHA256=" + sha_b + b"\r\n",
+            "bare_cr": b"UPSTREAM_ISO=" + iso_b + b"\rUPSTREAM_SHA256=" + sha_b + b"\n",
+            "nul_byte": b"UPSTREAM_ISO=" + iso_b + b"\x00\nUPSTREAM_SHA256=" + sha_b + b"\n",
+            "bel_x07": b"UPSTREAM_ISO=" + iso_b + b"\x07\nUPSTREAM_SHA256=" + sha_b + b"\n",
+            "vt_x0b": b"UPSTREAM_ISO=" + iso_b + b"\x0b\nUPSTREAM_SHA256=" + sha_b + b"\n",
+            "esc_x1b": b"# header\x1b[31m\nUPSTREAM_ISO=" + iso_b + b"\nUPSTREAM_SHA256=" + sha_b + b"\n",
+            "del_x7f": b"UPSTREAM_ISO=" + iso_b + b"\x7f\nUPSTREAM_SHA256=" + sha_b + b"\n",
+        }
+        pattern = (
+            r"control|nul(?:l)?|carriage|crlf|line\s+ending|non-?printable|unsafe|forbidden|"
+            r"invalid\s+(?:upstream(?:\.env)?|line|byte|char|value|iso|asset\s+name|upstream_iso)"
+        )
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                env_file = self._write_env(payload, name=f"ctrl_{label}.env")
+                proc = run_verifier(["parse-upstream-env", "--path", str(env_file)])
+                self.assert_rejected(proc, pattern, msg=label)
+
+    def test_bad_upstream_iso_filenames_rejected(self) -> None:
+        bad_isos = (
+            "../foo.iso",
+            "/etc/passwd",
+            "sub/foo.iso",
+            "foo..bar.iso",
+            "not-an-iso.tar",
+        )
+        pattern = (
+            r"invalid\s+(?:upstream[\s_]iso|iso|asset\s+name|filename|file\s+name|name|value|"
+            r"upstream(?:\.env)?\s+line|line)|traversal|path|must\s+end\s+with\s+['\"]?\.iso|"
+            r"\.iso|extension|unsafe"
+        )
+        for idx, bad_iso in enumerate(bad_isos):
+            with self.subTest(upstream_iso=bad_iso):
+                env_file = self._write_env(
+                    f"UPSTREAM_ISO={bad_iso}\nUPSTREAM_SHA256={self.VALID_SHA256}\n",
+                    name=f"bad_iso_{idx}.env",
+                )
+                proc = run_verifier(["parse-upstream-env", "--path", str(env_file)])
+                self.assert_rejected(proc, pattern, msg=f"UPSTREAM_ISO={bad_iso!r}")
+
+    def test_bad_upstream_sha256_rejected(self) -> None:
+        cases = {
+            "too_short_63": self.VALID_SHA256[:-1],
+            "too_long_65": self.VALID_SHA256 + "a",
+            "empty": "",
+            "uppercase_hex": self.VALID_SHA256.upper(),
+            "mixed_case_hex": "B" + self.VALID_SHA256[1:],
+            "non_hex_chars": "g" * 64,
+        }
+        pattern = (
+            r"invalid\s+(?:upstream_sha256|sha-?256|digest|hash|hex|checksum|value|"
+            r"upstream(?:\.env)?\s+line|line)|sha-?256|digest|hex|64|lowercase|malformed|empty"
+        )
+        for label, bad_sha in cases.items():
+            with self.subTest(case=label):
+                env_file = self._write_env(
+                    f"UPSTREAM_ISO={self.VALID_ISO}\nUPSTREAM_SHA256={bad_sha}\n",
+                    name=f"bad_sha_{label}.env",
+                )
+                proc = run_verifier(["parse-upstream-env", "--path", str(env_file)])
+                self.assert_rejected(proc, pattern, msg=label)
+
+    def test_unknown_duplicate_missing_and_export_rejected(self) -> None:
+        cases = {
+            "unknown_key": (
+                f"UPSTREAM_ISO={self.VALID_ISO}\n"
+                f"UPSTREAM_SHA256={self.VALID_SHA256}\n"
+                "EVIL_KEY=1\n",
+                r"unknown\s+(?:upstream\s+)?key|unexpected\s+key|unsupported\s+key|disallowed\s+key|"
+                r"unrecognized\s+key|forbidden\s+key|invalid\s+key|not\s+allowed|"
+                r"unknown\s+variable|unexpected\s+variable|evil_key",
+            ),
+            "duplicate_upstream_iso": (
+                f"UPSTREAM_ISO={self.VALID_ISO}\n"
+                f"UPSTREAM_ISO={self.VALID_ISO}\n"
+                f"UPSTREAM_SHA256={self.VALID_SHA256}\n",
+                r"duplicate|repeated|defined\s+more\s+than\s+once|already\s+(?:defined|set|seen)",
+            ),
+            "duplicate_upstream_sha256": (
+                f"UPSTREAM_ISO={self.VALID_ISO}\n"
+                f"UPSTREAM_SHA256={self.VALID_SHA256}\n"
+                f"UPSTREAM_SHA256={self.VALID_SHA256}\n",
+                r"duplicate|repeated|defined\s+more\s+than\s+once|already\s+(?:defined|set|seen)",
+            ),
+            "missing_upstream_iso": (
+                f"UPSTREAM_SHA256={self.VALID_SHA256}\n",
+                r"missing|required|upstream_iso",
+            ),
+            "missing_upstream_sha256": (
+                f"UPSTREAM_ISO={self.VALID_ISO}\n",
+                r"missing|required|upstream_sha256",
+            ),
+            "export_shell_syntax": (
+                f"export UPSTREAM_ISO={self.VALID_ISO}\n"
+                f"UPSTREAM_SHA256={self.VALID_SHA256}\n",
+                r"invalid\s+(?:upstream(?:\.env|\s+environment)?\s+line|line|key|syntax|assignment)|"
+                r"export|shell|malformed|unknown\s+key|unexpected",
+            ),
+        }
+        for label, (payload, pattern) in cases.items():
+            with self.subTest(case=label):
+                env_file = self._write_env(payload, name=f"schema_{label}.env")
+                proc = run_verifier(["parse-upstream-env", "--path", str(env_file)])
+                self.assert_rejected(proc, pattern, msg=label)
+
+    def test_symlink_upstream_env_rejected(self) -> None:
+        real_env = self._write_env(
+            f"UPSTREAM_ISO={self.VALID_ISO}\nUPSTREAM_SHA256={self.VALID_SHA256}\n",
+            name="real_upstream.env",
+        )
+        link_env = self.tmp / "upstream.env.symlink"
+        link_env.symlink_to(real_env)
+        self.assertTrue(link_env.is_symlink())
+
+        proc = run_verifier(["parse-upstream-env", "--path", str(link_env)])
+        self.assert_rejected(
+            proc,
+            r"symlink|symbolic\s+link|eloop|nofollow|not\s+a\s+regular|regular\s+file",
+            msg="symlink upstream.env must be rejected via O_NOFOLLOW",
+        )
+
+    def test_fifo_upstream_env_rejected_without_hanging(self) -> None:
+        fifo_env = self.tmp / "upstream.env.fifo"
+        os.mkfifo(fifo_env)
+        self.assertTrue(stat.S_ISFIFO(fifo_env.stat().st_mode))
+        try:
+            proc = run_verifier(
+                ["parse-upstream-env", "--path", str(fifo_env)],
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("parse-upstream-env hung on FIFO input (missing O_NONBLOCK?)")
+        self.assert_rejected(
+            proc,
+            r"regular\s+file|fifo|not\s+a\s+regular",
+            msg="FIFO upstream.env must fail closed immediately without hanging",
+        )
+
+    def test_oversized_upstream_env_rejected(self) -> None:
+        padding = ("# " + ("a" * 77) + "\n") * 220  # 220 * 80 = 17,600 bytes (> 16 KiB)
+        env_file = self._write_env(
+            padding
+            + f"UPSTREAM_ISO={self.VALID_ISO}\n"
+            + f"UPSTREAM_SHA256={self.VALID_SHA256}\n",
+            name="oversized.env",
+        )
+        self.assertGreater(env_file.stat().st_size, 16384)
+
+        proc = run_verifier(["parse-upstream-env", "--path", str(env_file)])
+        self.assert_rejected(
+            proc,
+            r"exceeds\s+size\s+limit|size\s+limit|too\s+large|max.?bytes|oversized|16\s*kib|16384",
+            msg="upstream.env exceeding 16 KiB must be rejected",
+        )
+
+
+class TestCliAllowAbbrevDisabled(VerifierTestCase):
+    def test_abbreviated_options_rejected_l1(self) -> None:
+        assets = self.tmp / "assets.txt"
+        assets.write_text("avalonos-0.4.6-signed-repo.tar\n", encoding="utf-8")
+        repo_env = REPO_ROOT / "upstream.env"
+        self.assertTrue(repo_env.is_file(), f"missing repository upstream.env: {repo_env}")
+
+        cases = (
+            (
+                "select_repo_asset_abbreviated_tag",
+                ["select-repo-asset", "--ta", "v0.4.6", "--assets-file", str(assets)],
+            ),
+            (
+                "select_repo_asset_abbreviated_assets_file",
+                ["select-repo-asset", "--tag", "v0.4.6", "--assets", str(assets)],
+            ),
+            (
+                "parse_upstream_env_abbreviated_path",
+                ["parse-upstream-env", "--pa", str(repo_env)],
+            ),
+        )
+        for label, argv in cases:
+            with self.subTest(case=label):
+                proc = run_verifier(argv)
+                self.assert_rejected(
+                    proc,
+                    r"unrecognized\s+(?:arguments?|options?)|arguments?\s+(?:are|is)\s+required|"
+                    r"unknown\s+(?:arguments?|options?)",
+                    msg=f"{label} must fail closed when allow_abbrev=False",
+                )
+
+
+# ---------------------------------------------------------------------------
+# 7. Static security contract checks on .github/workflows/release.yml
 # ---------------------------------------------------------------------------
 def _strip_yaml_comment(line: str) -> str:
     """Strip an unquoted YAML comment (starting with `#` at SOL or after whitespace)."""
@@ -2330,6 +2651,320 @@ def _extract_step_uses(step: list[str]) -> str | None:
         if m:
             return m.group("ref").strip().strip("\"'")
     return None
+
+
+def _extract_step_name(step: list[str]) -> str | None:
+    """Return the top-level `name:` value for a step block, if any."""
+    if not step:
+        return None
+    first_code = _strip_yaml_comment(step[0])
+    m0 = re.match(r"^(?P<lead>\s*-\s+)(?P<rest>.*)$", first_code)
+    if not m0:
+        return None
+    prop_indent = len(m0.group("lead"))
+    nm0 = re.match(r"^name\s*:\s*(?P<name>.+?)\s*$", m0.group("rest"))
+    if nm0:
+        return nm0.group("name").strip().strip("\"'")
+    for raw in step[1:]:
+        code = _strip_yaml_comment(raw)
+        if not code.strip() or _indent_of(raw) != prop_indent:
+            continue
+        nm = re.match(r"^\s*name\s*:\s*(?P<name>.+?)\s*$", code)
+        if nm:
+            return nm.group("name").strip().strip("\"'")
+    return None
+
+
+def _extract_step_cmd_lines(step: list[str]) -> list[str]:
+    """Return non-empty, non-comment command lines from a step's `run:` blocks."""
+    cmd_lines: list[str] = []
+    for _, _, body in _extract_run_blocks(step):
+        joined = re.sub(r"\\\n[ \t]*", " ", body)
+        for cmd_line in joined.splitlines():
+            stripped = cmd_line.strip()
+            if stripped and not stripped.startswith("#"):
+                cmd_lines.append(stripped)
+    return cmd_lines
+
+
+def _extract_if_blocks(lines: list[str]) -> list[tuple[str, str, str]]:
+    """Extract shell `if ... then ... [else ...] fi` blocks from command lines."""
+    blocks: list[tuple[str, str, str]] = []
+    state: str | None = None
+    cond_parts: list[str] = []
+    then_parts: list[str] = []
+    else_parts: list[str] = []
+    single_line_if_re = re.compile(
+        r"^\s*(?P<cond>if\b.+?);\s*then\s+(?P<rest>.+?);?\s*\bfi\b;?\s*$"
+    )
+    for ln in lines:
+        s = ln.strip()
+        if state is None:
+            sm = single_line_if_re.match(s)
+            if sm:
+                rest = sm.group("rest")
+                if re.search(r"(?:^|;)\s*else\b", rest):
+                    t_part, e_part = re.split(r"(?:^|;)\s*else\b", rest, maxsplit=1)
+                    blocks.append((sm.group("cond"), t_part, e_part))
+                else:
+                    blocks.append((sm.group("cond"), rest, ""))
+                continue
+            if re.match(r"^if\b", s):
+                if re.search(r";\s*then(?:\s|$)", s):
+                    c_part, t_part = re.split(r";\s*then(?:\s|$)", s, maxsplit=1)
+                    cond_parts = [c_part]
+                    then_parts = [t_part] if t_part.strip() else []
+                    else_parts = []
+                    state = "then"
+                else:
+                    cond_parts = [s]
+                    then_parts = []
+                    else_parts = []
+                    state = "cond"
+        elif state == "cond":
+            if re.match(r"^then(?:\s|$)", s):
+                after = re.sub(r"^then\s*", "", s)
+                if after:
+                    then_parts.append(after)
+                state = "then"
+            else:
+                cond_parts.append(s)
+        elif state == "then":
+            if s == "fi" or re.match(r"^fi(?:\s|;|$)", s):
+                blocks.append(("\n".join(cond_parts), "\n".join(then_parts), ""))
+                state = None
+            elif re.match(r"^else(?:\s|$)", s):
+                after = re.sub(r"^else\s*", "", s)
+                if after:
+                    else_parts.append(after)
+                state = "else"
+            else:
+                then_parts.append(s)
+        elif state == "else":
+            if s == "fi" or re.match(r"^fi(?:\s|;|$)", s):
+                blocks.append(
+                    ("\n".join(cond_parts), "\n".join(then_parts), "\n".join(else_parts))
+                )
+                state = None
+            else:
+                else_parts.append(s)
+    return blocks
+
+
+def _extract_loop_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Extract shell `for ... do ... done` and `while ... do ... done` blocks."""
+    blocks: list[tuple[str, list[str]]] = []
+    stack: list[dict[str, object]] = []
+    single_line_loop_re = re.compile(
+        r"^\s*(?P<header>(?:for|while)\b.+?);\s*do\s+(?P<body>.+?);?\s*\bdone\b;?\s*$"
+    )
+    for ln in lines:
+        s = ln.strip()
+        sm = single_line_loop_re.match(s)
+        if sm:
+            if stack and stack[-1]["in_body"]:
+                body_list = stack[-1]["body"]
+                assert isinstance(body_list, list)
+                body_list.append(s)
+            blocks.append((sm.group("header"), [sm.group("body")]))
+            continue
+        if re.match(r"^(?:for|while)\b", s):
+            if stack and stack[-1]["in_body"]:
+                body_list = stack[-1]["body"]
+                assert isinstance(body_list, list)
+                body_list.append(s)
+            if re.search(r";\s*do(?:\s|$)", s):
+                hdr, rest = re.split(r";\s*do(?:\s|$)", s, maxsplit=1)
+                stack.append(
+                    {
+                        "header": [hdr],
+                        "body": [rest] if rest.strip() else [],
+                        "in_body": True,
+                    }
+                )
+            else:
+                stack.append({"header": [s], "body": [], "in_body": False})
+            continue
+        if not stack:
+            continue
+        top = stack[-1]
+        if not top["in_body"]:
+            if re.match(r"^do(?:\s|$)", s):
+                after = re.sub(r"^do\s*", "", s)
+                if after:
+                    body_list = top["body"]
+                    assert isinstance(body_list, list)
+                    body_list.append(after)
+                top["in_body"] = True
+            else:
+                hdr_list = top["header"]
+                assert isinstance(hdr_list, list)
+                hdr_list.append(s)
+        else:
+            if s == "done" or re.match(r"^done(?:\s|;|$)", s):
+                popped = stack.pop()
+                hdr_list = popped["header"]
+                body_list = popped["body"]
+                assert isinstance(hdr_list, list) and isinstance(body_list, list)
+                blocks.append(("\n".join(hdr_list), body_list))
+                if stack and stack[-1]["in_body"]:
+                    outer_body = stack[-1]["body"]
+                    assert isinstance(outer_body, list)
+                    outer_body.append(s)
+            else:
+                body_list = top["body"]
+                assert isinstance(body_list, list)
+                body_list.append(s)
+    return blocks
+
+
+def _scope_checks_expr_fail_closed(scope_lines: list[str], expr_pat: str) -> bool:
+    neg_f_re = re.compile(rf"!\s*(?:test\s+|\[\s*|\[\[\s*)?-f\s+{expr_pat}(?=[\s\]);&|]|$)")
+    any_f_re = re.compile(rf"(?:^|[\s(\[!&|;])-f\s+{expr_pat}(?=[\s\]);&|]|$)")
+    neg_l_re = re.compile(rf"!\s*(?:test\s+|\[\s*|\[\[\s*)?-L\s+{expr_pat}(?=[\s\]);&|]|$)")
+    any_l_re = re.compile(rf"(?:^|[\s(\[!&|;])-L\s+{expr_pat}(?=[\s\]);&|]|$)")
+    swallow_re = re.compile(r"\|\|\s*(?:true|:)(?:\s|$|;)")
+    exit_nonzero_re = re.compile(r"\bexit\s+[1-9][0-9]*\b")
+
+    has_f = False
+    has_not_l = False
+    for ln in scope_lines:
+        if re.match(r"^(?:if|elif|while)\b", ln) or swallow_re.search(ln):
+            continue
+        if any_f_re.search(ln) and not neg_f_re.search(ln):
+            has_f = True
+        if neg_l_re.search(ln):
+            has_not_l = True
+
+    for cond, then_body, else_body in _extract_if_blocks(scope_lines):
+        negated_group = bool(re.search(r"(?:^if\s+!|\[\[\s*!\s*\(|!\s*\()", cond))
+        if exit_nonzero_re.search(then_body):
+            if neg_f_re.search(cond):
+                has_f = True
+            if any_l_re.search(cond) and not neg_l_re.search(cond):
+                has_not_l = True
+            if negated_group:
+                if any_f_re.search(cond) and not neg_f_re.search(cond):
+                    has_f = True
+                if neg_l_re.search(cond):
+                    has_not_l = True
+        if exit_nonzero_re.search(else_body):
+            if any_f_re.search(cond) and not neg_f_re.search(cond):
+                has_f = True
+            if neg_l_re.search(cond):
+                has_not_l = True
+    return has_f and has_not_l
+
+
+def _segment_checks_target_fail_closed(seg_lines: list[str], target_path: str) -> bool:
+    path_pat = (
+        r"""['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?"""
+        + re.escape(target_path)
+        + r"""['"]?"""
+    )
+    if _scope_checks_expr_fail_closed(seg_lines, path_pat):
+        return True
+    assign_re = re.compile(
+        rf"^(?:local\s+|readonly\s+)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)={path_pat}(?:\s|$|;)"
+    )
+    for ln in seg_lines:
+        am = assign_re.match(ln)
+        if am:
+            var = am.group("var")
+            var_pat = rf"""['"]?\$(?:\{{{re.escape(var)}\}}|{re.escape(var)})['"]?"""
+            if _scope_checks_expr_fail_closed(seg_lines, var_pat):
+                return True
+    seg_text = "\n".join(seg_lines)
+    for_loop_re = re.compile(
+        r"\bfor\s+(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s+in\s+(?P<items>[^\n;]+)"
+        r"(?:;|\n)\s*do\b(?P<body>.*?)\bdone\b",
+        re.DOTALL,
+    )
+    for lm in for_loop_re.finditer(seg_text):
+        if re.search(path_pat, lm.group("items")):
+            var = lm.group("var")
+            var_pat = rf"""['"]?\$(?:\{{{re.escape(var)}\}}|{re.escape(var)})['"]?"""
+            body_lines = [bl.strip() for bl in lm.group("body").splitlines() if bl.strip()]
+            if _scope_checks_expr_fail_closed(body_lines, var_pat):
+                return True
+    return False
+
+
+def _extract_exit_trap_commands(cmd_lines: list[str]) -> list[str]:
+    """Extract shell commands registered to execute on an `EXIT` trap."""
+    functions: dict[str, list[str]] = {}
+    i = 0
+    while i < len(cmd_lines):
+        ln = cmd_lines[i]
+        fm_single = re.match(
+            r"^(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?\s*"
+            r"\{\s*(?P<body>.+?)\s*\}\s*;?$",
+            ln,
+        )
+        if fm_single:
+            functions[fm_single.group("name")] = [fm_single.group("body")]
+            i += 1
+            continue
+        fm_open = re.match(
+            r"^(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?\s*\{\s*$",
+            ln,
+        )
+        if fm_open:
+            fname = fm_open.group("name")
+            body: list[str] = []
+            j = i + 1
+            while j < len(cmd_lines):
+                if cmd_lines[j].strip() in ("}", "};"):
+                    break
+                body.append(cmd_lines[j])
+                j += 1
+            functions[fname] = body
+            i = j + 1
+            continue
+        i += 1
+
+    trap_cmds: list[str] = []
+    trap_single_re = re.compile(
+        r"""(?:^|[;&|]\s*)trap\s+(?:--\s+)?'(?P<action>[^']*)'(?P<sigs>(?:\s+[A-Za-z0-9_]+)+)(?:\s*$|;|\s*&&|\s*\|\|)"""
+    )
+    trap_double_re = re.compile(
+        r"""(?:^|[;&|]\s*)trap\s+(?:--\s+)?"(?P<action>(?:\\.|[^"\\])*)"(?P<sigs>(?:\s+[A-Za-z0-9_]+)+)(?:\s*$|;|\s*&&|\s*\|\|)"""
+    )
+    trap_ident_re = re.compile(
+        r"""(?:^|[;&|]\s*)trap\s+(?:--\s+)?(?P<action>[A-Za-z_][A-Za-z0-9_]*)(?P<sigs>(?:\s+[A-Za-z0-9_]+)+)(?:\s*$|;|\s*&&|\s*\|\|)"""
+    )
+
+    for ln in cmd_lines:
+        if "trap" not in ln:
+            continue
+        m = trap_single_re.search(ln)
+        if m:
+            sigs = m.group("sigs").split()
+            if "EXIT" in sigs or "0" in sigs:
+                action = m.group("action")
+                trap_cmds.append(action)
+                if action.strip() in functions:
+                    trap_cmds.extend(functions[action.strip()])
+            continue
+        m = trap_double_re.search(ln)
+        if m:
+            sigs = m.group("sigs").split()
+            if "EXIT" in sigs or "0" in sigs:
+                action = m.group("action").replace('\\"', '"')
+                trap_cmds.append(action)
+                if action.strip() in functions:
+                    trap_cmds.extend(functions[action.strip()])
+            continue
+        m = trap_ident_re.search(ln)
+        if m:
+            sigs = m.group("sigs").split()
+            if "EXIT" in sigs or "0" in sigs:
+                fn_name = m.group("action")
+                if fn_name in functions:
+                    trap_cmds.extend(functions[fn_name])
+                else:
+                    trap_cmds.append(fn_name)
+    return trap_cmds
 
 
 def _parse_step_with(step: list[str]) -> dict[str, str]:
@@ -2784,6 +3419,93 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
 
         self.assertGreaterEqual(jobs_found, 1, "expected at least one job in release.yml")
 
+    def _find_single_step_by_name(self, target_name: str) -> int:
+        matches = [
+            idx
+            for idx, step in enumerate(self.steps)
+            if _extract_step_name(step) == target_name
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            f"expected exactly 1 step named {target_name!r}, found {len(matches)} (indices={matches})",
+        )
+        return matches[0]
+
+    def _assert_trusted_verifier_checkout_step(
+        self,
+        uses: str,
+        with_map: dict[str, str],
+        *,
+        label: str,
+    ) -> None:
+        self.assertEqual(
+            uses,
+            EXPECTED_CHECKOUT_REF,
+            f"{label} `.verifier` checkout must use exact pinned `{EXPECTED_CHECKOUT_REF}`, "
+            f"got {uses!r}",
+        )
+        self.assertEqual(
+            with_map.get("persist-credentials"),
+            "false",
+            f"{label} `.verifier` checkout must set `persist-credentials: false`",
+        )
+        self.assertEqual(
+            with_map.get("clean"),
+            "true",
+            f"{label} `.verifier` checkout must set `clean: true`",
+        )
+        self.assertEqual(
+            with_map.get("sparse-checkout-cone-mode"),
+            "false",
+            f"{label} `.verifier` checkout must set `sparse-checkout-cone-mode: false`",
+        )
+        ver_ref = with_map.get("ref", "").strip()
+        self.assertNotRegex(
+            ver_ref,
+            r"^\$\{\{\s*github\.sha\s*\}\}$",
+            f"{label} `.verifier` checkout must NOT pin `ref` to `${{{{ github.sha }}}}`, "
+            f"got {ver_ref!r}",
+        )
+        self.assertNotIn(
+            "github.sha",
+            ver_ref,
+            f"{label} `.verifier` checkout must NOT reference `github.sha`, got {ver_ref!r}",
+        )
+        self.assertNotIn(
+            "steps.tag.outputs.tag",
+            ver_ref,
+            f"{label} `.verifier` checkout must NOT reference `steps.tag.outputs.tag`, "
+            f"got {ver_ref!r}",
+        )
+        self.assertRegex(
+            ver_ref,
+            r"^(?:\$\{\{\s*format\(\s*'refs/heads/\{0\}'\s*,\s*"
+            r"github\.event\.repository\.default_branch\s*\)\s*\}\}|refs/heads/main)$",
+            f"{label} `.verifier` checkout must pin `ref` to the protected default branch "
+            "`${{ format('refs/heads/{0}', github.event.repository.default_branch) }}` "
+            f"or `refs/heads/main`, got {ver_ref!r}",
+        )
+        sparse_entries = [
+            entry.strip().removeprefix("./").strip("/")
+            for entry in re.split(r"[\s,]+", with_map.get("sparse-checkout", ""))
+            if entry.strip()
+        ]
+        self.assertTrue(
+            sparse_entries,
+            f"{label} `.verifier` checkout must configure `sparse-checkout:`",
+        )
+        self.assertTrue(
+            any(e in ("scripts", "scripts/ci-verify-release.py") for e in sparse_entries),
+            f"{label} `.verifier` sparse-checkout must include verifier script, "
+            f"got {sparse_entries!r}",
+        )
+        self.assertTrue(
+            any(e in ("keys", "keys/RPM-GPG-KEY-avalonos") for e in sparse_entries),
+            f"{label} `.verifier` sparse-checkout must include signing key, "
+            f"got {sparse_entries!r}",
+        )
+
     def test_trusted_verifier_sparse_checkout_and_invocations_h1(self) -> None:
         tag_checkouts: list[tuple[int, str, dict[str, str]]] = []
         verifier_checkouts: list[tuple[int, str, dict[str, str]]] = []
@@ -2807,94 +3529,74 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
         )
         self.assertEqual(
             len(verifier_checkouts),
-            1,
-            "expected exactly 1 trusted `.verifier` sparse-checkout step",
+            2,
+            f"expected exactly 2 trusted `.verifier` sparse-checkout steps (initial + post-build), "
+            f"found {len(verifier_checkouts)}",
         )
         tag_idx, _, _ = tag_checkouts[0]
-        ver_idx, ver_uses, ver_with = verifier_checkouts[0]
+        ver_idx_1, ver_uses_1, ver_with_1 = verifier_checkouts[0]
+        ver_idx_2, ver_uses_2, ver_with_2 = verifier_checkouts[1]
+        build_idx = self._find_single_step_by_name("Build ISO")
+        rpmlint_idx = self._find_single_step_by_name("rpmlint AvalonOS RPMs")
+        compare_iso_idx = self._find_single_step_by_name(
+            "Compare rebuilt ISO against published signed ISO"
+        )
+        upload_idx = self._find_single_step_by_name("Upload ISO as a workflow artifact")
 
         self.assertGreater(
-            ver_idx,
+            ver_idx_1,
             tag_idx,
-            "`.verifier` checkout must occur AFTER the release tag checkout so it is not wiped",
+            "initial `.verifier` checkout must occur AFTER the release tag checkout so it is not wiped",
+        )
+        self.assertGreater(
+            rpmlint_idx,
+            build_idx,
+            "`rpmlint AvalonOS RPMs` must occur AFTER `Build ISO`",
+        )
+        self.assertGreater(
+            ver_idx_2,
+            rpmlint_idx,
+            "post-build `.verifier` re-checkout must occur AFTER `rpmlint AvalonOS RPMs`",
+        )
+        self.assertGreater(
+            compare_iso_idx,
+            ver_idx_2,
+            "`Compare rebuilt ISO against published signed ISO` must occur AFTER post-build "
+            "`.verifier` re-checkout",
+        )
+        self.assertEqual(
+            upload_idx,
+            compare_iso_idx + 1,
+            f"expected ZERO steps between `Compare rebuilt ISO against published signed ISO` "
+            f"(step {compare_iso_idx}) and `Upload ISO as a workflow artifact` (step {upload_idx})",
         )
 
-        # `rm -rf -- .verifier` must run between the tag checkout and the `.verifier` checkout.
+        # `rm -rf -- .verifier` must run before BOTH `.verifier` checkouts.
         rm_verifier_re = re.compile(
             r"""(?:^|[;&|]\s*)rm\s+-rf\s+--\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier['"]?(?:\s|$|;|&&|\|\|)"""
         )
-        has_rm_verifier = False
-        for step in self.steps[tag_idx + 1 : ver_idx]:
-            for _, _, body in _extract_run_blocks(step):
-                joined = re.sub(r"\\\n[ \t]*", " ", body)
-                for cmd_line in joined.splitlines():
-                    stripped = cmd_line.strip()
-                    if not stripped or stripped.startswith("#"):
+
+        def _has_direct_rm_verifier(start_exclusive: int, end_exclusive: int) -> bool:
+            for step in self.steps[start_exclusive:end_exclusive]:
+                for stripped in _extract_step_cmd_lines(step):
+                    if stripped.startswith("trap "):
                         continue
                     if rm_verifier_re.search(stripped):
-                        has_rm_verifier = True
-                        break
+                        return True
+            return False
+
         self.assertTrue(
-            has_rm_verifier,
-            "expected `rm -rf -- .verifier` to run between tag checkout and `.verifier` checkout",
+            _has_direct_rm_verifier(tag_idx + 1, ver_idx_1),
+            "expected `rm -rf -- .verifier` to run between tag checkout and initial `.verifier` checkout",
+        )
+        self.assertTrue(
+            _has_direct_rm_verifier(rpmlint_idx + 1, ver_idx_2),
+            "expected `rm -rf -- .verifier` to run between `rpmlint AvalonOS RPMs` and post-build "
+            "`.verifier` re-checkout",
         )
 
-        self.assertEqual(
-            ver_uses,
-            EXPECTED_CHECKOUT_REF,
-            f"`.verifier` checkout must use exact pinned `{EXPECTED_CHECKOUT_REF}`, got {ver_uses!r}",
-        )
-        self.assertEqual(
-            ver_with.get("persist-credentials"),
-            "false",
-            "`.verifier` checkout must set `persist-credentials: false`",
-        )
-        self.assertEqual(
-            ver_with.get("sparse-checkout-cone-mode"),
-            "false",
-            "`.verifier` checkout must set `sparse-checkout-cone-mode: false`",
-        )
-        ver_ref = ver_with.get("ref", "").strip()
-        self.assertNotRegex(
-            ver_ref,
-            r"^\$\{\{\s*github\.sha\s*\}\}$",
-            f"`.verifier` checkout must NOT pin `ref` to `${{{{ github.sha }}}}`, got {ver_ref!r}",
-        )
-        self.assertNotIn(
-            "github.sha",
-            ver_ref,
-            f"`.verifier` checkout must NOT reference `github.sha`, got {ver_ref!r}",
-        )
-        self.assertNotIn(
-            "steps.tag.outputs.tag",
-            ver_ref,
-            f"`.verifier` checkout must NOT reference `steps.tag.outputs.tag`, got {ver_ref!r}",
-        )
-        self.assertRegex(
-            ver_ref,
-            r"^(?:\$\{\{\s*format\(\s*'refs/heads/\{0\}'\s*,\s*"
-            r"github\.event\.repository\.default_branch\s*\)\s*\}\}|refs/heads/main)$",
-            "`.verifier` checkout must pin `ref` to the protected default branch "
-            "`${{ format('refs/heads/{0}', github.event.repository.default_branch) }}` "
-            f"or `refs/heads/main`, got {ver_ref!r}",
-        )
-        sparse_entries = [
-            entry.strip().removeprefix("./").strip("/")
-            for entry in re.split(r"[\s,]+", ver_with.get("sparse-checkout", ""))
-            if entry.strip()
-        ]
-        self.assertTrue(
-            sparse_entries,
-            "`.verifier` checkout must configure `sparse-checkout:`",
-        )
-        self.assertTrue(
-            any(e in ("scripts", "scripts/ci-verify-release.py") for e in sparse_entries),
-            f"`.verifier` sparse-checkout must include verifier script, got {sparse_entries!r}",
-        )
-        self.assertTrue(
-            any(e in ("keys", "keys/RPM-GPG-KEY-avalonos") for e in sparse_entries),
-            f"`.verifier` sparse-checkout must include signing key, got {sparse_entries!r}",
-        )
+        self._assert_trusted_verifier_checkout_step(ver_uses_1, ver_with_1, label="initial")
+        self._assert_trusted_verifier_checkout_step(ver_uses_2, ver_with_2, label="post-build")
 
         # Every ci-verify-release.py invocation across all run blocks must use
         # `.verifier/scripts/ci-verify-release.py` and `--key .verifier/keys/RPM-GPG-KEY-avalonos`.
@@ -2911,18 +3613,14 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
         )
         keyed_subcommands = {"verify-manifest", "verify-and-extract-repo", "verify-iso-parity"}
         seen_keyed_subcommands: set[str] = set()
+        seen_all_subcommands: set[str] = set()
         invocation_count = 0
         first_python_inv: tuple[int, int] | None = None
+        first_post_build_inv: tuple[int, int] | None = None
         step_cmd_lines: dict[int, list[str]] = {}
 
         for step_idx, step in enumerate(self.steps):
-            cmd_lines: list[str] = []
-            for _, _, body in _extract_run_blocks(step):
-                joined = re.sub(r"\\\n[ \t]*", " ", body)
-                for cmd_line in joined.splitlines():
-                    stripped = cmd_line.strip()
-                    if stripped and not stripped.startswith("#"):
-                        cmd_lines.append(stripped)
+            cmd_lines = _extract_step_cmd_lines(step)
             step_cmd_lines[step_idx] = cmd_lines
 
             for line_idx, stripped in enumerate(cmd_lines):
@@ -2932,9 +3630,9 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
                     continue
                 self.assertGreater(
                     step_idx,
-                    ver_idx,
-                    f"ci-verify-release.py referenced at step {step_idx} before `.verifier` "
-                    f"checkout at step {ver_idx}: {stripped!r}",
+                    ver_idx_1,
+                    f"ci-verify-release.py referenced at step {step_idx} before initial `.verifier` "
+                    f"checkout at step {ver_idx_1}: {stripped!r}",
                 )
                 tokens = re.findall(r"""[^\s"'`();&|]*ci-verify-release\.py""", stripped)
                 self.assertTrue(
@@ -2948,16 +3646,28 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
                         f"ci-verify-release.py invocation must use "
                         f"`.verifier/scripts/ci-verify-release.py`, got {tok!r}",
                     )
-                if python_verifier_inv_re.search(stripped) and first_python_inv is None:
-                    first_python_inv = (step_idx, line_idx)
+                if python_verifier_inv_re.search(stripped):
+                    if first_python_inv is None:
+                        first_python_inv = (step_idx, line_idx)
+                    if step_idx > build_idx and first_post_build_inv is None:
+                        first_post_build_inv = (step_idx, line_idx)
                 if not file_test_cmd_re.match(stripped):
                     invocation_count += len(tokens)
                 sub_match = re.search(
-                    r"\b(validate-tag|select-repo-asset|verify-manifest|"
+                    r"\b(validate-tag|select-repo-asset|parse-upstream-env|verify-manifest|"
                     r"verify-and-extract-repo|verify-iso-parity)\b",
                     stripped,
                 )
                 subcommand = sub_match.group(1) if sub_match else None
+                if subcommand is not None:
+                    seen_all_subcommands.add(subcommand)
+                if subcommand == "verify-iso-parity":
+                    self.assertGreater(
+                        step_idx,
+                        ver_idx_2,
+                        f"verify-iso-parity at step {step_idx} must run after post-build "
+                        f"`.verifier` re-checkout at step {ver_idx_2}",
+                    )
                 if subcommand in keyed_subcommands:
                     seen_keyed_subcommands.add(subcommand)
                 if subcommand in keyed_subcommands or re.search(
@@ -2972,14 +3682,19 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
 
         self.assertGreaterEqual(
             invocation_count,
-            4,
-            f"expected at least 4 ci-verify-release.py invocations, found {invocation_count}",
+            6,
+            f"expected at least 6 ci-verify-release.py invocations, found {invocation_count}",
         )
         self.assertEqual(
             seen_keyed_subcommands,
             keyed_subcommands,
             f"expected all keyed verifier subcommands {sorted(keyed_subcommands)}, "
             f"found {sorted(seen_keyed_subcommands)}",
+        )
+        self.assertIn(
+            "parse-upstream-env",
+            seen_all_subcommands,
+            "expected workflow to invoke `parse-upstream-env` via trusted verifier",
         )
         self.assertIsNotNone(
             first_python_inv,
@@ -2989,157 +3704,23 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
         first_inv_step_idx, first_inv_line_idx = first_python_inv
         self.assertGreater(
             first_inv_step_idx,
-            ver_idx,
+            ver_idx_1,
             "first `python3 .verifier/scripts/ci-verify-release.py` invocation must occur after "
-            "`.verifier` checkout",
+            "initial `.verifier` checkout",
         )
 
         # Fail-closed existence (-f) and non-symlink (! -L) check for BOTH
         # `.verifier/scripts/ci-verify-release.py` and `.verifier/keys/RPM-GPG-KEY-avalonos`
-        # must appear AFTER the `.verifier` checkout and BEFORE the first
-        # `python3 .verifier/scripts/ci-verify-release.py` invocation.
+        # must appear AFTER initial `.verifier` checkout and BEFORE the first invocation,
+        # AND again AFTER post-build `.verifier` re-checkout and BEFORE post-build verification.
         pre_inv_segments: list[list[str]] = []
-        for step_idx in range(ver_idx + 1, first_inv_step_idx):
+        for step_idx in range(ver_idx_1 + 1, first_inv_step_idx):
             lines_for_step = step_cmd_lines.get(step_idx, [])
             if lines_for_step:
                 pre_inv_segments.append(lines_for_step)
         pre_lines_in_inv_step = step_cmd_lines.get(first_inv_step_idx, [])[:first_inv_line_idx]
         if pre_lines_in_inv_step:
             pre_inv_segments.append(pre_lines_in_inv_step)
-
-        def _extract_if_blocks(lines: list[str]) -> list[tuple[str, str, str]]:
-            blocks: list[tuple[str, str, str]] = []
-            state: str | None = None
-            cond_parts: list[str] = []
-            then_parts: list[str] = []
-            else_parts: list[str] = []
-            single_line_if_re = re.compile(
-                r"^\s*(?P<cond>if\b.+?);\s*then\s+(?P<rest>.+?);?\s*\bfi\b;?\s*$"
-            )
-            for ln in lines:
-                s = ln.strip()
-                if state is None:
-                    sm = single_line_if_re.match(s)
-                    if sm:
-                        rest = sm.group("rest")
-                        if re.search(r"(?:^|;)\s*else\b", rest):
-                            t_part, e_part = re.split(r"(?:^|;)\s*else\b", rest, maxsplit=1)
-                            blocks.append((sm.group("cond"), t_part, e_part))
-                        else:
-                            blocks.append((sm.group("cond"), rest, ""))
-                        continue
-                    if re.match(r"^if\b", s):
-                        if re.search(r";\s*then(?:\s|$)", s):
-                            c_part, t_part = re.split(r";\s*then(?:\s|$)", s, maxsplit=1)
-                            cond_parts = [c_part]
-                            then_parts = [t_part] if t_part.strip() else []
-                            else_parts = []
-                            state = "then"
-                        else:
-                            cond_parts = [s]
-                            then_parts = []
-                            else_parts = []
-                            state = "cond"
-                elif state == "cond":
-                    if re.match(r"^then(?:\s|$)", s):
-                        after = re.sub(r"^then\s*", "", s)
-                        if after:
-                            then_parts.append(after)
-                        state = "then"
-                    else:
-                        cond_parts.append(s)
-                elif state == "then":
-                    if s == "fi" or re.match(r"^fi(?:\s|;|$)", s):
-                        blocks.append(("\n".join(cond_parts), "\n".join(then_parts), ""))
-                        state = None
-                    elif re.match(r"^else(?:\s|$)", s):
-                        after = re.sub(r"^else\s*", "", s)
-                        if after:
-                            else_parts.append(after)
-                        state = "else"
-                    else:
-                        then_parts.append(s)
-                elif state == "else":
-                    if s == "fi" or re.match(r"^fi(?:\s|;|$)", s):
-                        blocks.append(
-                            ("\n".join(cond_parts), "\n".join(then_parts), "\n".join(else_parts))
-                        )
-                        state = None
-                    else:
-                        else_parts.append(s)
-            return blocks
-
-        def _scope_checks_expr_fail_closed(scope_lines: list[str], expr_pat: str) -> bool:
-            neg_f_re = re.compile(rf"!\s*(?:test\s+|\[\s*|\[\[\s*)?-f\s+{expr_pat}(?=[\s\]);&|]|$)")
-            any_f_re = re.compile(rf"(?:^|[\s(\[!&|;])-f\s+{expr_pat}(?=[\s\]);&|]|$)")
-            neg_l_re = re.compile(rf"!\s*(?:test\s+|\[\s*|\[\[\s*)?-L\s+{expr_pat}(?=[\s\]);&|]|$)")
-            any_l_re = re.compile(rf"(?:^|[\s(\[!&|;])-L\s+{expr_pat}(?=[\s\]);&|]|$)")
-            swallow_re = re.compile(r"\|\|\s*(?:true|:)(?:\s|$|;)")
-            exit_nonzero_re = re.compile(r"\bexit\s+[1-9][0-9]*\b")
-
-            has_f = False
-            has_not_l = False
-            for ln in scope_lines:
-                if re.match(r"^(?:if|elif|while)\b", ln) or swallow_re.search(ln):
-                    continue
-                if any_f_re.search(ln) and not neg_f_re.search(ln):
-                    has_f = True
-                if neg_l_re.search(ln):
-                    has_not_l = True
-
-            for cond, then_body, else_body in _extract_if_blocks(scope_lines):
-                negated_group = bool(re.search(r"(?:^if\s+!|\[\[\s*!\s*\(|!\s*\()", cond))
-                if exit_nonzero_re.search(then_body):
-                    if neg_f_re.search(cond):
-                        has_f = True
-                    if any_l_re.search(cond) and not neg_l_re.search(cond):
-                        has_not_l = True
-                    if negated_group:
-                        if any_f_re.search(cond) and not neg_f_re.search(cond):
-                            has_f = True
-                        if neg_l_re.search(cond):
-                            has_not_l = True
-                if exit_nonzero_re.search(else_body):
-                    if any_f_re.search(cond) and not neg_f_re.search(cond):
-                        has_f = True
-                    if neg_l_re.search(cond):
-                        has_not_l = True
-            return has_f and has_not_l
-
-        def _segment_checks_target_fail_closed(seg_lines: list[str], target_path: str) -> bool:
-            path_pat = (
-                r"""['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?"""
-                + re.escape(target_path)
-                + r"""['"]?"""
-            )
-            if _scope_checks_expr_fail_closed(seg_lines, path_pat):
-                return True
-            assign_re = re.compile(
-                rf"^(?:local\s+|readonly\s+)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)={path_pat}(?:\s|$|;)"
-            )
-            for ln in seg_lines:
-                am = assign_re.match(ln)
-                if am:
-                    var = am.group("var")
-                    var_pat = rf"""['"]?\$(?:\{{{re.escape(var)}\}}|{re.escape(var)})['"]?"""
-                    if _scope_checks_expr_fail_closed(seg_lines, var_pat):
-                        return True
-            seg_text = "\n".join(seg_lines)
-            for_loop_re = re.compile(
-                r"\bfor\s+(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s+in\s+(?P<items>[^\n;]+)"
-                r"(?:;|\n)\s*do\b(?P<body>.*?)\bdone\b",
-                re.DOTALL,
-            )
-            for lm in for_loop_re.finditer(seg_text):
-                if re.search(path_pat, lm.group("items")):
-                    var = lm.group("var")
-                    var_pat = rf"""['"]?\$(?:\{{{re.escape(var)}\}}|{re.escape(var)})['"]?"""
-                    body_lines = [
-                        bl.strip() for bl in lm.group("body").splitlines() if bl.strip()
-                    ]
-                    if _scope_checks_expr_fail_closed(body_lines, var_pat):
-                        return True
-            return False
 
         for required_verifier_file in (
             ".verifier/scripts/ci-verify-release.py",
@@ -3151,31 +3732,32 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
                     for seg in pre_inv_segments
                 ),
                 f"expected a fail-closed regular-file (`-f`) and non-symlink (`! -L`) check for "
-                f"`{required_verifier_file}` after the `.verifier` checkout and before the first "
-                "`python3 .verifier/scripts/ci-verify-release.py` invocation",
+                f"`{required_verifier_file}` after the initial `.verifier` checkout and before the "
+                "first `python3 .verifier/scripts/ci-verify-release.py` invocation",
             )
 
-        # The rpmlint step must import the trusted `.verifier/keys/RPM-GPG-KEY-avalonos` key.
+        # The rpmlint step must run after `Build ISO` and BEFORE the post-build `.verifier`
+        # re-checkout (QA-CI-M1), and import the trusted `.verifier/keys/RPM-GPG-KEY-avalonos` key.
         rpmlint_cmd_re = re.compile(r"(?:^|[;&|]\s*)rpmlint(?:\s|$)")
         rpmkeys_trusted_import_re = re.compile(
             r"""\brpmkeys\s+--import\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier/keys/RPM-GPG-KEY-avalonos['"]?(?:\s|$|;|&&|\|\|)"""
         )
-        rpmlint_steps_found = 0
+        rpmlint_indices: list[int] = []
         for step_idx, step in enumerate(self.steps):
-            run_lines: list[str] = []
-            for _, _, body in _extract_run_blocks(step):
-                joined = re.sub(r"\\\n[ \t]*", " ", body)
-                for cmd_line in joined.splitlines():
-                    stripped = cmd_line.strip()
-                    if stripped and not stripped.startswith("#"):
-                        run_lines.append(stripped)
+            run_lines = step_cmd_lines.get(step_idx, [])
             if not any(rpmlint_cmd_re.search(ln) for ln in run_lines):
                 continue
-            rpmlint_steps_found += 1
+            rpmlint_indices.append(step_idx)
             self.assertGreater(
                 step_idx,
-                ver_idx,
-                f"rpmlint step at index {step_idx} must run after `.verifier` checkout at {ver_idx}",
+                build_idx,
+                f"rpmlint step at index {step_idx} must run after `Build ISO` at {build_idx}",
+            )
+            self.assertLess(
+                step_idx,
+                ver_idx_2,
+                f"rpmlint step at index {step_idx} must run before post-build `.verifier` "
+                f"re-checkout at {ver_idx_2} (QA-CI-M1)",
             )
             import_lines = [ln for ln in run_lines if re.search(r"\brpmkeys\s+--import\b", ln)]
             self.assertTrue(
@@ -3189,9 +3771,475 @@ class TestReleaseWorkflowStaticContract(unittest.TestCase):
                     f"rpmlint step must import `.verifier/keys/RPM-GPG-KEY-avalonos`, got {ln!r}",
                 )
         self.assertGreaterEqual(
-            rpmlint_steps_found,
+            len(rpmlint_indices),
             1,
             "expected at least one rpmlint step in release.yml",
+        )
+
+        # Post-build fail-closed `-f` and `! -L` re-check must occur after `ver_idx_2` and
+        # immediately before `Compare rebuilt ISO against published signed ISO` with ZERO
+        # intervening steps (QA-CI-M1).
+        self.assertIsNotNone(
+            first_post_build_inv,
+            "expected post-build `python3 .verifier/scripts/ci-verify-release.py` invocation",
+        )
+        assert first_post_build_inv is not None
+        self.assertEqual(
+            first_post_build_inv[0],
+            compare_iso_idx,
+            f"expected first post-build verifier invocation in `Compare rebuilt ISO` "
+            f"(step {compare_iso_idx}), got step {first_post_build_inv[0]}",
+        )
+        post_recheck_indices = [
+            idx
+            for idx in range(ver_idx_2 + 1, compare_iso_idx)
+            if _segment_checks_target_fail_closed(
+                step_cmd_lines.get(idx, []), ".verifier/scripts/ci-verify-release.py"
+            )
+            and _segment_checks_target_fail_closed(
+                step_cmd_lines.get(idx, []), ".verifier/keys/RPM-GPG-KEY-avalonos"
+            )
+        ]
+        self.assertEqual(
+            len(post_recheck_indices),
+            1,
+            f"expected exactly 1 post-build fail-closed `-f` and `! -L` re-check step for "
+            f"`.verifier/scripts/ci-verify-release.py` and `.verifier/keys/RPM-GPG-KEY-avalonos` "
+            f"between post-build `.verifier` re-checkout (step {ver_idx_2}) and "
+            f"`Compare rebuilt ISO` (step {compare_iso_idx}), found {post_recheck_indices}",
+        )
+        self.assertEqual(
+            compare_iso_idx,
+            post_recheck_indices[0] + 1,
+            f"expected ZERO steps between `Re-check trusted verifier files` "
+            f"(step {post_recheck_indices[0]}) and `Compare rebuilt ISO against published signed ISO` "
+            f"(step {compare_iso_idx})",
+        )
+
+    def test_no_sourcing_upstream_env_h1(self) -> None:
+        source_upstream_re = re.compile(
+            r"""(?:^|[;&|()]\s*)(?:\.|source)\s+['"]?(?:\./|\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?upstream\.env['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+        # Check non-comment YAML lines outside run blocks.
+        run_line_ranges: set[int] = set()
+        for start_line, end_line, _ in self.run_blocks:
+            run_line_ranges.update(range(start_line, end_line + 1))
+        for lineno, ln in enumerate(self.stripped_lines, start=1):
+            if lineno in run_line_ranges:
+                continue
+            self.assertIsNone(
+                source_upstream_re.search(ln),
+                f"forbidden sourcing of upstream.env on line {lineno}: {ln!r}",
+            )
+            self.assertNotIn(
+                ". ./upstream.env",
+                ln,
+                f"forbidden `. ./upstream.env` on line {lineno}: {ln!r}",
+            )
+            self.assertNotIn(
+                "source ./upstream.env",
+                ln,
+                f"forbidden `source ./upstream.env` on line {lineno}: {ln!r}",
+            )
+
+        # Check all non-comment shell command lines inside every `run:` block.
+        for start_line, _, body in self.run_blocks:
+            joined = re.sub(r"\\\n[ \t]*", " ", body)
+            for cmd_line in joined.splitlines():
+                stripped = cmd_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                self.assertIsNone(
+                    source_upstream_re.search(stripped),
+                    f"forbidden sourcing of upstream.env in run block at line {start_line}: "
+                    f"{stripped!r}",
+                )
+                self.assertNotIn(
+                    ". ./upstream.env",
+                    stripped,
+                    f"forbidden `. ./upstream.env` in run block at line {start_line}: {stripped!r}",
+                )
+                self.assertNotIn(
+                    "source ./upstream.env",
+                    stripped,
+                    f"forbidden `source ./upstream.env` in run block at line {start_line}: "
+                    f"{stripped!r}",
+                )
+
+    def test_strict_step_ordering_h1_m1(self) -> None:
+        tag_checkout_indices: list[int] = []
+        verifier_checkouts: list[tuple[int, str, dict[str, str]]] = []
+        for idx, step in enumerate(self.steps):
+            uses = _extract_step_uses(step)
+            if not uses or not uses.startswith("actions/checkout@"):
+                continue
+            with_map = _parse_step_with(step)
+            if with_map.get("path") == ".verifier":
+                verifier_checkouts.append((idx, uses, with_map))
+            elif "refs/tags/" in with_map.get("ref", "") or "steps.tag.outputs.tag" in with_map.get(
+                "ref", ""
+            ):
+                tag_checkout_indices.append(idx)
+
+        self.assertEqual(len(tag_checkout_indices), 1, "expected exactly 1 tag checkout step")
+        self.assertEqual(
+            len(verifier_checkouts),
+            2,
+            f"expected exactly 2 `.verifier` checkout steps, found {len(verifier_checkouts)}",
+        )
+        tag_idx = tag_checkout_indices[0]
+        ver_idx_1, ver_uses_1, ver_with_1 = verifier_checkouts[0]
+        ver_idx_2, ver_uses_2, ver_with_2 = verifier_checkouts[1]
+
+        self._assert_trusted_verifier_checkout_step(ver_uses_1, ver_with_1, label="initial")
+        self._assert_trusted_verifier_checkout_step(ver_uses_2, ver_with_2, label="post-build")
+
+        verify_tag_idx = self._find_single_step_by_name(
+            "Verify tag binding and release publication"
+        )
+        fetch_repo_idx = self._find_single_step_by_name(
+            "Fetch, authenticate, and extract signed AvalonOS repo"
+        )
+        read_upstream_idx = self._find_single_step_by_name("Read upstream.env")
+        cache_iso_idx = self._find_single_step_by_name("Cache upstream ISO")
+        build_idx = self._find_single_step_by_name("Build ISO")
+        rpmlint_idx = self._find_single_step_by_name("rpmlint AvalonOS RPMs")
+        compare_iso_idx = self._find_single_step_by_name(
+            "Compare rebuilt ISO against published signed ISO"
+        )
+        upload_idx = self._find_single_step_by_name("Upload ISO as a workflow artifact")
+
+        # Locate initial and post-build `.verifier` prep steps (`rm -rf -- .verifier`).
+        rm_verifier_re = re.compile(
+            r"""(?:^|[;&|]\s*)rm\s+-rf\s+--\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+
+        def _find_prep_step(start_idx: int, end_idx: int, label: str) -> int:
+            matches = [
+                idx
+                for idx in range(start_idx, end_idx)
+                if any(
+                    not ln.startswith("trap ") and rm_verifier_re.search(ln)
+                    for ln in _extract_step_cmd_lines(self.steps[idx])
+                )
+            ]
+            self.assertEqual(
+                len(matches),
+                1,
+                f"expected exactly 1 {label} `.verifier` prep step (`rm -rf -- .verifier`) "
+                f"between steps {start_idx} and {end_idx}, found {matches}",
+            )
+            return matches[0]
+
+        prep_idx_1 = _find_prep_step(tag_idx + 1, ver_idx_1, "initial")
+        prep_idx_2 = _find_prep_step(rpmlint_idx + 1, ver_idx_2, "post-build")
+
+        # Locate initial and post-build trusted-verifier file-check steps.
+        def _is_verifier_check_step(step_idx: int) -> bool:
+            cmd_lines = _extract_step_cmd_lines(self.steps[step_idx])
+            return _segment_checks_target_fail_closed(
+                cmd_lines, ".verifier/scripts/ci-verify-release.py"
+            ) and _segment_checks_target_fail_closed(
+                cmd_lines, ".verifier/keys/RPM-GPG-KEY-avalonos"
+            )
+
+        check_matches_1 = [
+            idx for idx in range(ver_idx_1 + 1, verify_tag_idx) if _is_verifier_check_step(idx)
+        ]
+        self.assertEqual(
+            len(check_matches_1),
+            1,
+            f"expected exactly 1 initial `Check trusted verifier files` step between "
+            f"step {ver_idx_1} and step {verify_tag_idx}, found {check_matches_1}",
+        )
+        check_idx_1 = check_matches_1[0]
+
+        check_matches_2 = [
+            idx for idx in range(ver_idx_2 + 1, compare_iso_idx) if _is_verifier_check_step(idx)
+        ]
+        self.assertEqual(
+            len(check_matches_2),
+            1,
+            f"expected exactly 1 post-build `Re-check trusted verifier files` step between "
+            f"step {ver_idx_2} and step {compare_iso_idx}, found {check_matches_2}",
+        )
+        check_idx_2 = check_matches_2[0]
+
+        # `Read upstream.env` must invoke `.verifier/scripts/ci-verify-release.py parse-upstream-env`.
+        read_up_cmds = _extract_step_cmd_lines(self.steps[read_upstream_idx])
+        parse_upstream_re = re.compile(
+            r"""\bpython3(?:\s+-\S+)*\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?"""
+            r"""\.verifier/scripts/ci-verify-release\.py['"]?\s+parse-upstream-env\b"""
+        )
+        self.assertTrue(
+            any(parse_upstream_re.search(ln) for ln in read_up_cmds),
+            "`Read upstream.env` step must invoke "
+            "`.verifier/scripts/ci-verify-release.py parse-upstream-env`",
+        )
+
+        # Assert strict monotonic ordering across all required workflow stages (QA-CI-M1).
+        ordered_stages = [
+            ("tag checkout", tag_idx),
+            ("initial .verifier prep", prep_idx_1),
+            ("initial .verifier checkout", ver_idx_1),
+            ("initial Check trusted verifier files", check_idx_1),
+            ("Verify tag binding and release publication", verify_tag_idx),
+            ("Fetch, authenticate, and extract signed AvalonOS repo", fetch_repo_idx),
+            ("Read upstream.env", read_upstream_idx),
+            ("Cache upstream ISO", cache_iso_idx),
+            ("Build ISO", build_idx),
+            ("rpmlint AvalonOS RPMs", rpmlint_idx),
+            ("Prepare post-build trusted verifier checkout", prep_idx_2),
+            ("Re-checkout trusted verifier from default branch", ver_idx_2),
+            ("Re-check trusted verifier files", check_idx_2),
+            ("Compare rebuilt ISO against published signed ISO", compare_iso_idx),
+            ("Upload ISO as a workflow artifact", upload_idx),
+        ]
+        for (name_a, idx_a), (name_b, idx_b) in zip(ordered_stages, ordered_stages[1:]):
+            self.assertLess(
+                idx_a,
+                idx_b,
+                f"workflow step ordering violated: {name_a!r} (step {idx_a}) must precede "
+                f"{name_b!r} (step {idx_b})",
+            )
+
+        # Confirm ZERO steps between `Re-check trusted verifier files` and `Compare rebuilt ISO`,
+        # and ZERO steps between `Compare rebuilt ISO` and `Upload ISO`.
+        self.assertEqual(
+            compare_iso_idx,
+            check_idx_2 + 1,
+            f"expected ZERO steps between `Re-check trusted verifier files` (step {check_idx_2}) "
+            f"and `Compare rebuilt ISO against published signed ISO` (step {compare_iso_idx})",
+        )
+        self.assertEqual(
+            upload_idx,
+            compare_iso_idx + 1,
+            f"expected ZERO steps between `Compare rebuilt ISO against published signed ISO` "
+            f"(step {compare_iso_idx}) and `Upload ISO as a workflow artifact` (step {upload_idx})",
+        )
+
+    def test_verify_tag_binding_bounded_dereference_loop_l3(self) -> None:
+        verify_tag_idx = self._find_single_step_by_name(
+            "Verify tag binding and release publication"
+        )
+        cmd_lines = _extract_step_cmd_lines(self.steps[verify_tag_idx])
+        self.assertTrue(
+            cmd_lines,
+            "`Verify tag binding and release publication` step must have a non-empty `run:` block",
+        )
+
+        loops = _extract_loop_blocks(cmd_lines)
+        tag_deref_loops = [
+            (hdr, body)
+            for hdr, body in loops
+            if re.search(r"\bgh\s+api\b.*git/tags/", "\n".join(body))
+        ]
+        self.assertTrue(
+            tag_deref_loops,
+            "`Verify tag binding and release publication` must dereference annotated tags "
+            "via a bounded loop calling `gh api .../git/tags/...` (QA-CI-L3)",
+        )
+
+        five_vars = [
+            m.group("var")
+            for ln in cmd_lines
+            for m in [re.match(r"^(?:(?:local|readonly)\s+)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)=['\"]?5['\"]?(?:\s|$|;)", ln)]
+            if m
+        ]
+        five_ref_alts = ["5"] + [
+            rf"\$?(?:\{{{re.escape(v)}\}}|{re.escape(v)})" for v in five_vars
+        ]
+        five_pat = "(?:" + "|".join(five_ref_alts) + ")"
+
+        bounded_5_hop_found = False
+        for hdr, body in tag_deref_loops:
+            full_loop = hdr + "\n" + "\n".join(body)
+            checks_tag_type = bool(
+                re.search(r"\bOBJ_TYPE\b", full_loop)
+                and re.search(r"""['"]?tag['"]?""", full_loop)
+            )
+            if not checks_tag_type:
+                continue
+            if re.match(r"^for\b", hdr):
+                is_5_hop = bool(
+                    re.search(r"\b1\s+2\s+3\s+4\s+5\b", hdr)
+                    or re.search(r"\{1\.\.5\}|\{0\.\.4\}", hdr)
+                    or re.search(rf"\bseq\s+(?:1\s+)?{five_pat}(?![0-9A-Za-z_])", hdr)
+                    or re.search(
+                        rf"\(\(.*(?:<\s*{five_pat}|<=\s*{five_pat}|<=\s*4)(?![0-9A-Za-z_]).*\)\)",
+                        hdr,
+                    )
+                )
+            else:
+                has_5_bound = bool(
+                    re.search(
+                        rf"""(?:-(?:lt|le|ge|gt)\s+['"]?{five_pat}['"]?|-gt\s+['"]?4['"]?|(?:<=?|>=?)\s*['"]?{five_pat}['"]?|>\s*['"]?4['"]?)(?![0-9A-Za-z_])""",
+                        full_loop,
+                    )
+                )
+                has_increment = bool(re.search(r"(?:\+\+|\+=\s*1|\+\s*1\b)", full_loop))
+                is_5_hop = has_5_bound and has_increment
+            if is_5_hop:
+                bounded_5_hop_found = True
+                break
+
+        self.assertTrue(
+            bounded_5_hop_found,
+            "`Verify tag binding and release publication` annotated tag dereference loop must "
+            "be bounded to 5 hops while checking `OBJ_TYPE` against `tag` (QA-CI-L3)",
+        )
+
+        # Must still fail closed if the dereferenced object is not the checked-out commit.
+        step_body = "\n".join(cmd_lines)
+        self.assertRegex(
+            step_body,
+            r"OBJ_TYPE.*!=\s*['\"]?commit['\"]?",
+            "`Verify tag binding and release publication` must fail closed if final OBJ_TYPE != commit",
+        )
+        self.assertIn(
+            "git rev-parse HEAD",
+            step_body,
+            "`Verify tag binding and release publication` must verify OBJ_SHA matches `git rev-parse HEAD`",
+        )
+
+    def test_compare_iso_step_uses_runner_temp_fresh_manifest_and_exit_trap_m1(self) -> None:
+        compare_idx = self._find_single_step_by_name(
+            "Compare rebuilt ISO against published signed ISO"
+        )
+        cmd_lines = _extract_step_cmd_lines(self.steps[compare_idx])
+        self.assertTrue(cmd_lines, "Compare rebuilt ISO step must have a non-empty `run:` block")
+
+        # 1. Must create a temporary directory under RUNNER_TEMP via `mktemp -d`.
+        mktemp_var: str | None = None
+        mktemp_assign_re = re.compile(
+            r"""^(?:(?:local|readonly|export)\s+)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)=['"]?\$\((?P<expr>.+)\)['"]?$"""
+        )
+        for ln in cmd_lines:
+            m = mktemp_assign_re.match(ln)
+            if not m:
+                continue
+            expr = m.group("expr")
+            if (
+                re.search(r"\bmktemp\b", expr)
+                and re.search(r"(?:\s-[A-Za-z]*d[A-Za-z]*\b|--directory\b)", expr)
+                and re.search(r"\$\{?RUNNER_TEMP\b", expr)
+            ):
+                mktemp_var = m.group("var")
+                break
+        self.assertIsNotNone(
+            mktemp_var,
+            "`Compare rebuilt ISO against published signed ISO` must create a temp dir under "
+            "`RUNNER_TEMP` via `mktemp -d`",
+        )
+        assert mktemp_var is not None
+
+        # 1b. Must enforce `chmod 700` on `$VERIFY_DIR`.
+        chmod_700_re = re.compile(
+            rf"""\bchmod\s+0?700(?:\s+--)?\s+['"]?\$(?:\{{{re.escape(mktemp_var)}\}}|{re.escape(mktemp_var)})['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+        self.assertTrue(
+            any(chmod_700_re.search(ln) for ln in cmd_lines),
+            f"`Compare rebuilt ISO against published signed ISO` must enforce `chmod 700` on "
+            f"`${mktemp_var}`",
+        )
+
+        # 2. Must freshly download SHA256SUMS and SHA256SUMS.asc into that temp dir.
+        var_ref_pat = (
+            rf"""['"]?\$(?:\{{{re.escape(mktemp_var)}\}}|{re.escape(mktemp_var)})(?:/[^'"\s]*)?['"]?"""
+        )
+        dl_dir_re = re.compile(rf"(?:\s-D|\s--dir)(?:\s+|=){var_ref_pat}(?:\s|$|;|&&|\|\|)")
+        dl_manifest_re = re.compile(
+            r"""(?:\s-p|\s--pattern)(?:\s+|=)['"]?SHA256SUMS['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+        dl_sig_re = re.compile(
+            r"""(?:\s-p|\s--pattern)(?:\s+|=)['"]?SHA256SUMS\.asc['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+        gh_dl_lines = [
+            ln for ln in cmd_lines if re.search(r"\bgh\s+release\s+download\b", ln)
+        ]
+        self.assertTrue(
+            any(dl_dir_re.search(ln) and dl_manifest_re.search(ln) for ln in gh_dl_lines),
+            f"`Compare rebuilt ISO against published signed ISO` must freshly download "
+            f"`SHA256SUMS` into `${mktemp_var}`",
+        )
+        self.assertTrue(
+            any(dl_dir_re.search(ln) and dl_sig_re.search(ln) for ln in gh_dl_lines),
+            f"`Compare rebuilt ISO against published signed ISO` must freshly download "
+            f"`SHA256SUMS.asc` into `${mktemp_var}`",
+        )
+
+        # 3. Must have ZERO `build-in` references anywhere in `Compare rebuilt ISO`,
+        # and must pass fresh manifest/sig to verifier.
+        step_lines = self.steps[compare_idx]
+        step_run_line_ranges: set[int] = set()
+        for start_line, end_line, _ in _extract_run_blocks(step_lines):
+            step_run_line_ranges.update(range(start_line, end_line + 1))
+        for lineno, raw in enumerate(step_lines, start=1):
+            if lineno in step_run_line_ranges:
+                continue
+            code = _strip_yaml_comment(raw)
+            self.assertNotIn(
+                "build-in",
+                code,
+                f"`Compare rebuilt ISO against published signed ISO` must NOT reference "
+                f"`build-in`: {code!r}",
+            )
+        for ln in cmd_lines:
+            self.assertNotIn(
+                "build-in",
+                ln,
+                f"`Compare rebuilt ISO against published signed ISO` must NOT reference "
+                f"`build-in`: {ln!r}",
+            )
+        parity_lines = [ln for ln in cmd_lines if re.search(r"\bverify-iso-parity\b", ln)]
+        self.assertTrue(
+            parity_lines,
+            "`Compare rebuilt ISO against published signed ISO` must invoke `verify-iso-parity`",
+        )
+        manifest_arg_re = re.compile(
+            rf"""--manifest(?:\s+|=)['"]?\$(?:\{{{re.escape(mktemp_var)}\}}|{re.escape(mktemp_var)})(?:/[^'"\s]*)?/SHA256SUMS['"]?(?:\s|$|\)|;|&&|\|\|)"""
+        )
+        sig_arg_re = re.compile(
+            rf"""--sig(?:\s+|=)['"]?\$(?:\{{{re.escape(mktemp_var)}\}}|{re.escape(mktemp_var)})(?:/[^'"\s]*)?/SHA256SUMS\.asc['"]?(?:\s|$|\)|;|&&|\|\|)"""
+        )
+        for ln in parity_lines:
+            self.assertRegex(
+                ln,
+                manifest_arg_re,
+                f"`verify-iso-parity` must pass freshly downloaded `SHA256SUMS` under "
+                f"`${mktemp_var}`: {ln!r}",
+            )
+            self.assertRegex(
+                ln,
+                sig_arg_re,
+                f"`verify-iso-parity` must pass freshly downloaded `SHA256SUMS.asc` under "
+                f"`${mktemp_var}`: {ln!r}",
+            )
+
+        # 4. Must clean up `.verifier` and `"$VERIFY_DIR"` via an `EXIT` trap.
+        exit_trap_cmds = _extract_exit_trap_commands(cmd_lines)
+        self.assertTrue(
+            exit_trap_cmds,
+            "`Compare rebuilt ISO against published signed ISO` must register an `EXIT` trap",
+        )
+        rm_verifier_in_trap_re = re.compile(
+            r"""\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)"""
+            r"""(?:\s+--)?(?:\s+[^\s;&|]+)*\s+['"]?(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?\.verifier['"]?(?:\s|$|;|&&|\|\|)"""
+        )
+        self.assertTrue(
+            any(rm_verifier_in_trap_re.search(tc) for tc in exit_trap_cmds),
+            f"`Compare rebuilt ISO against published signed ISO` `EXIT` trap must remove "
+            f"`.verifier`, got trap commands: {exit_trap_cmds!r}",
+        )
+        rm_verify_dir_in_trap_re = re.compile(
+            r"""\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)"""
+            r"""(?:\s+--)?(?:\s+[^\s;&|]+)*\s+"""
+            rf""""\$(?:\{{{re.escape(mktemp_var)}(?::-[^}}]*)?\}}|{re.escape(mktemp_var)})"(?:\s|$|;|&&|\|\|)"""
+        )
+        self.assertTrue(
+            any(rm_verify_dir_in_trap_re.search(tc) for tc in exit_trap_cmds),
+            f'`Compare rebuilt ISO against published signed ISO` `EXIT` trap must remove '
+            f'`"${mktemp_var}"`, got trap commands: {exit_trap_cmds!r}',
         )
 
 

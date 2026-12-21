@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Authenticate release assets and safely verify reproducible builds."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import hmac
@@ -14,6 +16,12 @@ import tempfile
 
 AV_PROD_PIN = "F0AA82E5FEB779364658A18D96508B1357FDAB48"
 DEFAULT_MAX_MANIFEST_BYTES = 1048576
+DEFAULT_MAX_UPSTREAM_ENV_BYTES = 16384
+ALLOWED_UPSTREAM_KEYS = frozenset({
+    "FEDORA_RELEASE", "UPSTREAM_ISO", "UPSTREAM_SIZE", "UPSTREAM_SHA256", "UPSTREAM_CHECKSUM",
+    "UPSTREAM_URLS", "FEDORA_KEY_FPR", "VOLUME_ID", "OUTPUT_ISO",
+})
+SHELL_METACHARACTERS = frozenset("$`;|&<>()\\")
 DEFAULT_MAX_TAR_MEMBERS = 1000
 DEFAULT_MAX_TAR_BYTES = 1073741824
 TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?", re.ASCII)
@@ -69,7 +77,7 @@ def bounded_read(path, limit):
     return data
 
 
-def verify_signature(data_path, sig, key, fingerprint):
+def verify_signature(data_path, sig, key, fingerprint, data_fd: int | None = None):
     require(re.fullmatch(r"[0-9A-Fa-f]{40}", fingerprint) is not None,
             "fingerprint must be 40 hexadecimal characters")
     require(sig and key, "signature or verification key is missing")
@@ -106,11 +114,17 @@ def verify_signature(data_path, sig, key, fingerprint):
                 output.write(key_data)
         with open(signature, "xb") as output:
             output.write(sig_data)
+        verify_path = os.path.abspath(data_path)
+        pass_fds = ()
+        if data_fd is not None and os.path.exists(f"/proc/self/fd/{data_fd}"):
+            os.lseek(data_fd, 0, os.SEEK_SET)
+            verify_path = f"/proc/self/fd/{data_fd}"
+            pass_fds = (data_fd,)
         try:
             result = subprocess.run(["gpgv", "--homedir", tmp, "--status-fd", "1", "--keyring", keyring,
                                      "--weak-digest", "SHA1", "--weak-digest", "RIPEMD160",
                                      "--weak-digest", "MD5", "--", os.path.abspath(signature),
-                                     os.path.abspath(data_path)], stdin=subprocess.DEVNULL,
+                                     verify_path], stdin=subprocess.DEVNULL, pass_fds=pass_fds,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                                     check=False, timeout=60)
         except subprocess.TimeoutExpired as exc:
@@ -294,23 +308,59 @@ def parity(args):
                 published_path = os.path.abspath(args.published_iso)
                 require(stat_identity(os.stat(published_path, follow_symlinks=False)) == stat_identity(st_pub),
                         "published ISO changed before signature verification")
-                verify_signature(published_path, args.published_asc, args.key, args.fingerprint)
+                verify_signature(published_path, args.published_asc, args.key, args.fingerprint, published.fileno())
                 require(stat_identity(os.stat(published_path, follow_symlinks=False)) == stat_identity(st_pub)
                         and stat_identity(os.fstat(published.fileno())) == stat_identity(st_pub),
                         "published ISO changed during signature verification")
     print(expected)
 
 
+def parse_upstream_env(path):
+    text = bounded_read(path, DEFAULT_MAX_UPSTREAM_ENV_BYTES).decode("utf-8", "strict")
+    require(not any((ord(ch) < 32 and ch != "\n") or ord(ch) == 127 for ch in text),
+            "upstream environment contains an ASCII control character")
+    values = {}
+    for line in text.split("\n"):
+        if not line or line.startswith("#"):
+            continue
+        require(not any(ch in SHELL_METACHARACTERS for ch in line), "shell metacharacter in upstream environment")
+        match = re.fullmatch(r"([A-Z][A-Z0-9_]*)=(.*)", line, re.ASCII)
+        require(match is not None, "invalid upstream environment line")
+        key, value = match.groups()
+        require(key in ALLOWED_UPSTREAM_KEYS, f"unknown upstream key: {ascii(key)}")
+        require(key not in values, f"duplicate upstream key: {ascii(key)}")
+        values[key] = value
+    require("UPSTREAM_ISO" in values, "missing required UPSTREAM_ISO")
+    require("UPSTREAM_SHA256" in values, "missing required UPSTREAM_SHA256")
+    iso = values.get("UPSTREAM_ISO", "")
+    sha256 = values.get("UPSTREAM_SHA256", "")
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.iso", iso, re.ASCII) is not None
+            and ".." not in iso, "invalid upstream ISO")
+    require(re.fullmatch(r"[0-9a-f]{64}", sha256, re.ASCII) is not None, "invalid upstream SHA256")
+    for key, value in values.items():
+        if key in {"UPSTREAM_ISO", "UPSTREAM_SHA256"}:
+            continue
+        if key == "UPSTREAM_URLS":
+            require(re.fullmatch(r'"https://[^\s"\']+(?: https://[^\s"\']+)*"', value) is not None,
+                    "invalid upstream URLs")
+        else:
+            require(value and not any(ch.isspace() or ch in "\"'" for ch in value),
+                    f"invalid upstream value: {ascii(key)}")
+    print(f"iso={iso}\nsha256={sha256}")
+
+
 def main():
-    parser = Parser()
+    parser = Parser(allow_abbrev=False)
     subs = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
-    p = subs.add_parser("validate-tag")
+    p = subs.add_parser("validate-tag", allow_abbrev=False)
     p.add_argument("tag")
-    p = subs.add_parser("select-repo-asset")
+    p = subs.add_parser("select-repo-asset", allow_abbrev=False)
     p.add_argument("--tag", required=True)
     p.add_argument("--assets-file", required=True)
+    p = subs.add_parser("parse-upstream-env", allow_abbrev=False)
+    p.add_argument("--path", required=True)
     for command in ("verify-manifest", "verify-and-extract-repo", "verify-iso-parity"):
-        p = subs.add_parser(command)
+        p = subs.add_parser(command, allow_abbrev=False)
         for option in ("manifest", "sig", "key"):
             p.add_argument("--" + option, required=option != "sig")
         p.add_argument("--fingerprint", default=AV_PROD_PIN)
@@ -337,6 +387,8 @@ def main():
         matches = [line for line in lines if line in candidates]
         require(len(matches) == 1, "signed repository asset missing, duplicated, or ambiguous")
         print(matches[0])
+    elif args.command == "parse-upstream-env":
+        parse_upstream_env(args.path)
     elif args.command == "verify-manifest":
         manifest(args, args.max_bytes)
     elif args.command == "verify-and-extract-repo":

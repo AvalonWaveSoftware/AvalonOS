@@ -63,7 +63,7 @@ jobs:
           fi
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout
+      - name: Checkout target release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
@@ -82,6 +82,7 @@ jobs:
             keys/RPM-GPG-KEY-avalonos
           sparse-checkout-cone-mode: false
           persist-credentials: false
+          clean: true
 
       - name: Check trusted verifier files
         run: |
@@ -95,24 +96,6 @@ jobs:
             exit 1
           fi
 
-      - name: Read upstream.env
-        id: up
-        run: |
-          set -euo pipefail
-          . ./upstream.env
-          if [[ -z "${UPSTREAM_ISO:-}" || -z "${UPSTREAM_SHA256:-}" ]]; then
-            echo '::error::upstream values must be non-empty'
-            exit 1
-          fi
-          echo "iso=$UPSTREAM_ISO" >> "$GITHUB_OUTPUT"
-          echo "sha256=$UPSTREAM_SHA256" >> "$GITHUB_OUTPUT"
-
-      - name: Cache upstream ISO
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: cache/${{ steps.up.outputs.iso }}
-          key: upstream-iso-${{ steps.up.outputs.sha256 }}
-
       - name: Verify tag binding and release publication
         timeout-minutes: 15
         env:
@@ -124,10 +107,11 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           OBJECT=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
           read -r OBJ_TYPE OBJ_SHA <<< "$OBJECT"
-          if [[ "$OBJ_TYPE" == tag ]]; then
+          for ((hop = 0; hop < 5; hop++)); do
+            [[ "$OBJ_TYPE" == tag ]] || break
             OBJECT=$(gh api "repos/$GH_REPO/git/tags/$OBJ_SHA" --jq '.object.type + " " + .object.sha')
             read -r OBJ_TYPE OBJ_SHA <<< "$OBJECT"
-          fi
+          done
           if [[ "$OBJ_TYPE" != commit || "$OBJ_SHA" != "$(git rev-parse HEAD)" ]]; then
             echo '::error::release tag does not point to checked-out commit'
             exit 1
@@ -153,7 +137,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          mkdir -p build-in
+          rm -rf -- build-in && install -d -m 0700 build-in
           gh release view "$TAG" --json assets --jq '.assets[].name' > build-in/assets.txt
           if ! grep -Fxq -- 'SHA256SUMS.asc' build-in/assets.txt; then
             echo "::error::release $TAG has no signed SHA256SUMS.asc"
@@ -172,6 +156,18 @@ jobs:
           printf 'AVALONOS_SIGNED_REPO=%s\n' "$NORM_DIR" >> "$GITHUB_ENV"
           printf 'asset_name=%s\n' "$ASSET_NAME" >> "$GITHUB_OUTPUT"
 
+      - name: Read upstream.env
+        id: up
+        run: |
+          set -euo pipefail
+          python3 .verifier/scripts/ci-verify-release.py parse-upstream-env --path upstream.env >> "$GITHUB_OUTPUT"
+
+      - name: Cache upstream ISO
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: cache/${{ steps.up.outputs.iso }}
+          key: upstream-iso-${{ steps.up.outputs.sha256 }}
+
       - name: Build ISO
         run: |
           set -euo pipefail
@@ -188,8 +184,36 @@ jobs:
       - name: rpmlint AvalonOS RPMs
         run: |
           set -euo pipefail
+          [ -f .verifier/keys/RPM-GPG-KEY-avalonos ] && [ ! -L .verifier/keys/RPM-GPG-KEY-avalonos ]
           rpmkeys --import .verifier/keys/RPM-GPG-KEY-avalonos
           rpmlint -r packaging/rpm/avalonos.rpmlintrc build/payload/avalonos/repo/*.rpm packaging/rpm/*.spec
+
+      - name: Prepare post-build trusted verifier checkout
+        run: rm -rf -- .verifier
+
+      - name: Re-checkout trusted verifier from default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ format('refs/heads/{0}', github.event.repository.default_branch) }}
+          path: .verifier
+          sparse-checkout: |
+            scripts/ci-verify-release.py
+            keys/RPM-GPG-KEY-avalonos
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+          clean: true
+
+      - name: Re-check trusted verifier files
+        run: |
+          set -euo pipefail
+          if [ ! -f .verifier/scripts/ci-verify-release.py ] || [ -L .verifier/scripts/ci-verify-release.py ]; then
+            echo '::error::trusted verifier is missing or is a symlink' >&2
+            exit 1
+          fi
+          if [ ! -f .verifier/keys/RPM-GPG-KEY-avalonos ] || [ -L .verifier/keys/RPM-GPG-KEY-avalonos ]; then
+            echo '::error::trusted verification key is missing or is a symlink' >&2
+            exit 1
+          fi
 
       - name: Compare rebuilt ISO against published signed ISO
         timeout-minutes: 15
@@ -199,17 +223,24 @@ jobs:
           ASSET_NAME: ${{ steps.repo.outputs.asset_name }}
         run: |
           set -euo pipefail
-          mkdir -p build-in/published
-          gh release download "$TAG" -p "$ISO" -p "$ISO.sha256" -D build-in/published
+          VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/verify-post-build.XXXXXX")"
+          chmod 700 -- "$VERIFY_DIR"
+          trap 'rm -rf -- "$VERIFY_DIR" .verifier' EXIT
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$VERIFY_DIR/assets.txt"
+          if ! grep -Fxq -- 'SHA256SUMS.asc' "$VERIFY_DIR/assets.txt"; then
+            echo "::error::release $TAG has no signed SHA256SUMS.asc"
+            exit 1
+          fi
+          gh release download "$TAG" -p SHA256SUMS -p SHA256SUMS.asc -p "$ISO" -p "$ISO.sha256" -D "$VERIFY_DIR"
           ASC_ARGS=()
-          if grep -Fxq -- "$ISO.asc" build-in/assets.txt; then
-            gh release download "$TAG" -p "$ISO.asc" -D build-in/published
-            ASC_ARGS=(--published-asc "build-in/published/$ISO.asc")
+          if grep -Fxq -- "$ISO.asc" "$VERIFY_DIR/assets.txt"; then
+            gh release download "$TAG" -p "$ISO.asc" -D "$VERIFY_DIR"
+            ASC_ARGS=(--published-asc "$VERIFY_DIR/$ISO.asc")
           fi
           ISO_SHA=$(python3 .verifier/scripts/ci-verify-release.py verify-iso-parity --iso-name "$ISO" \
-            --published-iso "build-in/published/$ISO" --published-sha256 "build-in/published/$ISO.sha256" \
-            --rebuilt-iso "out/$ISO" --rebuilt-sha256 "out/$ISO.sha256" --manifest build-in/SHA256SUMS \
-            --sig build-in/SHA256SUMS.asc --key .verifier/keys/RPM-GPG-KEY-avalonos "${ASC_ARGS[@]}")
+            --published-iso "$VERIFY_DIR/$ISO" --published-sha256 "$VERIFY_DIR/$ISO.sha256" \
+            --rebuilt-iso "out/$ISO" --rebuilt-sha256 "out/$ISO.sha256" --manifest "$VERIFY_DIR/SHA256SUMS" \
+            --sig "$VERIFY_DIR/SHA256SUMS.asc" --key .verifier/keys/RPM-GPG-KEY-avalonos "${ASC_ARGS[@]}")
           {
             printf '%s\n\n' '### Verified release'
             printf -- "- Tag: \`%s\`\n- Signed repository: \`%s\`\n- ISO SHA-256: \`%s\`\n" \
