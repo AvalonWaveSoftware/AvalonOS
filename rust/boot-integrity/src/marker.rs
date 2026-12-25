@@ -41,7 +41,7 @@ fn write_with_euid(root: &Path, euid: u32) -> io::Result<()> {
     use nix::sys::stat::Mode;
     if euid != 0 { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "marker writer must run as root")); }
     let dir = crate::private_dir(root, Path::new("var/lib/avalonos"), 0)?;
-    let runtime = crate::private_dir(root, Path::new("run/avalonos"), 0)?;
+    let runtime = crate::runtime_dir(root, Path::new("run/avalonos"), 0)?;
     let fd = openat(&runtime, "boot-baseline.lock", OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, Mode::from_bits_truncate(0o600)).map_err(io::Error::from)?;
     let lock = std::fs::File::from(fd);
     let meta = lock.metadata()?;

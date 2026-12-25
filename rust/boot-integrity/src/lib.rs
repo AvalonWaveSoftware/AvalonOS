@@ -113,8 +113,7 @@ pub fn hash_file(path: &Path) -> io::Result<Entry> {
     Ok(Entry { digest: hex::encode(&hash.finalize()[..]), size })
 }
 
-/// Open each component without following links and retain the validated directory.
-pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
+fn checked_dir(root: &Path, relative: &Path, uid: u32, target_mode: u32, repair_from: u32, err_msg: &str) -> io::Result<File> {
     use nix::fcntl::{openat, OFlag};
     use nix::sys::stat::Mode;
     use nix::sys::stat::mkdirat;
@@ -122,6 +121,7 @@ pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root)?;
     let components: Vec<_> = relative.components().collect();
     if components.is_empty() { return Err(invalid("invalid state directory")); }
+    let mut created = false;
     for (index, component) in components.iter().enumerate() {
         let m = dir.metadata()?;
         if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 { return Err(invalid("insecure state ancestor")); }
@@ -130,8 +130,9 @@ pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
         let fd = match openat(&dir, *name, flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(nix::errno::Errno::ENOENT) if index + 1 == components.len() => {
-                match mkdirat(&dir, *name, Mode::from_bits_truncate(0o700)) {
-                    Ok(()) | Err(nix::errno::Errno::EEXIST) => (),
+                match mkdirat(&dir, *name, Mode::from_bits_truncate(target_mode)) {
+                    Ok(()) => created = true,
+                    Err(nix::errno::Errno::EEXIST) => (),
                     Err(e) => return Err(e.into()),
                 }
                 openat(&dir, *name, flags, Mode::empty()).map_err(io::Error::from)?
@@ -141,14 +142,31 @@ pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
         dir = File::from(fd);
     }
     let m = dir.metadata()?;
-    if !m.is_dir() || m.uid() != uid || m.gid() != if uid == 0 { 0 } else { nix::unistd::getgid().as_raw() } { return Err(invalid("insecure state directory")); }
-    match m.mode() & 0o7777 {
-        0o700 => (),
-        // 0.3.2 installed this directory as 0755; retain the upgrade repair.
-        0o755 => dir.set_permissions(fs::Permissions::from_mode(0o700))?,
-        _ => return Err(invalid("insecure state directory")),
+    if !m.is_dir() || m.uid() != uid || m.gid() != if uid == 0 { 0 } else { nix::unistd::getgid().as_raw() } { return Err(invalid(err_msg)); }
+    if created && (m.mode() & 0o7777) != target_mode {
+        dir.set_permissions(fs::Permissions::from_mode(target_mode))?;
+    } else {
+        match m.mode() & 0o7777 {
+            mode if mode == target_mode => (),
+            mode if mode == repair_from => dir.set_permissions(fs::Permissions::from_mode(target_mode))?,
+            _ => return Err(invalid(err_msg)),
+        }
     }
     Ok(dir)
+}
+
+/// Open each component without following links and retain the validated 0700 state directory.
+pub fn private_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
+    // 0.3.2 installed /var/lib/avalonos as 0755; retain the upgrade repair.
+    checked_dir(root, relative, uid, 0o700, 0o755, "insecure state directory")
+}
+
+/// Open each component without following links and retain the validated 0755 runtime directory.
+/// /run/avalonos is shared with user-readable files (/run/avalonos/niri-gpu.kdl, gpu.env);
+/// root-only files inside it are written 0600 individually.
+pub fn runtime_dir(root: &Path, relative: &Path, uid: u32) -> io::Result<File> {
+    // 0.4.6 previously tightened /run/avalonos to 0700; repair back to 0755.
+    checked_dir(root, relative, uid, 0o755, 0o700, "insecure runtime directory")
 }
 
 /// Replace a state file relative to the validated directory descriptor.
@@ -256,6 +274,21 @@ mod tests {
         assert_eq!(fs::read(&p).expect("read"), b"new");
         assert_eq!(fs::metadata(p).expect("metadata").permissions().mode() & 0o777, 0o600);
         assert!(atomic_write_at(&dir, "../escape", b"x").is_err());
+    }
+    #[test] fn runtime_dir_keeps_and_repairs_0755_and_refuses_writable() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let uid = nix::unistd::getuid().as_raw();
+        let path = d.path().join("run");
+        runtime_dir(d.path(), Path::new("run"), uid).expect("create");
+        assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, 0o755);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("tighten");
+        runtime_dir(d.path(), Path::new("run"), uid).expect("repair");
+        assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, 0o755);
+        for mode in [0o775, 0o777, 0o720, 0o702] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("writable mode");
+            assert_eq!(runtime_dir(d.path(), Path::new("run"), uid).unwrap_err().to_string(), "insecure runtime directory");
+            assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o7777, mode);
+        }
     }
 }
 

@@ -31,6 +31,11 @@ fn private_dir(root: &Path, path: &Path) -> io::Result<File> {
     let relative = path.strip_prefix(root).map_err(|_| bad("invalid state directory path"))?;
     boot_integrity::private_dir(root, relative, uid)
 }
+fn runtime_dir(root: &Path, path: &Path) -> io::Result<File> {
+    let uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
+    let relative = path.strip_prefix(root).map_err(|_| bad("invalid runtime directory path"))?;
+    boot_integrity::runtime_dir(root, relative, uid)
+}
 fn open_state(dir: &File, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     let f = boot_integrity::open_at(dir, name, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())?;
     if !f.metadata()?.is_file() { return Err(bad("not a regular file")); }
@@ -253,7 +258,7 @@ fn refuse(dir: &File, paths: &[String]) -> io::Result<()> {
 }
 pub fn run(root: &Path, verb: &str) -> io::Result<i32> {
     let dir = at(root, "/var/lib/avalonos"); let runtime = at(root, "/run/avalonos");
-    let dir = private_dir(root, &dir)?; let runtime = private_dir(root, &runtime)?; let _lock = lock(&runtime)?;
+    let dir = private_dir(root, &dir)?; let runtime = runtime_dir(root, &runtime)?; let _lock = lock(&runtime)?;
     if verb == "pre" {
         boot_integrity::remove_at(&runtime, "boot-baseline.prestate")?;
     }
@@ -352,6 +357,8 @@ mod tests {
     }
     #[test] fn init_refresh_and_deleted_baseline() {
         let d = fixture(); let r = d.path(); assert_eq!(run(r, "init").expect("init"), 0); assert_eq!(run(r, "verify").expect("verify"), 0);
+        assert_eq!(fs::metadata(at(r, "/var/lib/avalonos")).expect("state").mode() & 0o7777, 0o700);
+        assert_eq!(fs::metadata(at(r, "/run/avalonos")).expect("runtime").mode() & 0o7777, 0o755);
         run(r, "pre").expect("pre"); put(r, "/boot/vmlinuz-2", b"new"); run(r, "post").expect("post");
         assert_eq!(run(r, "verify").expect("verify"), 0); assert!(at(r, "/var/lib/avalonos/boot-baseline.prev").exists());
         fs::remove_file(at(r, "/var/lib/avalonos/boot-baseline.v1")).expect("delete"); assert_eq!(run(r, "verify").expect("verify"), 1); assert!(run(r, "init").is_err());

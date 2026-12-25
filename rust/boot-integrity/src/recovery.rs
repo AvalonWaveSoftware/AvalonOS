@@ -118,7 +118,7 @@ mod baseline {
     pub fn repair_marker(root: &Path) -> io::Result<()> {
         let dir = at(root, "/var/lib/avalonos");
         let runtime = at(root, "/run/avalonos");
-        let dir = private_dir(root, &dir)?; let runtime = private_dir(root, &runtime)?;
+        let dir = private_dir(root, &dir)?; let runtime = runtime_dir(root, &runtime)?;
         let _guard = lock(&runtime)?;
         super::repair_migration_marker_at(&dir, if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 }, || super::command("/usr/libexec/avalonos/dnf-config-scan", &[]).map(|result| result.0))
     }
@@ -126,7 +126,7 @@ mod baseline {
     pub fn review_and_accept(root: &Path, offline: bool) -> io::Result<()> {
         let dir = at(root, "/var/lib/avalonos");
         let runtime = at(root, "/run/avalonos");
-        let dir = private_dir(root, &dir)?; let runtime = private_dir(root, &runtime)?;
+        let dir = private_dir(root, &dir)?; let runtime = runtime_dir(root, &runtime)?;
         let _guard = lock(&runtime)?;
         let old = load(&dir)?;
         let now = snapshot(root)?;
@@ -465,7 +465,7 @@ fn reasons() -> io::Result<Vec<String>> {
 }
 fn reasons_at(root: &Path, uid: u32) -> io::Result<Vec<String>> {
     (|| -> io::Result<Vec<String>> {
-        let dir = boot_integrity::private_dir(root, Path::new("run/avalonos"), uid)?;
+        let dir = boot_integrity::runtime_dir(root, Path::new("run/avalonos"), uid)?;
         let f = boot_integrity::open_at(&dir, "hardening.failed", nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK, nix::sys::stat::Mode::empty())?;
         if !f.metadata()?.is_file() { return Err(bad("invalid failure report")); }
         let mut data = Vec::new(); f.take(65537).read_to_end(&mut data)?;

@@ -189,7 +189,7 @@ pub(crate) fn run(root: &Path, runner: &impl Runner) -> io::Result<()> {
     check!("hardening_marker", if marker(root) { Ok("pass") } else { Err("hardening marker missing or invalid") });
     check!("boot_baseline", baseline(root, runner));
     let uid = if cfg!(test) && root != Path::new("/") { nix::unistd::getuid().as_raw() } else { 0 };
-    let dir = boot_integrity::private_dir(root, Path::new("run/avalonos"), uid)?;
+    let dir = boot_integrity::runtime_dir(root, Path::new("run/avalonos"), uid)?;
     let metadata = (|| -> io::Result<(String, u64)> {
         let bytes = read_file(root, "/proc/sys/kernel/random/boot_id")?;
         let id = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid boot id"))?.trim();
