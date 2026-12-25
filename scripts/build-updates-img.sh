@@ -20,6 +20,7 @@ KEYS=(
 t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
 d="$t/root"; mkdir -m 0755 "$d"; mkdir -m 0700 "$t/gnupg"
 cp -R "$ROOT/installer/updates/." "$d/"
+find "$d" -name '__pycache__' -prune -exec rm -rf {} +
 install -d -m 0755 "$d/etc/pki/avalonos-installer"
 for k in "${KEYS[@]}"; do
     IFS=: read -r src dst fpr <<<"$k"

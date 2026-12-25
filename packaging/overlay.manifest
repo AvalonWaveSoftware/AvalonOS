@@ -3065,7 +3065,6 @@ d	0755	1789225956	./usr/lib/systemd
 d	0755	1789225956	./usr/lib/systemd/system
 f	0644	1789225956	./usr/lib/systemd/system/avalonos-aide-init.service
 f	0644	1789225956	./usr/lib/systemd/system/avalonos-audit-refresh.service
-f	0644	1789225956	./usr/lib/systemd/system/avalonos-firstboot-user.service
 f	0644	1789225956	./usr/lib/systemd/system/avalonos-flathub-obsidian.service
 f	0644	1789225956	./usr/lib/systemd/system/avalonos-gpu-select.service
 d	0755	1789225956	./usr/lib/systemd/system/greetd.service.d
@@ -3102,14 +3101,12 @@ l	0777	1789225956	./etc/systemd/system/systemd-journal-upload.service
 d	0755	1796257500	./etc/chrony.d
 f	0644	1796257500	./etc/chrony.d/avalonos-nist.conf
 f	0644	1796257500	./usr/lib/systemd/system/avalonos-cis-firstscan@.service
-f	0644	1796257500	./usr/lib/systemd/system/avalonos-firstboot-timezone.service
 d	0755	1796257500	./usr/lib/systemd/system/chronyd.service.d
 f	0644	1796257500	./usr/lib/systemd/system/chronyd.service.d/50-avalonos-nist.conf
 d	0755	1796257500	./usr/lib/systemd/system/session-.scope.d
 f	0644	1796257500	./usr/lib/systemd/system/session-.scope.d/50-avalonos-cis-firstscan.conf
 f	0644	1796257500	./usr/lib/systemd/user/avalonos-nightlight.service
 f	0755	1796257500	./usr/libexec/avalonos/cis-firstscan
-f	0755	1796257500	./usr/libexec/avalonos/firstboot-timezone
 f	0755	1796257500	./usr/libexec/avalonos/nightlight
 f	0755	1796257500	./usr/libexec/avalonos/nightlight-toggle
 f	0755	1796257500	./usr/libexec/avalonos/screen-record-toggle
@@ -3143,3 +3140,4 @@ l	0777	1797139765	./usr/lib/systemd/user/niri.service.wants/avalonos-update-cent
 d	0755	1797210071	./etc/dnf
 d	0755	1797210071	./etc/dnf/protected.d
 f	0644	1797210071	./etc/dnf/protected.d/avalonos.conf
+f	0755	1798177489	./usr/libexec/avalonos/install-user-finalize

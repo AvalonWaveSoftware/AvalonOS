@@ -1,5 +1,3 @@
-# AvalonOS: first-boot user creation runs before greetd (avalonos-firstboot).
-enable avalonos-firstboot-user.service
 # AvalonOS: root-owned GPU probe for niri (kms_swrast only without 3D).
 enable avalonos-gpu-select.service
 # AvalonOS: add Flathub and install Obsidian when the network is up (does not block greetd).
@@ -13,7 +11,5 @@ disable ipsec.service
 enable avalonos-aide-init.service
 enable avalonos-audit-refresh.service
 # Bluetooth masks are shipped as /etc/systemd/system/ aliases to /dev/null.
-# AvalonOS: select the time zone before first-boot user setup.
-enable avalonos-firstboot-timezone.service
 # AvalonOS: root-owned auto typer injects only into the active unlocked seat0 session.
 enable avalonos-autotyper-inject.service

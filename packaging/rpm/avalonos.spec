@@ -443,8 +443,8 @@ install -Dpm 0644 packaging/rpm/80-avalonos.preset %{buildroot}%{_presetdir}/80-
 install -Dpm 0755 scripts/tailwhip %{buildroot}%{_bindir}/tailwhip
 %if %{with testseed}
 install -Dpm 0755 testing/testseed/testseed-user %{buildroot}%{_libexecdir}/avalonos/testseed-user
-install -Dpm 0644 testing/testseed/50-avalonos-testseed.conf \
-    %{buildroot}%{_unitdir}/avalonos-firstboot-user.service.d/50-avalonos-testseed.conf
+install -Dpm 0644 testing/testseed/avalonos-testseed.service \
+    %{buildroot}%{_unitdir}/avalonos-testseed.service
 %endif
 install -Dpm 0644 keys/%{avalonos_key} %{buildroot}%{_sysconfdir}/pki/rpm-gpg/%{avalonos_key}
 # Enabled DNF repo: one baseurl prefix from %%{avalonos_repo_baseurl},
@@ -583,10 +583,12 @@ if [ "$1" -ge 2 ] && grep -qx 'enable ipsec.service' %{_presetdir}/80-avalonos.p
 fi
 
 %post firstboot
-%systemd_post avalonos-firstboot-user.service
-%systemd_post avalonos-firstboot-timezone.service
 %systemd_post avalonos-flathub-obsidian.service
 %systemd_post avalonos-flathub-zen.service
+# Upgrades from <= 0.4.6: clean up removed first-boot user/timezone units if enabled.
+if [ "$1" -ge 2 ]; then
+    systemctl disable avalonos-firstboot-user.service avalonos-firstboot-timezone.service >/dev/null 2>&1 || :
+fi
 # 0.3.2: an upgrade from 0.3.1 does not run the preset (the macro only does on
 # first install), so enable the new Zen unit once. No --now: it runs at the
 # next boot, like on a new install. Never fails the transaction.
@@ -607,16 +609,23 @@ if [ -f "$stamp" ]; then
 fi
 
 %preun firstboot
-%systemd_preun avalonos-firstboot-user.service
-%systemd_preun avalonos-firstboot-timezone.service
 %systemd_preun avalonos-flathub-obsidian.service
 %systemd_preun avalonos-flathub-zen.service
 
 %postun firstboot
-%systemd_postun avalonos-firstboot-user.service
-%systemd_postun avalonos-firstboot-timezone.service
 %systemd_postun avalonos-flathub-obsidian.service
 %systemd_postun avalonos-flathub-zen.service
+
+%if %{with testseed}
+%post testseed
+systemctl enable avalonos-testseed.service >/dev/null 2>&1 || :
+
+%preun testseed
+%systemd_preun avalonos-testseed.service
+
+%postun testseed
+%systemd_postun avalonos-testseed.service
+%endif
 
 
 %post cis
@@ -706,8 +715,6 @@ fi
 %dir %attr(0755,root,root) %{_unitdir}/akmods-shutdown.service.d
 %dir %attr(0755,root,root) %{_unitdir}/akmods@.service.d
 %dir %attr(0755,root,root) %{_unitdir}/serial-getty@.service.d
-%dir %attr(0755,root,root) %{_unitdir}/avalonos-firstboot-timezone.service.d
-%dir %attr(0755,root,root) %{_unitdir}/avalonos-firstboot-user.service.d
 %dir %attr(0755,root,root) %{_unitdir}/greetd.service.d
 %dir %attr(0755,root,root) %{_unitdir}/getty@.service.d
 %dir %attr(0755,root,root) %{_unitdir}/systemd-user-sessions.service.d
@@ -715,8 +722,6 @@ fi
 %{_unitdir}/akmods-shutdown.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/akmods@.service.d/50-avalonos-boot-baseline.conf
 %{_unitdir}/serial-getty@.service.d/20-avalonos-gate.conf
-%{_unitdir}/avalonos-firstboot-timezone.service.d/20-avalonos-gate.conf
-%{_unitdir}/avalonos-firstboot-user.service.d/20-avalonos-gate.conf
 %{_unitdir}/greetd.service.d/20-avalonos-gate.conf
 %{_unitdir}/getty@.service.d/20-avalonos-gate.conf
 %{_unitdir}/systemd-user-sessions.service.d/20-avalonos-gate.conf
@@ -847,12 +852,10 @@ fi
 %files firstboot
 %license LICENSE
 %dir %{_libexecdir}/avalonos
+%{_libexecdir}/avalonos/install-user-finalize
 %{_libexecdir}/avalonos/pwquality-check
 %{_libexecdir}/avalonos/flathub-obsidian
 %{_libexecdir}/avalonos/flathub-zen
-%{_libexecdir}/avalonos/firstboot-timezone
-%{_unitdir}/avalonos-firstboot-user.service
-%{_unitdir}/avalonos-firstboot-timezone.service
 %{_unitdir}/avalonos-flathub-obsidian.service
 %{_unitdir}/avalonos-flathub-zen.service
 %{_presetdir}/80-avalonos.preset
@@ -1017,8 +1020,7 @@ fi
 %license LICENSE
 %dir %{_libexecdir}/avalonos
 %{_libexecdir}/avalonos/testseed-user
-%dir %{_unitdir}/avalonos-firstboot-user.service.d
-%{_unitdir}/avalonos-firstboot-user.service.d/50-avalonos-testseed.conf
+%{_unitdir}/avalonos-testseed.service
 %endif
 
 %changelog

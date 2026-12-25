@@ -1,0 +1,241 @@
+#!/usr/bin/python3
+"""Finalize Anaconda-created human user accounts during kickstart %post.
+
+Replaces the old first-boot TUI user setup: Anaconda's built-in User, Root,
+Time & Date spokes and the org_avalonos_grub spoke create the user, optional
+root password, timezone, and GRUB password during installation. This helper
+finishes AvalonOS-specific home/group/CIS setup in %post and writes
+/var/lib/avalonos/user-ready when a usable human account is present.
+"""
+from __future__ import annotations
+
+import grp
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+NOLOGIN_SHELLS = frozenset({"/sbin/nologin", "/usr/sbin/nologin", "/bin/false", "/usr/bin/false"})
+EXCLUDED_USERS = frozenset({"nobody", "nfsnobody"})
+EXTRA_GROUPS = ("video", "input", "render")
+
+
+def passwd_status(user: str) -> str | None:
+    proc = subprocess.run(
+        ["/usr/bin/passwd", "-S", "--", user],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    parts = proc.stdout.split()
+    return parts[1] if len(parts) >= 2 else None
+
+
+def ensure_root_safe() -> bool:
+    """Guarantee root never ends installation with an empty (NP) password."""
+    st = passwd_status("root")
+    if st in ("L", "LK", "P", "PS"):
+        return True
+    subprocess.run(
+        ["/usr/bin/passwd", "-l", "root"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return passwd_status("root") in ("L", "LK")
+
+
+def human_users() -> list[pwd.struct_passwd]:
+    users = []
+    for entry in pwd.getpwall():
+        if not (1000 <= entry.pw_uid < 60000):
+            continue
+        if entry.pw_name in EXCLUDED_USERS:
+            continue
+        if entry.pw_shell in NOLOGIN_SHELLS:
+            continue
+        users.append(entry)
+    users.sort(key=lambda e: e.pw_uid)
+    return users
+
+
+def is_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def copy_tree_missing(src: Path, dest: Path, uid: int, gid: int) -> None:
+    """Copy src into dest without following symlinks and without overwriting existing files."""
+    if not is_real_dir(src):
+        return
+    if not os.path.lexists(dest):
+        os.mkdir(dest)
+        os.lchown(dest, uid, gid)
+        os.chmod(dest, stat.S_IMODE(os.lstat(src).st_mode))
+    elif not is_real_dir(dest):
+        return
+
+    for item in os.listdir(src):
+        s_path = src / item
+        d_path = dest / item
+        s_meta = os.lstat(s_path)
+        mode = s_meta.st_mode
+        if stat.S_ISLNK(mode):
+            if not os.path.lexists(d_path):
+                os.symlink(os.readlink(s_path), d_path)
+                os.lchown(d_path, uid, gid)
+        elif stat.S_ISDIR(mode):
+            copy_tree_missing(s_path, d_path, uid, gid)
+        elif stat.S_ISREG(mode):
+            if not os.path.lexists(d_path):
+                shutil.copyfile(s_path, d_path, follow_symlinks=False)
+                os.lchown(d_path, uid, gid)
+                os.chmod(d_path, stat.S_IMODE(mode))
+
+
+def harden_home(
+    home: Path,
+    uid: int,
+    gid: int,
+    skel_dir: Path = Path("/etc/skel"),
+    docs_dir: Path = Path("/usr/share/avalonos/docs"),
+) -> None:
+    if not is_real_dir(home):
+        return
+
+    # Copy AvalonOS /etc/skel additions installed by RPMs after Anaconda created the user.
+    copy_tree_missing(skel_dir, home, uid, gid)
+
+    # Copy AvalonOS-Docs vault if absent.
+    docs_dest = home / "AvalonOS-Docs"
+    if is_real_dir(docs_dir) and not os.path.lexists(docs_dest):
+        copy_tree_missing(docs_dir, docs_dest, uid, gid)
+        if shutil.which("restorecon"):
+            subprocess.run(
+                ["restorecon", "-RF", str(docs_dest)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+    # Ensure ~/.config and ~/.config/kanshi exist with 0700 permissions.
+    config_dir = home / ".config"
+    if not os.path.lexists(config_dir):
+        os.mkdir(config_dir, 0o700)
+        os.lchown(config_dir, uid, gid)
+    if is_real_dir(config_dir):
+        os.chmod(config_dir, 0o700)
+        os.lchown(config_dir, uid, gid)
+        kanshi_dir = config_dir / "kanshi"
+        if not os.path.lexists(kanshi_dir):
+            os.mkdir(kanshi_dir, 0o700)
+        if is_real_dir(kanshi_dir):
+            os.chmod(kanshi_dir, 0o700)
+            os.lchown(kanshi_dir, uid, gid)
+
+    # CIS: tighten top-level dotfiles in $HOME (dirs 0700, files mode & 0740).
+    for name in os.listdir(home):
+        if not name.startswith(".") or len(name) < 2:
+            continue
+        if not all(ch.isalnum() or ch in "_- " for ch in name[1:]):
+            continue
+        p = home / name
+        try:
+            meta = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISDIR(meta.st_mode):
+            os.chmod(p, 0o700)
+        elif stat.S_ISREG(meta.st_mode):
+            os.chmod(p, stat.S_IMODE(meta.st_mode) & 0o740)
+
+
+def write_user_ready(state_dir: Path = Path("/var/lib/avalonos")) -> None:
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    flag = state_dir / "user-ready"
+    fd = os.open(flag, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    os.chmod(flag, 0o600)
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("install-user-finalize: must run as root", file=sys.stderr)
+        return 1
+
+    if not ensure_root_safe():
+        print("install-user-finalize: failed to ensure root is not passwordless", file=sys.stderr)
+        return 1
+
+    users = human_users()
+    if not users:
+        print("install-user-finalize: no human user accounts present; leaving user-ready unset")
+        return 0
+
+    try:
+        wheel_members = set(grp.getgrnam("wheel").gr_mem)
+    except KeyError:
+        wheel_members = set()
+    need_wheel = not any(u.pw_name in wheel_members for u in users)
+
+    linger_dir = Path("/var/lib/systemd/linger")
+    os.makedirs(linger_dir, mode=0o755, exist_ok=True)
+
+    usable_found = False
+    for idx, user in enumerate(users):
+        groups = list(EXTRA_GROUPS)
+        if need_wheel and idx == 0:
+            groups.append("wheel")
+        existing_groups = [g for g in groups if _group_exists(g)]
+        if existing_groups:
+            subprocess.run(
+                ["/usr/sbin/usermod", "-aG", ",".join(existing_groups), "--", user.pw_name],
+                check=True,
+            )
+
+        linger_file = linger_dir / user.pw_name
+        fd = os.open(linger_file, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        os.close(fd)
+
+        harden_home(Path(user.pw_dir), user.pw_uid, user.pw_gid)
+
+        subprocess.run(["/usr/bin/chage", "-m", "1", "--", user.pw_name], check=True)
+
+        if shutil.which("xdg-user-dirs-update"):
+            subprocess.run(
+                ["/usr/bin/su", "-s", "/bin/bash", "-c", "xdg-user-dirs-update", user.pw_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+        if passwd_status(user.pw_name) in ("P", "PS"):
+            usable_found = True
+
+    if usable_found:
+        write_user_ready()
+        print(f"install-user-finalize: finalized {len(users)} user(s) and wrote user-ready")
+    else:
+        print("install-user-finalize: no user has a usable password; leaving user-ready unset", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _group_exists(name: str) -> bool:
+    try:
+        grp.getgrnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

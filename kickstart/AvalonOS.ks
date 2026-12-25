@@ -1,22 +1,24 @@
 # AvalonOS installer kickstart — Fedora 44 Everything netinst.
 # Template, rendered by scripts/render-kickstart.sh into /ks.cfg on the ISO.
-# Inline: AVALONOS_KEY_NAME AVALONOS_KEY_PIN (P-L11). Placeholders (each wrapped in @): AVALONOS_AUTH AVALONOS_STORAGE AVALONOS_INSTGUARD AVALONOS_PRE
+# Inline: AVALONOS_KEY_NAME AVALONOS_KEY_PIN (P-L11). Placeholders (each wrapped in @): AVALONOS_MODE AVALONOS_TIMEZONE AVALONOS_AUTH AVALONOS_STORAGE AVALONOS_INSTGUARD AVALONOS_PRE
 # AVALONOS_PACKAGES AVALONOS_SIGCHECK AVALONOS_TESTSEED (empty in release builds)
-# Rendered twice: /ks.cfg (default, interactive disk picker; never wipes
-# unattended) and /ks-erase-all.cfg (only the "ERASES ALL DISKS" menu entry).
+# Rendered twice: /ks.cfg (default, interactive disk picker + Anaconda GUI
+# spokes for Time & Date, User Creation, optional Root Account, and GRUB
+# bootloader password) and /ks-erase-all.cfg (unattended cmdline ERASES ALL
+# DISKS entry for VMs/testing only).
 #
-# No credential is baked in (decision 2026-11-14 9:40 CT). root starts locked
-# (rootpw --lock). First boot (avalonos-firstboot-user.service) creates the
-# daily user and, per Master Chief 2026-11-29, prompts for the root password
-# (T1 / D7) and a GRUB password (T4). If those prompts are skipped or fail,
-# root stays locked and first boot re-runs. No password is ever on the ISO.
+# No credential is baked in (decision 2026-11-14 9:40 CT). In /ks.cfg, root
+# starts locked by default and the user configures Time & Date, the daily
+# user, optional root password, and the mandatory GRUB bootloader password in
+# Anaconda before installation begins. In /ks-erase-all.cfg, rootpw --lock is
+# set explicitly and no password is ever on the ISO.
 # AvalonOS's own files come as RPMs from the local repo on this ISO
 # (/avalonos/repo), installed in %post; Fedora packages come from the network.
 
-cmdline
+@AVALONOS_MODE@
 keyboard --vckeymap=us --xlayouts='us'
 lang en_US.UTF-8
-timezone America/Chicago --utc
+@AVALONOS_TIMEZONE@
 firstboot --disable
 selinux --enforcing
 # No SSH (decision 2026-11-14 9:20 CT): port 22 closed, openssh-server excluded.
@@ -254,7 +256,7 @@ else
 fi
 
 systemctl set-default graphical.target
-systemctl enable avalonos-firstboot-user.service avalonos-gpu-select.service
+systemctl enable avalonos-gpu-select.service
 systemctl enable greetd.service
 ln -sfn /usr/lib/systemd/system/greetd.service /etc/systemd/system/display-manager.service
 systemctl enable NetworkManager.service NetworkManager-wait-online.service iwd.service
@@ -293,7 +295,7 @@ unset _avalonos_shm _avalonos_fstab _avalonos_tmp _avalonos_rc
 # AVALONOS_SHM_FSTAB_END
 
 # CIS Workstation L2. Bluetooth is masked in this %post and by RPM aliases
-# (T2). Root and GRUB passwords are set at first boot (T1/T4), not here.
+# (T2). Root/user/GRUB passwords are configured in Anaconda spokes (T1/T4).
 # SSH stays removed.
 if [ -x /usr/libexec/avalonos/cis-apply ]; then
     /usr/libexec/avalonos/cis-apply
@@ -301,6 +303,10 @@ else
     echo "AvalonOS: cis-apply missing" >&2; exit 1
 fi
 systemctl enable avalonos-aide-init.service avalonos-audit-refresh.service 2>/dev/null || true
+
+# Finalize Anaconda-created human user accounts (groups, linger, skel/docs,
+# dotfile hardening, chage -m 1, and /var/lib/avalonos/user-ready).
+/usr/libexec/avalonos/install-user-finalize
 
 # Release builds: nothing here. QA test builds (AVALONOS_TEST_BUILD=1) only:
 # the test-seed package and its kernel flag (scripts/render-kickstart.sh).
@@ -330,4 +336,7 @@ aide --init
 mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
 install -d -m 0700 /var/lib/avalonos
 /usr/libexec/avalonos/hardening-verify --write-marker
+if [ -f /var/lib/avalonos/user-ready ]; then
+    /usr/libexec/avalonos/boot-baseline init
+fi
 %end

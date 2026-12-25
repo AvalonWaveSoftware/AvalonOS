@@ -1,6 +1,6 @@
 [Unit]
 Description=Initialize AvalonOS boot baseline
-After=avalonos-firstboot-user.service akmods.service akmods-shutdown.service
+After=akmods.service akmods-shutdown.service
 Before=greetd.service
 ConditionPathExists=/var/lib/avalonos/user-ready
 ConditionPathExists=!/var/lib/avalonos/boot-baseline.v1

@@ -155,7 +155,7 @@ if req="$(cmdarg avalonos.disk)"; then
         echo "  Preselected by avalonos.disk=$req"
         if confirm_disk "$name" "$size" "$rm" "$tran"; then
             write_storage "$name" || { echo "  Cannot plan the partition layout on $name (see above). Nothing was written."; sleep 5; exit 1; }
-            echo "  Partition plan written. Installation starts on $name."
+            echo "  Partition plan written for $name. Opening installer setup..."
             sleep 2; chvt 1 2>/dev/null || true; exit 0
         fi
         echo "  Not confirmed; choose a disk below."
@@ -210,7 +210,7 @@ while :; do
     read -r name size rm tran <<<"${disks[$((ans - 1))]}"
     confirm_disk "$name" "$size" "$rm" "$tran" || continue
     write_storage "$name" || { echo "  Cannot plan the partition layout on $name (see above). Nothing was written."; sleep 5; exit 1; }
-    echo "  Partition plan written. Installation starts on $name."
+    echo "  Partition plan written for $name. Opening installer setup..."
     sleep 2
     break
 done

@@ -20,12 +20,11 @@ class PackagingTests(unittest.TestCase):
             self.assertIn("ExecStartPre=-/usr/libexec/avalonos/boot-baseline pre", data)
             self.assertIn("ExecStartPost=-/usr/libexec/avalonos/boot-baseline post", data)
 
-    def test_firstboot_explicitly_starts_init_after_real_akmods_units(self):
-        first = (PKG / "systemd/avalonos-firstboot-user.service.d/20-avalonos-gate.conf").read_text()
+    def test_baseline_init_ordered_after_real_akmods_units(self):
         init = (PKG / "systemd/avalonos-boot-baseline-init.service").read_text()
-        self.assertIn("ExecStartPost=/usr/bin/systemctl --no-block start avalonos-boot-baseline-init.service", first)
-        self.assertIn("After=avalonos-firstboot-user.service akmods.service akmods-shutdown.service", init)
+        self.assertIn("After=akmods.service akmods-shutdown.service", init)
         self.assertNotIn("akmods@.service", init)
+        self.assertNotIn("avalonos-firstboot-user.service", init)
 
     def test_pam_stack_order_and_persistent_lockout(self):
         lines = [line for line in (PKG / "avalonos-rebaseline.pam").read_text().splitlines() if line and not line.startswith("#")]

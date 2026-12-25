@@ -1,0 +1,16 @@
+[Unit]
+Description=AvalonOS QA test-build user seed (TEST BUILDS ONLY)
+DefaultDependencies=no
+After=local-fs.target avalonos-hardening-verify.service
+Before=avalonos-boot-baseline-init.service greetd.service display-manager.service
+ConditionKernelCommandLine=avalonos.testseed=1
+ConditionPathExists=/run/avalonos/hardening.verified
+ConditionPathExists=!/var/lib/avalonos/user-ready
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/avalonos/testseed-user
+
+[Install]
+WantedBy=graphical.target

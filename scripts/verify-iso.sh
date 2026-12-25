@@ -122,8 +122,10 @@ done
 chk "/ks.cfg: tmp.mount drop-in (nosuid,nodev,noexec) and the /dev/shm fstab line (A6/A7)" \
     bash -c "grep -q '^Options=mode=1777,strictatime,nosuid,nodev,noexec,size=50%,nr_inodes=1m\$' '$T/ks.cfg' && grep -q 'tmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0' '$T/ks.cfg'"
 chk "/ks-erase-all.cfg: no ignoredisk (it wipes every disk; the %pre only places the layout)" bash -c "! grep -q '^ignoredisk' '$T/ks-erase-all.cfg'"
-chk "/ks.cfg has rootpw --lock and no user/password line" \
-    bash -c "grep -qx 'rootpw --lock' '$T/ks.cfg' && ! grep -Eq '^user |--iscrypted|--plaintext|--password' '$T/ks.cfg'"
+chk "/ks.cfg uses graphical Anaconda spokes and has no baked-in user/password/rootpw" \
+    bash -c "grep -qx 'graphical' '$T/ks.cfg' && ! grep -Eq '^(user |rootpw |timezone )|--iscrypted|--plaintext|--password' '$T/ks.cfg'"
+chk "/ks-erase-all.cfg uses cmdline with rootpw --lock and no user/password line" \
+    bash -c "grep -qx 'cmdline' '$T/ks-erase-all.cfg' && grep -qx 'rootpw --lock' '$T/ks-erase-all.cfg' && ! grep -Eq '^user |--iscrypted|--plaintext|--password' '$T/ks-erase-all.cfg'"
 chk "/ks.cfg closes ssh and excludes openssh-server" \
     bash -c "grep -qx 'firewall --enabled --remove-service=ssh' '$T/ks.cfg' && grep -qx -- '-openssh-server' '$T/ks.cfg'"
 # P-M1r: updates.img content == the manifest the kickstart guard enforces.
@@ -153,6 +155,11 @@ chk "updates.img: every enabled installer repo has gpgcheck=1 and a pinned file:
              END {if (s && !(g && k)) bad=1; exit bad}" "$r" || exit 1
     done; ls "$1"/upd/etc/anaconda.repos.d/fedora.repo >/dev/null' _ "$T"
 chk "updates.img: pinned keys present" bash -c "ls '$T'/upd/etc/pki/avalonos-installer/RPM-GPG-KEY-* >/dev/null"
+chk "updates.img: AvalonOS GRUB password Anaconda spoke (GUI + TUI) and password policies present" bash -c "
+    test -s '$T/upd/usr/share/anaconda/addons/org_avalonos_grub/gui/spokes/grub_password.py' &&
+    test -s '$T/upd/usr/share/anaconda/addons/org_avalonos_grub/gui/spokes/grub_password.glade' &&
+    test -s '$T/upd/usr/share/anaconda/addons/org_avalonos_grub/tui/spokes/grub_password.py' &&
+    grep -q 'grub (quality 1, length 14, strict)' '$T/upd/etc/anaconda/conf.d/90-avalonos.conf'"
 if X 30s xorriso -indev "$ISO" -lsdl /ks.cfg >"$T/ks-mode" 2>/dev/null && grep -q '^-rw-------' "$T/ks-mode"; then ok "/ks.cfg mode 0600 on the ISO"; else bad "/ks.cfg mode 0600 on the ISO"; fi
 chk "/avalonos/packages.inc" test -s "$T/avalonos/packages.inc"
 chk "/avalonos/repo has repodata" test -s "$T/avalonos/repo/repodata/repomd.xml"

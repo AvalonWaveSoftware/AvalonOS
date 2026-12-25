@@ -2,8 +2,13 @@
 # Render kickstart/AvalonOS.ks into a finished kickstart.
 #   render-kickstart.sh OUT                 default /ks.cfg (interactive disk picker)
 #   render-kickstart.sh --erase-all OUT     /ks-erase-all.cfg (ERASES ALL DISKS entry only)
-# - AUTH     -> "rootpw --lock" (no user line, no hash: the user is created at
-#               first boot; decision 2026-11-14 9:40 CT)
+# - MODE     -> default: "graphical" (Anaconda spokes for Time & Date, User,
+#               optional Root, and custom GRUB password spoke); erase-all:
+#               "cmdline" (unattended VM/testing install)
+# - TIMEZONE -> default: omitted (Time & Date spoke); erase-all: America/Chicago
+# - AUTH     -> default: omitted (root locked by default, editable in Root
+#               Account spoke; no user/password/hash in kickstart); erase-all:
+#               "rootpw --lock"
 # - STORAGE  -> default: %include of the picker's output; erase-all: static
 #               zerombr + clearpart --all --initlabel, then %include of the
 #               output of its non-interactive %pre
@@ -46,6 +51,9 @@ grep -q '^avalonos_layout()' <<<"$AV_LAYOUT" && ! grep -q 'BASH_SOURCE' <<<"$AV_
 grep -q '^av_lsblk_eligible()' <<<"$AV_LSBLK" \
     || { echo "render-kickstart: lsblk parser helper missing" >&2; exit 1; }
 if [ "$mode" = interactive ]; then
+    AV_MODE='graphical'
+    AV_TIMEZONE='# timezone selected in Anaconda Time & Date spoke'
+    AV_AUTH='# root locked by default; user, optional root, and GRUB password set in Anaconda spokes'
     AV_STORAGE='%include /tmp/avalonos-storage.ks'
     AV_PRE="$(printf '%s\n' '%pre --interpreter=/usr/bin/bash --erroronfail --log=/tmp/avalonos-diskpick.log'
               printf '%s\n' "$AV_LAYOUT"
@@ -53,6 +61,9 @@ if [ "$mode" = interactive ]; then
               sed '1d' "$ROOT/kickstart/avalonos-diskpick.sh"
               printf '%s\n' '%end')"
 else
+    AV_MODE='cmdline'
+    AV_TIMEZONE='timezone America/Chicago --utc'
+    AV_AUTH='rootpw --lock'
     AV_STORAGE="$(printf '%s\n' \
         '# ERASES ALL DISKS (menu entry "AUTOMATIC INSTALL - ERASES ALL DISKS" only).' \
         'zerombr' \
@@ -106,15 +117,17 @@ else
     AV_TESTSEED='# (release build: no test seed)'
 fi
 AV_TESTSEED="${AV_TESTSEED//@AVALONOS_KEY_NAME@/$AV_KEY_NAME}"
-export AV_PACKAGES AV_STORAGE AV_PRE AV_SIGCHECK AV_INSTGUARD AV_TESTSEED AV_KEY_NAME AV_KEY_PIN
+export AV_MODE AV_TIMEZONE AV_AUTH AV_PACKAGES AV_STORAGE AV_PRE AV_SIGCHECK AV_INSTGUARD AV_TESTSEED AV_KEY_NAME AV_KEY_PIN
 awk '
+$0 == "@AVALONOS_MODE@"     { print ENVIRON["AV_MODE"]; next }
+$0 == "@AVALONOS_TIMEZONE@" { print ENVIRON["AV_TIMEZONE"]; next }
 $0 == "@AVALONOS_PACKAGES@" { print ENVIRON["AV_PACKAGES"]; next }
 $0 == "@AVALONOS_STORAGE@"  { print ENVIRON["AV_STORAGE"]; next }
 $0 == "@AVALONOS_PRE@"      { print ENVIRON["AV_PRE"]; next }
 $0 == "@AVALONOS_INSTGUARD@" { print ENVIRON["AV_INSTGUARD"]; next }
 $0 == "@AVALONOS_SIGCHECK@" { print ENVIRON["AV_SIGCHECK"]; next }
 $0 == "@AVALONOS_TESTSEED@" { print ENVIRON["AV_TESTSEED"]; next }
-$0 == "@AVALONOS_AUTH@"     { print "rootpw --lock"; next }
+$0 == "@AVALONOS_AUTH@"     { print ENVIRON["AV_AUTH"]; next }
 { gsub(/@AVALONOS_KEY_NAME@/, ENVIRON["AV_KEY_NAME"]); gsub(/@AVALONOS_KEY_PIN@/, ENVIRON["AV_KEY_PIN"]); print }' "$ROOT/kickstart/AvalonOS.ks" > "$out"
 chmod 644 "$out"
 if grep -q '@AVALONOS_' "$out"; then echo "render-kickstart: unreplaced placeholder in $out" >&2; exit 1; fi
