@@ -160,6 +160,19 @@ class AnacondaGrubSpokeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((state / "user-ready").stat().st_mode), 0o600)
 
+            shadow = t / "shadow"
+            shadow.write_text(
+                "root:!:20000:0:99999:7:::\n"
+                "alice:$y$j9T$abc$def:20000:0:99999:7:::\n"
+                "empty::20000:0:99999:7:::\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.shadow_state(mod.shadow_password_field("root", shadow)), "locked")
+            self.assertEqual(mod.shadow_state(mod.shadow_password_field("alice", shadow)), "usable")
+            self.assertEqual(mod.shadow_state(mod.shadow_password_field("empty", shadow)), "empty")
+            self.assertEqual(mod.shadow_state(mod.shadow_password_field("missing", shadow)), "empty")
+            self.assertTrue(mod.ensure_root_safe(shadow))
+
 
 if __name__ == "__main__":
     unittest.main()

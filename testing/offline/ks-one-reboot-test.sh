@@ -70,7 +70,9 @@ for build in 0 1; do
             fi
         done
         ! grep -Eq '^[[:space:]]*aide --init' "$main" "$hw" || fail 'early AIDE'
+        ! grep -Fq '/usr/libexec/avalonos/install-user-finalize' "$main" "$hw" || fail 'install-user-finalize must not run before testseed/hw-setup dnf calls'
         grep -Fxq 'dracut -f --regenerate-all' "$hw" || fail 'dracut'
+        grep -Fxq '/usr/libexec/avalonos/install-user-finalize' "$final" || fail 'final install-user-finalize'
         grep -Fxq 'aide --init' "$final" || fail 'final AIDE'
         grep -Fxq '/usr/libexec/avalonos/hardening-verify --write-marker' "$final" || fail 'hardening marker'
         awk '

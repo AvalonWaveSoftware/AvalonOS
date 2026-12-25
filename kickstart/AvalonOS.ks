@@ -304,10 +304,6 @@ else
 fi
 systemctl enable avalonos-aide-init.service avalonos-audit-refresh.service 2>/dev/null || true
 
-# Finalize Anaconda-created human user accounts (groups, linger, skel/docs,
-# dotfile hardening, chage -m 1, and /var/lib/avalonos/user-ready).
-/usr/libexec/avalonos/install-user-finalize
-
 # Release builds: nothing here. QA test builds (AVALONOS_TEST_BUILD=1) only:
 # the test-seed package and its kernel flag (scripts/render-kickstart.sh).
 @AVALONOS_TESTSEED@
@@ -329,9 +325,11 @@ dracut -f --regenerate-all
 exit 0
 %end
 
-# Finalize the hardening record only after hardware setup and dracut.
+# Finalize Anaconda-created users, AIDE, hardening marker, and boot baseline
+# only after all dnf transactions (including testseed and hw-setup) and dracut.
 %post --log=/root/avalonos-final-post.log --erroronfail
 set -euo pipefail
+/usr/libexec/avalonos/install-user-finalize
 aide --init
 mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
 install -d -m 0700 /var/lib/avalonos
